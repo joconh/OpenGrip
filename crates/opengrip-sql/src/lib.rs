@@ -9,7 +9,9 @@ pub use intel::{
 
 use opengrip_core::EngineKind;
 use sqlparser::ast::Statement;
-use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{
+    ClickHouseDialect, Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+};
 use sqlparser::parser::Parser;
 use std::ops::Range;
 
@@ -43,6 +45,9 @@ pub(crate) fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
     match engine {
         EngineKind::Sqlite => Box::new(SQLiteDialect {}),
         EngineKind::Postgres => Box::new(PostgreSqlDialect {}),
+        EngineKind::MySql => Box::new(MySqlDialect {}),
+        EngineKind::DuckDb => Box::new(DuckDbDialect {}),
+        EngineKind::ClickHouse => Box::new(ClickHouseDialect {}),
     }
 }
 

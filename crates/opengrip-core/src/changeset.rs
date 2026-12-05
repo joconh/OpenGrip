@@ -6,14 +6,41 @@ pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+pub fn quote_ident_for(ident: &str, engine: EngineKind) -> String {
+    match engine {
+        EngineKind::MySql | EngineKind::ClickHouse => {
+            format!("`{}`", ident.replace('`', "``"))
+        }
+        EngineKind::Sqlite | EngineKind::Postgres | EngineKind::DuckDb => quote_ident(ident),
+    }
+}
+
 pub fn qualified_table(schema: &str, table: &str, engine: EngineKind) -> String {
     match engine {
         EngineKind::Sqlite => quote_ident(table),
+        EngineKind::DuckDb => {
+            if schema.is_empty() || schema == "main" {
+                quote_ident(table)
+            } else {
+                format!("{}.{}", quote_ident(schema), quote_ident(table))
+            }
+        }
         EngineKind::Postgres => {
             if schema.is_empty() {
                 quote_ident(table)
             } else {
                 format!("{}.{}", quote_ident(schema), quote_ident(table))
+            }
+        }
+        EngineKind::MySql | EngineKind::ClickHouse => {
+            if schema.is_empty() {
+                quote_ident_for(table, engine)
+            } else {
+                format!(
+                    "{}.{}",
+                    quote_ident_for(schema, engine),
+                    quote_ident_for(table, engine)
+                )
             }
         }
     }
@@ -23,7 +50,7 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
     match value {
         CellValue::Null => "NULL".to_string(),
         CellValue::Bool(b) => match engine {
-            EngineKind::Postgres => {
+            EngineKind::Postgres | EngineKind::MySql | EngineKind::DuckDb | EngineKind::ClickHouse => {
                 if *b {
                     "TRUE".to_string()
                 } else {
@@ -53,8 +80,9 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
         CellValue::Bytes(bytes) => {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             match engine {
-                EngineKind::Sqlite => format!("X'{hex}'"),
-                EngineKind::Postgres => format!("'\\x{hex}'::bytea"),
+                EngineKind::Sqlite | EngineKind::MySql => format!("X'{hex}'"),
+                EngineKind::Postgres | EngineKind::DuckDb => format!("'\\x{hex}'::bytea"),
+                EngineKind::ClickHouse => format!("unhex('{hex}')"),
             }
         }
     }
@@ -235,7 +263,7 @@ impl ChangeSet {
                 .map(|e| {
                     format!(
                         "{} = {}",
-                        quote_ident(&e.column),
+                        quote_ident_for(&e.column, engine),
                         sql_literal(&e.new_value, engine)
                     )
                 })
@@ -258,7 +286,11 @@ impl ChangeSet {
             if ins.values.is_empty() {
                 continue;
             }
-            let cols: Vec<String> = ins.values.iter().map(|(c, _)| quote_ident(c)).collect();
+            let cols: Vec<String> = ins
+                .values
+                .iter()
+                .map(|(c, _)| quote_ident_for(c, engine))
+                .collect();
             let vals: Vec<String> = ins
                 .values
                 .iter()
@@ -293,8 +325,12 @@ fn format_pk_where(pk_values: &[(String, CellValue)], engine: EngineKind) -> Str
     pk_values
         .iter()
         .map(|(col, val)| match val {
-            CellValue::Null => format!("{} IS NULL", quote_ident(col)),
-            _ => format!("{} = {}", quote_ident(col), sql_literal(val, engine)),
+            CellValue::Null => format!("{} IS NULL", quote_ident_for(col, engine)),
+            _ => format!(
+                "{} = {}",
+                quote_ident_for(col, engine),
+                sql_literal(val, engine)
+            ),
         })
         .collect::<Vec<_>>()
         .join(" AND ")

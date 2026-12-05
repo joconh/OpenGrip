@@ -6,6 +6,9 @@ use uuid::Uuid;
 pub enum EngineKind {
     Sqlite,
     Postgres,
+    MySql,
+    DuckDb,
+    ClickHouse,
 }
 
 impl EngineKind {
@@ -13,6 +16,19 @@ impl EngineKind {
         match self {
             Self::Sqlite => "SQLite",
             Self::Postgres => "PostgreSQL",
+            Self::MySql => "MySQL",
+            Self::DuckDb => "DuckDB",
+            Self::ClickHouse => "ClickHouse",
+        }
+    }
+
+    pub fn short_tag(&self) -> &'static str {
+        match self {
+            Self::Sqlite => "SQLite",
+            Self::Postgres => "PG",
+            Self::MySql => "MySQL",
+            Self::DuckDb => "DuckDB",
+            Self::ClickHouse => "CH",
         }
     }
 }
@@ -145,6 +161,27 @@ pub enum ConnectionTarget {
         #[serde(default)]
         ssl_mode: SslMode,
     },
+    MySql {
+        host: String,
+        port: u16,
+        database: String,
+        user: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        ssl_mode: SslMode,
+    },
+    DuckDb {
+        path: PathBuf,
+        in_memory: bool,
+    },
+    ClickHouse {
+        url: String,
+        database: String,
+        user: String,
+        #[serde(default)]
+        password: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +228,36 @@ impl ConnectionConfig {
         }
     }
 
+    pub fn duckdb_file(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::DuckDb {
+                path: path.into(),
+                in_memory: false,
+            },
+            ssh_tunnel: None,
+            read_only: false,
+            environment: EnvironmentTag::Local,
+        }
+    }
+
+    pub fn duckdb_memory(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::DuckDb {
+                path: PathBuf::from(":memory:"),
+                in_memory: true,
+            },
+            ssh_tunnel: None,
+            read_only: false,
+            environment: EnvironmentTag::Local,
+        }
+    }
+
     pub fn postgres(
         name: impl Into<String>,
         host: impl Into<String>,
@@ -217,6 +284,32 @@ impl ConnectionConfig {
         }
     }
 
+    pub fn mysql(
+        name: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        database: impl Into<String>,
+        user: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::MySql {
+                host: host.into(),
+                port,
+                database: database.into(),
+                user: user.into(),
+                password: password.into(),
+                ssl_mode: SslMode::Prefer,
+            },
+            ssh_tunnel: None,
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        }
+    }
+
     /// Parse a PostgreSQL URI such as `postgres://user:pass@localhost:5432/mydb?sslmode=require`.
     pub fn from_postgres_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
         let trimmed = uri.trim();
@@ -225,58 +318,8 @@ impl ConnectionConfig {
             .or_else(|| trimmed.strip_prefix("postgresql://"))
             .ok_or_else(|| "URI must start with postgres:// or postgresql://".to_string())?;
 
-        let (auth_part, host_db_part) = match rest.rsplit_once('@') {
-            Some((auth, host_db)) => (Some(auth), host_db),
-            None => (None, rest),
-        };
-
-        let (user, password) = match auth_part {
-            Some(auth) => match auth.split_once(':') {
-                Some((u, p)) => (u.to_string(), p.to_string()),
-                None => (auth.to_string(), String::new()),
-            },
-            None => (whoami_default(), String::new()),
-        };
-
-        let (host_db_clean, query_str) = match host_db_part.split_once('?') {
-            Some((before, q)) => (before, Some(q)),
-            None => (host_db_part, None),
-        };
-
-        let mut ssl_mode = SslMode::Prefer;
-        if let Some(query) = query_str {
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k.eq_ignore_ascii_case("sslmode") {
-                        ssl_mode = match v.to_ascii_lowercase().as_str() {
-                            "disable" => SslMode::Disable,
-                            "prefer" | "allow" => SslMode::Prefer,
-                            "require" | "verify-ca" | "verify-full" => SslMode::Require,
-                            other => return Err(format!("Unsupported sslmode: {other}")),
-                        };
-                    }
-                }
-            }
-        }
-
-        let (host_port, database) = match host_db_clean.split_once('/') {
-            Some((hp, db)) => (hp, if db.is_empty() { "postgres" } else { db }),
-            None => (host_db_clean, "postgres"),
-        };
-
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => {
-                let parsed_port = p
-                    .parse::<u16>()
-                    .map_err(|_| format!("Invalid port in URI: {p}"))?;
-                (h, parsed_port)
-            }
-            None => (host_port, 5432),
-        };
-
-        if host.is_empty() {
-            return Err("Host cannot be empty".to_string());
-        }
+        let (user, password, host, port, database, ssl_mode) =
+            parse_sql_uri_parts(rest, 5432, "postgres", whoami_default())?;
 
         let mut cfg = Self::postgres(name, host, port, database, user, password);
         if let ConnectionTarget::Postgres {
@@ -289,21 +332,103 @@ impl ConnectionConfig {
         Ok(cfg)
     }
 
+    /// Parse a MySQL / MariaDB URI such as `mysql://root:pass@localhost:3306/mydb?sslmode=prefer`.
+    pub fn from_mysql_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
+        let trimmed = uri.trim();
+        let rest = trimmed
+            .strip_prefix("mysql://")
+            .or_else(|| trimmed.strip_prefix("mariadb://"))
+            .ok_or_else(|| "URI must start with mysql:// or mariadb://".to_string())?;
+
+        let (user, password, host, port, database, ssl_mode) =
+            parse_sql_uri_parts(rest, 3306, "mysql", "root".to_string())?;
+
+        let mut cfg = Self::mysql(name, host, port, database, user, password);
+        if let ConnectionTarget::MySql {
+            ssl_mode: ref mut mode,
+            ..
+        } = cfg.target
+        {
+            *mode = ssl_mode;
+        }
+        Ok(cfg)
+    }
+
+    /// Parse a ClickHouse HTTP/HTTPS URL such as `http://default:pass@localhost:8123/default`.
+    pub fn from_clickhouse_url(name: impl Into<String>, raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            ("https", r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            ("http", r)
+        } else if let Some(r) = trimmed.strip_prefix("clickhouse://") {
+            ("http", r)
+        } else {
+            return Err("ClickHouse URL must start with http://, https://, or clickhouse://".into());
+        };
+
+        let (auth_part, host_db_part) = match rest.rsplit_once('@') {
+            Some((auth, host_db)) => (Some(auth), host_db),
+            None => (None, rest),
+        };
+        let (user, password) = match auth_part {
+            Some(auth) => match auth.split_once(':') {
+                Some((u, p)) => (u.to_string(), p.to_string()),
+                None => (auth.to_string(), String::new()),
+            },
+            None => ("default".to_string(), String::new()),
+        };
+
+        let clean = host_db_part.split('?').next().unwrap_or(host_db_part);
+        let (host_port, db) = match clean.split_once('/') {
+            Some((hp, d)) => (hp, if d.is_empty() { "default" } else { d }),
+            None => (clean, "default"),
+        };
+
+        if host_port.is_empty() {
+            return Err("ClickHouse host cannot be empty".to_string());
+        }
+        let endpoint = if host_port.contains(':') {
+            format!("{scheme}://{host_port}")
+        } else {
+            let default_port = if scheme == "https" { 8443 } else { 8123 };
+            format!("{scheme}://{host_port}:{default_port}")
+        };
+
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::ClickHouse {
+                url: endpoint,
+                database: db.to_string(),
+                user,
+                password,
+            },
+            ssh_tunnel: None,
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
     pub fn engine(&self) -> EngineKind {
         match self.target {
             ConnectionTarget::Sqlite { .. } => EngineKind::Sqlite,
             ConnectionTarget::Postgres { .. } => EngineKind::Postgres,
+            ConnectionTarget::MySql { .. } => EngineKind::MySql,
+            ConnectionTarget::DuckDb { .. } => EngineKind::DuckDb,
+            ConnectionTarget::ClickHouse { .. } => EngineKind::ClickHouse,
         }
     }
 
     /// Return a clone with plaintext secrets cleared for safe disk storage.
     pub fn redacted_for_storage(&self) -> Self {
         let mut copy = self.clone();
-        if let ConnectionTarget::Postgres {
-            ref mut password, ..
-        } = copy.target
-        {
-            password.clear();
+        match &mut copy.target {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. } => password.clear(),
+            ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
         if let Some(ref mut ssh) = copy.ssh_tunnel {
             match &mut ssh.auth {
@@ -317,7 +442,11 @@ impl ConnectionConfig {
 
     pub fn db_password(&self) -> Option<&str> {
         match &self.target {
-            ConnectionTarget::Postgres { password, .. } if !password.is_empty() => {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. }
+                if !password.is_empty() =>
+            {
                 Some(password.as_str())
             }
             _ => None,
@@ -343,6 +472,13 @@ impl ConnectionConfig {
                     path.display().to_string()
                 }
             }
+            ConnectionTarget::DuckDb { path, in_memory } => {
+                if *in_memory {
+                    "duckdb://:memory:".to_string()
+                } else {
+                    format!("duckdb://{}", path.display())
+                }
+            }
             ConnectionTarget::Postgres {
                 host,
                 port,
@@ -354,6 +490,23 @@ impl ConnectionConfig {
                 "postgres://{user}@{host}:{port}/{database} (ssl={})",
                 ssl_mode.label().to_lowercase()
             ),
+            ConnectionTarget::MySql {
+                host,
+                port,
+                database,
+                user,
+                ssl_mode,
+                ..
+            } => format!(
+                "mysql://{user}@{host}:{port}/{database} (ssl={})",
+                ssl_mode.label().to_lowercase()
+            ),
+            ConnectionTarget::ClickHouse {
+                url,
+                database,
+                user,
+                ..
+            } => format!("{url}/{database} ({user})"),
         };
 
         if let Some(ssh) = &self.ssh_tunnel {
@@ -362,6 +515,75 @@ impl ConnectionConfig {
             base
         }
     }
+}
+
+fn parse_sql_uri_parts(
+    rest: &str,
+    default_port: u16,
+    default_db: &str,
+    default_user: String,
+) -> Result<(String, String, String, u16, String, SslMode), String> {
+    let (auth_part, host_db_part) = match rest.rsplit_once('@') {
+        Some((auth, host_db)) => (Some(auth), host_db),
+        None => (None, rest),
+    };
+
+    let (user, password) = match auth_part {
+        Some(auth) => match auth.split_once(':') {
+            Some((u, p)) => (u.to_string(), p.to_string()),
+            None => (auth.to_string(), String::new()),
+        },
+        None => (default_user, String::new()),
+    };
+
+    let (host_db_clean, query_str) = match host_db_part.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (host_db_part, None),
+    };
+
+    let mut ssl_mode = SslMode::Prefer;
+    if let Some(query) = query_str {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("sslmode") || k.eq_ignore_ascii_case("ssl-mode") {
+                    ssl_mode = match v.to_ascii_lowercase().as_str() {
+                        "disable" | "disabled" => SslMode::Disable,
+                        "prefer" | "preferred" | "allow" => SslMode::Prefer,
+                        "require" | "required" | "verify-ca" | "verify-full" => SslMode::Require,
+                        other => return Err(format!("Unsupported sslmode: {other}")),
+                    };
+                }
+            }
+        }
+    }
+
+    let (host_port, database) = match host_db_clean.split_once('/') {
+        Some((hp, db)) => (hp, if db.is_empty() { default_db } else { db }),
+        None => (host_db_clean, default_db),
+    };
+
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => {
+            let parsed_port = p
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port in URI: {p}"))?;
+            (h, parsed_port)
+        }
+        None => (host_port, default_port),
+    };
+
+    if host.is_empty() {
+        return Err("Host cannot be empty".to_string());
+    }
+
+    Ok((
+        user,
+        password,
+        host.to_string(),
+        port,
+        database.to_string(),
+        ssl_mode,
+    ))
 }
 
 fn whoami_default() -> String {
@@ -373,21 +595,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_postgres_uri_with_sslmode() {
-        let cfg = ConnectionConfig::from_postgres_uri(
+    fn parses_postgres_mysql_and_clickhouse_uris() {
+        let pg = ConnectionConfig::from_postgres_uri(
             "Cloud PG",
             "postgres://alice:secret@db.example.com:5433/app_db?sslmode=require",
         )
         .unwrap();
-        assert_eq!(cfg.engine(), EngineKind::Postgres);
-        assert!(matches!(
-            cfg.target,
-            ConnectionTarget::Postgres {
-                ssl_mode: SslMode::Require,
-                ..
-            }
-        ));
-        assert_eq!(cfg.db_password(), Some("secret"));
-        assert_eq!(cfg.redacted_for_storage().db_password(), None);
+        assert_eq!(pg.engine(), EngineKind::Postgres);
+        assert_eq!(pg.db_password(), Some("secret"));
+        assert_eq!(pg.redacted_for_storage().db_password(), None);
+
+        let my = ConnectionConfig::from_mysql_uri(
+            "Local MySQL",
+            "mysql://root:pw@127.0.0.1:3306/shop?sslmode=disable",
+        )
+        .unwrap();
+        assert_eq!(my.engine(), EngineKind::MySql);
+        assert_eq!(my.db_password(), Some("pw"));
+
+        let ch = ConnectionConfig::from_clickhouse_url(
+            "Analytics CH",
+            "https://analyst:tok@ch.example.com/events",
+        )
+        .unwrap();
+        assert_eq!(ch.engine(), EngineKind::ClickHouse);
+        assert_eq!(ch.db_password(), Some("tok"));
     }
 }

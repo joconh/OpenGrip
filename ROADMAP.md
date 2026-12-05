@@ -90,15 +90,14 @@ The signature DataGrip experience—fast, local, zero-JVM SQL intelligence.
 
 ---
 
-## Phase 5 — Multi-Database Engines & Local Analytics (`v0.6`)
+## Phase 5 — Multi-Database Engines & Local Analytics (`v0.6`, Completed)
 
 Expand beyond SQLite and PostgreSQL via modular `opengrip-drivers` feature flags.
 
-- [ ] **MySQL / MariaDB** (`mysql_async`)
-- [ ] **DuckDB** (`duckdb`) — open and query local `.parquet`, `.csv`, and `.json` files directly via drag-and-drop with zero setup
-- [ ] **ClickHouse** (native/HTTP client)
-- [ ] **SQL Server** (`tiberius`)
-- [ ] **LibSQL / Turso** & **CockroachDB** compatibility checks
+- [x] **MySQL / MariaDB** (`mysql_async` with `rustls` TLS, SSH tunneling, PK/FK schema introspection, and transactions)
+- [x] **DuckDB** (`duckdb` bundled) — open `.duckdb` / `:memory:` databases and drag-and-drop local **`.parquet`**, **`.csv`**, **`.tsv`**, and **`.json`/`.jsonl`** files onto OpenGrip to query them immediately with SQL
+- [x] **ClickHouse** (pure-Rust HTTP/HTTPS client via `hyper` + `hyper-rustls` with `FORMAT JSONCompact`, Basic Auth, and `system.tables`/`system.columns` introspection)
+- [ ] **SQL Server** (`tiberius`) & **LibSQL / Turso** *(optional future drivers)*
 
 ---
 

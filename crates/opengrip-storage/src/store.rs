@@ -301,13 +301,15 @@ impl WorkspaceStore {
     }
 
     fn hydrate_secrets(&self, cfg: &mut ConnectionConfig) -> Result<()> {
-        if let ConnectionTarget::Postgres {
-            ref mut password, ..
-        } = cfg.target
-        {
-            if let Some(secret) = self.secrets.get_secret(&db_secret_account(cfg.id))? {
-                *password = secret;
+        match &mut cfg.target {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. } => {
+                if let Some(secret) = self.secrets.get_secret(&db_secret_account(cfg.id))? {
+                    *password = secret;
+                }
             }
+            ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
 
         if let Some(ref mut ssh) = cfg.ssh_tunnel {
@@ -336,12 +338,18 @@ fn engine_to_str(engine: EngineKind) -> &'static str {
     match engine {
         EngineKind::Sqlite => "sqlite",
         EngineKind::Postgres => "postgres",
+        EngineKind::MySql => "mysql",
+        EngineKind::DuckDb => "duckdb",
+        EngineKind::ClickHouse => "clickhouse",
     }
 }
 
 fn engine_from_str(s: &str) -> EngineKind {
     match s {
         "postgres" => EngineKind::Postgres,
+        "mysql" => EngineKind::MySql,
+        "duckdb" => EngineKind::DuckDb,
+        "clickhouse" => EngineKind::ClickHouse,
         _ => EngineKind::Sqlite,
     }
 }

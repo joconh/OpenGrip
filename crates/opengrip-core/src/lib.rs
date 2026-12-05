@@ -7,7 +7,7 @@ pub mod value;
 
 pub use changeset::{
     CellEdit, ChangeSet, DeletedRow, InsertedRow, build_table_query, parse_cell_input,
-    qualified_table, quote_ident, sql_literal,
+    qualified_table, quote_ident, quote_ident_for, sql_literal,
 };
 pub use config::{
     ConnectionConfig, ConnectionTarget, EngineKind, EnvironmentTag, SshAuth, SshTunnelConfig,

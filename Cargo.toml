@@ -16,10 +16,17 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+duckdb = { version = "1", features = ["bundled"] }
 gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "native-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 lsp-types = { version = "0.97", features = ["proposed"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
 russh = "0.61"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

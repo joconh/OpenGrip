@@ -14,7 +14,7 @@ use gpui_kit::*;
 use opengrip_core::{
     CellEdit, CellValue, ConnectionConfig, ConnectionTarget, DatabaseDriver, EngineKind,
     EnvironmentTag, ForeignKeyInfo, SchemaInfo, SshAuth, SshTunnelConfig, SslMode, TableInfo,
-    build_table_query, csv_to_insert_statements, parse_cell_input, quote_ident, sql_literal,
+    build_table_query, csv_to_insert_statements, parse_cell_input, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{SafetyWarning, analyze_sql, format_sql, split_statements, statement_at_offset};
 use opengrip_storage::{
@@ -85,6 +85,9 @@ struct ConnectionEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectFormEngine {
     Postgres,
+    MySql,
+    ClickHouse,
+    DuckDb,
     Sqlite,
 }
 
@@ -438,7 +441,7 @@ impl OpenGripWorkspace {
         let engine = self.active_engine();
         let where_expr = format!(
             "{} = {}",
-            quote_ident(&fk.target_column),
+            quote_ident_for(&fk.target_column, engine),
             sql_literal(value, engine)
         );
         self.preview_table_with_filter(&table, Some(where_expr), window, cx);
@@ -1707,6 +1710,32 @@ impl OpenGripWorkspace {
                     inp.set_value("postgres://postgres@localhost:5432/postgres", window, cx);
                 });
             }
+            ConnectFormEngine::MySql => {
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local MySQL", window, cx);
+                });
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value("mysql://root@localhost:3306/mysql", window, cx);
+                });
+            }
+            ConnectFormEngine::ClickHouse => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local ClickHouse", window, cx);
+                });
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value("http://default:@localhost:8123/default", window, cx);
+                });
+            }
+            ConnectFormEngine::DuckDb => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("DuckDB Analytics", window, cx);
+                });
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(":memory:", window, cx);
+                });
+            }
             ConnectFormEngine::Sqlite => {
                 self.connect_use_ssh = false;
                 self.connect_name_input.update(cx, |inp, cx| {
@@ -1720,12 +1749,18 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
-    fn browse_sqlite_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn browse_local_db_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_duck = self.connect_engine == ConnectFormEngine::DuckDb;
+        let prompt = if is_duck {
+            "Select DuckDB Database"
+        } else {
+            "Select SQLite Database"
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select SQLite Database".into()),
+            prompt: Some(prompt.into()),
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1738,11 +1773,10 @@ impl OpenGripWorkspace {
             let file_stem = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "SQLite DB".to_string());
+                .unwrap_or_else(|| if is_duck { "DuckDB" } else { "SQLite DB" }.to_string());
             let path_str = path.display().to_string();
 
             let _ = this.update_in(cx, |ws, window, cx| {
-                ws.connect_engine = ConnectFormEngine::Sqlite;
                 ws.connect_name_input.update(cx, |inp, cx| {
                     inp.set_value(file_stem, window, cx);
                 });
@@ -1782,6 +1816,70 @@ impl OpenGripWorkspace {
         .detach();
     }
 
+    fn open_analytics_file_with_duckdb(
+        &mut self,
+        path: &std::path::Path,
+        reader_fn: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let escaped_path = path.display().to_string().replace('\'', "''");
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dataset".to_string());
+        let sql = format!(
+            "-- Instant DuckDB local analytics on {file_name}\nSELECT * FROM {reader_fn}('{escaped_path}') LIMIT 200;"
+        );
+
+        let existing_duck = self
+            .connections
+            .iter()
+            .find(|c| c.config.engine() == EngineKind::DuckDb && c.driver.is_some())
+            .map(|c| c.config.id);
+
+        let duck_id = if let Some(id) = existing_duck {
+            id
+        } else {
+            let cfg = ConnectionConfig::duckdb_memory("DuckDB Analytics");
+            let id = cfg.id;
+            match opengrip_drivers::DuckDbDriver::connect(&cfg) {
+                Ok(driver) => {
+                    self.connections.push(ConnectionEntry {
+                        config: cfg,
+                        driver: Some(Arc::new(driver)),
+                        is_demo: false,
+                    });
+                    id
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("DuckDB init failed: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        self.active_connection_id = duck_id;
+        let tab = QueryTab::new(
+            file_name,
+            TabKind::Console,
+            duck_id,
+            sql.clone(),
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.refresh_schema(cx);
+        self.execute_statements_in_active_tab(vec![sql], cx);
+    }
+
     fn handle_dropped_paths(
         &mut self,
         paths: &ExternalPaths,
@@ -1808,6 +1906,29 @@ impl OpenGripWorkspace {
                 self.connect_and_add(cfg, true, cx);
                 return;
             }
+
+            if matches!(ext.as_str(), "duckdb" | "ddb") {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "DuckDB".to_string());
+                let cfg = ConnectionConfig::duckdb_file(name, path.clone());
+                self.connect_and_add(cfg, true, cx);
+                return;
+            }
+
+            if ext == "parquet" {
+                self.open_analytics_file_with_duckdb(path, "read_parquet", window, cx);
+                return;
+            }
+            if matches!(ext.as_str(), "csv" | "tsv") {
+                self.open_analytics_file_with_duckdb(path, "read_csv_auto", window, cx);
+                return;
+            }
+            if matches!(ext.as_str(), "json" | "jsonl" | "ndjson") {
+                self.open_analytics_file_with_duckdb(path, "read_json_auto", window, cx);
+                return;
+            }
         }
     }
 
@@ -1821,8 +1942,8 @@ impl OpenGripWorkspace {
             .to_string();
         let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
 
-        if target_str.is_empty() {
-            self.connect_error = Some("Please enter a PostgreSQL URI or SQLite file path.".into());
+        if target_str.is_empty() && self.connect_engine != ConnectFormEngine::DuckDb {
+            self.connect_error = Some("Please enter a connection URI or database file path.".into());
             cx.notify();
             return;
         }
@@ -1830,6 +1951,9 @@ impl OpenGripWorkspace {
         let display_name = if name.is_empty() {
             match self.connect_engine {
                 ConnectFormEngine::Postgres => "PostgreSQL".to_string(),
+                ConnectFormEngine::MySql => "MySQL".to_string(),
+                ConnectFormEngine::ClickHouse => "ClickHouse".to_string(),
+                ConnectFormEngine::DuckDb => "DuckDB".to_string(),
                 ConnectFormEngine::Sqlite => "SQLite".to_string(),
             }
         } else {
@@ -1855,6 +1979,41 @@ impl OpenGripWorkspace {
                     }
                 }
             }
+            ConnectFormEngine::MySql => {
+                match ConnectionConfig::from_mysql_uri(display_name, &target_str) {
+                    Ok(mut c) => {
+                        if let ConnectionTarget::MySql {
+                            ref mut ssl_mode, ..
+                        } = c.target
+                        {
+                            *ssl_mode = self.connect_ssl;
+                        }
+                        c
+                    }
+                    Err(msg) => {
+                        self.connect_error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            ConnectFormEngine::ClickHouse => {
+                match ConnectionConfig::from_clickhouse_url(display_name, &target_str) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        self.connect_error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            ConnectFormEngine::DuckDb => {
+                if target_str.is_empty() || target_str == ":memory:" {
+                    ConnectionConfig::duckdb_memory(display_name)
+                } else {
+                    ConnectionConfig::duckdb_file(display_name, target_str)
+                }
+            }
             ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
         };
 
@@ -1862,7 +2021,11 @@ impl OpenGripWorkspace {
         cfg.environment = self.connect_env;
         cfg.folder = (!folder.is_empty()).then_some(folder);
 
-        if self.connect_engine == ConnectFormEngine::Postgres && self.connect_use_ssh {
+        let supports_ssh = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        );
+        if supports_ssh && self.connect_use_ssh {
             let ssh_host_raw = self
                 .connect_ssh_host_input
                 .read(cx)
@@ -2213,11 +2376,34 @@ impl OpenGripWorkspace {
     }
 
     fn render_connect_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_pg = self.connect_engine == ConnectFormEngine::Postgres;
-        let uri_label = if is_pg {
-            "PostgreSQL URI (supports ?sslmode=...)"
-        } else {
-            "SQLite File Path"
+        let supports_ssl_ssh = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        );
+        let is_file_engine = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Sqlite | ConnectFormEngine::DuckDb
+        );
+        let uri_label = match self.connect_engine {
+            ConnectFormEngine::Postgres => "PostgreSQL URI (supports ?sslmode=...)",
+            ConnectFormEngine::MySql => "MySQL / MariaDB URI (mysql://user:pass@host:3306/db)",
+            ConnectFormEngine::ClickHouse => "ClickHouse HTTP(S) URL (http://user:pass@host:8123/db)",
+            ConnectFormEngine::DuckDb => "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)",
+            ConnectFormEngine::Sqlite => "SQLite File Path",
+        };
+
+        let engine_btn = |id: &'static str, label: &'static str, eng: ConnectFormEngine, cx: &mut Context<Self>| {
+            Button::new(id)
+                .xsmall()
+                .with_variant(if self.connect_engine == eng {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .label(label)
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.switch_connect_engine(eng, window, cx);
+                }))
         };
 
         v_flex()
@@ -2234,49 +2420,21 @@ impl OpenGripWorkspace {
                     .items_center()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
-                                    .child("New Database Connection"),
+                                    .mr_1()
+                                    .child("Connect"),
                             )
-                            .child(
-                                Button::new("pick-pg")
-                                    .small()
-                                    .with_variant(if is_pg {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label("PostgreSQL")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.switch_connect_engine(
-                                            ConnectFormEngine::Postgres,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("pick-sqlite")
-                                    .small()
-                                    .with_variant(if !is_pg {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label("SQLite File")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.switch_connect_engine(
-                                            ConnectFormEngine::Sqlite,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
+                            .child(engine_btn("pick-pg", "PostgreSQL", ConnectFormEngine::Postgres, cx))
+                            .child(engine_btn("pick-mysql", "MySQL", ConnectFormEngine::MySql, cx))
+                            .child(engine_btn("pick-ch", "ClickHouse", ConnectFormEngine::ClickHouse, cx))
+                            .child(engine_btn("pick-duck", "DuckDB", ConnectFormEngine::DuckDb, cx))
+                            .child(engine_btn("pick-sqlite", "SQLite", ConnectFormEngine::Sqlite, cx)),
                     )
                     .child(
                         h_flex()
@@ -2292,7 +2450,7 @@ impl OpenGripWorkspace {
                                         cx.notify();
                                     })),
                             )
-                            .when(is_pg, |this| {
+                            .when(supports_ssl_ssh, |this| {
                                 this.child(
                                     Button::new("cycle-ssl")
                                         .small()
@@ -2389,13 +2547,13 @@ impl OpenGripWorkspace {
                             )
                             .child(Input::new(&self.connect_uri_input).small()),
                     )
-                    .when(!is_pg, |this| {
+                    .when(is_file_engine, |this| {
                         this.child(
-                            Button::new("browse-sqlite")
+                            Button::new("browse-local-db")
                                 .small()
                                 .label("Browse...")
                                 .on_click(cx.listener(|ws, _, window, cx| {
-                                    ws.browse_sqlite_file(window, cx);
+                                    ws.browse_local_db_file(window, cx);
                                 })),
                         )
                     })
@@ -2411,7 +2569,7 @@ impl OpenGripWorkspace {
                             .on_click(cx.listener(|ws, _, _, cx| ws.submit_new_connection(cx))),
                     ),
             )
-            .when(is_pg && self.connect_use_ssh, |this| {
+            .when(supports_ssl_ssh && self.connect_use_ssh, |this| {
                 this.child(
                     h_flex()
                         .w_full()
@@ -2500,10 +2658,7 @@ impl OpenGripWorkspace {
             let is_active = id == self.active_connection_id;
             let is_connected = entry.driver.is_some();
             let is_demo = entry.is_demo;
-            let engine_tag = match entry.config.engine() {
-                EngineKind::Sqlite => "SQLite",
-                EngineKind::Postgres => "PG",
-            };
+            let engine_tag = entry.config.engine().short_tag();
             let label = match &entry.config.folder {
                 Some(folder) => format!("{folder} / {}", entry.config.name),
                 None => entry.config.name.clone(),

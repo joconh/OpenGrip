@@ -5,13 +5,14 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 ## Workspace Architecture
 
 - `crates/opengrip-core` — Unified `DatabaseDriver` trait, dynamic `CellValue` model, `QueryResult`, schema metadata, connection profiles (SSL/SSH/folders), and query cancellation handles.
-- `crates/opengrip-drivers` — Native async/blocking drivers for **SQLite** (`rusqlite`) and **PostgreSQL** (`tokio-postgres` + `rustls` TLS + `russh` SSH tunneling).
+- `crates/opengrip-drivers` — Modular native drivers (feature-gated) for **SQLite** (`rusqlite`), **PostgreSQL** (`tokio-postgres` + `rustls` TLS + `russh` SSH), **MySQL / MariaDB** (`mysql_async` + TLS + SSH), **DuckDB** (`duckdb` bundled), and **ClickHouse** (HTTP/HTTPS `JSONCompact`).
 - `crates/opengrip-sql` — SQL statement splitting and safety inspection (`sqlparser`) to catch destructive statements (`DELETE` / `UPDATE` without `WHERE`, `DROP`, `TRUNCATE`).
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.5`)
+## Features (`v0.6`)
 
+- **5 Database Engines + Local Parquet/CSV Analytics** — connect to **PostgreSQL**, **MySQL / MariaDB**, **ClickHouse**, **DuckDB**, and **SQLite** from one unified UI, or drag-and-drop any **`.parquet`**, **`.csv`**, **`.tsv`**, **`.json`**, **`.jsonl`**, **`.duckdb`**, **`.sqlite`**, or **`.sql`** file straight onto OpenGrip to query it instantly.
 - **Schema-Aware SQL Intelligence (Native LSP)** — real-time autocomplete resolving table aliases (`p.`), CTEs, schema prefixes, and automatic foreign-key `JOIN ... ON` expressions; Markdown hover tooltips for tables, aliases, and columns; live inline red/yellow diagnostics for syntax errors, unknown tables, and unsafe queries; plus **`⌘⌥L` SQL Formatter**.
 - **Foreign-Key Jump Navigation** — click any foreign-key cell (e.g. `projects.org_id`) and jump straight to the referenced row in a filtered table tab (`↗ Jump to organizations.id = ...`), plus `FK` badges in the Schema Explorer.
 - **Safe Inline Table Editing & SQL Diff Preview** — double-click any cell in a table tab to edit it, mark rows for deletion, or click `+ Row` to insert. Pending edits highlight in amber (`●`), and **`⌘S` / Review SQL & Commit** shows the exact `BEGIN; ... COMMIT;` SQL before executing atomically (with automatic rollback on error).

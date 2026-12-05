@@ -1,0 +1,343 @@
+use async_trait::async_trait;
+use base64::Engine as _;
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request};
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use opengrip_core::{
+    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
+    EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind, quote_ident_for,
+};
+use opengrip_sql::analyze_sql;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+type HttpClient = Client<hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>, Full<Bytes>>;
+
+pub struct ClickHouseDriver {
+    label: String,
+    read_only: bool,
+    endpoint: String,
+    database: String,
+    user: String,
+    password: String,
+    client: HttpClient,
+}
+
+#[derive(Deserialize)]
+struct ChMeta {
+    name: String,
+    #[serde(rename = "type")]
+    col_type: String,
+}
+
+#[derive(Deserialize)]
+struct ChJsonCompact {
+    meta: Vec<ChMeta>,
+    data: Vec<Vec<serde_json::Value>>,
+}
+
+impl ClickHouseDriver {
+    pub fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
+        let (url, database, user, password) = match &config.target {
+            ConnectionTarget::ClickHouse {
+                url,
+                database,
+                user,
+                password,
+            } => (url, database, user, password),
+            _ => {
+                return Err(DbError::InvalidConfig(
+                    "Expected ClickHouse connection config".to_string(),
+                ));
+            }
+        };
+
+        let https = HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .map_err(|e| DbError::ConnectionFailed(format!("TLS roots failed: {e}")))?
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client: HttpClient = Client::builder(TokioExecutor::new()).build(https);
+
+        Ok(Self {
+            label: config.name.clone(),
+            read_only: config.read_only,
+            endpoint: url.trim_end_matches('/').to_string(),
+            database: database.clone(),
+            user: user.clone(),
+            password: password.clone(),
+            client,
+        })
+    }
+
+    async fn send_sql(&self, sql: &str) -> Result<String, DbError> {
+        let uri = format!("{}/?database={}", self.endpoint, self.database);
+        let mut req_builder = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header("Content-Type", "text/plain; charset=utf-8");
+
+        if !self.user.is_empty() {
+            let token = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", self.user, self.password));
+            req_builder = req_builder.header("Authorization", format!("Basic {token}"));
+        }
+
+        let req = req_builder
+            .body(Full::new(Bytes::from(sql.to_string())))
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let resp = self
+            .client
+            .request(req)
+            .await
+            .map_err(|e| DbError::ConnectionFailed(format!("ClickHouse HTTP error: {e}")))?;
+
+        let status = resp.status();
+        let body_bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?
+            .to_bytes();
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+
+        if !status.is_success() {
+            return Err(DbError::QueryFailed(format!(
+                "ClickHouse ({status}): {}",
+                body.trim()
+            )));
+        }
+
+        Ok(body)
+    }
+
+    async fn query_json_compact(&self, sql: &str) -> Result<ChJsonCompact, DbError> {
+        let clean = sql.trim().trim_end_matches(';');
+        let with_format = if clean.to_uppercase().contains(" FORMAT ") {
+            clean.to_string()
+        } else {
+            format!("{clean} FORMAT JSONCompact")
+        };
+        let body = self.send_sql(&with_format).await?;
+        serde_json::from_str(&body)
+            .map_err(|e| DbError::QueryFailed(format!("Failed to parse ClickHouse JSON: {e}")))
+    }
+}
+
+#[async_trait]
+impl DatabaseDriver for ClickHouseDriver {
+    fn engine(&self) -> EngineKind {
+        EngineKind::ClickHouse
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    async fn test_connection(&self) -> Result<(), DbError> {
+        self.send_sql("SELECT 1").await.map(|_| ())
+    }
+
+    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+        let db = self.database.replace('\'', "''");
+        let tbl_res = self
+            .query_json_compact(&format!(
+                "SELECT database, name, engine, total_rows
+                 FROM system.tables
+                 WHERE database = '{db}'
+                 ORDER BY database, name"
+            ))
+            .await?;
+
+        let col_res = self
+            .query_json_compact(&format!(
+                "SELECT database, table, name, type, is_in_primary_key, default_expression
+                 FROM system.columns
+                 WHERE database = '{db}'
+                 ORDER BY database, table, position"
+            ))
+            .await?;
+
+        let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
+        for row in col_res.data {
+            if row.len() < 6 {
+                continue;
+            }
+            let schema = json_as_string(&row[0]);
+            let table = json_as_string(&row[1]);
+            let name = json_as_string(&row[2]);
+            let data_type = json_as_string(&row[3]);
+            let is_pk = row[4].as_u64().unwrap_or(0) > 0;
+            let def_str = json_as_string(&row[5]);
+            let nullable = data_type.starts_with("Nullable(");
+            cols_by_table
+                .entry((schema, table))
+                .or_default()
+                .push(ColumnInfo {
+                    name,
+                    data_type,
+                    nullable,
+                    is_primary_key: is_pk,
+                    default_value: (!def_str.is_empty()).then_some(def_str),
+                });
+        }
+
+        let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
+        for row in tbl_res.data {
+            if row.len() < 4 {
+                continue;
+            }
+            let schema = json_as_string(&row[0]);
+            let name = json_as_string(&row[1]);
+            let engine = json_as_string(&row[2]);
+            let row_estimate = row[3]
+                .as_i64()
+                .or_else(|| row[3].as_str().and_then(|s| s.parse().ok()));
+            let kind = if engine.contains("MaterializedView") {
+                TableKind::MaterializedView
+            } else if engine.contains("View") {
+                TableKind::View
+            } else {
+                TableKind::Table
+            };
+            let columns = cols_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            schemas.entry(schema.clone()).or_default().push(TableInfo {
+                schema,
+                name,
+                kind,
+                columns,
+                foreign_keys: Vec::new(),
+                row_estimate,
+            });
+        }
+
+        Ok(schemas
+            .into_iter()
+            .map(|(name, tables)| SchemaInfo { name, tables })
+            .collect())
+    }
+
+    async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Ok(QueryResult::empty(0));
+        }
+
+        let analysis = analyze_sql(trimmed, EngineKind::ClickHouse);
+        if self.read_only && analysis.is_write {
+            return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+        }
+
+        let start = Instant::now();
+        let upper = trimmed.to_uppercase();
+        let returns_rows = upper.starts_with("SELECT")
+            || upper.starts_with("WITH")
+            || upper.starts_with("SHOW")
+            || upper.starts_with("DESCRIBE")
+            || upper.starts_with("DESC ")
+            || upper.starts_with("EXPLAIN");
+
+        if !returns_rows {
+            self.send_sql(trimmed).await?;
+            return Ok(QueryResult::command_ok(
+                0,
+                start.elapsed().as_millis() as u64,
+            ));
+        }
+
+        let parsed = self.query_json_compact(trimmed).await?;
+        let columns: Vec<ColumnMeta> = parsed
+            .meta
+            .into_iter()
+            .map(|m| ColumnMeta {
+                name: m.name,
+                type_name: m.col_type,
+                nullable: None,
+            })
+            .collect();
+
+        let truncated = parsed.data.len() > max_rows;
+        let rows: Vec<Vec<CellValue>> = parsed
+            .data
+            .into_iter()
+            .take(max_rows)
+            .map(|row| row.into_iter().map(decode_json_cell).collect())
+            .collect();
+
+        Ok(QueryResult {
+            columns,
+            rows,
+            rows_affected: None,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            truncated,
+        })
+    }
+
+    async fn preview_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: usize,
+    ) -> Result<QueryResult, DbError> {
+        let qname = if schema.is_empty() {
+            quote_ident_for(table, EngineKind::ClickHouse)
+        } else {
+            format!(
+                "{}.{}",
+                quote_ident_for(schema, EngineKind::ClickHouse),
+                quote_ident_for(table, EngineKind::ClickHouse)
+            )
+        };
+        let sql = format!("SELECT * FROM {qname} LIMIT {limit}");
+        self.execute_query(&sql, limit).await
+    }
+
+    async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
+        if self.read_only && !statements.is_empty() {
+            return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+        for sql in statements {
+            self.send_sql(sql).await?;
+        }
+        Ok(statements.len() as u64)
+    }
+}
+
+fn json_as_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn decode_json_cell(val: serde_json::Value) -> CellValue {
+    match val {
+        serde_json::Value::Null => CellValue::Null,
+        serde_json::Value::Bool(b) => CellValue::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                CellValue::Int(i)
+            } else if let Some(f) = n.as_f64() {
+                CellValue::Float(f)
+            } else {
+                CellValue::Decimal(Arc::from(n.to_string()))
+            }
+        }
+        serde_json::Value::String(s) => CellValue::Text(Arc::from(s)),
+        other => CellValue::Json(Arc::from(other.to_string())),
+    }
+}
