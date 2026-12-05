@@ -14,6 +14,9 @@ pub use config::{
     SslMode,
 };
 pub use driver::{CancelHandle, DatabaseDriver, DbError};
-pub use io::{csv_to_insert_statements, parse_csv};
+pub use io::{
+    CellSelection, CsvDelimiter, DataExtractorFormat, ExportOptions, csv_to_insert_statements,
+    parse_csv,
+};
 pub use schema::{ColumnInfo, ForeignKeyInfo, SchemaInfo, TableInfo, TableKind};
 pub use value::{CellValue, ColumnMeta, QueryResult};

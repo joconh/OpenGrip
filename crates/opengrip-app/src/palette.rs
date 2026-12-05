@@ -53,6 +53,8 @@ pub enum PaletteAction {
     ToggleInspector,
     OpenDiffPreview,
     OpenInsertRow,
+    OpenExportDialog,
+    CopySelection,
     ExportFile(ExportFormat),
     ImportCsv,
     OpenSettings,
@@ -147,6 +149,20 @@ pub fn build_palette_items(
         subtitle: "Inspect & edit selected cell value, JSON, or bytes".to_string(),
         shortcut: None,
         action: PaletteAction::ToggleInspector,
+    });
+    candidates.push(PaletteItem {
+        category: "EXPORT",
+        title: "Download / Export Results Dialog".to_string(),
+        subtitle: "Export all or selected cells with live preview (CSV, JSON, SQL, MD)".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenExportDialog,
+    });
+    candidates.push(PaletteItem {
+        category: "EXPORT",
+        title: "Copy Selected Results (Active Format)".to_string(),
+        subtitle: "Copy selected rows/columns using the chosen copy extractor format".to_string(),
+        shortcut: Some("⌘C"),
+        action: PaletteAction::CopySelection,
     });
     candidates.push(PaletteItem {
         category: "EXPORT",

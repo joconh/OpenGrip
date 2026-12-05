@@ -13,9 +13,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use opengrip_core::{
-    CellEdit, CellValue, ConnectionConfig, ConnectionTarget, DatabaseDriver, EngineKind,
-    EnvironmentTag, ForeignKeyInfo, SchemaInfo, SshAuth, SshTunnelConfig, SslMode, TableInfo,
-    build_table_query, csv_to_insert_statements, parse_cell_input, quote_ident_for, sql_literal,
+    CellEdit, CellValue, ConnectionConfig, ConnectionTarget, CsvDelimiter, DataExtractorFormat,
+    DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions, ForeignKeyInfo, SchemaInfo, SshAuth,
+    SshTunnelConfig, SslMode, TableInfo, build_table_query, csv_to_insert_statements,
+    parse_cell_input, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
     ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
@@ -37,6 +38,7 @@ const MAX_ROWS_OPTIONS: &[usize] = &[500, 2_000, 5_000, 10_000, 25_000];
 const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
 const THEME_SETTING_KEY: &str = "theme_preset";
 const MAX_ROWS_SETTING_KEY: &str = "max_rows";
+const COPY_FORMAT_SETTING_KEY: &str = "copy_format";
 
 const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
 -- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
@@ -81,6 +83,8 @@ actions!(
         PaletteUp,
         PaletteDown,
         PaletteConfirm,
+        CopyGridSelection,
+        SelectAllGrid,
         Quit
     ]
 );
@@ -195,6 +199,17 @@ pub struct OpenGripWorkspace {
     // Right-click Context Menu for Sidebar Connections
     conn_context_menu: Option<(Uuid, Point<Pixels>)>,
 
+    // Results Copy Format Dropdown & DataGrip-style Export / Download Dialog
+    copy_format: DataExtractorFormat,
+    copy_include_headers: bool,
+    copy_format_menu_pos: Option<Point<Pixels>>,
+    show_export_modal: bool,
+    export_format: DataExtractorFormat,
+    export_include_headers: bool,
+    export_delimiter: CsvDelimiter,
+    export_selected_only: bool,
+    export_preview_editor: Entity<EditorState>,
+
     // Settings Dialog & Persisted Preferences
     show_settings_modal: bool,
     theme_preset: ThemePreset,
@@ -224,6 +239,13 @@ impl OpenGripWorkspace {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_ROWS);
+
+        let copy_format = store
+            .get_setting(COPY_FORMAT_SETTING_KEY)
+            .ok()
+            .flatten()
+            .map(|id| DataExtractorFormat::from_id(&id))
+            .unwrap_or_default();
 
         let scripts_dir = store
             .get_setting(SCRIPTS_DIR_SETTING_KEY)
@@ -299,6 +321,7 @@ impl OpenGripWorkspace {
                 .default_value("TEXT")
         });
         let schema_diff_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let export_preview_editor = cx.new(|cx| EditorState::new(window, cx).language("text"));
 
         let connect_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -418,6 +441,15 @@ impl OpenGripWorkspace {
             is_testing_connection: false,
             is_connecting: false,
             conn_context_menu: None,
+            copy_format,
+            copy_include_headers: true,
+            copy_format_menu_pos: None,
+            show_export_modal: false,
+            export_format: copy_format,
+            export_include_headers: true,
+            export_delimiter: CsvDelimiter::Comma,
+            export_selected_only: false,
+            export_preview_editor,
             show_settings_modal: false,
             theme_preset,
             max_rows,
@@ -1008,6 +1040,8 @@ impl OpenGripWorkspace {
             }
             PaletteAction::OpenDiffPreview => self.open_diff_modal(window, cx),
             PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
+            PaletteAction::OpenExportDialog => self.open_export_modal(window, cx),
+            PaletteAction::CopySelection => self.copy_selection_formatted(cx),
             PaletteAction::ExportFile(fmt) => self.export_results_to_file(fmt, window, cx),
             PaletteAction::ImportCsv => self.import_csv_into_active_table(window, cx),
             PaletteAction::OpenSettings => {
@@ -3166,24 +3200,208 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
-    fn copy_results_csv(&mut self, cx: &mut Context<Self>) {
-        if let Some(res) = self.active_tab().active_result() {
-            let csv = res.to_csv();
-            let count = res.rows.len();
-            cx.write_to_clipboard(ClipboardItem::new_string(csv));
-            self.status_notice = Some(format!("Copied {count} rows as CSV"));
-            cx.notify();
+    fn active_export_table_meta(&self) -> (String, String) {
+        self.active_tab()
+            .table_info
+            .as_ref()
+            .map(|t| (t.schema.clone(), t.name.clone()))
+            .unwrap_or_else(|| (String::new(), "results".to_string()))
+    }
+
+    fn build_export_options(
+        &self,
+        format: DataExtractorFormat,
+        include_headers: bool,
+        delimiter: CsvDelimiter,
+        max_rows: Option<usize>,
+    ) -> ExportOptions {
+        let (schema, table) = self.active_export_table_meta();
+        ExportOptions {
+            format,
+            include_headers,
+            delimiter,
+            schema,
+            table,
+            engine: self.active_engine(),
+            max_rows,
         }
     }
 
-    fn copy_results_json(&mut self, cx: &mut Context<Self>) {
-        if let Some(res) = self.active_tab().active_result() {
-            let json = res.to_json_pretty();
-            let count = res.rows.len();
-            cx.write_to_clipboard(ClipboardItem::new_string(json));
-            self.status_notice = Some(format!("Copied {count} rows as JSON"));
-            cx.notify();
+    fn copy_selection_formatted(&mut self, cx: &mut Context<Self>) {
+        let opts = self.build_export_options(
+            self.copy_format,
+            self.copy_include_headers,
+            CsvDelimiter::Comma,
+            None,
+        );
+        let (payload, desc) = {
+            let table = self.active_tab().table_state.read(cx);
+            let del = table.delegate();
+            let res = del.current_result();
+            if res.rows.is_empty() || res.columns.is_empty() {
+                return;
+            }
+            let sel = del.selection();
+            if !sel.is_empty() {
+                let text = res.extract_formatted(Some(sel), &opts);
+                let label = sel
+                    .summary()
+                    .map(|s| format!("{s} cell(s)"))
+                    .unwrap_or_else(|| "selection".to_string());
+                (text, label)
+            } else {
+                let text = res.extract_formatted(None, &opts);
+                (text, format!("{} row(s)", res.rows.len()))
+            }
+        };
+        if payload.is_empty() {
+            return;
         }
+        cx.write_to_clipboard(ClipboardItem::new_string(payload));
+        self.status_notice = Some(format!("Copied {desc} as {}", self.copy_format.label()));
+        cx.notify();
+    }
+
+    fn select_all_grid_cells(&mut self, cx: &mut Context<Self>) {
+        self.active_tab().table_state.update(cx, |table, cx| {
+            table.delegate_mut().select_all();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn clear_grid_selection(&mut self, cx: &mut Context<Self>) {
+        self.active_tab().table_state.update(cx, |table, cx| {
+            table.delegate_mut().clear_selection();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_copy_format(&mut self, fmt: DataExtractorFormat, cx: &mut Context<Self>) {
+        self.copy_format = fmt;
+        self.copy_format_menu_pos = None;
+        let _ = self.store.set_setting(COPY_FORMAT_SETTING_KEY, fmt.id());
+        self.status_notice = Some(format!("Copy format set to {}", fmt.label()));
+        cx.notify();
+    }
+
+    fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (has_rows, has_multi_sel) = {
+            let table = self.active_tab().table_state.read(cx);
+            let del = table.delegate();
+            (
+                !del.current_result().rows.is_empty(),
+                del.selection().cell_count() > 1,
+            )
+        };
+        if !has_rows {
+            self.status_notice = Some("No query results available to download".into());
+            cx.notify();
+            return;
+        }
+        self.export_format = self.copy_format;
+        self.export_include_headers = self.copy_include_headers;
+        self.export_selected_only = has_multi_sel;
+        self.show_export_modal = true;
+        self.refresh_export_preview(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_export_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opts = self.build_export_options(
+            self.export_format,
+            self.export_include_headers,
+            self.export_delimiter,
+            Some(25),
+        );
+        let preview = {
+            let table = self.active_tab().table_state.read(cx);
+            let del = table.delegate();
+            let sel = if self.export_selected_only && !del.selection().is_empty() {
+                Some(del.selection())
+            } else {
+                None
+            };
+            del.current_result().extract_formatted(sel, &opts)
+        };
+        let lang = self.export_format.preview_language();
+        self.export_preview_editor.update(cx, |ed, cx| {
+            ed.set_highlighter(lang, cx);
+            ed.set_value(preview, window, cx);
+        });
+    }
+
+    fn build_full_export_payload(&self, cx: &App) -> (String, usize) {
+        let opts = self.build_export_options(
+            self.export_format,
+            self.export_include_headers,
+            self.export_delimiter,
+            None,
+        );
+        let table = self.active_tab().table_state.read(cx);
+        let del = table.delegate();
+        let res = del.current_result();
+        let sel = if self.export_selected_only && !del.selection().is_empty() {
+            Some(del.selection())
+        } else {
+            None
+        };
+        let row_count = match sel {
+            Some(s) => s.sorted_rows_and_cols().0.len(),
+            None => res.rows.len(),
+        };
+        (res.extract_formatted(sel, &opts), row_count)
+    }
+
+    fn copy_from_export_modal(&mut self, cx: &mut Context<Self>) {
+        let (payload, row_count) = self.build_full_export_payload(cx);
+        if payload.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(payload));
+        self.show_export_modal = false;
+        self.status_notice = Some(format!(
+            "Copied {row_count} row(s) as {}",
+            self.export_format.label()
+        ));
+        cx.notify();
+    }
+
+    fn save_from_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (payload, row_count) = self.build_full_export_payload(cx);
+        if payload.is_empty() {
+            return;
+        }
+        let (_, table_name) = self.active_export_table_meta();
+        let ext = self.export_format.extension();
+        let fmt_label = self.export_format.label();
+        let suggested = format!("{table_name}.{ext}");
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_res = std::fs::write(&path, payload);
+            let _ = this.update(cx, |ws, cx| {
+                match write_res {
+                    Ok(()) => {
+                        ws.show_export_modal = false;
+                        ws.status_notice = Some(format!(
+                            "Saved {row_count} row(s) as {fmt_label} to {}",
+                            path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        ws.status_notice = Some(format!("Export failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_theme_preset(
@@ -3236,7 +3454,6 @@ impl OpenGripWorkspace {
             .unwrap_or(0);
         let has_uncommitted_tx = uncommitted_count > 0;
         let tab = self.active_tab();
-        let has_rows = tab.active_result().is_some_and(|r| !r.rows.is_empty());
         let (env_bg, env_fg) = self.env_colors(env_tag, cx);
 
         h_flex()
@@ -3419,31 +3636,6 @@ impl OpenGripWorkspace {
                             .label("⌘K Palette")
                             .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx))),
                     )
-                    .when(has_rows, |this| {
-                        this.child(
-                            Button::new("copy-csv")
-                                .ghost()
-                                .small()
-                                .label("CSV")
-                                .on_click(cx.listener(|ws, _, _, cx| ws.copy_results_csv(cx))),
-                        )
-                        .child(
-                            Button::new("copy-json")
-                                .ghost()
-                                .small()
-                                .label("JSON")
-                                .on_click(cx.listener(|ws, _, _, cx| ws.copy_results_json(cx))),
-                        )
-                        .child(
-                            Button::new("export-file")
-                                .ghost()
-                                .small()
-                                .label("Export...")
-                                .on_click(cx.listener(|ws, _, window, cx| {
-                                    ws.export_results_to_file(ExportFormat::Csv, window, cx);
-                                })),
-                        )
-                    })
                     .child(
                         Button::new("settings-btn")
                             .ghost()
@@ -5732,6 +5924,7 @@ impl OpenGripWorkspace {
                     } else {
                         div()
                             .size_full()
+                            .key_context("ResultsGrid")
                             .child(
                                 DataTable::new(&tab.table_state)
                                     .stripe(true)
@@ -5765,6 +5958,12 @@ impl OpenGripWorkspace {
 
         let editable = self.is_active_tab_editable();
         let pending_count = tab.pending_edits_count();
+        let has_rows = tab.active_result().is_some_and(|r| !r.rows.is_empty());
+        let (sel_count, sel_summary) = {
+            let tbl = tab.table_state.read(cx);
+            let sel = tbl.delegate().selection();
+            (sel.cell_count(), sel.summary())
+        };
         let selected_row_deleted = tab.selected_cell.is_some_and(|(r, _)| {
             tab.changeset
                 .as_ref()
@@ -5881,6 +6080,73 @@ impl OpenGripWorkspace {
                                 })
                                 .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
                             })
+                            .when(self.bottom_tab == BottomTab::Results && has_rows, |row| {
+                                row.when_some(
+                                    (sel_count > 1).then_some(sel_summary).flatten(),
+                                    |r, badge| {
+                                        r.child(
+                                            Button::new("res-sel-clear")
+                                                .secondary()
+                                                .xsmall()
+                                                .label(format!("{badge} ×"))
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.clear_grid_selection(cx);
+                                                })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new("res-copy-btn")
+                                        .secondary()
+                                        .xsmall()
+                                        .label(if sel_count > 1 {
+                                            "Copy Sel"
+                                        } else {
+                                            "Copy"
+                                        })
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.copy_selection_formatted(cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("res-copy-fmt-trigger")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().secondary_foreground)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                                if ws.copy_format_menu_pos.is_some() {
+                                                    ws.copy_format_menu_pos = None;
+                                                } else {
+                                                    ws.copy_format_menu_pos = Some(ev.position);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(format!("▾ {}", self.copy_format.short_label())),
+                                )
+                                .child(
+                                    Button::new("res-download-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("↓ Download")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.open_export_modal(window, cx);
+                                        })),
+                                )
+                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                            })
                             .child(
                                 div()
                                     .text_xs()
@@ -5913,6 +6179,469 @@ impl OpenGripWorkspace {
                 v.child(self.render_pending_changes_bar(cx))
             })
             .child(div().flex_1().w_full().overflow_hidden().child(body))
+    }
+
+    fn render_copy_format_menu(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_w = px(230.);
+        let menu_left = (pos.x - menu_w + px(40.)).max(px(12.));
+        let menu_top = (pos.y + px(12.)).min(px(500.));
+
+        let mut menu = v_flex()
+            .id("copy-fmt-menu-card")
+            .absolute()
+            .left(menu_left)
+            .top(menu_top)
+            .w(menu_w)
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("COPY FORMAT (EXTRACTOR)"),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+
+        for &fmt in DataExtractorFormat::ALL {
+            let is_active = self.copy_format == fmt;
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("copy-fmt-opt-{}", fmt.id())))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.set_copy_format(fmt, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(cx.theme().foreground)
+                            .child(fmt.label()),
+                    )
+                    .when(is_active, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().primary)
+                                .child("✓"),
+                        )
+                    }),
+            );
+        }
+
+        menu = menu
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("copy-fmt-toggle-hdr")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.copy_include_headers = !ws.copy_include_headers;
+                        cx.notify();
+                    }))
+                    .child(div().text_xs().text_color(cx.theme().foreground).child(
+                        if self.copy_include_headers {
+                            "☑ Include Column Headers"
+                        } else {
+                            "☐ Include Column Headers"
+                        },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .id("copy-fmt-select-all")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.copy_format_menu_pos = None;
+                        ws.select_all_grid_cells(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("Select All Rows & Columns"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("⌘A"),
+                    ),
+            );
+
+        div()
+            .id("copy-fmt-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.copy_format_menu_pos = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.copy_format_menu_pos = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    fn render_export_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (total_rows, total_cols, sel_count, sel_summary) = {
+            let tbl = self.active_tab().table_state.read(cx);
+            let del = tbl.delegate();
+            let res = del.current_result();
+            let sel = del.selection();
+            (
+                res.rows.len(),
+                res.columns.len(),
+                sel.cell_count(),
+                sel.summary(),
+            )
+        };
+        let (_, table_name) = self.active_export_table_meta();
+        let has_sel = sel_count > 0;
+        let show_delimiter = self.export_format == DataExtractorFormat::Csv;
+        let show_headers_opt = matches!(
+            self.export_format,
+            DataExtractorFormat::Csv | DataExtractorFormat::Tsv | DataExtractorFormat::Markdown
+        );
+
+        let mut format_pills = h_flex().flex_wrap().gap_1p5().items_center();
+        for &fmt in DataExtractorFormat::ALL {
+            let is_active = self.export_format == fmt;
+            format_pills = format_pills.child(
+                Button::new(SharedString::from(format!("exp-fmt-{}", fmt.id())))
+                    .xsmall()
+                    .with_variant(if is_active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .label(fmt.label())
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.export_format = fmt;
+                        ws.refresh_export_preview(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut delim_pills = h_flex().gap_1().items_center();
+        for &delim in CsvDelimiter::ALL {
+            let is_active = self.export_delimiter == delim;
+            delim_pills = delim_pills.child(
+                Button::new(SharedString::from(format!("exp-delim-{}", delim.label())))
+                    .xsmall()
+                    .with_variant(if is_active {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .label(delim.label())
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.export_delimiter = delim;
+                        ws.refresh_export_preview(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .id("export-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_export_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("export-modal-card")
+                    .w(px(780.))
+                    .h(px(580.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("Export / Download Data · {table_name}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{total_rows} row(s) × {total_cols} col(s) · Live preview of first 25 rows"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("close-export-modal")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_export_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .gap_2p5()
+                            .bg(cx.theme().sidebar)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("FORMAT"),
+                                    )
+                                    .child(format_pills),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("SCOPE:"),
+                                            )
+                                            .child(
+                                                Button::new("exp-scope-all")
+                                                    .xsmall()
+                                                    .with_variant(if !self.export_selected_only {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .label(format!("All Rows ({total_rows})"))
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.export_selected_only = false;
+                                                        ws.refresh_export_preview(window, cx);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .when(has_sel, |row| {
+                                                let lbl = sel_summary
+                                                    .clone()
+                                                    .map(|s| format!("Selected ({s})"))
+                                                    .unwrap_or_else(|| "Selected".to_string());
+                                                row.child(
+                                                    Button::new("exp-scope-sel")
+                                                        .xsmall()
+                                                        .with_variant(if self.export_selected_only {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        })
+                                                        .label(lbl)
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.export_selected_only = true;
+                                                                ws.refresh_export_preview(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .when(show_headers_opt, |row| {
+                                                row.child(
+                                                    Button::new("exp-toggle-headers")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if self.export_include_headers {
+                                                            "☑ Include Headers"
+                                                        } else {
+                                                            "☐ Include Headers"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.export_include_headers =
+                                                                    !ws.export_include_headers;
+                                                                ws.refresh_export_preview(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(show_delimiter, |row| {
+                                                row.child(delim_pills)
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .p_3()
+                            .gap_1()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("OUTPUT PREVIEW"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{table_name}.{}",
+                                                self.export_format.extension()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div().flex_1().w_full().overflow_hidden().child(
+                                    Editor::new(&self.export_preview_editor)
+                                        .readonly(true)
+                                        .bordered(true)
+                                        .h(relative(1.)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .justify_between()
+                            .items_center()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Tip: Drag or Shift+Click cells, or Shift+Click column headers to select a range"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("exp-copy-clip")
+                                            .secondary()
+                                            .small()
+                                            .label("Copy to Clipboard")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.copy_from_export_modal(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("exp-save-file")
+                                            .primary()
+                                            .small()
+                                            .label("Save to File...")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.save_from_export_modal(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     fn render_er_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7035,8 +7764,14 @@ impl Render for OpenGripWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &RefreshSchema, _, cx| ws.refresh_schema(cx)))
             .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
-                if ws.conn_context_menu.is_some() {
+                if ws.copy_format_menu_pos.is_some() {
+                    ws.copy_format_menu_pos = None;
+                    cx.notify();
+                } else if ws.conn_context_menu.is_some() {
                     ws.conn_context_menu = None;
+                    cx.notify();
+                } else if ws.show_export_modal {
+                    ws.show_export_modal = false;
                     cx.notify();
                 } else if ws.show_settings_modal {
                     ws.show_settings_modal = false;
@@ -7086,6 +7821,12 @@ impl Render for OpenGripWorkspace {
                 if ws.show_palette {
                     ws.confirm_palette_selection(window, cx);
                 }
+            }))
+            .on_action(cx.listener(|ws, _: &CopyGridSelection, _, cx| {
+                ws.copy_selection_formatted(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &SelectAllGrid, _, cx| {
+                ws.select_all_grid_cells(cx);
             }))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .bg(cx.theme().background)
@@ -7139,8 +7880,14 @@ impl Render for OpenGripWorkspace {
             .when(self.show_settings_modal, |this| {
                 this.child(self.render_settings_modal(cx))
             })
+            .when(self.show_export_modal, |this| {
+                this.child(self.render_export_modal(cx))
+            })
             .when_some(self.conn_context_menu, |this, (conn_id, pos)| {
                 this.child(self.render_connection_context_menu(conn_id, pos, cx))
+            })
+            .when_some(self.copy_format_menu_pos, |this, pos| {
+                this.child(self.render_copy_format_menu(pos, cx))
             })
     }
 }

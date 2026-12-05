@@ -1,7 +1,8 @@
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use opengrip_core::{CellValue, QueryResult};
+use opengrip_core::{CellSelection, CellValue, QueryResult};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +13,8 @@ pub struct QueryTableDelegate {
     sort_dir: ColumnSort,
     dirty_cells: HashMap<(usize, usize), CellValue>,
     deleted_rows: HashSet<usize>,
+    selection: CellSelection,
+    is_dragging: bool,
 }
 
 impl QueryTableDelegate {
@@ -23,6 +26,8 @@ impl QueryTableDelegate {
             sort_dir: ColumnSort::Default,
             dirty_cells: HashMap::new(),
             deleted_rows: HashSet::new(),
+            selection: CellSelection::default(),
+            is_dragging: false,
         }
     }
 
@@ -33,6 +38,27 @@ impl QueryTableDelegate {
         self.sort_dir = ColumnSort::Default;
         self.dirty_cells.clear();
         self.deleted_rows.clear();
+        self.selection.clear();
+        self.is_dragging = false;
+    }
+
+    pub fn selection(&self) -> &CellSelection {
+        &self.selection
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.is_dragging = false;
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection
+            .select_all(self.result.rows.len(), self.result.columns.len());
+        self.is_dragging = false;
+    }
+
+    pub fn current_result(&self) -> &QueryResult {
+        &self.result
     }
 
     pub fn set_overlays(
@@ -164,16 +190,43 @@ impl TableDelegate for QueryTableDelegate {
             return h_flex().into_any_element();
         };
 
+        let row_count = self.result.rows.len();
+        let col_fully_selected = row_count > 0
+            && (0..row_count.min(3)).all(|r| self.selection.contains(r, col_ix))
+            && self.selection.contains(row_count - 1, col_ix);
+
         h_flex()
             .w_full()
             .gap_1p5()
             .items_center()
             .overflow_hidden()
+            .when(col_fully_selected, |el| {
+                el.px_1().rounded_sm().bg(cx.theme().primary.opacity(0.18))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
+                    if ev.modifiers.shift || ev.modifiers.platform || ev.modifiers.control {
+                        let rc = table.delegate().result.rows.len();
+                        let additive = ev.modifiers.platform || ev.modifiers.control;
+                        table
+                            .delegate_mut()
+                            .selection
+                            .select_column(col_ix, rc, additive);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().foreground)
+                    .text_color(if col_fully_selected {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().foreground
+                    })
                     .truncate()
                     .child(meta.name.clone()),
             )
@@ -197,6 +250,7 @@ impl TableDelegate for QueryTableDelegate {
         let is_deleted = self.deleted_rows.contains(&row_ix);
         let edited_val = self.dirty_cells.get(&(row_ix, col_ix));
         let is_dirty = edited_val.is_some();
+        let is_selected = self.selection.contains(row_ix, col_ix);
 
         let cell = edited_val
             .or_else(|| self.result.rows.get(row_ix).and_then(|row| row.get(col_ix)))
@@ -208,8 +262,8 @@ impl TableDelegate for QueryTableDelegate {
             cell.display_text()
         };
 
-        if is_deleted {
-            return div()
+        let inner = if is_deleted {
+            div()
                 .w_full()
                 .px_1()
                 .rounded_sm()
@@ -218,11 +272,9 @@ impl TableDelegate for QueryTableDelegate {
                 .line_through()
                 .text_color(cx.theme().danger)
                 .truncate()
-                .child(cell.display_text());
-        }
-
-        if is_dirty {
-            return div()
+                .child(cell.display_text())
+        } else if is_dirty {
+            div()
                 .w_full()
                 .px_1()
                 .rounded_sm()
@@ -231,46 +283,90 @@ impl TableDelegate for QueryTableDelegate {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(cx.theme().warning)
                 .truncate()
-                .child(text);
-        }
+                .child(text)
+        } else {
+            match cell {
+                CellValue::Null => div()
+                    .w_full()
+                    .text_xs()
+                    .italic()
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child("NULL"),
+                CellValue::Bool(val) => div()
+                    .w_full()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if *val {
+                        cx.theme().success
+                    } else {
+                        cx.theme().warning
+                    })
+                    .truncate()
+                    .child(text),
+                CellValue::Int(_) | CellValue::Float(_) | CellValue::Decimal(_) => div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().info)
+                    .truncate()
+                    .child(text),
+                CellValue::Json(_) | CellValue::Bytes(_) => div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().accent_foreground)
+                    .truncate()
+                    .child(text),
+                _ => div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .truncate()
+                    .child(text),
+            }
+        };
 
-        match cell {
-            CellValue::Null => div()
-                .w_full()
-                .text_xs()
-                .italic()
-                .text_color(cx.theme().muted_foreground)
-                .truncate()
-                .child("NULL"),
-            CellValue::Bool(val) => div()
-                .w_full()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if *val {
-                    cx.theme().success
-                } else {
-                    cx.theme().warning
-                })
-                .truncate()
-                .child(text),
-            CellValue::Int(_) | CellValue::Float(_) | CellValue::Decimal(_) => div()
-                .w_full()
-                .text_xs()
-                .text_color(cx.theme().info)
-                .truncate()
-                .child(text),
-            CellValue::Json(_) | CellValue::Bytes(_) => div()
-                .w_full()
-                .text_xs()
-                .text_color(cx.theme().accent_foreground)
-                .truncate()
-                .child(text),
-            _ => div()
-                .w_full()
-                .text_xs()
-                .text_color(cx.theme().foreground)
-                .truncate()
-                .child(text),
-        }
+        div()
+            .w_full()
+            .h_full()
+            .px_0p5()
+            .rounded_sm()
+            .when(is_selected, |el| el.bg(cx.theme().primary.opacity(0.22)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
+                    let del = table.delegate_mut();
+                    if ev.modifiers.shift {
+                        del.selection.select_range_to(row_ix, col_ix);
+                        del.is_dragging = true;
+                    } else if ev.modifiers.platform || ev.modifiers.control {
+                        del.selection.toggle_cell(row_ix, col_ix);
+                        del.is_dragging = false;
+                    } else {
+                        del.selection.select_single(row_ix, col_ix);
+                        del.is_dragging = true;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |table, ev: &MouseMoveEvent, _, cx| {
+                if table.delegate().is_dragging {
+                    if ev.dragging() {
+                        table
+                            .delegate_mut()
+                            .selection
+                            .select_range_to(row_ix, col_ix);
+                        cx.notify();
+                    } else {
+                        table.delegate_mut().is_dragging = false;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|table, _, _, _| {
+                    table.delegate_mut().is_dragging = false;
+                }),
+            )
+            .child(inner)
     }
 }

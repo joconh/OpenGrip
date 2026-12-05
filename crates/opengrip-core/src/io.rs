@@ -1,8 +1,508 @@
-use crate::changeset::{qualified_table, quote_ident, sql_literal};
+use crate::changeset::{qualified_table, quote_ident, quote_ident_for, sql_literal};
 use crate::{CellValue, EngineKind, QueryResult};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DataExtractorFormat {
+    #[default]
+    Csv,
+    Tsv,
+    Json,
+    Jsonl,
+    SqlInsert,
+    SqlWhere,
+    SqlUpdate,
+    Markdown,
+    PlainValues,
+}
+
+impl DataExtractorFormat {
+    pub const ALL: &'static [DataExtractorFormat] = &[
+        DataExtractorFormat::Csv,
+        DataExtractorFormat::Tsv,
+        DataExtractorFormat::Json,
+        DataExtractorFormat::Jsonl,
+        DataExtractorFormat::SqlInsert,
+        DataExtractorFormat::SqlWhere,
+        DataExtractorFormat::SqlUpdate,
+        DataExtractorFormat::Markdown,
+        DataExtractorFormat::PlainValues,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::Jsonl => "jsonl",
+            Self::SqlInsert => "sql-insert",
+            Self::SqlWhere => "sql-where",
+            Self::SqlUpdate => "sql-update",
+            Self::Markdown => "markdown",
+            Self::PlainValues => "plain",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "tsv" => Self::Tsv,
+            "json" => Self::Json,
+            "jsonl" => Self::Jsonl,
+            "sql-insert" => Self::SqlInsert,
+            "sql-where" => Self::SqlWhere,
+            "sql-update" => Self::SqlUpdate,
+            "markdown" => Self::Markdown,
+            "plain" => Self::PlainValues,
+            _ => Self::Csv,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV (Tab-Separated)",
+            Self::Json => "JSON",
+            Self::Jsonl => "JSON Lines (JSONL)",
+            Self::SqlInsert => "SQL INSERT",
+            Self::SqlWhere => "SQL WHERE Clause",
+            Self::SqlUpdate => "SQL UPDATE",
+            Self::Markdown => "Markdown Table",
+            Self::PlainValues => "Plain Values",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Json => "JSON",
+            Self::Jsonl => "JSONL",
+            Self::SqlInsert => "INSERT",
+            Self::SqlWhere => "WHERE",
+            Self::SqlUpdate => "UPDATE",
+            Self::Markdown => "MD",
+            Self::PlainValues => "Values",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::Jsonl => "jsonl",
+            Self::SqlInsert | Self::SqlWhere | Self::SqlUpdate => "sql",
+            Self::Markdown => "md",
+            Self::PlainValues => "txt",
+        }
+    }
+
+    pub fn preview_language(self) -> &'static str {
+        match self {
+            Self::Json | Self::Jsonl => "json",
+            Self::SqlInsert | Self::SqlWhere | Self::SqlUpdate => "sql",
+            Self::Markdown => "markdown",
+            _ => "text",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CsvDelimiter {
+    #[default]
+    Comma,
+    Semicolon,
+    Tab,
+}
+
+impl CsvDelimiter {
+    pub const ALL: &'static [CsvDelimiter] = &[
+        CsvDelimiter::Comma,
+        CsvDelimiter::Semicolon,
+        CsvDelimiter::Tab,
+    ];
+
+    pub fn as_char(self) -> char {
+        match self {
+            Self::Comma => ',',
+            Self::Semicolon => ';',
+            Self::Tab => '\t',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comma => "Comma (,)",
+            Self::Semicolon => "Semicolon (;)",
+            Self::Tab => "Tab (\\t)",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportOptions {
+    pub format: DataExtractorFormat,
+    pub include_headers: bool,
+    pub delimiter: CsvDelimiter,
+    pub schema: String,
+    pub table: String,
+    pub engine: EngineKind,
+    pub max_rows: Option<usize>,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            format: DataExtractorFormat::Csv,
+            include_headers: true,
+            delimiter: CsvDelimiter::Comma,
+            schema: String::new(),
+            table: "table_name".to_string(),
+            engine: EngineKind::Postgres,
+            max_rows: None,
+        }
+    }
+}
+
+/// Multi-row and multi-column cell selection for results grid copying & exporting.
+#[derive(Debug, Clone, Default)]
+pub struct CellSelection {
+    pub anchor: Option<(usize, usize)>,
+    pub cells: HashSet<(usize, usize)>,
+}
+
+impl CellSelection {
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        self.cells.contains(&(row, col))
+    }
+
+    pub fn clear(&mut self) {
+        self.anchor = None;
+        self.cells.clear();
+    }
+
+    pub fn select_single(&mut self, row: usize, col: usize) {
+        self.cells.clear();
+        self.anchor = Some((row, col));
+        self.cells.insert((row, col));
+    }
+
+    pub fn toggle_cell(&mut self, row: usize, col: usize) {
+        if !self.cells.remove(&(row, col)) {
+            self.cells.insert((row, col));
+        }
+        self.anchor = Some((row, col));
+    }
+
+    pub fn select_range_to(&mut self, row: usize, col: usize) {
+        let (r0, c0) = self.anchor.unwrap_or((row, col));
+        self.anchor = Some((r0, c0));
+        self.cells.clear();
+        let (r_min, r_max) = if r0 <= row { (r0, row) } else { (row, r0) };
+        let (c_min, c_max) = if c0 <= col { (c0, col) } else { (col, c0) };
+        for r in r_min..=r_max {
+            for c in c_min..=c_max {
+                self.cells.insert((r, c));
+            }
+        }
+    }
+
+    pub fn select_column(&mut self, col: usize, row_count: usize, additive: bool) {
+        if !additive {
+            self.cells.clear();
+        }
+        for r in 0..row_count {
+            self.cells.insert((r, col));
+        }
+        if row_count > 0 {
+            self.anchor = Some((0, col));
+        }
+    }
+
+    pub fn select_all(&mut self, row_count: usize, col_count: usize) {
+        self.cells.clear();
+        for r in 0..row_count {
+            for c in 0..col_count {
+                self.cells.insert((r, c));
+            }
+        }
+        if row_count > 0 && col_count > 0 {
+            self.anchor = Some((0, 0));
+        }
+    }
+
+    pub fn sorted_rows_and_cols(&self) -> (Vec<usize>, Vec<usize>) {
+        let mut rows = BTreeSet::new();
+        let mut cols = BTreeSet::new();
+        for &(r, c) in &self.cells {
+            rows.insert(r);
+            cols.insert(c);
+        }
+        (rows.into_iter().collect(), cols.into_iter().collect())
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let (rows, cols) = self.sorted_rows_and_cols();
+        Some(format!("{}×{}", rows.len(), cols.len()))
+    }
+}
+
 impl QueryResult {
+    /// Extract all rows or a multi-row/multi-column `CellSelection` into any DataGrip-style format.
+    pub fn extract_formatted(
+        &self,
+        selection: Option<&CellSelection>,
+        opts: &ExportOptions,
+    ) -> String {
+        if self.columns.is_empty() || self.rows.is_empty() {
+            return String::new();
+        }
+
+        let (mut row_indices, col_indices): (Vec<usize>, Vec<usize>) = match selection {
+            Some(sel) if !sel.is_empty() => {
+                let (rs, cs) = sel.sorted_rows_and_cols();
+                let rs = rs.into_iter().filter(|&r| r < self.rows.len()).collect();
+                let cs = cs.into_iter().filter(|&c| c < self.columns.len()).collect();
+                (rs, cs)
+            }
+            _ => (
+                (0..self.rows.len()).collect(),
+                (0..self.columns.len()).collect(),
+            ),
+        };
+
+        if let Some(limit) = opts.max_rows {
+            row_indices.truncate(limit);
+        }
+
+        if row_indices.is_empty() || col_indices.is_empty() {
+            return String::new();
+        }
+
+        let cell_at = |r: usize, c: usize| -> &CellValue {
+            self.rows
+                .get(r)
+                .and_then(|row| row.get(c))
+                .unwrap_or(&CellValue::Null)
+        };
+
+        match opts.format {
+            DataExtractorFormat::Csv | DataExtractorFormat::Tsv => {
+                let delim = if opts.format == DataExtractorFormat::Tsv {
+                    '\t'
+                } else {
+                    opts.delimiter.as_char()
+                };
+                let mut out = String::new();
+                if opts.include_headers {
+                    let hdrs: Vec<String> = col_indices
+                        .iter()
+                        .map(|&c| escape_delimited(&self.columns[c].name, delim))
+                        .collect();
+                    out.push_str(&hdrs.join(&delim.to_string()));
+                    out.push('\n');
+                }
+                for &r in &row_indices {
+                    let line: Vec<String> = col_indices
+                        .iter()
+                        .map(|&c| escape_delimited(&cell_at(r, c).display_text(), delim))
+                        .collect();
+                    out.push_str(&line.join(&delim.to_string()));
+                    out.push('\n');
+                }
+                out
+            }
+            DataExtractorFormat::Json => {
+                let arr: Vec<serde_json::Value> = row_indices
+                    .iter()
+                    .map(|&r| {
+                        let mut map = serde_json::Map::with_capacity(col_indices.len());
+                        for &c in &col_indices {
+                            map.insert(self.columns[c].name.clone(), cell_at(r, c).to_json_value());
+                        }
+                        serde_json::Value::Object(map)
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".to_string())
+            }
+            DataExtractorFormat::Jsonl => {
+                let mut out = String::new();
+                for &r in &row_indices {
+                    let mut map = serde_json::Map::with_capacity(col_indices.len());
+                    for &c in &col_indices {
+                        map.insert(self.columns[c].name.clone(), cell_at(r, c).to_json_value());
+                    }
+                    if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(map)) {
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                }
+                out
+            }
+            DataExtractorFormat::SqlInsert => {
+                let table_name = if opts.table.is_empty() {
+                    "table_name"
+                } else {
+                    opts.table.as_str()
+                };
+                let qtable = qualified_table(&opts.schema, table_name, opts.engine);
+                let cols: Vec<String> = col_indices
+                    .iter()
+                    .map(|&c| quote_ident_for(&self.columns[c].name, opts.engine))
+                    .collect();
+                let col_list = cols.join(", ");
+                let mut out = String::new();
+                for &r in &row_indices {
+                    let vals: Vec<String> = col_indices
+                        .iter()
+                        .map(|&c| sql_literal(cell_at(r, c), opts.engine))
+                        .collect();
+                    out.push_str(&format!(
+                        "INSERT INTO {qtable} ({col_list}) VALUES ({});\n",
+                        vals.join(", ")
+                    ));
+                }
+                out
+            }
+            DataExtractorFormat::SqlWhere => {
+                if col_indices.len() == 1 {
+                    let c = col_indices[0];
+                    let col_ident = quote_ident_for(&self.columns[c].name, opts.engine);
+                    let mut non_nulls = Vec::new();
+                    let mut has_null = false;
+                    for &r in &row_indices {
+                        let val = cell_at(r, c);
+                        if val.is_null() {
+                            has_null = true;
+                        } else {
+                            let lit = sql_literal(val, opts.engine);
+                            if !non_nulls.contains(&lit) {
+                                non_nulls.push(lit);
+                            }
+                        }
+                    }
+                    let mut clauses = Vec::new();
+                    if non_nulls.len() == 1 {
+                        clauses.push(format!("{col_ident} = {}", non_nulls[0]));
+                    } else if non_nulls.len() > 1 {
+                        clauses.push(format!("{col_ident} IN ({})", non_nulls.join(", ")));
+                    }
+                    if has_null {
+                        clauses.push(format!("{col_ident} IS NULL"));
+                    }
+                    format!("WHERE {}", clauses.join(" OR "))
+                } else {
+                    let row_clauses: Vec<String> = row_indices
+                        .iter()
+                        .map(|&r| {
+                            let preds: Vec<String> = col_indices
+                                .iter()
+                                .map(|&c| {
+                                    let col_ident =
+                                        quote_ident_for(&self.columns[c].name, opts.engine);
+                                    let val = cell_at(r, c);
+                                    if val.is_null() {
+                                        format!("{col_ident} IS NULL")
+                                    } else {
+                                        format!("{col_ident} = {}", sql_literal(val, opts.engine))
+                                    }
+                                })
+                                .collect();
+                            if row_indices.len() == 1 {
+                                preds.join(" AND ")
+                            } else {
+                                format!("({})", preds.join(" AND "))
+                            }
+                        })
+                        .collect();
+                    format!("WHERE {}", row_clauses.join("\n   OR "))
+                }
+            }
+            DataExtractorFormat::SqlUpdate => {
+                let table_name = if opts.table.is_empty() {
+                    "table_name"
+                } else {
+                    opts.table.as_str()
+                };
+                let qtable = qualified_table(&opts.schema, table_name, opts.engine);
+                let mut out = String::new();
+                for &r in &row_indices {
+                    let key_col = col_indices[0];
+                    let key_ident = quote_ident_for(&self.columns[key_col].name, opts.engine);
+                    let key_val = cell_at(r, key_col);
+                    let where_part = if key_val.is_null() {
+                        format!("{key_ident} IS NULL")
+                    } else {
+                        format!("{key_ident} = {}", sql_literal(key_val, opts.engine))
+                    };
+                    let set_cols = if col_indices.len() > 1 {
+                        &col_indices[1..]
+                    } else {
+                        &col_indices[..]
+                    };
+                    let set_parts: Vec<String> = set_cols
+                        .iter()
+                        .map(|&c| {
+                            let col_ident = quote_ident_for(&self.columns[c].name, opts.engine);
+                            format!("{col_ident} = {}", sql_literal(cell_at(r, c), opts.engine))
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "UPDATE {qtable} SET {} WHERE {where_part};\n",
+                        set_parts.join(", ")
+                    ));
+                }
+                out
+            }
+            DataExtractorFormat::Markdown => {
+                let mut out = String::new();
+                if opts.include_headers {
+                    let headers: Vec<String> = col_indices
+                        .iter()
+                        .map(|&c| escape_md(&self.columns[c].name))
+                        .collect();
+                    let sep: Vec<&str> = col_indices.iter().map(|_| "---").collect();
+                    out.push_str(&format!("| {} |\n", headers.join(" | ")));
+                    out.push_str(&format!("| {} |\n", sep.join(" | ")));
+                }
+                for &r in &row_indices {
+                    let cells: Vec<String> = col_indices
+                        .iter()
+                        .map(|&c| escape_md(&cell_at(r, c).display_text()))
+                        .collect();
+                    out.push_str(&format!("| {} |\n", cells.join(" | ")));
+                }
+                out
+            }
+            DataExtractorFormat::PlainValues => {
+                if row_indices.len() == 1 && col_indices.len() == 1 {
+                    return cell_at(row_indices[0], col_indices[0]).display_text();
+                }
+                let mut lines = Vec::with_capacity(row_indices.len());
+                for &r in &row_indices {
+                    let vals: Vec<String> = col_indices
+                        .iter()
+                        .map(|&c| cell_at(r, c).display_text())
+                        .collect();
+                    lines.push(vals.join("\t"));
+                }
+                lines.join("\n")
+            }
+        }
+    }
+
     /// Export all rows as newline-delimited JSON (JSONL).
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
@@ -93,6 +593,14 @@ impl QueryResult {
             sep.join(" | "),
             cells.join(" | ")
         ))
+    }
+}
+
+fn escape_delimited(s: &str, delim: char) -> String {
+    if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }
 
@@ -268,5 +776,99 @@ mod tests {
             res.to_sql_inserts("public", "apps", EngineKind::Postgres)
                 .contains("INSERT INTO \"public\".\"apps\"")
         );
+    }
+
+    #[test]
+    fn extracts_selected_cells_into_where_insert_update_csv_and_json() {
+        let res = QueryResult {
+            columns: vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    type_name: "int4".to_string(),
+                    nullable: Some(false),
+                },
+                ColumnMeta {
+                    name: "email".to_string(),
+                    type_name: "text".to_string(),
+                    nullable: Some(false),
+                },
+                ColumnMeta {
+                    name: "role".to_string(),
+                    type_name: "text".to_string(),
+                    nullable: Some(true),
+                },
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Text(Arc::from("a@example.com")),
+                    CellValue::Text(Arc::from("admin")),
+                ],
+                vec![
+                    CellValue::Int(2),
+                    CellValue::Text(Arc::from("b@example.com")),
+                    CellValue::Null,
+                ],
+            ],
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+        };
+
+        // Single-column multi-row WHERE uses IN (...)
+        let mut sel_col = CellSelection::default();
+        sel_col.select_column(0, 2, false);
+        let where_in = res.extract_formatted(
+            Some(&sel_col),
+            &ExportOptions {
+                format: DataExtractorFormat::SqlWhere,
+                engine: EngineKind::Postgres,
+                ..Default::default()
+            },
+        );
+        assert_eq!(where_in, "WHERE \"id\" IN (1, 2)");
+
+        // Multi-column range WHERE uses (c1 = v1 AND c2 = v2) OR (...)
+        let mut sel_rect = CellSelection::default();
+        sel_rect.select_single(0, 0);
+        sel_rect.select_range_to(1, 2);
+        let where_multi = res.extract_formatted(
+            Some(&sel_rect),
+            &ExportOptions {
+                format: DataExtractorFormat::SqlWhere,
+                engine: EngineKind::Postgres,
+                ..Default::default()
+            },
+        );
+        assert!(
+            where_multi
+                .contains("(\"id\" = 1 AND \"email\" = 'a@example.com' AND \"role\" = 'admin')")
+        );
+        assert!(where_multi.contains("\"role\" IS NULL"));
+
+        // Semicolon CSV without headers
+        let csv_semi = res.extract_formatted(
+            Some(&sel_rect),
+            &ExportOptions {
+                format: DataExtractorFormat::Csv,
+                include_headers: false,
+                delimiter: CsvDelimiter::Semicolon,
+                ..Default::default()
+            },
+        );
+        assert!(csv_semi.starts_with("1;a@example.com;admin\n"));
+
+        // SQL UPDATE on selected rows
+        let upd = res.extract_formatted(
+            Some(&sel_rect),
+            &ExportOptions {
+                format: DataExtractorFormat::SqlUpdate,
+                schema: "public".to_string(),
+                table: "users".to_string(),
+                engine: EngineKind::Postgres,
+                ..Default::default()
+            },
+        );
+        assert!(upd.contains("UPDATE \"public\".\"users\" SET \"email\" = 'a@example.com', \"role\" = 'admin' WHERE \"id\" = 1;"));
     }
 }
