@@ -1,13 +1,15 @@
 pub mod postgres;
 pub mod sqlite;
+pub mod ssh;
 
 pub use postgres::PostgresDriver;
 pub use sqlite::SqliteDriver;
+pub use ssh::SshTunnel;
 
 use opengrip_core::{ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError};
 use std::sync::Arc;
 
-/// Connect to either SQLite or PostgreSQL using a unified `ConnectionConfig`.
+/// Connect to either SQLite or PostgreSQL (with TLS and optional SSH tunnel).
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver>, DbError> {
     match &config.target {
         ConnectionTarget::Sqlite { .. } => {

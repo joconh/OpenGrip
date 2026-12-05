@@ -4,6 +4,7 @@ members = [
     "crates/opengrip-core",
     "crates/opengrip-drivers",
     "crates/opengrip-sql",
+    "crates/opengrip-storage",
     "crates/opengrip-app",
 ]
 
@@ -16,14 +17,20 @@ license = "MIT"
 anyhow = "1.0"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
 gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
+russh = "0.61"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+security-framework = "3"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sqlparser = "0.59"
 thiserror = "2.0"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -31,3 +38,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 opengrip-core = { path = "crates/opengrip-core" }
 opengrip-drivers = { path = "crates/opengrip-drivers" }
 opengrip-sql = { path = "crates/opengrip-sql" }
+opengrip-storage = { path = "crates/opengrip-storage" }

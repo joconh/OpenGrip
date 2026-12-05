@@ -1,15 +1,18 @@
+use crate::ssh::SshTunnel;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
-    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
+    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, SslMode, TableInfo, TableKind,
 };
 use opengrip_sql::analyze_sql;
+use rustls::{ClientConfig, RootCertStore};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
 pub struct PostgresDriver {
@@ -17,19 +20,21 @@ pub struct PostgresDriver {
     read_only: bool,
     client: Arc<Client>,
     cancel_token: CancelToken,
+    tls_connector: Option<MakeRustlsConnect>,
+    _ssh_tunnel: Option<SshTunnel>,
 }
 
 impl PostgresDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
-        let (host, port, database, user, password) = match &config.target {
+        let (host, port, database, user, password, ssl_mode) = match &config.target {
             ConnectionTarget::Postgres {
                 host,
                 port,
                 database,
                 user,
                 password,
-                ..
-            } => (host, *port, database, user, password),
+                ssl_mode,
+            } => (host, *port, database, user, password, *ssl_mode),
             _ => {
                 return Err(DbError::InvalidConfig(
                     "Expected PostgreSQL connection config".to_string(),
@@ -37,10 +42,19 @@ impl PostgresDriver {
             }
         };
 
+        let (connect_host, connect_port, ssh_tunnel) = match &config.ssh_tunnel {
+            Some(ssh) => {
+                let tunnel = SshTunnel::start(ssh, host, port).await?;
+                let local_port = tunnel.local_port();
+                ("127.0.0.1".to_string(), local_port, Some(tunnel))
+            }
+            None => (host.clone(), port, None),
+        };
+
         let mut pg_cfg = tokio_postgres::Config::new();
         pg_cfg
-            .host(host)
-            .port(port)
+            .host(&connect_host)
+            .port(connect_port)
             .dbname(database)
             .user(user)
             .application_name("OpenGrip");
@@ -49,18 +63,32 @@ impl PostgresDriver {
             pg_cfg.password(password);
         }
 
-        let (client, connection) = pg_cfg
-            .connect(NoTls)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        let (client, tls_connector) = match ssl_mode {
+            SslMode::Disable => {
+                let client = connect_plain(&pg_cfg).await?;
+                (client, None)
+            }
+            SslMode::Require => {
+                let tls = build_rustls_connector()?;
+                let client = connect_tls(&pg_cfg, tls.clone()).await?;
+                (client, Some(tls))
+            }
+            SslMode::Prefer => {
+                let tls = build_rustls_connector()?;
+                match connect_tls(&pg_cfg, tls.clone()).await {
+                    Ok(client) => (client, Some(tls)),
+                    Err(tls_err) => {
+                        tracing::info!(
+                            "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
+                        );
+                        let client = connect_plain(&pg_cfg).await?;
+                        (client, None)
+                    }
+                }
+            }
+        };
 
         let cancel_token = client.cancel_token();
-
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                tracing::warn!("PostgreSQL connection closed: {err}");
-            }
-        });
 
         if config.read_only {
             client
@@ -74,8 +102,56 @@ impl PostgresDriver {
             read_only: config.read_only,
             client: Arc::new(client),
             cancel_token,
+            tls_connector,
+            _ssh_tunnel: ssh_tunnel,
         })
     }
+}
+
+async fn connect_plain(pg_cfg: &tokio_postgres::Config) -> Result<Client, DbError> {
+    let (client, connection) = pg_cfg
+        .connect(NoTls)
+        .await
+        .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            tracing::warn!("PostgreSQL connection closed: {err}");
+        }
+    });
+    Ok(client)
+}
+
+async fn connect_tls(
+    pg_cfg: &tokio_postgres::Config,
+    tls: MakeRustlsConnect,
+) -> Result<Client, DbError> {
+    let (client, connection) = pg_cfg
+        .connect(tls)
+        .await
+        .map_err(|e| DbError::ConnectionFailed(format!("TLS connection failed: {e}")))?;
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            tracing::warn!("PostgreSQL TLS connection closed: {err}");
+        }
+    });
+    Ok(client)
+}
+
+fn build_rustls_connector() -> Result<MakeRustlsConnect, DbError> {
+    let mut roots = RootCertStore::empty();
+    let cert_result = rustls_native_certs::load_native_certs();
+    for cert in cert_result.certs {
+        let _ = roots.add(cert);
+    }
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DbError::ConnectionFailed(format!("TLS protocol init failed: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    Ok(MakeRustlsConnect::new(tls_config))
 }
 
 #[async_trait]
@@ -94,11 +170,17 @@ impl DatabaseDriver for PostgresDriver {
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
         let token = self.cancel_token.clone();
+        let tls = self.tls_connector.clone();
         Some(CancelHandle::new(move || {
             let token = token.clone();
+            let tls = tls.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    let _ = token.cancel_query(NoTls).await;
+                    if let Some(tls_conn) = tls {
+                        let _ = token.cancel_query(tls_conn).await;
+                    } else {
+                        let _ = token.cancel_query(NoTls).await;
+                    }
                 });
             }
         }))
@@ -223,11 +305,7 @@ impl DatabaseDriver for PostgresDriver {
 
         let start = Instant::now();
 
-        let stmt = self
-            .client
-            .prepare(trimmed)
-            .await
-            .map_err(map_pg_err)?;
+        let stmt = self.client.prepare(trimmed).await.map_err(map_pg_err)?;
 
         if stmt.columns().is_empty() {
             let affected = self
