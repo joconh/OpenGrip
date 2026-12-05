@@ -5517,6 +5517,7 @@ dependencies = [
  "opengrip-drivers",
  "opengrip-sql",
  "opengrip-storage",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

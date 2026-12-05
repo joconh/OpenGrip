@@ -55,21 +55,21 @@ Bring the workspace ergonomics up to IDE standards.
 
 ---
 
-## Phase 3 — Data Grid Editing, Filtering & Streaming I/O (`v0.4`)
+## Phase 3 — Data Grid Editing, Filtering & Streaming I/O (`v0.4`, Completed)
 
 Turn the results grid into a full data workbench.
 
-- [ ] **Safe inline editing (`ChangeSet`)**:
-  - Double-click cells to edit, insert new rows, or mark rows for deletion
-  - Visual dirty-cell indicators + per-cell undo
-  - **`⌘S` SQL Diff Preview modal** generating exact parameterized `UPDATE` / `INSERT` / `DELETE` statements executed inside a single transaction
-- [ ] **Cell Inspector side drawer**: formatted JSON/JSONB viewer & editor, multi-line text viewer, timestamp timezone converter, and hex/image preview for `BYTEA`/`BLOB`
-- [ ] **Table Data Filter & Pagination**:
-  - Live `WHERE` filter input and server-side `ORDER BY` sorting on table tabs
-  - Fast pagination / cursor streaming for multi-million-row tables without blowing up RAM
-- [ ] **Streaming Import / Export**:
-  - Export full query or table to CSV, JSONL, SQL `INSERT` statements, Markdown, or Parquet
-  - Import CSV/JSON into existing or newly inferred tables
+- [x] **Safe inline editing (`ChangeSet`)**:
+  - Double-click cells to inspect & stage edits, insert new rows (`+ Row` JSON modal), or mark rows for deletion
+  - Visual dirty-cell indicators (`●` amber) & deleted-row highlights (red strikethrough) + per-cell revert
+  - **`⌘S` SQL Diff Preview modal** generating grouped `UPDATE` / `INSERT` / `DELETE` statements executed atomically inside a single transaction (automatic rollback on error)
+- [x] **Cell Inspector side drawer**: formatted JSON/JSONB viewer & editor (with Tree-sitter JSON highlighting), multi-line text viewer, hex dump preview for `BYTEA`/`BLOB`, and one-click Copy Cell / Row JSON / Row SQL `INSERT` / Row Markdown
+- [x] **Table Data Filter & Pagination**:
+  - Live `WHERE` filter and server-side `ORDER BY` bar on Table Viewer tabs
+  - Configurable page size (`50` / `200` / `500` / `1000`) + `◀` / `▶` pagination pushed down to SQL `LIMIT`/`OFFSET`
+- [x] **File Import / Export**:
+  - Export query or table results to `.csv`, `.jsonl`, `.sql` (`INSERT` statements), or `.md` (Markdown) via native macOS Save dialog
+  - RFC-4180 CSV import into any writable table inside a single atomic transaction
 
 ---
 

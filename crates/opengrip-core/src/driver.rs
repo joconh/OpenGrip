@@ -54,6 +54,9 @@ pub trait DatabaseDriver: Send + Sync {
         limit: usize,
     ) -> Result<QueryResult, DbError>;
 
+    /// Execute a batch of write statements atomically inside a single database transaction.
+    async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError>;
+
     fn cancel_handle(&self) -> Option<CancelHandle> {
         None
     }

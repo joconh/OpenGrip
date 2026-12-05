@@ -4,6 +4,34 @@ use opengrip_storage::SavedScript;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Csv,
+    Jsonl,
+    SqlInserts,
+    Markdown,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Jsonl => "jsonl",
+            Self::SqlInserts => "sql",
+            Self::Markdown => "md",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Jsonl => "JSONL",
+            Self::SqlInserts => "SQL INSERTs",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PaletteAction {
     PreviewTable(TableInfo),
@@ -16,6 +44,11 @@ pub enum PaletteAction {
     RefreshSchema,
     ReconnectActive,
     ShowHistory,
+    ToggleInspector,
+    OpenDiffPreview,
+    OpenInsertRow,
+    ExportFile(ExportFormat),
+    ImportCsv,
     ToggleTheme,
 }
 
@@ -50,6 +83,62 @@ pub fn build_palette_items(
         subtitle: "Execute every statement in the active tab".to_string(),
         shortcut: Some("⌘⇧↵"),
         action: PaletteAction::RunScript,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Review SQL Diff & Commit Edits".to_string(),
+        subtitle: "Preview pending UPDATE/DELETE/INSERT SQL transaction".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenDiffPreview,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Insert New Row into Active Table".to_string(),
+        subtitle: "Stage a new INSERT statement for the current table".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenInsertRow,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Toggle Cell Inspector Drawer".to_string(),
+        subtitle: "Inspect & edit selected cell value, JSON, or bytes".to_string(),
+        shortcut: None,
+        action: PaletteAction::ToggleInspector,
+    });
+    candidates.push(PaletteItem {
+        category: "EXPORT",
+        title: "Export Results to CSV File".to_string(),
+        subtitle: "Save active query results as .csv".to_string(),
+        shortcut: None,
+        action: PaletteAction::ExportFile(ExportFormat::Csv),
+    });
+    candidates.push(PaletteItem {
+        category: "EXPORT",
+        title: "Export Results to JSONL File".to_string(),
+        subtitle: "Save active query results as newline-delimited JSON".to_string(),
+        shortcut: None,
+        action: PaletteAction::ExportFile(ExportFormat::Jsonl),
+    });
+    candidates.push(PaletteItem {
+        category: "EXPORT",
+        title: "Export Results to SQL INSERT File".to_string(),
+        subtitle: "Save active query results as SQL INSERT statements".to_string(),
+        shortcut: None,
+        action: PaletteAction::ExportFile(ExportFormat::SqlInserts),
+    });
+    candidates.push(PaletteItem {
+        category: "EXPORT",
+        title: "Export Results to Markdown File".to_string(),
+        subtitle: "Save active query results as a Markdown table".to_string(),
+        shortcut: None,
+        action: PaletteAction::ExportFile(ExportFormat::Markdown),
+    });
+    candidates.push(PaletteItem {
+        category: "IMPORT",
+        title: "Import CSV into Active Table".to_string(),
+        subtitle: "Bulk-insert rows from a .csv file in one transaction".to_string(),
+        shortcut: None,
+        action: PaletteAction::ImportCsv,
     });
     candidates.push(PaletteItem {
         category: "ACTION",

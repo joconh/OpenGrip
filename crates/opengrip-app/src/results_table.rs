@@ -3,12 +3,15 @@ use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
 use opengrip_core::{CellValue, QueryResult};
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 pub struct QueryTableDelegate {
     result: QueryResult,
     columns: Vec<Column>,
     sort_col: Option<usize>,
     sort_dir: ColumnSort,
+    dirty_cells: HashMap<(usize, usize), CellValue>,
+    deleted_rows: HashSet<usize>,
 }
 
 impl QueryTableDelegate {
@@ -18,6 +21,8 @@ impl QueryTableDelegate {
             columns: Vec::new(),
             sort_col: None,
             sort_dir: ColumnSort::Default,
+            dirty_cells: HashMap::new(),
+            deleted_rows: HashSet::new(),
         }
     }
 
@@ -26,6 +31,24 @@ impl QueryTableDelegate {
         self.result = result;
         self.sort_col = None;
         self.sort_dir = ColumnSort::Default;
+        self.dirty_cells.clear();
+        self.deleted_rows.clear();
+    }
+
+    pub fn set_overlays(
+        &mut self,
+        dirty_cells: HashMap<(usize, usize), CellValue>,
+        deleted_rows: HashSet<usize>,
+    ) {
+        self.dirty_cells = dirty_cells;
+        self.deleted_rows = deleted_rows;
+    }
+
+    pub fn display_value(&self, row_ix: usize, col_ix: usize) -> Option<&CellValue> {
+        if let Some(edited) = self.dirty_cells.get(&(row_ix, col_ix)) {
+            return Some(edited);
+        }
+        self.result.rows.get(row_ix).and_then(|r| r.get(col_ix))
     }
 }
 
@@ -54,7 +77,12 @@ fn build_columns(result: &QueryResult) -> Vec<Column> {
                 .rows
                 .first()
                 .and_then(|r| r.get(ix))
-                .is_some_and(|v| matches!(v, CellValue::Int(_) | CellValue::Float(_) | CellValue::Decimal(_)));
+                .is_some_and(|v| {
+                    matches!(
+                        v,
+                        CellValue::Int(_) | CellValue::Float(_) | CellValue::Decimal(_)
+                    )
+                });
             if is_numeric {
                 column = column.text_right();
             }
@@ -168,14 +196,45 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let cell = self
-            .result
-            .rows
-            .get(row_ix)
-            .and_then(|row| row.get(col_ix))
+        let is_deleted = self.deleted_rows.contains(&row_ix);
+        let edited_val = self.dirty_cells.get(&(row_ix, col_ix));
+        let is_dirty = edited_val.is_some();
+
+        let cell = edited_val
+            .or_else(|| self.result.rows.get(row_ix).and_then(|row| row.get(col_ix)))
             .unwrap_or(&CellValue::Null);
 
-        let text = cell.display_text();
+        let text = if is_dirty {
+            format!("● {}", cell.display_text())
+        } else {
+            cell.display_text()
+        };
+
+        if is_deleted {
+            return div()
+                .w_full()
+                .px_1()
+                .rounded_sm()
+                .bg(cx.theme().danger.opacity(0.22))
+                .text_xs()
+                .line_through()
+                .text_color(cx.theme().danger)
+                .truncate()
+                .child(cell.display_text());
+        }
+
+        if is_dirty {
+            return div()
+                .w_full()
+                .px_1()
+                .rounded_sm()
+                .bg(cx.theme().warning.opacity(0.22))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().warning)
+                .truncate()
+                .child(text);
+        }
 
         match cell {
             CellValue::Null => div()

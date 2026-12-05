@@ -10,8 +10,12 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.3`)
+## Features (`v0.4`)
 
+- **Safe Inline Table Editing & SQL Diff Preview** — double-click any cell in a table tab to edit it, mark rows for deletion, or click `+ Row` to insert. Pending edits highlight in amber (`●`), and **`⌘S` / Review SQL & Commit** shows the exact `BEGIN; ... COMMIT;` SQL before executing atomically (with automatic rollback on error).
+- **Cell Inspector Side Drawer** — inspect and edit values with Tree-sitter JSON formatting, hex dumps for `BYTEA`/`BLOB`, and one-click Copy Cell / Row JSON / Row SQL `INSERT` / Row Markdown.
+- **Table `WHERE` Filter, `ORDER BY` & Pagination** — push filters, sorting, and `LIMIT`/`OFFSET` paging (`50`–`1000` rows/page) directly to SQLite or PostgreSQL.
+- **File Export & CSV Import** — export results to `.csv`, `.jsonl`, `.sql`, or `.md` via native macOS Save dialog, and bulk-import RFC-4180 `.csv` files into any writable table inside a single transaction.
 - **Multi-Tab SQL IDE** — open multiple SQL console tabs (`⌘T` / `⌘W`) and dedicated table-viewer tabs with per-tab environment indicators (`LOCAL` / `DEV` / `STAGING` / `PROD`).
 - **Smart Execution & Multi-Result Tabs** — `⌘↵` runs your selection or the SQL statement under the cursor; `⌘⇧↵` executes the entire multi-statement script (supporting comments and Postgres `$$` dollar quotes) into separate `Result 1`, `Result 2`, ... tabs.
 - **`⌘K` Fuzzy Command Palette** — jump instantly to any table, view, connection, saved `.sql` script, or action with keyboard navigation (`↑`/`↓`/`↵`/`Esc`).

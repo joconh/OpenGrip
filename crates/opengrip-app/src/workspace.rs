@@ -1,9 +1,9 @@
-use crate::palette::{PaletteAction, PaletteItem, build_palette_items};
+use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
 use crate::tabs::{QueryTab, StatementResult, TabKind};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, Input, InputEvent, InputState};
-use gpui_kit::component::table::DataTable;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::table::{DataTable, TableEvent};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Theme, ThemeMode, h_flex, h_resizable, resizable_panel, v_flex,
     v_resizable,
@@ -11,8 +11,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use opengrip_core::{
-    ConnectionConfig, ConnectionTarget, DatabaseDriver, EngineKind, EnvironmentTag, SchemaInfo,
-    SshAuth, SshTunnelConfig, SslMode, TableInfo,
+    CellEdit, CellValue, ConnectionConfig, ConnectionTarget, DatabaseDriver, EngineKind,
+    EnvironmentTag, SchemaInfo, SshAuth, SshTunnelConfig, SslMode, TableInfo, build_table_query,
+    csv_to_insert_statements, parse_cell_input,
 };
 use opengrip_sql::{SafetyWarning, analyze_sql, split_statements, statement_at_offset};
 use opengrip_storage::{
@@ -27,10 +28,9 @@ use uuid::Uuid;
 const DEFAULT_MAX_ROWS: usize = 5_000;
 const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
 
-const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.3!
--- Cmd+Enter runs the statement under cursor (or selection).
--- Cmd+Shift+Enter runs the entire script with multi-result tabs.
--- Press Cmd+K for the Command Palette, Cmd+T for a new tab, Cmd+S to save as .sql.
+const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
+-- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
+-- Double-click any cell to open the Cell Inspector (with JSON formatting & transactional edits).
 SELECT
     o.name AS organization,
     p.slug AS project,
@@ -112,11 +112,27 @@ pub struct OpenGripWorkspace {
     history_entries: Vec<QueryHistoryEntry>,
     history_search_input: Entity<InputState>,
 
+    // Cell Inspector & Inline Editor
+    show_inspector: bool,
+    inspector_editor: Entity<EditorState>,
+
+    // SQL Diff Preview Modal (transactional commit)
+    show_diff_modal: bool,
+    diff_preview_editor: Entity<EditorState>,
+    is_committing: bool,
+
+    // Insert Row Modal
+    show_insert_modal: bool,
+    insert_row_editor: Entity<EditorState>,
+    insert_error: Option<String>,
+
+    // Command Palette (Cmd+K)
     show_palette: bool,
     palette_input: Entity<InputState>,
     palette_items: Vec<PaletteItem>,
     palette_selected: usize,
 
+    // Connection Drawer
     show_connect_panel: bool,
     connect_engine: ConnectFormEngine,
     connect_read_only: bool,
@@ -187,6 +203,7 @@ impl OpenGripWorkspace {
             demo_id,
             DEMO_INITIAL_SQL,
             None,
+            None,
             window,
             cx,
         );
@@ -196,8 +213,11 @@ impl OpenGripWorkspace {
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Jump to table, connection, script, or command...")
+                .placeholder("Jump to table, connection, script, export, or command...")
         });
+        let inspector_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
+        let diff_preview_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let insert_row_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
 
         let connect_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -243,7 +263,7 @@ impl OpenGripWorkspace {
         let init_notice = if saved_count > 0 {
             format!("Ready — Demo SQLite · {saved_count} saved connection(s) · ⌘K Palette")
         } else {
-            "Ready — Demo SQLite active · Press ⌘K for Command Palette".to_string()
+            "Ready — Demo SQLite active · Click ▶ on a table to filter & edit rows".to_string()
         };
 
         let mut workspace = Self {
@@ -263,6 +283,14 @@ impl OpenGripWorkspace {
             bottom_tab: BottomTab::Results,
             history_entries,
             history_search_input,
+            show_inspector: false,
+            inspector_editor,
+            show_diff_modal: false,
+            diff_preview_editor,
+            is_committing: false,
+            show_insert_modal: false,
+            insert_row_editor,
+            insert_error: None,
             show_palette: false,
             palette_input,
             palette_items: Vec::new(),
@@ -287,9 +315,112 @@ impl OpenGripWorkspace {
             _subscriptions: vec![hist_sub, pal_sub],
         };
 
+        workspace.subscribe_tab_events(0, window, cx);
         workspace.refresh_schema(cx);
         workspace.run_active_tab_smart(cx);
         workspace
+    }
+
+    fn subscribe_tab_events(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.tabs[tab_idx].id;
+        let table_state = self.tabs[tab_idx].table_state.clone();
+        let where_input = self.tabs[tab_idx].filter_where_input.clone();
+        let order_input = self.tabs[tab_idx].filter_order_input.clone();
+
+        let table_sub = cx.subscribe_in(
+            &table_state,
+            window,
+            move |ws, _, ev: &TableEvent, window, cx| match *ev {
+                TableEvent::SelectCell(row_ix, col_ix) => {
+                    ws.on_cell_selected(tab_id, row_ix, col_ix, false, window, cx);
+                }
+                TableEvent::DoubleClickedCell(row_ix, col_ix) => {
+                    ws.on_cell_selected(tab_id, row_ix, col_ix, true, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let where_sub = cx.subscribe_in(
+            &where_input,
+            window,
+            move |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    ws.apply_table_filters(true, window, cx);
+                }
+            },
+        );
+        let order_sub = cx.subscribe_in(
+            &order_input,
+            window,
+            move |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    ws.apply_table_filters(true, window, cx);
+                }
+            },
+        );
+
+        self._subscriptions.push(table_sub);
+        self._subscriptions.push(where_sub);
+        self._subscriptions.push(order_sub);
+    }
+
+    fn on_cell_selected(
+        &mut self,
+        tab_id: Uuid,
+        row_ix: usize,
+        col_ix: usize,
+        open_drawer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tab_idx_by_id(tab_id) else {
+            return;
+        };
+        self.tabs[idx].selected_cell = Some((row_ix, col_ix));
+        if open_drawer {
+            self.show_inspector = true;
+        }
+        if idx == self.active_tab_idx {
+            self.load_selected_cell_into_inspector(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_selected_cell_into_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row_ix, col_ix)) = self.active_tab().selected_cell else {
+            return;
+        };
+        let cell_val = {
+            let table = self.active_tab().table_state.read(cx);
+            table.delegate().display_value(row_ix, col_ix).cloned()
+        };
+        let Some(val) = cell_val else {
+            return;
+        };
+
+        let formatted = match &val {
+            CellValue::Null => "NULL".to_string(),
+            CellValue::Json(raw) => serde_json::from_str::<serde_json::Value>(raw)
+                .and_then(|v| serde_json::to_string_pretty(&v))
+                .unwrap_or_else(|_| raw.to_string()),
+            CellValue::Bytes(bytes) => {
+                let hex: String = bytes
+                    .chunks(16)
+                    .enumerate()
+                    .map(|(line, chunk)| {
+                        let cols: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                        format!("{:04x}: {}", line * 16, cols.join(" "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("-- {} bytes (hex)\n{hex}", bytes.len())
+            }
+            _ => val.display_text(),
+        };
+
+        self.inspector_editor.update(cx, |ed, cx| {
+            ed.set_value(formatted, window, cx);
+        });
     }
 
     fn active_tab(&self) -> &QueryTab {
@@ -322,6 +453,13 @@ impl OpenGripWorkspace {
             .unwrap_or(EngineKind::Sqlite)
     }
 
+    fn is_active_tab_editable(&self) -> bool {
+        let is_ro = self
+            .connection_by_id(self.active_tab().connection_id)
+            .is_some_and(|e| e.config.read_only);
+        !is_ro && self.active_tab().kind == TabKind::TableViewer && self.active_tab().has_primary_key()
+    }
+
     fn reload_scripts(&mut self, cx: &mut Context<Self>) {
         self.saved_scripts = list_scripts(&self.scripts_dir).unwrap_or_default();
         cx.notify();
@@ -343,7 +481,8 @@ impl OpenGripWorkspace {
             .iter()
             .map(|c| c.config.clone())
             .collect();
-        self.palette_items = build_palette_items(&query, &configs, &self.schemas, &self.saved_scripts);
+        self.palette_items =
+            build_palette_items(&query, &configs, &self.schemas, &self.saved_scripts);
         self.palette_selected = 0;
         cx.notify();
     }
@@ -395,6 +534,17 @@ impl OpenGripWorkspace {
                 self.bottom_tab = BottomTab::History;
                 self.reload_history(cx);
             }
+            PaletteAction::ToggleInspector => {
+                self.show_inspector = !self.show_inspector;
+                if self.show_inspector {
+                    self.load_selected_cell_into_inspector(window, cx);
+                }
+                cx.notify();
+            }
+            PaletteAction::OpenDiffPreview => self.open_diff_modal(window, cx),
+            PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
+            PaletteAction::ExportFile(fmt) => self.export_results_to_file(fmt, window, cx),
+            PaletteAction::ImportCsv => self.import_csv_into_active_table(window, cx),
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
         }
     }
@@ -408,11 +558,14 @@ impl OpenGripWorkspace {
             self.active_connection_id,
             "-- New SQL console\n",
             None,
+            None,
             window,
             cx,
         );
         self.tabs.push(tab);
-        self.active_tab_idx = self.tabs.len() - 1;
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.subscribe_tab_events(new_idx, window, cx);
         cx.notify();
     }
 
@@ -435,7 +588,7 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
-    fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+    fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -444,6 +597,9 @@ impl OpenGripWorkspace {
         if tab_conn != self.active_connection_id {
             self.active_connection_id = tab_conn;
             self.refresh_schema(cx);
+        }
+        if self.show_inspector {
+            self.load_selected_cell_into_inspector(window, cx);
         }
         cx.notify();
     }
@@ -454,7 +610,7 @@ impl OpenGripWorkspace {
             .iter()
             .position(|t| t.file_path.as_ref() == Some(&path))
         {
-            self.select_tab(existing_idx, cx);
+            self.select_tab(existing_idx, window, cx);
             return;
         }
 
@@ -470,11 +626,14 @@ impl OpenGripWorkspace {
                     self.active_connection_id,
                     contents,
                     Some(path.clone()),
+                    None,
                     window,
                     cx,
                 );
                 self.tabs.push(tab);
-                self.active_tab_idx = self.tabs.len() - 1;
+                let new_idx = self.tabs.len() - 1;
+                self.active_tab_idx = new_idx;
+                self.subscribe_tab_events(new_idx, window, cx);
                 self.status_notice = Some(format!("Opened {}", path.display()));
                 cx.notify();
             }
@@ -513,24 +672,22 @@ impl OpenGripWorkspace {
                 path.set_extension("sql");
             }
             let write_res = write_script(&path, &contents);
-            let _ = this.update(cx, |ws, cx| {
-                match write_res {
-                    Ok(()) => {
-                        if let Some(idx) = ws.tab_idx_by_id(tab_id) {
-                            let name = path
-                                .file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "script.sql".to_string());
-                            ws.tabs[idx].title = name;
-                            ws.tabs[idx].file_path = Some(path.clone());
-                        }
-                        ws.status_notice = Some(format!("Saved {}", path.display()));
-                        ws.reload_scripts(cx);
+            let _ = this.update(cx, |ws, cx| match write_res {
+                Ok(()) => {
+                    if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "script.sql".to_string());
+                        ws.tabs[idx].title = name;
+                        ws.tabs[idx].file_path = Some(path.clone());
                     }
-                    Err(err) => {
-                        ws.status_notice = Some(format!("Save failed: {err}"));
-                        cx.notify();
-                    }
+                    ws.status_notice = Some(format!("Saved {}", path.display()));
+                    ws.reload_scripts(cx);
+                }
+                Err(err) => {
+                    ws.status_notice = Some(format!("Save failed: {err}"));
+                    cx.notify();
                 }
             });
         })
@@ -564,6 +721,489 @@ impl OpenGripWorkspace {
         .detach();
     }
 
+    fn apply_inspector_cell_edit(&mut self, set_null: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active_tab_editable() {
+            self.status_notice = Some(
+                "Editing requires a writable Table Viewer tab with a Primary Key".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some((row_ix, col_ix)) = self.active_tab().selected_cell else {
+            return;
+        };
+        let Some(pk_values) = self.active_tab().extract_pk_values(row_ix) else {
+            self.status_notice = Some("Could not resolve primary key for row".to_string());
+            cx.notify();
+            return;
+        };
+        let (col_name, old_val) = {
+            let Some(res) = self.active_tab().active_result() else {
+                return;
+            };
+            let Some(col) = res.columns.get(col_ix) else {
+                return;
+            };
+            let Some(val) = res.rows.get(row_ix).and_then(|r| r.get(col_ix)) else {
+                return;
+            };
+            (col.name.clone(), val.clone())
+        };
+
+        let new_val = if set_null {
+            CellValue::Null
+        } else {
+            let raw = self.inspector_editor.read(cx).value().to_string();
+            parse_cell_input(&raw, &old_val)
+        };
+
+        if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.set_cell_edit(CellEdit {
+                row_ix,
+                col_ix,
+                column: col_name.clone(),
+                old_value: old_val,
+                new_value: new_val,
+                pk_values,
+            });
+        }
+        self.active_tab().sync_overlays_to_table(cx);
+        self.load_selected_cell_into_inspector(window, cx);
+        let pending = self.active_tab().pending_edits_count();
+        self.status_notice = Some(format!(
+            "Staged edit on {col_name} ({pending} pending change(s) — click Review SQL & Commit)"
+        ));
+        cx.notify();
+    }
+
+    fn revert_inspector_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row_ix, col_ix)) = self.active_tab().selected_cell else {
+            return;
+        };
+        if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.revert_cell(row_ix, col_ix);
+        }
+        self.active_tab().sync_overlays_to_table(cx);
+        self.load_selected_cell_into_inspector(window, cx);
+        self.status_notice = Some("Reverted cell edit".to_string());
+        cx.notify();
+    }
+
+    fn toggle_delete_selected_row(&mut self, cx: &mut Context<Self>) {
+        if !self.is_active_tab_editable() {
+            return;
+        }
+        let Some((row_ix, _)) = self.active_tab().selected_cell else {
+            return;
+        };
+        let Some(pk_values) = self.active_tab().extract_pk_values(row_ix) else {
+            return;
+        };
+        let marked = if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.toggle_delete_row(row_ix, pk_values)
+        } else {
+            false
+        };
+        self.active_tab().sync_overlays_to_table(cx);
+        self.status_notice = Some(if marked {
+            format!("Marked row {} for DELETE (pending commit)", row_ix + 1)
+        } else {
+            format!("Unmarked row {} from deletion", row_ix + 1)
+        });
+        cx.notify();
+    }
+
+    fn discard_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.clear();
+        }
+        self.active_tab().sync_overlays_to_table(cx);
+        if self.show_inspector {
+            self.load_selected_cell_into_inspector(window, cx);
+        }
+        self.show_diff_modal = false;
+        self.status_notice = Some("Discarded all pending changes".to_string());
+        cx.notify();
+    }
+
+    fn open_diff_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.active_engine();
+        let Some(cs) = self.active_tab().changeset.as_ref() else {
+            self.status_notice = Some("No editable table active".to_string());
+            cx.notify();
+            return;
+        };
+        if cs.is_empty() {
+            self.status_notice = Some("No pending changes to commit".to_string());
+            cx.notify();
+            return;
+        }
+        let script = cs.preview_script(engine);
+        self.diff_preview_editor.update(cx, |ed, cx| {
+            ed.set_value(script, window, cx);
+        });
+        self.show_diff_modal = true;
+        cx.notify();
+    }
+
+    fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        let conn_id = self.active_tab().connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        let Some(driver) = entry.driver else {
+            return;
+        };
+        let engine = entry.config.engine();
+        let conn_name = entry.config.name.clone();
+        let Some(cs) = self.active_tab().changeset.as_ref() else {
+            return;
+        };
+        let stmts = cs.generate_sql(engine);
+        if stmts.is_empty() {
+            self.show_diff_modal = false;
+            cx.notify();
+            return;
+        }
+
+        let combined_sql = cs.preview_script(engine);
+        self.is_committing = true;
+        self.status_notice = Some(format!(
+            "Committing {} statement(s) in transaction...",
+            stmts.len()
+        ));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move { driver.execute_transaction(&stmts).await });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.is_committing = false;
+                match outcome {
+                    Ok(affected) => {
+                        let _ = ws.store.record_history(&NewHistoryEntry {
+                            connection_id: conn_id,
+                            connection_name: conn_name,
+                            engine,
+                            sql: combined_sql,
+                            elapsed_ms: 0,
+                            row_count: Some(affected),
+                            succeeded: true,
+                            error_message: None,
+                        });
+                        if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                            if let Some(cs) = ws.tabs[idx].changeset.as_mut() {
+                                cs.clear();
+                            }
+                            ws.tabs[idx].sync_overlays_to_table(cx);
+                        }
+                        ws.show_diff_modal = false;
+                        ws.status_notice = Some(format!(
+                            "Committed transaction ({affected} row(s) affected)"
+                        ));
+                        ws.reload_history(cx);
+                        ws.apply_table_filters(false, window, cx);
+                        ws.refresh_schema(cx);
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        let _ = ws.store.record_history(&NewHistoryEntry {
+                            connection_id: conn_id,
+                            connection_name: conn_name,
+                            engine,
+                            sql: combined_sql,
+                            elapsed_ms: 0,
+                            row_count: None,
+                            succeeded: false,
+                            error_message: Some(err_str.clone()),
+                        });
+                        ws.show_diff_modal = false;
+                        ws.active_tab_mut().last_error =
+                            Some(format!("Transaction rolled back: {err_str}"));
+                        ws.status_notice = Some("Transaction rolled back".to_string());
+                        ws.reload_history(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_insert_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active_tab_editable() {
+            self.status_notice = Some("Open a writable table (▶) to insert rows".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(info) = self.active_tab().table_info.as_ref() else {
+            return;
+        };
+        let mut obj = serde_json::Map::new();
+        for col in &info.columns {
+            if col.is_primary_key && col.data_type.to_uppercase().contains("INT") {
+                continue;
+            }
+            let sample = if col.nullable {
+                serde_json::Value::Null
+            } else if col.data_type.to_uppercase().contains("INT") {
+                serde_json::Value::Number(0.into())
+            } else if col.data_type.to_uppercase().contains("BOOL") {
+                serde_json::Value::Bool(true)
+            } else {
+                serde_json::Value::String(String::new())
+            };
+            obj.insert(col.name.clone(), sample);
+        }
+        let template = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+            .unwrap_or_else(|_| "{\n  \n}".to_string());
+        self.insert_row_editor.update(cx, |ed, cx| {
+            ed.set_value(template, window, cx);
+        });
+        self.insert_error = None;
+        self.show_insert_modal = true;
+        cx.notify();
+    }
+
+    fn stage_insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.insert_row_editor.read(cx).value().to_string();
+        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                self.insert_error = Some(format!("Invalid JSON object: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(map) = parsed.as_object() else {
+            self.insert_error = Some("Expected a JSON object mapping column -> value".to_string());
+            cx.notify();
+            return;
+        };
+
+        let values: Vec<(String, CellValue)> = map
+            .iter()
+            .map(|(k, v)| {
+                let cell = match v {
+                    serde_json::Value::Null => CellValue::Null,
+                    serde_json::Value::Bool(b) => CellValue::Bool(*b),
+                    serde_json::Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            CellValue::Int(i)
+                        } else if let Some(f) = n.as_f64() {
+                            CellValue::Float(f)
+                        } else {
+                            CellValue::Decimal(Arc::from(n.to_string()))
+                        }
+                    }
+                    serde_json::Value::String(s) => CellValue::Text(Arc::from(s.as_str())),
+                    other => CellValue::Json(Arc::from(other.to_string())),
+                };
+                (k.clone(), cell)
+            })
+            .collect();
+
+        if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.add_insert_row(values);
+        }
+        self.show_insert_modal = false;
+        self.insert_error = None;
+        self.open_diff_modal(window, cx);
+    }
+
+    fn export_results_to_file(
+        &mut self,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(res) = self.active_tab().active_result().cloned() else {
+            self.status_notice = Some("No query results to export".to_string());
+            cx.notify();
+            return;
+        };
+        let engine = self.active_engine();
+        let (schema, table) = self
+            .active_tab()
+            .table_info
+            .as_ref()
+            .map(|t| (t.schema.clone(), t.name.clone()))
+            .unwrap_or_else(|| (String::new(), "query_result".to_string()));
+
+        let content = match format {
+            ExportFormat::Csv => res.to_csv(),
+            ExportFormat::Jsonl => res.to_jsonl(),
+            ExportFormat::SqlInserts => res.to_sql_inserts(&schema, &table, engine),
+            ExportFormat::Markdown => res.to_markdown(),
+        };
+
+        let suggested = format!("{table}.{}", format.extension());
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let row_count = res.rows.len();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_res = std::fs::write(&path, content);
+            let _ = this.update(cx, |ws, cx| match write_res {
+                Ok(()) => {
+                    ws.status_notice = Some(format!(
+                        "Exported {row_count} rows as {} to {}",
+                        format.label(),
+                        path.display()
+                    ));
+                    cx.notify();
+                }
+                Err(err) => {
+                    ws.status_notice = Some(format!("Export failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn import_csv_into_active_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_active_tab_editable() {
+            self.status_notice =
+                Some("Open a writable Table Viewer tab first to import CSV".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(info) = self.active_tab().table_info.clone() else {
+            return;
+        };
+        let Some(driver) = self.active_driver() else {
+            return;
+        };
+        let engine = self.active_engine();
+
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(format!("Import CSV into {}", info.qualified_name()).into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let csv_text = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.active_tab_mut().last_error = Some(format!("Failed to read CSV: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let stmts = match csv_to_insert_statements(&info.schema, &info.name, engine, &csv_text) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.active_tab_mut().last_error = Some(format!("CSV parse error: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let count = stmts.len();
+            let tx_rx = runtime::spawn_db(async move { driver.execute_transaction(&stmts).await });
+            let Ok(tx_res) = tx_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                match tx_res {
+                    Ok(affected) => {
+                        ws.status_notice = Some(format!(
+                            "Imported {count} CSV row(s) into {} ({affected} affected)",
+                            info.name
+                        ));
+                        ws.apply_table_filters(false, window, cx);
+                        ws.refresh_schema(cx);
+                    }
+                    Err(err) => {
+                        ws.active_tab_mut().last_error =
+                            Some(format!("CSV import rolled back: {err}"));
+                        ws.status_notice = Some("CSV import failed".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_table_filters(
+        &mut self,
+        reset_page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab().kind != TabKind::TableViewer {
+            return;
+        }
+        let Some(info) = self.active_tab().table_info.clone() else {
+            return;
+        };
+        if reset_page {
+            self.active_tab_mut().page_index = 0;
+        }
+        let where_clause = self
+            .active_tab()
+            .filter_where_input
+            .read(cx)
+            .value()
+            .to_string();
+        let order_by = self
+            .active_tab()
+            .filter_order_input
+            .read(cx)
+            .value()
+            .to_string();
+        let limit = self.active_tab().page_size;
+        let offset = self.active_tab().page_index * limit;
+        let engine = self.active_engine();
+
+        let sql = build_table_query(
+            &info.schema,
+            &info.name,
+            engine,
+            Some(where_clause.as_str()),
+            Some(order_by.as_str()),
+            limit,
+            offset,
+        );
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.set_value(sql.clone(), window, cx);
+        });
+        if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.clear();
+        }
+        self.execute_statements_in_active_tab(vec![sql], cx);
+    }
+
+    fn clear_table_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab().filter_where_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.active_tab().filter_order_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.apply_table_filters(true, window, cx);
+    }
+
     fn refresh_schema(&mut self, cx: &mut Context<Self>) {
         let Some(driver) = self.active_driver() else {
             return;
@@ -593,7 +1233,6 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    /// Runs the selected SQL if a selection exists, otherwise runs only the statement under the cursor.
     fn run_active_tab_smart(&mut self, cx: &mut Context<Self>) {
         let (selected, full_sql, cursor) = {
             let ed = self.active_tab().editor_state.read(cx);
@@ -615,7 +1254,6 @@ impl OpenGripWorkspace {
         }
     }
 
-    /// Runs every statement in the active tab sequentially, creating multi-result tabs.
     fn run_active_tab_full_script(&mut self, cx: &mut Context<Self>) {
         let full_sql = self.active_tab().editor_state.read(cx).value().to_string();
         let statements: Vec<String> = split_statements(&full_sql)
@@ -637,8 +1275,9 @@ impl OpenGripWorkspace {
             return;
         };
         let Some(driver) = entry.driver else {
-            self.active_tab_mut().last_error =
-                Some("Connection is disconnected — click it in the sidebar to connect.".to_string());
+            self.active_tab_mut().last_error = Some(
+                "Connection is disconnected — click it in the sidebar to connect.".to_string(),
+            );
             cx.notify();
             return;
         };
@@ -796,22 +1435,8 @@ impl OpenGripWorkspace {
     }
 
     fn preview_table(&mut self, table: &TableInfo, window: &mut Window, cx: &mut Context<Self>) {
-        let qname = match self.active_engine() {
-            EngineKind::Sqlite => format!("\"{}\"", table.name.replace('"', "\"\"")),
-            EngineKind::Postgres => {
-                if table.schema.is_empty() {
-                    format!("\"{}\"", table.name.replace('"', "\"\""))
-                } else {
-                    format!(
-                        "\"{}\".\"{}\"",
-                        table.schema.replace('"', "\"\""),
-                        table.name.replace('"', "\"\"")
-                    )
-                }
-            }
-        };
-
-        let sql = format!("SELECT * FROM {qname} LIMIT 200;");
+        let engine = self.active_engine();
+        let sql = build_table_query(&table.schema, &table.name, engine, None, None, 200, 0);
         let title = table.qualified_name();
         self.selected_table = Some(title.clone());
 
@@ -821,6 +1446,8 @@ impl OpenGripWorkspace {
                 && t.connection_id == self.active_connection_id
         }) {
             self.active_tab_idx = existing_idx;
+            self.active_tab_mut().table_info = Some(table.clone());
+            self.active_tab_mut().page_index = 0;
             self.active_tab().editor_state.update(cx, |ed, cx| {
                 ed.set_value(sql.clone(), window, cx);
             });
@@ -831,11 +1458,14 @@ impl OpenGripWorkspace {
                 self.active_connection_id,
                 sql.clone(),
                 None,
+                Some(table.clone()),
                 window,
                 cx,
             );
             self.tabs.push(tab);
-            self.active_tab_idx = self.tabs.len() - 1;
+            let new_idx = self.tabs.len() - 1;
+            self.active_tab_idx = new_idx;
+            self.subscribe_tab_events(new_idx, window, cx);
         }
 
         self.execute_statements_in_active_tab(vec![sql], cx);
@@ -1448,6 +2078,15 @@ impl OpenGripWorkspace {
                                 .label("JSON")
                                 .on_click(cx.listener(|ws, _, _, cx| ws.copy_results_json(cx))),
                         )
+                        .child(
+                            Button::new("export-file")
+                                .ghost()
+                                .small()
+                                .label("Export...")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.export_results_to_file(ExportFormat::Csv, window, cx);
+                                })),
+                        )
                     })
                     .child(
                         Button::new("toggle-theme")
@@ -2016,12 +2655,7 @@ impl OpenGripWorkspace {
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.open_script_tab(path.clone(), window, cx);
                         }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().info)
-                                .child("SQL"),
-                        )
+                        .child(div().text_xs().text_color(cx.theme().info).child("SQL"))
                         .child(
                             div()
                                 .text_xs()
@@ -2068,7 +2702,7 @@ impl OpenGripWorkspace {
             .child(
                 v_flex()
                     .w_full()
-                    .max_h(px(160.))
+                    .max_h(px(155.))
                     .gap_1()
                     .child(
                         h_flex()
@@ -2120,6 +2754,11 @@ impl OpenGripWorkspace {
             } else {
                 ""
             };
+            let dirty_suffix = if tab.pending_edits_count() > 0 {
+                format!(" ({}●)", tab.pending_edits_count())
+            } else {
+                String::new()
+            };
 
             tab_strip = tab_strip.child(
                 h_flex()
@@ -2141,14 +2780,10 @@ impl OpenGripWorkspace {
                     } else {
                         cx.theme().transparent
                     })
-                    .on_click(cx.listener(move |ws, _, _, cx| ws.select_tab(idx, cx)))
-                    .child(
-                        div()
-                            .w(px(6.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(dot_color),
-                    )
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.select_tab(idx, window, cx);
+                    }))
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
                     .child(
                         div()
                             .text_xs()
@@ -2162,7 +2797,7 @@ impl OpenGripWorkspace {
                             } else {
                                 cx.theme().tab_foreground
                             })
-                            .child(format!("{badge_prefix}{}", tab.title)),
+                            .child(format!("{badge_prefix}{}{dirty_suffix}", tab.title)),
                     )
                     .when(can_close, |el| {
                         el.child(
@@ -2254,6 +2889,401 @@ impl OpenGripWorkspace {
                             .h(relative(1.)),
                     ),
             )
+    }
+
+    fn render_table_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.active_tab();
+        let page_num = tab.page_index + 1;
+        let has_prev = tab.page_index > 0;
+        let has_next = tab
+            .active_result()
+            .is_some_and(|r| r.rows.len() >= tab.page_size);
+        let editable = self.is_active_tab_editable();
+
+        h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&tab.filter_where_input).xsmall()),
+            )
+            .child(
+                div()
+                    .w(px(170.))
+                    .child(Input::new(&tab.filter_order_input).xsmall()),
+            )
+            .child(
+                Button::new("apply-filter")
+                    .secondary()
+                    .xsmall()
+                    .label("Filter")
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.apply_table_filters(true, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("clear-filter")
+                    .ghost()
+                    .xsmall()
+                    .label("Clear")
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.clear_table_filters(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("page-size")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("{} / pg", tab.page_size))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.active_tab_mut().next_page_size();
+                        ws.apply_table_filters(true, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("prev-page")
+                    .ghost()
+                    .xsmall()
+                    .label("◀")
+                    .when(has_prev, |b| {
+                        b.on_click(cx.listener(|ws, _, window, cx| {
+                            if ws.active_tab().page_index > 0 {
+                                ws.active_tab_mut().page_index -= 1;
+                                ws.apply_table_filters(false, window, cx);
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("Pg {page_num}")),
+            )
+            .child(
+                Button::new("next-page")
+                    .ghost()
+                    .xsmall()
+                    .label("▶")
+                    .when(has_next, |b| {
+                        b.on_click(cx.listener(|ws, _, window, cx| {
+                            ws.active_tab_mut().page_index += 1;
+                            ws.apply_table_filters(false, window, cx);
+                        }))
+                    }),
+            )
+            .when(editable, |row| {
+                row.child(
+                    Button::new("insert-row-btn")
+                        .secondary()
+                        .xsmall()
+                        .label("+ Row")
+                        .on_click(cx.listener(|ws, _, window, cx| {
+                            ws.open_insert_modal(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("import-csv-btn")
+                        .ghost()
+                        .xsmall()
+                        .label("Import CSV")
+                        .on_click(cx.listener(|ws, _, window, cx| {
+                            ws.import_csv_into_active_table(window, cx);
+                        })),
+                )
+            })
+    }
+
+    fn render_pending_changes_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.active_tab().pending_edits_count();
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .py_1p5()
+            .items_center()
+            .justify_between()
+            .bg(cx.theme().warning.opacity(0.18))
+            .border_b_1()
+            .border_color(cx.theme().warning)
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().warning)
+                    .child(format!(
+                        "● {count} pending change(s) staged — review SQL before committing"
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Button::new("discard-changes")
+                            .ghost()
+                            .xsmall()
+                            .label("Discard All")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.discard_pending_edits(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("review-commit")
+                            .primary()
+                            .xsmall()
+                            .label("Review SQL & Commit")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.open_diff_modal(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_cell_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.active_tab();
+        let editable = self.is_active_tab_editable();
+        let selected = tab.selected_cell;
+
+        let (col_title, col_type, is_dirty, is_deleted) = if let Some((r, c)) = selected {
+            let meta = tab.active_result().and_then(|res| res.columns.get(c));
+            let dirty = tab
+                .changeset
+                .as_ref()
+                .is_some_and(|cs| cs.cell_edits.contains_key(&(r, c)));
+            let deleted = tab
+                .changeset
+                .as_ref()
+                .is_some_and(|cs| cs.deleted_rows.contains_key(&r));
+            (
+                meta.map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("col {c}")),
+                meta.map(|m| m.type_name.clone()).unwrap_or_default(),
+                dirty,
+                deleted,
+            )
+        } else {
+            (
+                "No cell selected".to_string(),
+                String::new(),
+                false,
+                false,
+            )
+        };
+
+        v_flex()
+            .w(px(320.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(format!("Inspector · {col_title}")),
+                            )
+                            .when_some(selected, |col, (r, c)| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "Row {}, Col {} · {}",
+                                            r + 1,
+                                            c + 1,
+                                            col_type.to_lowercase()
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("close-inspector")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_inspector = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .p_2()
+                    .overflow_hidden()
+                    .child(
+                        Editor::new(&self.inspector_editor)
+                            .readonly(!editable || selected.is_none())
+                            .bordered(true)
+                            .h(relative(1.)),
+                    ),
+            )
+            .when_some(selected, |panel, (row_ix, _)| {
+                panel
+                    .when(editable, |p| {
+                        p.child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    Button::new("apply-cell-edit")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Stage Edit")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.apply_inspector_cell_edit(false, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("set-cell-null")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("NULL")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.apply_inspector_cell_edit(true, window, cx);
+                                        })),
+                                )
+                                .when(is_dirty, |row| {
+                                    row.child(
+                                        Button::new("revert-cell-edit")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Revert")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.revert_inspector_cell(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("toggle-del-row")
+                                        .danger()
+                                        .xsmall()
+                                        .label(if is_deleted { "Undo Del" } else { "Del Row" })
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.toggle_delete_selected_row(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("copy-cell-val")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy Cell")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        let txt = ws.inspector_editor.read(cx).value().to_string();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                        ws.status_notice = Some("Copied cell value".to_string());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-row-json")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Row JSON")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if let Some(json) = ws
+                                            .active_tab()
+                                            .active_result()
+                                            .and_then(|r| r.row_to_json_pretty(row_ix))
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(json));
+                                            ws.status_notice =
+                                                Some(format!("Copied row {} as JSON", row_ix + 1));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-row-sql")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Row SQL")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        let engine = ws.active_engine();
+                                        let (schema, table) = ws
+                                            .active_tab()
+                                            .table_info
+                                            .as_ref()
+                                            .map(|t| (t.schema.clone(), t.name.clone()))
+                                            .unwrap_or_else(|| {
+                                                (String::new(), "table_name".to_string())
+                                            });
+                                        if let Some(sql) = ws
+                                            .active_tab()
+                                            .active_result()
+                                            .and_then(|r| {
+                                                r.row_to_sql_insert(row_ix, &schema, &table, engine)
+                                            })
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                                            ws.status_notice = Some(format!(
+                                                "Copied row {} as SQL INSERT",
+                                                row_ix + 1
+                                            ));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-row-md")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Row MD")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if let Some(md) = ws
+                                            .active_tab()
+                                            .active_result()
+                                            .and_then(|r| r.row_to_markdown(row_ix))
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(md));
+                                            ws.status_notice = Some(format!(
+                                                "Copied row {} as Markdown",
+                                                row_ix + 1
+                                            ));
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+            })
     }
 
     fn render_history_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2418,6 +3448,9 @@ impl OpenGripWorkspace {
 
     fn render_results_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.active_tab();
+        let is_table_tab = tab.kind == TabKind::TableViewer;
+        let has_pending = tab.pending_edits_count() > 0;
+
         let header_summary = if tab.is_running {
             "Executing...".to_string()
         } else if let Some(res) = tab.active_result() {
@@ -2425,7 +3458,7 @@ impl OpenGripWorkspace {
                 format!("{affected} row(s) affected · {} ms", res.elapsed_ms)
             } else {
                 format!(
-                    "{} rows × {} columns · {} ms",
+                    "{} rows × {} cols · {} ms",
                     res.rows.len(),
                     res.columns.len(),
                     res.elapsed_ms
@@ -2496,7 +3529,7 @@ impl OpenGripWorkspace {
         let body: AnyElement = match self.bottom_tab {
             BottomTab::History => self.render_history_view(cx),
             BottomTab::Results => {
-                if let Some(err) = &tab.last_error {
+                let main_grid: AnyElement = if let Some(err) = &tab.last_error {
                     div()
                         .size_full()
                         .p_4()
@@ -2573,7 +3606,16 @@ impl OpenGripWorkspace {
                         .text_color(cx.theme().muted_foreground)
                         .child("Press ⌘↵ to run statement under cursor · ⌘⇧↵ to run full script")
                         .into_any_element()
-                }
+                };
+
+                h_flex()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(div().flex_1().h_full().overflow_hidden().child(main_grid))
+                    .when(self.show_inspector, |row| {
+                        row.child(self.render_cell_inspector(cx))
+                    })
+                    .into_any_element()
             }
         };
 
@@ -2593,14 +3635,270 @@ impl OpenGripWorkspace {
                     .border_color(cx.theme().border)
                     .child(bottom_tabs)
                     .child(
-                        div()
-                            .px_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(header_summary),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(header_summary),
+                            )
+                            .child(
+                                Button::new("toggle-inspector")
+                                    .xsmall()
+                                    .with_variant(if self.show_inspector {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("Inspector")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.show_inspector = !ws.show_inspector;
+                                        if ws.show_inspector {
+                                            ws.load_selected_cell_into_inspector(window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
+            .when(self.bottom_tab == BottomTab::Results && is_table_tab, |v| {
+                v.child(self.render_table_filter_bar(cx))
+            })
+            .when(self.bottom_tab == BottomTab::Results && has_pending, |v| {
+                v.child(self.render_pending_changes_bar(cx))
+            })
             .child(div().flex_1().w_full().overflow_hidden().child(body))
+    }
+
+    fn render_diff_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.active_tab().pending_edits_count();
+
+        div()
+            .id("diff-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_diff_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("diff-card")
+                    .w(px(680.))
+                    .h(px(420.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "SQL Diff Preview · {count} pending change(s)"
+                                    )),
+                            )
+                            .child(
+                                Button::new("close-diff-modal")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_diff_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .p_2()
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&self.diff_preview_editor)
+                                    .readonly(true)
+                                    .bordered(true)
+                                    .h(relative(1.)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .justify_between()
+                            .items_center()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Executed atomically inside a single transaction"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("diff-discard")
+                                            .ghost()
+                                            .small()
+                                            .label("Discard All")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.discard_pending_edits(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("diff-commit")
+                                            .primary()
+                                            .small()
+                                            .label(if self.is_committing {
+                                                "Committing..."
+                                            } else {
+                                                "Commit Transaction"
+                                            })
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.commit_pending_edits(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_insert_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let table_name = self
+            .active_tab()
+            .table_info
+            .as_ref()
+            .map(TableInfo::qualified_name)
+            .unwrap_or_else(|| "table".to_string());
+
+        div()
+            .id("insert-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_insert_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("insert-card")
+                    .w(px(560.))
+                    .h(px(380.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("Insert Row into {table_name}")),
+                            )
+                            .child(
+                                Button::new("close-insert-modal")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_insert_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .p_2()
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&self.insert_row_editor)
+                                    .bordered(true)
+                                    .h(relative(1.)),
+                            ),
+                    )
+                    .when_some(self.insert_error.clone(), |card, err| {
+                        card.child(
+                            div()
+                                .mx_3()
+                                .mb_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(cx.theme().danger)
+                                .text_xs()
+                                .text_color(cx.theme().danger_foreground)
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .justify_between()
+                            .items_center()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Edit JSON column values, then preview INSERT SQL"),
+                            )
+                            .child(
+                                Button::new("stage-insert-btn")
+                                    .primary()
+                                    .small()
+                                    .label("Preview INSERT SQL")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.stage_insert_row(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2642,7 +3940,7 @@ impl OpenGripWorkspace {
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .w(px(54.))
+                                        .w(px(58.))
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
@@ -2782,7 +4080,7 @@ impl OpenGripWorkspace {
                             .rounded_full()
                             .bg(if tab.last_error.is_some() {
                                 cx.theme().danger
-                            } else if tab.is_running || self.is_connecting {
+                            } else if tab.is_running || self.is_connecting || self.is_committing {
                                 cx.theme().warning
                             } else {
                                 cx.theme().success
@@ -2841,11 +4139,21 @@ impl Render for OpenGripWorkspace {
                 ws.close_tab(idx, cx);
             }))
             .on_action(cx.listener(|ws, _: &SaveScript, window, cx| {
-                ws.save_active_tab_script(window, cx);
+                if ws.active_tab().pending_edits_count() > 0 {
+                    ws.open_diff_modal(window, cx);
+                } else {
+                    ws.save_active_tab_script(window, cx);
+                }
             }))
             .on_action(cx.listener(|ws, _: &RefreshSchema, _, cx| ws.refresh_schema(cx)))
             .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
-                if ws.show_palette {
+                if ws.show_diff_modal {
+                    ws.show_diff_modal = false;
+                    cx.notify();
+                } else if ws.show_insert_modal {
+                    ws.show_insert_modal = false;
+                    cx.notify();
+                } else if ws.show_palette {
                     ws.close_palette(window, cx);
                 } else if ws.show_connect_panel {
                     ws.show_connect_panel = false;
@@ -2894,8 +4202,8 @@ impl Render for OpenGripWorkspace {
                                 v_resizable("editor-results-split")
                                     .child(
                                         resizable_panel()
-                                            .size(px(290.))
-                                            .size_range(px(120.)..px(600.))
+                                            .size(px(260.))
+                                            .size_range(px(110.)..px(580.))
                                             .child(self.render_editor_pane(cx)),
                                     )
                                     .child(
@@ -2909,6 +4217,12 @@ impl Render for OpenGripWorkspace {
             .child(self.render_status_bar(cx))
             .when(self.show_palette, |this| {
                 this.child(self.render_palette_overlay(cx))
+            })
+            .when(self.show_diff_modal, |this| {
+                this.child(self.render_diff_modal(cx))
+            })
+            .when(self.show_insert_modal, |this| {
+                this.child(self.render_insert_modal(cx))
             })
     }
 }

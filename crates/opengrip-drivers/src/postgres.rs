@@ -369,6 +369,37 @@ impl DatabaseDriver for PostgresDriver {
         let sql = format!("SELECT * FROM {qualified} LIMIT {limit};");
         self.execute_query(&sql, limit).await
     }
+
+    async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
+        if statements.is_empty() {
+            return Ok(0);
+        }
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+
+        self.client
+            .batch_execute("BEGIN")
+            .await
+            .map_err(map_pg_err)?;
+
+        let mut total_affected = 0u64;
+        for sql in statements {
+            match self.client.execute(sql.as_str(), &[]).await {
+                Ok(n) => total_affected += n,
+                Err(err) => {
+                    let _ = self.client.batch_execute("ROLLBACK").await;
+                    return Err(map_pg_err(err));
+                }
+            }
+        }
+
+        self.client
+            .batch_execute("COMMIT")
+            .await
+            .map_err(map_pg_err)?;
+        Ok(total_affected)
+    }
 }
 
 fn quote_pg_ident(ident: &str) -> String {

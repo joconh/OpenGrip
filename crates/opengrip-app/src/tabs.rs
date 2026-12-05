@@ -1,8 +1,8 @@
 use crate::results_table::QueryTableDelegate;
-use gpui_kit::component::input::EditorState;
+use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
-use opengrip_core::{CancelHandle, QueryResult};
+use opengrip_core::{CancelHandle, CellValue, ChangeSet, QueryResult, TableInfo};
 use opengrip_sql::SafetyWarning;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -25,6 +25,15 @@ pub struct QueryTab {
     pub kind: TabKind,
     pub file_path: Option<PathBuf>,
     pub connection_id: Uuid,
+    pub table_info: Option<TableInfo>,
+    pub changeset: Option<ChangeSet>,
+    pub selected_cell: Option<(usize, usize)>,
+
+    pub filter_where_input: Entity<InputState>,
+    pub filter_order_input: Entity<InputState>,
+    pub page_size: usize,
+    pub page_index: usize,
+
     pub editor_state: Entity<EditorState>,
     pub table_state: Entity<TableState<QueryTableDelegate>>,
     pub results: Vec<StatementResult>,
@@ -42,6 +51,7 @@ impl QueryTab {
         connection_id: Uuid,
         initial_sql: impl Into<String>,
         file_path: Option<PathBuf>,
+        table_info: Option<TableInfo>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -57,6 +67,16 @@ impl QueryTab {
                 .row_selectable(true)
                 .col_resizable(true)
         });
+        let filter_where_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("WHERE filter (e.g. status = 'active')")
+        });
+        let filter_order_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ORDER BY (e.g. id DESC)")
+        });
+
+        let changeset = table_info
+            .as_ref()
+            .map(|ti| ChangeSet::new(ti.schema.clone(), ti.name.clone()));
 
         Self {
             id: Uuid::new_v4(),
@@ -64,6 +84,13 @@ impl QueryTab {
             kind,
             file_path,
             connection_id,
+            table_info,
+            changeset,
+            selected_cell: None,
+            filter_where_input,
+            filter_order_input,
+            page_size: 200,
+            page_index: 0,
             editor_state,
             table_state,
             results: Vec::new(),
@@ -79,12 +106,69 @@ impl QueryTab {
         self.results.get(self.active_result_idx).map(|r| &r.result)
     }
 
+    pub fn pending_edits_count(&self) -> usize {
+        self.changeset
+            .as_ref()
+            .map(ChangeSet::pending_count)
+            .unwrap_or(0)
+    }
+
+    pub fn has_primary_key(&self) -> bool {
+        self.table_info
+            .as_ref()
+            .is_some_and(|ti| ti.columns.iter().any(|c| c.is_primary_key))
+    }
+
+    pub fn extract_pk_values(&self, row_ix: usize) -> Option<Vec<(String, CellValue)>> {
+        let info = self.table_info.as_ref()?;
+        let res = self.active_result()?;
+        let row = res.rows.get(row_ix)?;
+
+        let mut pks = Vec::new();
+        for pk_col in info.columns.iter().filter(|c| c.is_primary_key) {
+            let col_idx = res
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&pk_col.name))?;
+            let val = row.get(col_idx)?.clone();
+            pks.push((pk_col.name.clone(), val));
+        }
+
+        if pks.is_empty() { None } else { Some(pks) }
+    }
+
     pub fn sync_active_result_to_table(&self, cx: &mut App) {
         if let Some(res) = self.active_result().cloned() {
+            let (dirty, deleted) = match &self.changeset {
+                Some(cs) => (cs.dirty_cells_map(), cs.deleted_rows_set()),
+                None => Default::default(),
+            };
             self.table_state.update(cx, |table, cx| {
                 table.delegate_mut().set_result(res);
+                table.delegate_mut().set_overlays(dirty, deleted);
                 table.refresh(cx);
             });
         }
+    }
+
+    pub fn sync_overlays_to_table(&self, cx: &mut App) {
+        let (dirty, deleted) = match &self.changeset {
+            Some(cs) => (cs.dirty_cells_map(), cs.deleted_rows_set()),
+            None => Default::default(),
+        };
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_overlays(dirty, deleted);
+            table.refresh(cx);
+        });
+    }
+
+    pub fn next_page_size(&mut self) {
+        self.page_size = match self.page_size {
+            50 => 200,
+            200 => 500,
+            500 => 1000,
+            _ => 50,
+        };
+        self.page_index = 0;
     }
 }

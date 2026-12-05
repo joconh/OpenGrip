@@ -279,6 +279,34 @@ impl DatabaseDriver for SqliteDriver {
         let sql = format!("SELECT * FROM {quoted} LIMIT {limit};");
         self.execute_query(&sql, limit).await
     }
+
+    async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
+        if statements.is_empty() {
+            return Ok(0);
+        }
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+
+        let conn = Arc::clone(&self.conn);
+        let stmts = statements.to_vec();
+
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+            let tx = guard.transaction().map_err(map_sqlite_err)?;
+            let mut total_affected = 0u64;
+            for sql in &stmts {
+                let affected = tx.execute(sql, []).map_err(map_sqlite_err)? as u64;
+                total_affected += affected;
+            }
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(total_affected)
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
 }
 
 fn quote_sqlite_ident(ident: &str) -> String {
@@ -405,5 +433,34 @@ mod tests {
         assert_eq!(result.columns.len(), 2);
         assert_eq!(result.rows.len(), 3);
         assert_eq!(result.rows[0][0].display_text(), "edge-gateway");
+    }
+
+    #[tokio::test]
+    async fn sqlite_transaction_rolls_back_on_error_and_commits_on_success() {
+        let driver = SqliteDriver::demo().unwrap();
+
+        // Failing second statement must roll back the first update
+        let bad = vec![
+            "UPDATE organizations SET plan = 'broken' WHERE id = 1;".to_string(),
+            "INSERT INTO nonexistent_table (x) VALUES (1);".to_string(),
+        ];
+        assert!(driver.execute_transaction(&bad).await.is_err());
+        let check = driver
+            .execute_query("SELECT plan FROM organizations WHERE id = 1;", 10)
+            .await
+            .unwrap();
+        assert_eq!(check.rows[0][0].display_text(), "enterprise");
+
+        // Valid batch commits atomically
+        let good = vec![
+            "UPDATE organizations SET seats = 64 WHERE id = 1;".to_string(),
+        ];
+        let affected = driver.execute_transaction(&good).await.unwrap();
+        assert_eq!(affected, 1);
+        let check2 = driver
+            .execute_query("SELECT seats FROM organizations WHERE id = 1;", 10)
+            .await
+            .unwrap();
+        assert_eq!(check2.rows[0][0].display_text(), "64");
     }
 }
