@@ -6056,6 +6056,7 @@ name = "opengrip-sql"
 version = "0.1.0"
 dependencies = [
  "opengrip-core",
+ "serde_json",
  "sqlparser",
 ]
 

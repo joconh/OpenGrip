@@ -10,8 +10,11 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.6`)
+## Features (`v0.7`)
 
+- **Visual `EXPLAIN ANALYZE` Profiler (`⌘E`)** — inspects PostgreSQL JSON plans, SQLite query plans, and MySQL/DuckDB/ClickHouse `EXPLAIN` output as an indented tree with proportional GPU flamebars, row-estimate drift, buffer stats, and full-scan bottleneck badges.
+- **Interactive ER Diagram & Mermaid/SVG Export** — auto-laid-out table cards with `PK`/`FK` columns, foreign-key relationship list, click-to-preview navigation, one-click Copy Mermaid, and standalone vector SVG export.
+- **DDL Inspector & Schema Diff Migration Generator** — reconstruct full `CREATE TABLE` DDL, generate `ALTER TABLE ADD COLUMN` scripts, and compare any two databases to generate a reviewable `BEGIN; ... COMMIT;` migration script.
 - **5 Database Engines + Local Parquet/CSV Analytics** — connect to **PostgreSQL**, **MySQL / MariaDB**, **ClickHouse**, **DuckDB**, and **SQLite** from one unified UI, or drag-and-drop any **`.parquet`**, **`.csv`**, **`.tsv`**, **`.json`**, **`.jsonl`**, **`.duckdb`**, **`.sqlite`**, or **`.sql`** file straight onto OpenGrip to query it instantly.
 - **Schema-Aware SQL Intelligence (Native LSP)** — real-time autocomplete resolving table aliases (`p.`), CTEs, schema prefixes, and automatic foreign-key `JOIN ... ON` expressions; Markdown hover tooltips for tables, aliases, and columns; live inline red/yellow diagnostics for syntax errors, unknown tables, and unsafe queries; plus **`⌘⌥L` SQL Formatter**.
 - **Foreign-Key Jump Navigation** — click any foreign-key cell (e.g. `projects.org_id`) and jump straight to the referenced row in a filtered table tab (`↗ Jump to organizations.id = ...`), plus `FK` badges in the Schema Explorer.

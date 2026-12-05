@@ -2,6 +2,7 @@ use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_ite
 use crate::runtime;
 use crate::sql_lsp::{SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
 use crate::tabs::{QueryTab, StatementResult, TabKind};
+use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::table::{DataTable, TableEvent};
@@ -16,7 +17,11 @@ use opengrip_core::{
     EnvironmentTag, ForeignKeyInfo, SchemaInfo, SshAuth, SshTunnelConfig, SslMode, TableInfo,
     build_table_query, csv_to_insert_statements, parse_cell_input, quote_ident_for, sql_literal,
 };
-use opengrip_sql::{SafetyWarning, analyze_sql, format_sql, split_statements, statement_at_offset};
+use opengrip_sql::{
+    ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
+    format_sql, generate_add_column_sql, generate_table_ddl, parse_explain_result,
+    split_statements, statement_at_offset,
+};
 use opengrip_storage::{
     NewHistoryEntry, QueryHistoryEntry, SavedScript, WorkspaceStore, default_scripts_dir,
     list_scripts, read_script, write_script,
@@ -59,6 +64,7 @@ actions!(
     [
         RunQuery,
         RunScript,
+        ExplainQuery,
         FormatSql,
         CancelQuery,
         TogglePalette,
@@ -94,6 +100,7 @@ enum ConnectFormEngine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
     Results,
+    Explain,
     History,
 }
 
@@ -133,6 +140,22 @@ pub struct OpenGripWorkspace {
     show_insert_modal: bool,
     insert_row_editor: Entity<EditorState>,
     insert_error: Option<String>,
+
+    // Phase 6: ER Diagram, DDL Inspector, and Schema Diff Modals
+    show_er_modal: bool,
+    show_ddl_modal: bool,
+    ddl_table: Option<TableInfo>,
+    ddl_editor: Entity<EditorState>,
+    ddl_add_col_name: Entity<InputState>,
+    ddl_add_col_type: Entity<InputState>,
+
+    show_schema_diff_modal: bool,
+    diff_source_idx: usize,
+    diff_target_idx: usize,
+    schema_diff_result: Option<SchemaDiff>,
+    schema_diff_editor: Entity<EditorState>,
+    schema_diff_status: Option<String>,
+    is_diffing: bool,
 
     // Command Palette (Cmd+K)
     show_palette: bool,
@@ -230,6 +253,15 @@ impl OpenGripWorkspace {
         let inspector_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let diff_preview_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let insert_row_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
+        let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let ddl_add_col_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
+        let ddl_add_col_type = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("TEXT / INTEGER / TIMESTAMPTZ")
+                .default_value("TEXT")
+        });
+        let schema_diff_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
 
         let connect_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -305,6 +337,19 @@ impl OpenGripWorkspace {
             show_insert_modal: false,
             insert_row_editor,
             insert_error: None,
+            show_er_modal: false,
+            show_ddl_modal: false,
+            ddl_table: None,
+            ddl_editor,
+            ddl_add_col_name,
+            ddl_add_col_type,
+            show_schema_diff_modal: false,
+            diff_source_idx: 0,
+            diff_target_idx: 0,
+            schema_diff_result: None,
+            schema_diff_editor,
+            schema_diff_status: None,
+            is_diffing: false,
             show_palette: false,
             palette_input,
             palette_items: Vec::new(),
@@ -409,6 +454,244 @@ impl OpenGripWorkspace {
         self.refresh_tab_diagnostics(tab_id, cx);
         self.status_notice = Some("Formatted SQL query".to_string());
         cx.notify();
+    }
+
+    fn open_sql_in_new_tab(
+        &mut self,
+        title: impl Into<String>,
+        sql: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = QueryTab::new(
+            title,
+            TabKind::Console,
+            self.active_connection_id,
+            sql,
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.subscribe_tab_events(new_idx, window, cx);
+        cx.notify();
+    }
+
+    fn explain_active_query(&mut self, cx: &mut Context<Self>) {
+        let (selected, full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (
+                ed.selected_text().to_string(),
+                ed.value().to_string(),
+                ed.cursor(),
+            )
+        };
+        let target_sql = if !selected.trim().is_empty() {
+            selected.trim().to_string()
+        } else {
+            statement_at_offset(&full_sql, cursor).to_string()
+        };
+        if target_sql.is_empty() {
+            return;
+        }
+
+        let tab_id = self.active_tab().id;
+        let conn_id = self.active_tab().connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        let Some(driver) = entry.driver else {
+            self.status_notice = Some("Connect to a database first to run EXPLAIN".to_string());
+            cx.notify();
+            return;
+        };
+
+        let engine = entry.config.engine();
+        let explain_sql = build_explain_sql(&target_sql, engine);
+        self.active_tab_mut().is_running = true;
+        self.active_tab_mut().last_error = None;
+        self.bottom_tab = BottomTab::Explain;
+        self.status_notice = Some(format!("Profiling query plan ({})...", engine.display_name()));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move {
+            driver.execute_query(&explain_sql, DEFAULT_MAX_ROWS).await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                    ws.tabs[idx].is_running = false;
+                    match outcome {
+                        Ok(res) => {
+                            let plan = parse_explain_result(&target_sql, engine, &res);
+                            let nodes = plan.node_count();
+                            let bnecks = plan.bottleneck_count();
+                            ws.tabs[idx].last_plan = Some(plan);
+                            ws.bottom_tab = BottomTab::Explain;
+                            ws.status_notice = Some(format!(
+                                "EXPLAIN complete — {nodes} plan node(s), {bnecks} bottleneck(s)"
+                            ));
+                        }
+                        Err(err) => {
+                            ws.tabs[idx].last_error = Some(format!("EXPLAIN failed: {err}"));
+                            ws.bottom_tab = BottomTab::Results;
+                            ws.status_notice = Some("EXPLAIN failed".to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_ddl_modal(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let ddl = generate_table_ddl(&table, self.active_engine());
+        self.ddl_editor.update(cx, |ed, cx| {
+            ed.set_value(ddl, window, cx);
+        });
+        self.ddl_add_col_name.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.ddl_table = Some(table);
+        self.show_ddl_modal = true;
+        cx.notify();
+    }
+
+    fn stage_add_column_from_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.ddl_table.clone() else {
+            return;
+        };
+        let col_name = self.ddl_add_col_name.read(cx).value().trim().to_string();
+        let col_type = self.ddl_add_col_type.read(cx).value().trim().to_string();
+        if col_name.is_empty() || col_type.is_empty() {
+            self.status_notice = Some("Enter both column name and data type".to_string());
+            cx.notify();
+            return;
+        }
+        let sql = generate_add_column_sql(
+            &table,
+            &col_name,
+            &col_type,
+            true,
+            None,
+            self.active_engine(),
+        );
+        self.show_ddl_modal = false;
+        self.open_sql_in_new_tab(format!("alter_{}.sql", table.name), sql, window, cx);
+        self.status_notice = Some(format!(
+            "Generated ALTER TABLE ADD COLUMN for {}",
+            table.name
+        ));
+    }
+
+    fn export_er_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let diagram = ErDiagram::from_schemas(&self.schemas);
+        let svg = diagram.to_svg();
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some("schema-er.svg"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_res = std::fs::write(&path, svg);
+            let _ = this.update(cx, |ws, cx| {
+                match write_res {
+                    Ok(()) => {
+                        ws.status_notice = Some(format!("Exported ER SVG to {}", path.display()));
+                    }
+                    Err(err) => {
+                        ws.status_notice = Some(format!("SVG export failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_schema_diff_modal(&mut self, cx: &mut Context<Self>) {
+        self.diff_source_idx = self.diff_source_idx.min(self.connections.len().saturating_sub(1));
+        self.diff_target_idx = if self.connections.len() > 1 {
+            (self.diff_source_idx + 1) % self.connections.len()
+        } else {
+            0
+        };
+        self.show_schema_diff_modal = true;
+        self.schema_diff_status = None;
+        cx.notify();
+    }
+
+    fn run_schema_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(src_entry) = self.connections.get(self.diff_source_idx).cloned() else {
+            return;
+        };
+        let Some(dst_entry) = self.connections.get(self.diff_target_idx).cloned() else {
+            return;
+        };
+        let target_engine = dst_entry.config.engine();
+        let src_cfg = src_entry.config.clone();
+        let dst_cfg = dst_entry.config.clone();
+        let src_driver = src_entry.driver.clone();
+        let dst_driver = dst_entry.driver.clone();
+
+        self.is_diffing = true;
+        self.schema_diff_status = Some(format!(
+            "Comparing {} → {}...",
+            src_cfg.name, dst_cfg.name
+        ));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move {
+            let s_drv = match src_driver {
+                Some(d) => d,
+                None => opengrip_drivers::connect(&src_cfg).await?,
+            };
+            let d_drv = match dst_driver {
+                Some(d) => d,
+                None => opengrip_drivers::connect(&dst_cfg).await?,
+            };
+            let s_schemas = s_drv.load_schema().await?;
+            let d_schemas = d_drv.load_schema().await?;
+            Ok::<_, opengrip_core::DbError>(diff_schemas(&s_schemas, &d_schemas, target_engine))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.is_diffing = false;
+                match outcome {
+                    Ok(diff) => {
+                        let count = diff.changes.len();
+                        let sql = diff.migration_sql.clone();
+                        ws.schema_diff_editor.update(cx, |ed, cx| {
+                            ed.set_value(sql, window, cx);
+                        });
+                        ws.schema_diff_status = Some(if count == 0 {
+                            "Schemas are identical — 0 differences found.".to_string()
+                        } else {
+                            format!("Found {count} schema difference(s).")
+                        });
+                        ws.schema_diff_result = Some(diff);
+                    }
+                    Err(err) => {
+                        ws.schema_diff_status = Some(format!("Schema diff failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn jump_to_foreign_key(
@@ -605,7 +888,23 @@ impl OpenGripWorkspace {
             PaletteAction::OpenScript(path) => self.open_script_tab(path, window, cx),
             PaletteAction::NewTab => self.new_console_tab(window, cx),
             PaletteAction::RunScript => self.run_active_tab_full_script(cx),
+            PaletteAction::ExplainQuery => self.explain_active_query(cx),
             PaletteAction::FormatSql => self.format_active_sql(window, cx),
+            PaletteAction::OpenErDiagram => {
+                self.show_er_modal = true;
+                cx.notify();
+            }
+            PaletteAction::OpenSchemaDiff => self.open_schema_diff_modal(cx),
+            PaletteAction::InspectTableDdl => {
+                if let Some(tbl) = self
+                    .active_tab()
+                    .table_info
+                    .clone()
+                    .or_else(|| self.schemas.first().and_then(|s| s.tables.first().cloned()))
+                {
+                    self.open_ddl_modal(tbl, window, cx);
+                }
+            }
             PaletteAction::SaveScript => self.save_active_tab_script(window, cx),
             PaletteAction::ToggleConnect => {
                 self.show_connect_panel = !self.show_connect_panel;
@@ -2299,6 +2598,13 @@ impl OpenGripWorkspace {
                                 cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx)),
                             ),
                     )
+                    .child(
+                        Button::new("explain-btn")
+                            .ghost()
+                            .small()
+                            .label("Explain (⌘E)")
+                            .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
+                    )
                     .when(tab.is_running, |this| {
                         this.child(
                             Button::new("cancel-query")
@@ -2308,6 +2614,23 @@ impl OpenGripWorkspace {
                                 .on_click(cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx))),
                         )
                     })
+                    .child(
+                        Button::new("er-diagram-btn")
+                            .ghost()
+                            .small()
+                            .label("ER")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_er_modal = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("schema-diff-btn")
+                            .ghost()
+                            .small()
+                            .label("Diff")
+                            .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
+                    )
                     .child(
                         Button::new("palette-btn")
                             .small()
@@ -2755,6 +3078,7 @@ impl OpenGripWorkspace {
                     let expanded = self.expanded_tables.contains(&qname);
                     let selected = self.selected_table.as_deref() == Some(qname.as_str());
                     let table_for_preview = table.clone();
+                    let table_for_ddl = table.clone();
                     let qname_for_toggle = qname.clone();
 
                     let row_meta = table
@@ -2810,6 +3134,15 @@ impl OpenGripWorkspace {
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(row_meta),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("ddl-{qname}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("DDL")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.open_ddl_modal(table_for_ddl.clone(), window, cx);
+                                            })),
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!(
@@ -3841,23 +4174,57 @@ impl OpenGripWorkspace {
             }
         }
 
-        bottom_tabs = bottom_tabs.child(
-            Button::new("tab-history")
-                .xsmall()
-                .with_variant(if self.bottom_tab == BottomTab::History {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .label(format!("History ({})", self.history_entries.len()))
-                .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.bottom_tab = BottomTab::History;
-                    ws.reload_history(cx);
-                })),
-        );
+        bottom_tabs = bottom_tabs
+            .child(
+                Button::new("tab-explain")
+                    .xsmall()
+                    .with_variant(if self.bottom_tab == BottomTab::Explain {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .label(if tab.last_plan.is_some() {
+                        "Explain ●"
+                    } else {
+                        "Explain"
+                    })
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.bottom_tab = BottomTab::Explain;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("tab-history")
+                    .xsmall()
+                    .with_variant(if self.bottom_tab == BottomTab::History {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .label(format!("History ({})", self.history_entries.len()))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.bottom_tab = BottomTab::History;
+                        ws.reload_history(cx);
+                    })),
+            );
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::History => self.render_history_view(cx),
+            BottomTab::Explain => {
+                if let Some(plan) = &tab.last_plan {
+                    render_explain_plan(plan, cx)
+                } else {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Press ⌘E (or click Explain) to profile your SQL query plan")
+                        .into_any_element()
+                }
+            }
             BottomTab::Results => {
                 let main_grid: AnyElement = if let Some(err) = &tab.last_error {
                     div()
@@ -4000,6 +4367,665 @@ impl OpenGripWorkspace {
                 v.child(self.render_pending_changes_bar(cx))
             })
             .child(div().flex_1().w_full().overflow_hidden().child(body))
+    }
+
+    fn render_er_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let diagram = ErDiagram::from_schemas(&self.schemas);
+        let mermaid_src = diagram.to_mermaid();
+        let node_count = diagram.nodes.len();
+        let edge_count = diagram.edges.len();
+
+        let mut cards = h_flex().flex_wrap().gap_3().p_3().items_start();
+        for node in &diagram.nodes {
+            let tbl = node.table.clone();
+            let mut cols = v_flex().w_full().gap_0p5().p_2();
+            for col in node.table.columns.iter().take(12) {
+                let is_fk = node.table.foreign_key_for_column(&col.name).is_some();
+                cols = cols.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .when(col.is_primary_key, |r| {
+                                    r.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().warning)
+                                            .child("PK"),
+                                    )
+                                })
+                                .when(is_fk, |r| {
+                                    r.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().info)
+                                            .child("FK"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .child(col.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(col.data_type.to_lowercase()),
+                        ),
+                );
+            }
+
+            cards = cards.child(
+                v_flex()
+                    .id(SharedString::from(format!("er-card-{}", tbl.qualified_name())))
+                    .w(px(230.))
+                    .rounded_md()
+                    .bg(cx.theme().sidebar)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(cx.theme().primary))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.show_er_modal = false;
+                        ws.preview_table(&tbl, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .justify_between()
+                            .items_center()
+                            .bg(cx.theme().tab_bar)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(node.table.qualified_name()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(node.table.kind.badge()),
+                            ),
+                    )
+                    .child(cols),
+            );
+        }
+
+        let mut rel_list = v_flex().w_full().gap_1().p_2();
+        if diagram.edges.is_empty() {
+            rel_list = rel_list.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No foreign-key relationships detected."),
+            );
+        } else {
+            for (idx, edge) in diagram.edges.iter().enumerate() {
+                rel_list = rel_list.child(
+                    div()
+                        .id(SharedString::from(format!("er-edge-{idx}")))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().info)
+                        .child(format!(
+                            "{}.{}  ──▶  {}.{}",
+                            edge.from_table, edge.from_column, edge.to_table, edge.to_column
+                        )),
+                );
+            }
+        }
+
+        div()
+            .id("er-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.55))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_er_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("er-card")
+                    .w(px(980.))
+                    .h(px(620.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "ER Diagram · {node_count} table(s) · {edge_count} foreign key(s)"
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("er-copy-mermaid")
+                                            .secondary()
+                                            .small()
+                                            .label("Copy Mermaid")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    mermaid_src.clone(),
+                                                ));
+                                                ws.status_notice =
+                                                    Some("Copied Mermaid erDiagram".to_string());
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("er-export-svg")
+                                            .primary()
+                                            .small()
+                                            .label("Export SVG...")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.export_er_svg(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("er-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.show_er_modal = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id("er-cards-scroll")
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .child(cards),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(260.))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .border_l_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().background)
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child("FOREIGN KEY RELATIONSHIPS"),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .id("er-rel-scroll")
+                                            .flex_1()
+                                            .w_full()
+                                            .overflow_y_scroll()
+                                            .child(rel_list),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_ddl_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self
+            .ddl_table
+            .as_ref()
+            .map(TableInfo::qualified_name)
+            .unwrap_or_else(|| "Table".to_string());
+        let is_table = self
+            .ddl_table
+            .as_ref()
+            .is_some_and(|t| t.kind == opengrip_core::TableKind::Table);
+
+        div()
+            .id("ddl-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_ddl_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("ddl-card")
+                    .w(px(700.))
+                    .h(px(470.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("DDL Inspector · {title}")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("ddl-copy")
+                                            .ghost()
+                                            .small()
+                                            .label("Copy DDL")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                let txt =
+                                                    ws.ddl_editor.read(cx).value().to_string();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    txt,
+                                                ));
+                                                ws.status_notice = Some("Copied DDL".to_string());
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ddl-open-tab")
+                                            .secondary()
+                                            .small()
+                                            .label("Open in Tab")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                let txt =
+                                                    ws.ddl_editor.read(cx).value().to_string();
+                                                ws.show_ddl_modal = false;
+                                                ws.open_sql_in_new_tab(
+                                                    format!("ddl_{title}.sql"),
+                                                    txt,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ddl-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.show_ddl_modal = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .p_2()
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&self.ddl_editor)
+                                    .readonly(true)
+                                    .bordered(true)
+                                    .h(relative(1.)),
+                            ),
+                    )
+                    .when(is_table, |card| {
+                        card.child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2p5()
+                                .gap_2()
+                                .items_center()
+                                .bg(cx.theme().status_bar)
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Add Column:"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.ddl_add_col_name).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(160.))
+                                        .child(Input::new(&self.ddl_add_col_type).small()),
+                                )
+                                .child(
+                                    Button::new("ddl-gen-alter")
+                                        .primary()
+                                        .small()
+                                        .label("Generate ALTER SQL")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.stage_add_column_from_ddl(window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_schema_diff_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let src_name = self
+            .connections
+            .get(self.diff_source_idx)
+            .map(|c| c.config.name.clone())
+            .unwrap_or_else(|| "None".to_string());
+        let dst_name = self
+            .connections
+            .get(self.diff_target_idx)
+            .map(|c| c.config.name.clone())
+            .unwrap_or_else(|| "None".to_string());
+        let conn_count = self.connections.len();
+
+        let mut change_rows = v_flex().w_full().gap_1().p_2();
+        if let Some(diff) = &self.schema_diff_result {
+            if diff.is_empty() {
+                change_rows = change_rows.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().success)
+                        .child("✓ Schemas match — no migration changes needed."),
+                );
+            } else {
+                for (i, ch) in diff.changes.iter().enumerate() {
+                    let summary = ch.summary();
+                    let color = if summary.starts_with('+') {
+                        cx.theme().success
+                    } else if summary.starts_with('-') {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().warning
+                    };
+                    change_rows = change_rows.child(
+                        div()
+                            .id(SharedString::from(format!("diff-ch-{i}")))
+                            .text_xs()
+                            .text_color(color)
+                            .truncate()
+                            .child(summary),
+                    );
+                }
+            }
+        } else {
+            change_rows = change_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Pick a Source (Desired) and Target (Current) connection, then click Compare."),
+            );
+        }
+
+        div()
+            .id("schema-diff-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.55))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_schema_diff_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("schema-diff-card")
+                    .w(px(860.))
+                    .h(px(560.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Schema Diff & Migration Generator"),
+                            )
+                            .child(
+                                Button::new("sdiff-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_schema_diff_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().sidebar)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("sdiff-src")
+                                            .secondary()
+                                            .small()
+                                            .label(format!("Source: {src_name}"))
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                if conn_count > 0 {
+                                                    ws.diff_source_idx =
+                                                        (ws.diff_source_idx + 1) % conn_count;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("→"),
+                                    )
+                                    .child(
+                                        Button::new("sdiff-dst")
+                                            .secondary()
+                                            .small()
+                                            .label(format!("Target: {dst_name}"))
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                if conn_count > 0 {
+                                                    ws.diff_target_idx =
+                                                        (ws.diff_target_idx + 1) % conn_count;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                Button::new("sdiff-run")
+                                    .primary()
+                                    .small()
+                                    .label(if self.is_diffing {
+                                        "Comparing..."
+                                    } else {
+                                        "Compare Schemas"
+                                    })
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.run_schema_diff(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.schema_diff_status.clone(), |card, st| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px_4()
+                                .py_1p5()
+                                .bg(cx.theme().tab_bar)
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(st),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .id("sdiff-changes-scroll")
+                                    .w(px(280.))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .overflow_y_scroll()
+                                    .border_r_1()
+                                    .border_color(cx.theme().border)
+                                    .child(change_rows),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .p_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        Editor::new(&self.schema_diff_editor)
+                                            .readonly(true)
+                                            .bordered(true)
+                                            .h(relative(1.)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2()
+                            .justify_end()
+                            .gap_2()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("sdiff-copy")
+                                    .ghost()
+                                    .small()
+                                    .label("Copy Migration SQL")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        let txt = ws
+                                            .schema_diff_editor
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                        ws.status_notice =
+                                            Some("Copied migration SQL".to_string());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sdiff-open-tab")
+                                    .primary()
+                                    .small()
+                                    .label("Open in New SQL Tab")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        let txt = ws
+                                            .schema_diff_editor
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        ws.show_schema_diff_modal = false;
+                                        ws.open_sql_in_new_tab("migration.sql", txt, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn render_diff_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4450,6 +5476,7 @@ impl Render for OpenGripWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &RunQuery, _, cx| ws.run_active_tab_smart(cx)))
             .on_action(cx.listener(|ws, _: &RunScript, _, cx| ws.run_active_tab_full_script(cx)))
+            .on_action(cx.listener(|ws, _: &ExplainQuery, _, cx| ws.explain_active_query(cx)))
             .on_action(cx.listener(|ws, _: &FormatSql, window, cx| ws.format_active_sql(window, cx)))
             .on_action(cx.listener(|ws, _: &CancelQuery, _, cx| ws.cancel_active_query(cx)))
             .on_action(cx.listener(|ws, _: &TogglePalette, window, cx| {
@@ -4483,6 +5510,15 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_insert_modal {
                     ws.show_insert_modal = false;
+                    cx.notify();
+                } else if ws.show_er_modal {
+                    ws.show_er_modal = false;
+                    cx.notify();
+                } else if ws.show_ddl_modal {
+                    ws.show_ddl_modal = false;
+                    cx.notify();
+                } else if ws.show_schema_diff_modal {
+                    ws.show_schema_diff_modal = false;
                     cx.notify();
                 } else if ws.show_palette {
                     ws.close_palette(window, cx);
@@ -4554,6 +5590,15 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_insert_modal, |this| {
                 this.child(self.render_insert_modal(cx))
+            })
+            .when(self.show_er_modal, |this| {
+                this.child(self.render_er_modal(cx))
+            })
+            .when(self.show_ddl_modal, |this| {
+                this.child(self.render_ddl_modal(cx))
+            })
+            .when(self.show_schema_diff_modal, |this| {
+                this.child(self.render_schema_diff_modal(cx))
             })
     }
 }

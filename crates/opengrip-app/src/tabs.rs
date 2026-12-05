@@ -4,7 +4,7 @@ use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
 use opengrip_core::{CancelHandle, CellValue, ChangeSet, QueryResult, TableInfo};
-use opengrip_sql::SafetyWarning;
+use opengrip_sql::{QueryPlan, SafetyWarning};
 use std::path::PathBuf;
 use std::rc::Rc;
 use uuid::Uuid;
@@ -43,6 +43,7 @@ pub struct QueryTab {
     pub is_running: bool,
     pub active_cancel: Option<CancelHandle>,
     pub last_error: Option<String>,
+    pub last_plan: Option<QueryPlan>,
     pub safety_warnings: Vec<SafetyWarning>,
 }
 
@@ -104,6 +105,7 @@ impl QueryTab {
             is_running: false,
             active_cancel: None,
             last_error: None,
+            last_plan: None,
             safety_warnings: Vec::new(),
         }
     }

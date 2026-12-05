@@ -39,7 +39,11 @@ pub enum PaletteAction {
     OpenScript(PathBuf),
     NewTab,
     RunScript,
+    ExplainQuery,
     FormatSql,
+    OpenErDiagram,
+    OpenSchemaDiff,
+    InspectTableDdl,
     SaveScript,
     ToggleConnect,
     RefreshSchema,
@@ -84,6 +88,34 @@ pub fn build_palette_items(
         subtitle: "Execute every statement in the active tab".to_string(),
         shortcut: Some("⌘⇧↵"),
         action: PaletteAction::RunScript,
+    });
+    candidates.push(PaletteItem {
+        category: "VISUAL",
+        title: "Explain Query Plan (EXPLAIN ANALYZE)".to_string(),
+        subtitle: "Profile query plan with flamebars & bottleneck detection".to_string(),
+        shortcut: Some("⌘E"),
+        action: PaletteAction::ExplainQuery,
+    });
+    candidates.push(PaletteItem {
+        category: "VISUAL",
+        title: "Open Interactive ER Diagram".to_string(),
+        subtitle: "Visualize schema relationships & export Mermaid / SVG".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenErDiagram,
+    });
+    candidates.push(PaletteItem {
+        category: "SCHEMA",
+        title: "Compare Schemas & Generate Migration SQL".to_string(),
+        subtitle: "Diff two databases and preview ALTER/CREATE migration script".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenSchemaDiff,
+    });
+    candidates.push(PaletteItem {
+        category: "SCHEMA",
+        title: "Inspect Active Table DDL".to_string(),
+        subtitle: "View CREATE TABLE DDL and generate ADD COLUMN statements".to_string(),
+        shortcut: None,
+        action: PaletteAction::InspectTableDdl,
     });
     candidates.push(PaletteItem {
         category: "ACTION",

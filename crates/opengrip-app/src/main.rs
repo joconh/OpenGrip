@@ -4,6 +4,7 @@ mod results_table;
 mod runtime;
 mod sql_lsp;
 mod tabs;
+mod visuals;
 mod workspace;
 
 use gpui_kit::component::input::language_config::LanguageConfig;
@@ -11,9 +12,9 @@ use gpui_kit::component::input::{AutoClosingPair, BracketPair, SyntaxContext, se
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
-    CancelQuery, CloseTab, DismissOverlay, FormatSql, NewTab, OpenGripWorkspace, PaletteConfirm,
-    PaletteDown, PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, ToggleConnect,
-    TogglePalette,
+    CancelQuery, CloseTab, DismissOverlay, ExplainQuery, FormatSql, NewTab, OpenGripWorkspace,
+    PaletteConfirm, PaletteDown, PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript,
+    ToggleConnect, TogglePalette,
 };
 
 fn configure_sql_editor(cx: &mut App) {
@@ -53,6 +54,7 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new("cmd-enter", RunQuery, None),
                 KeyBinding::new("cmd-shift-enter", RunScript, None),
+                KeyBinding::new("cmd-e", ExplainQuery, None),
                 KeyBinding::new("cmd-.", CancelQuery, None),
                 KeyBinding::new("cmd-k", TogglePalette, None),
                 KeyBinding::new("cmd-shift-n", ToggleConnect, None),

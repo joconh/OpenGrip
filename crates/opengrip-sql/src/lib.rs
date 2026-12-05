@@ -1,6 +1,12 @@
+pub mod ddl;
+pub mod er;
+pub mod explain;
 pub mod formatter;
 pub mod intel;
 
+pub use ddl::{DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql, generate_table_ddl};
+pub use er::{ErDiagram, ErEdge, ErNode};
+pub use explain::{PlanNode, QueryPlan, build_explain_sql, parse_explain_result};
 pub use formatter::format_sql;
 pub use intel::{
     CompletionKind, CompletionResult, DiagSeverity, SqlCompletion, SqlDiagnostic, SqlHover,

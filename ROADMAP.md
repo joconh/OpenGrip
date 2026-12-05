@@ -101,20 +101,20 @@ Expand beyond SQLite and PostgreSQL via modular `opengrip-drivers` feature flags
 
 ---
 
-## Phase 6 — Visual Tools & Schema Management (`v0.7`)
+## Phase 6 — Visual Tools & Schema Management (`v0.7`, Completed)
 
 Advanced DataGrip power features rendered natively on GPU.
 
-- [ ] **Visual `EXPLAIN ANALYZE` Profiler**:
-  - Parse PostgreSQL `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` and SQLite `EXPLAIN QUERY PLAN`
-  - Interactive node tree + flamebar highlighting sequential scans, high buffer reads, and row-estimate drift
-- [ ] **Interactive ER Diagram Canvas**:
-  - Auto-layout tables and foreign-key edges on a zoomable GPUI canvas
-  - Export diagrams to SVG, PNG, or Mermaid
-- [ ] **DDL & Object Inspector**:
-  - Inspect indexes, foreign keys, check constraints, triggers, sequences, and views
-  - Visual table/column/index designer that previews generated `ALTER TABLE` SQL before applying
-- [ ] **Schema Diff & Migration Generator**: compare two databases (e.g. `dev` vs. `prod`) and generate reviewable migration SQL
+- [x] **Visual `EXPLAIN ANALYZE` Profiler (`⌘E`)**:
+  - Parses PostgreSQL `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, SQLite `EXPLAIN QUERY PLAN`, and MySQL/DuckDB/ClickHouse `EXPLAIN`
+  - Interactive node tree + proportional GPU flamebars highlighting sequential scans, high buffer reads, and row-estimate drift
+- [x] **Interactive ER Diagram Viewer**:
+  - Auto-layout visual table cards with `PK`/`FK` columns, foreign-key relationship list, and click-to-preview navigation
+  - One-click Copy **Mermaid `erDiagram`** and **Export Vector SVG**
+- [x] **DDL Inspector & Quick Table Designer**:
+  - Reconstructs full `CREATE TABLE` DDL (columns, `NOT NULL`, defaults, `PRIMARY KEY`, `FOREIGN KEY`) with syntax highlighting
+  - Built-in **Add Column** generator previewing `ALTER TABLE ... ADD COLUMN ...` in a SQL console tab
+- [x] **Schema Diff & Migration Generator**: compare any two connected databases and generate a reviewable transactional `BEGIN; ... COMMIT;` migration script (`CREATE TABLE`, `ADD COLUMN`, type `ALTER`, commented safe `DROP`s)
 
 ---
 
