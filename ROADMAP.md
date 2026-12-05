@@ -73,20 +73,20 @@ Turn the results grid into a full data workbench.
 
 ---
 
-## Phase 4 — Schema-Aware SQL Intelligence (`v0.5`)
+## Phase 4 — Schema-Aware SQL Intelligence (`v0.5`, Completed)
 
 The signature DataGrip experience—fast, local, zero-JVM SQL intelligence.
 
-- [ ] **Background schema cache & symbol index** per connection (tables, views, columns, FKs, functions, enums)
-- [ ] **Context-aware SQL autocomplete**:
-  - Resolve table aliases, `JOIN` targets, CTEs (`WITH ... AS`), and subqueries
-  - Suggest `JOIN ... ON a.org_id = b.id` automatically from foreign keys
-  - SQL keywords, aggregate functions, and snippets
-- [ ] **Inline diagnostics & hover tooltips**:
-  - Red/yellow squiggles for syntax errors, unknown tables/columns, and missing `WHERE` clauses
-  - Hover over a table or column to inspect its data type, default, constraints, and row estimate
-- [ ] **SQL Formatter** (`⌘⌥L`) with configurable keyword casing and indentation
-- [ ] **Jump to Definition & Foreign Key Navigation**: `⌘+Click` a foreign-key cell value to open the referenced row in a linked tab
+- [x] **Background schema cache & FK symbol index** per connection (tables, views, columns, primary keys, and foreign keys via SQLite `PRAGMA foreign_key_list` & Postgres `pg_constraint`)
+- [x] **Context-aware SQL autocomplete** wired natively into GPUI's `CompletionProvider`:
+  - Resolves table aliases (`p.|`), schema prefixes (`public.|`), CTEs (`WITH ... AS`), and multi-table scopes even while mid-typing
+  - Suggests `JOIN ... ON p.org_id = o.id` automatically from foreign keys
+  - SQL keywords, aggregate/scalar functions, and column metadata (`PK`, `NOT NULL`, `FK→target`)
+- [x] **Inline diagnostics & hover tooltips**:
+  - Live red/yellow squiggly diagnostics (`DiagnosticSet`) for syntax errors, unknown tables/views, and destructive SQL without `WHERE`
+  - Native `HoverProvider` Markdown tooltips showing table schema, row estimates, column types, defaults, and foreign-key targets
+- [x] **SQL Formatter (`⌘⌥L`)** with uppercase keywords and clean clause indentation
+- [x] **Foreign-Key Jump Navigation**: one-click `↗ Jump to target_table.id = val` in the Cell Inspector opens the referenced row in a filtered table tab
 
 ---
 

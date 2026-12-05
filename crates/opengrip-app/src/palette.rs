@@ -39,6 +39,7 @@ pub enum PaletteAction {
     OpenScript(PathBuf),
     NewTab,
     RunScript,
+    FormatSql,
     SaveScript,
     ToggleConnect,
     RefreshSchema,
@@ -83,6 +84,13 @@ pub fn build_palette_items(
         subtitle: "Execute every statement in the active tab".to_string(),
         shortcut: Some("⌘⇧↵"),
         action: PaletteAction::RunScript,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Format SQL Query".to_string(),
+        subtitle: "Uppercase keywords and align SQL clauses".to_string(),
+        shortcut: Some("⌘⌥L"),
+        action: PaletteAction::FormatSql,
     });
     candidates.push(PaletteItem {
         category: "ACTION",

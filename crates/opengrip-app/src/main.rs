@@ -2,6 +2,7 @@ mod fuzzy;
 mod palette;
 mod results_table;
 mod runtime;
+mod sql_lsp;
 mod tabs;
 mod workspace;
 
@@ -10,8 +11,9 @@ use gpui_kit::component::input::{AutoClosingPair, BracketPair, SyntaxContext, se
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
-    CancelQuery, CloseTab, DismissOverlay, NewTab, OpenGripWorkspace, PaletteConfirm, PaletteDown,
-    PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, ToggleConnect, TogglePalette,
+    CancelQuery, CloseTab, DismissOverlay, FormatSql, NewTab, OpenGripWorkspace, PaletteConfirm,
+    PaletteDown, PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, ToggleConnect,
+    TogglePalette,
 };
 
 fn configure_sql_editor(cx: &mut App) {
@@ -57,6 +59,7 @@ fn main() {
                 KeyBinding::new("cmd-t", NewTab, None),
                 KeyBinding::new("cmd-w", CloseTab, None),
                 KeyBinding::new("cmd-s", SaveScript, None),
+                KeyBinding::new("cmd-alt-l", FormatSql, None),
                 KeyBinding::new("cmd-r", RefreshSchema, None),
                 KeyBinding::new("escape", DismissOverlay, None),
                 KeyBinding::new("up", PaletteUp, Some("CommandPalette")),

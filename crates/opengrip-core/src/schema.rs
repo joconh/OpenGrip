@@ -27,11 +27,21 @@ pub struct ColumnInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyInfo {
+    pub column: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableInfo {
     pub schema: String,
     pub name: String,
     pub kind: TableKind,
     pub columns: Vec<ColumnInfo>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyInfo>,
     pub row_estimate: Option<i64>,
 }
 
@@ -42,6 +52,12 @@ impl TableInfo {
         } else {
             format!("{}.{}", self.schema, self.name)
         }
+    }
+
+    pub fn foreign_key_for_column(&self, column: &str) -> Option<&ForeignKeyInfo> {
+        self.foreign_keys
+            .iter()
+            .find(|fk| fk.column.eq_ignore_ascii_case(column))
     }
 }
 

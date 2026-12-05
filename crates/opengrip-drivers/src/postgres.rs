@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
-    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, SslMode, TableInfo, TableKind,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, SslMode,
+    TableInfo, TableKind,
 };
 use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
@@ -239,6 +240,46 @@ impl DatabaseDriver for PostgresDriver {
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .collect();
 
+        let fk_rows = self
+            .client
+            .query(
+                "SELECT
+                    ns.nspname AS source_schema,
+                    cl.relname AS source_table,
+                    att.attname AS source_column,
+                    fns.nspname AS target_schema,
+                    fcl.relname AS target_table,
+                    fatt.attname AS target_column
+                 FROM pg_constraint con
+                 JOIN pg_class cl ON cl.oid = con.conrelid
+                 JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+                 JOIN pg_class fcl ON fcl.oid = con.confrelid
+                 JOIN pg_namespace fns ON fns.oid = fcl.relnamespace
+                 JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(src_attnum, dst_attnum) ON TRUE
+                 JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = cols.src_attnum
+                 JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = cols.dst_attnum
+                 WHERE con.contype = 'f'
+                   AND ns.nspname NOT IN ('pg_catalog', 'information_schema')",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut fks_by_table: BTreeMap<(String, String), Vec<ForeignKeyInfo>> = BTreeMap::new();
+        for row in fk_rows {
+            let src_schema: String = row.get(0);
+            let src_table: String = row.get(1);
+            fks_by_table
+                .entry((src_schema, src_table))
+                .or_default()
+                .push(ForeignKeyInfo {
+                    column: row.get(2),
+                    target_schema: row.get(3),
+                    target_table: row.get(4),
+                    target_column: row.get(5),
+                });
+        }
+
         let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
         for row in col_rows {
             let schema: String = row.get(0);
@@ -274,12 +315,16 @@ impl DatabaseDriver for PostgresDriver {
             let columns = cols_by_table
                 .remove(&(schema.clone(), name.clone()))
                 .unwrap_or_default();
+            let foreign_keys = fks_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
 
             schemas.entry(schema.clone()).or_default().push(TableInfo {
                 schema,
                 name,
                 kind,
                 columns,
+                foreign_keys,
                 row_estimate: None,
             });
         }

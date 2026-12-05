@@ -19,6 +19,7 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
+lsp-types = { version = "0.97", features = ["proposed"] }
 rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
 russh = "0.61"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

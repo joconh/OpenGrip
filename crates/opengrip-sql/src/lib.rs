@@ -1,3 +1,12 @@
+pub mod formatter;
+pub mod intel;
+
+pub use formatter::format_sql;
+pub use intel::{
+    CompletionKind, CompletionResult, DiagSeverity, SqlCompletion, SqlDiagnostic, SqlHover,
+    complete_sql, diagnose_sql, hover_sql,
+};
+
 use opengrip_core::EngineKind;
 use sqlparser::ast::Statement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
@@ -30,7 +39,7 @@ pub struct SqlAnalysis {
     pub warnings: Vec<SafetyWarning>,
 }
 
-fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
+pub(crate) fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
     match engine {
         EngineKind::Sqlite => Box::new(SQLiteDialect {}),
         EngineKind::Postgres => Box::new(PostgreSqlDialect {}),
@@ -96,7 +105,7 @@ pub fn analyze_sql(sql: &str, engine: EngineKind) -> SqlAnalysis {
 
 /// Locate byte ranges of each top-level SQL statement in `sql`, respecting strings,
 /// quoted identifiers, `--` line comments, `/* ... */` block comments, and Postgres `$$` dollar quotes.
-fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
+pub(crate) fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
     let bytes = sql.as_bytes();
     let mut ranges = Vec::new();
     let mut start = 0usize;

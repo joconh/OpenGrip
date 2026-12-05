@@ -1,10 +1,12 @@
 use crate::results_table::QueryTableDelegate;
+use crate::sql_lsp::SqlLspProvider;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
 use opengrip_core::{CancelHandle, CellValue, ChangeSet, QueryResult, TableInfo};
 use opengrip_sql::SafetyWarning;
 use std::path::PathBuf;
+use std::rc::Rc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -52,14 +54,18 @@ impl QueryTab {
         initial_sql: impl Into<String>,
         file_path: Option<PathBuf>,
         table_info: Option<TableInfo>,
+        sql_lsp: Rc<SqlLspProvider>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         let sql_str = initial_sql.into();
         let editor_state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut ed = EditorState::new(window, cx)
                 .language("sql")
-                .default_value(sql_str)
+                .default_value(sql_str);
+            ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
+            ed.lsp_mut().hover_provider = Some(sql_lsp);
+            ed
         });
         let table_state = cx.new(|cx| {
             TableState::new(QueryTableDelegate::empty(), window, cx)

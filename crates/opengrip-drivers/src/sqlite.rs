@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
-    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, TableInfo,
+    TableKind,
 };
 use opengrip_sql::analyze_sql;
 use rusqlite::types::ValueRef;
@@ -161,6 +162,25 @@ impl DatabaseDriver for SqliteDriver {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
+                let foreign_keys: Vec<ForeignKeyInfo> = if kind == TableKind::Table {
+                    guard
+                        .prepare(&format!("PRAGMA foreign_key_list({quoted})"))
+                        .and_then(|mut fk_stmt| {
+                            let mapped = fk_stmt.query_map([], |row| {
+                                Ok(ForeignKeyInfo {
+                                    target_schema: "main".to_string(),
+                                    target_table: row.get::<_, String>(2)?,
+                                    column: row.get::<_, String>(3)?,
+                                    target_column: row.get::<_, String>(4)?,
+                                })
+                            })?;
+                            mapped.collect::<Result<Vec<_>, _>>()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
                 let row_estimate = if kind == TableKind::Table {
                     guard
                         .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |r| {
@@ -176,6 +196,7 @@ impl DatabaseDriver for SqliteDriver {
                     name,
                     kind,
                     columns,
+                    foreign_keys,
                     row_estimate,
                 });
             }

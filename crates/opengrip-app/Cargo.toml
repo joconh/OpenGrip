@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 gpui-kit.workspace = true
+lsp-types.workspace = true
 opengrip-core.workspace = true
 opengrip-drivers.workspace = true
 opengrip-sql.workspace = true
