@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_NAME="OpenGrip"
+BIN_NAME="opengrip"
+VERSION="${OPENGRIP_VERSION:-0.8.0}"
+ARCH="$(uname -m)"
+if [[ "$ARCH" == "arm64" ]]; then
+  ARCH_LABEL="arm64"
+else
+  ARCH_LABEL="x86_64"
+fi
+
+CREATE_DMG=1
+SKIP_BUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-dmg) CREATE_DMG=0 ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    *)
+      echo "Usage: $0 [--no-dmg] [--skip-build]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+RELEASE_DIR="$ROOT_DIR/target/release"
+APP_BUNDLE="$RELEASE_DIR/${APP_NAME}.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+DMG_PATH="$RELEASE_DIR/${APP_NAME}-${VERSION}-macos-${ARCH_LABEL}.dmg"
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  echo "==> Building ${APP_NAME} v${VERSION} (release)..."
+  cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p opengrip-app
+fi
+
+BIN_PATH="$RELEASE_DIR/$BIN_NAME"
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "error: release binary not found at $BIN_PATH" >&2
+  exit 1
+fi
+
+echo "==> Assembling ${APP_BUNDLE}..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN_PATH" "$MACOS_DIR/$BIN_NAME"
+chmod +x "$MACOS_DIR/$BIN_NAME"
+cp "$ROOT_DIR/packaging/macos/Info.plist" "$CONTENTS_DIR/Info.plist"
+
+# Sync Info.plist version with VERSION if overridden.
+if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS_DIR/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS_DIR/Info.plist" || true
+fi
+
+# Generate OpenGrip.icns from packaging/macos/icon.svg when macOS icon tools are available.
+ICON_SVG="$ROOT_DIR/packaging/macos/icon.svg"
+if [[ -f "$ICON_SVG" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+  TMP_ICON_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_ICON_DIR"' EXIT
+  BASE_PNG=""
+  if command -v rsvg-convert >/dev/null 2>&1; then
+    rsvg-convert -w 1024 -h 1024 "$ICON_SVG" -o "$TMP_ICON_DIR/icon_1024.png" && BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
+  elif command -v qlmanage >/dev/null 2>&1; then
+    qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ICON_SVG" >/dev/null 2>&1 || true
+    if [[ -f "$TMP_ICON_DIR/icon.svg.png" ]]; then
+      BASE_PNG="$TMP_ICON_DIR/icon.svg.png"
+    fi
+  fi
+
+  if [[ -n "$BASE_PNG" && -f "$BASE_PNG" ]]; then
+    ICONSET_DIR="$TMP_ICON_DIR/OpenGrip.iconset"
+    mkdir -p "$ICONSET_DIR"
+    for sz in 16 32 128 256 512; do
+      sips -z "$sz" "$sz" "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+      sz2=$((sz * 2))
+      sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/${APP_NAME}.icns"
+    echo "==> Generated ${APP_NAME}.icns"
+  else
+    cp "$ICON_SVG" "$RESOURCES_DIR/icon.svg"
+    echo "==> Skipped .icns rasterization (no SVG rasterizer available); copied icon.svg"
+  fi
+fi
+
+# Optional code signing (use SIGNING_IDENTITY="-" for ad-hoc or a Developer ID Application certificate).
+if [[ -n "${SIGNING_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then
+  echo "==> Signing ${APP_BUNDLE} with identity '${SIGNING_IDENTITY}'..."
+  codesign --force --deep --options runtime --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
+fi
+
+if [[ "$CREATE_DMG" -eq 1 ]] && command -v hdiutil >/dev/null 2>&1; then
+  echo "==> Creating DMG at ${DMG_PATH}..."
+  STAGE_DIR="$(mktemp -d)"
+  cp -R "$APP_BUNDLE" "$STAGE_DIR/"
+  ln -s /Applications "$STAGE_DIR/Applications"
+  rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
+  hdiutil create \
+    -volname "${APP_NAME} ${VERSION}" \
+    -srcfolder "$STAGE_DIR" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH" >/dev/null
+  rm -rf "$STAGE_DIR"
+  if command -v shasum >/dev/null 2>&1; then
+    (cd "$RELEASE_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
+  fi
+  echo "==> Done: $DMG_PATH"
+else
+  echo "==> Done: $APP_BUNDLE"
+fi

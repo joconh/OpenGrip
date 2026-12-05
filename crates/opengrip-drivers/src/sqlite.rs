@@ -29,8 +29,7 @@ impl SqliteDriver {
         };
 
         let conn = if in_memory {
-            Connection::open_in_memory()
-                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+            Connection::open_in_memory().map_err(|e| DbError::ConnectionFailed(e.to_string()))?
         } else if config.read_only {
             Connection::open_with_flags(
                 path,
@@ -448,7 +447,10 @@ mod tests {
         );
 
         let result = driver
-            .execute_query("SELECT slug, language FROM projects ORDER BY id LIMIT 3;", 100)
+            .execute_query(
+                "SELECT slug, language FROM projects ORDER BY id LIMIT 3;",
+                100,
+            )
             .await
             .unwrap();
         assert_eq!(result.columns.len(), 2);
@@ -473,9 +475,7 @@ mod tests {
         assert_eq!(check.rows[0][0].display_text(), "enterprise");
 
         // Valid batch commits atomically
-        let good = vec![
-            "UPDATE organizations SET seats = 64 WHERE id = 1;".to_string(),
-        ];
+        let good = vec!["UPDATE organizations SET seats = 64 WHERE id = 1;".to_string()];
         let affected = driver.execute_transaction(&good).await.unwrap();
         assert_eq!(affected, 1);
         let check2 = driver

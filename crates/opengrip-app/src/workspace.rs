@@ -2,13 +2,13 @@ use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_ite
 use crate::runtime;
 use crate::sql_lsp::{SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
 use crate::tabs::{QueryTab, StatementResult, TabKind};
+use crate::themes::ThemePreset;
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::table::{DataTable, TableEvent};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Theme, ThemeMode, h_flex, h_resizable, resizable_panel, v_flex,
-    v_resizable,
+    ActiveTheme as _, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,9 +18,9 @@ use opengrip_core::{
     build_table_query, csv_to_insert_statements, parse_cell_input, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
-    ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
-    format_sql, generate_add_column_sql, generate_table_ddl, parse_explain_result,
-    split_statements, statement_at_offset,
+    ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas, format_sql,
+    generate_add_column_sql, generate_table_ddl, parse_explain_result, split_statements,
+    statement_at_offset,
 };
 use opengrip_storage::{
     NewHistoryEntry, QueryHistoryEntry, SavedScript, WorkspaceStore, default_scripts_dir,
@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 const DEFAULT_MAX_ROWS: usize = 5_000;
 const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
+const THEME_SETTING_KEY: &str = "theme_preset";
 
 const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
 -- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
@@ -181,18 +182,24 @@ pub struct OpenGripWorkspace {
     connect_error: Option<String>,
     is_connecting: bool,
 
-    is_dark: bool,
+    theme_preset: ThemePreset,
     _subscriptions: Vec<Subscription>,
 }
 
 impl OpenGripWorkspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = Arc::new(
-            WorkspaceStore::open_default().unwrap_or_else(|err| {
-                tracing::warn!("Falling back to in-memory WorkspaceStore: {err}");
-                WorkspaceStore::open_in_memory().expect("In-memory workspace store must open")
-            }),
-        );
+    pub fn new(startup_paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = Arc::new(WorkspaceStore::open_default().unwrap_or_else(|err| {
+            tracing::warn!("Falling back to in-memory WorkspaceStore: {err}");
+            WorkspaceStore::open_in_memory().expect("In-memory workspace store must open")
+        }));
+
+        let theme_preset = store
+            .get_setting(THEME_SETTING_KEY)
+            .ok()
+            .flatten()
+            .map(|id| ThemePreset::from_id(&id))
+            .unwrap_or_default();
+        theme_preset.apply(Some(window), cx);
 
         let scripts_dir = store
             .get_setting(SCRIPTS_DIR_SETTING_KEY)
@@ -370,17 +377,28 @@ impl OpenGripWorkspace {
             connect_ssh_key_input,
             connect_error: None,
             is_connecting: false,
-            is_dark: true,
+            theme_preset,
             _subscriptions: vec![hist_sub, pal_sub],
         };
 
         workspace.subscribe_tab_events(0, window, cx);
         workspace.refresh_schema(cx);
-        workspace.run_active_tab_smart(cx);
+        if startup_paths.is_empty() {
+            workspace.run_active_tab_smart(cx);
+        } else {
+            for path in &startup_paths {
+                workspace.open_external_path(path, window, cx);
+            }
+        }
         workspace
     }
 
-    fn subscribe_tab_events(&mut self, tab_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn subscribe_tab_events(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab_id = self.tabs[tab_idx].id;
         let table_state = self.tabs[tab_idx].table_state.clone();
         let editor_state = self.tabs[tab_idx].editor_state.clone();
@@ -515,12 +533,16 @@ impl OpenGripWorkspace {
         self.active_tab_mut().is_running = true;
         self.active_tab_mut().last_error = None;
         self.bottom_tab = BottomTab::Explain;
-        self.status_notice = Some(format!("Profiling query plan ({})...", engine.display_name()));
+        self.status_notice = Some(format!(
+            "Profiling query plan ({})...",
+            engine.display_name()
+        ));
         cx.notify();
 
-        let rx = runtime::spawn_db(async move {
-            driver.execute_query(&explain_sql, DEFAULT_MAX_ROWS).await
-        });
+        let rx =
+            runtime::spawn_db(
+                async move { driver.execute_query(&explain_sql, DEFAULT_MAX_ROWS).await },
+            );
 
         cx.spawn(async move |this, cx| {
             let Ok(outcome) = rx.await else {
@@ -619,7 +641,9 @@ impl OpenGripWorkspace {
     }
 
     fn open_schema_diff_modal(&mut self, cx: &mut Context<Self>) {
-        self.diff_source_idx = self.diff_source_idx.min(self.connections.len().saturating_sub(1));
+        self.diff_source_idx = self
+            .diff_source_idx
+            .min(self.connections.len().saturating_sub(1));
         self.diff_target_idx = if self.connections.len() > 1 {
             (self.diff_source_idx + 1) % self.connections.len()
         } else {
@@ -644,10 +668,7 @@ impl OpenGripWorkspace {
         let dst_driver = dst_entry.driver.clone();
 
         self.is_diffing = true;
-        self.schema_diff_status = Some(format!(
-            "Comparing {} → {}...",
-            src_cfg.name, dst_cfg.name
-        ));
+        self.schema_diff_status = Some(format!("Comparing {} → {}...", src_cfg.name, dst_cfg.name));
         cx.notify();
 
         let rx = runtime::spawn_db(async move {
@@ -823,7 +844,9 @@ impl OpenGripWorkspace {
         let is_ro = self
             .connection_by_id(self.active_tab().connection_id)
             .is_some_and(|e| e.config.read_only);
-        !is_ro && self.active_tab().kind == TabKind::TableViewer && self.active_tab().has_primary_key()
+        !is_ro
+            && self.active_tab().kind == TabKind::TableViewer
+            && self.active_tab().has_primary_key()
     }
 
     fn reload_scripts(&mut self, cx: &mut Context<Self>) {
@@ -842,11 +865,8 @@ impl OpenGripWorkspace {
 
     fn refresh_palette_items(&mut self, cx: &mut Context<Self>) {
         let query = self.palette_input.read(cx).value().to_string();
-        let configs: Vec<ConnectionConfig> = self
-            .connections
-            .iter()
-            .map(|c| c.config.clone())
-            .collect();
+        let configs: Vec<ConnectionConfig> =
+            self.connections.iter().map(|c| c.config.clone()).collect();
         self.palette_items =
             build_palette_items(&query, &configs, &self.schemas, &self.saved_scripts);
         self.palette_selected = 0;
@@ -928,6 +948,7 @@ impl OpenGripWorkspace {
             PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
             PaletteAction::ExportFile(fmt) => self.export_results_to_file(fmt, window, cx),
             PaletteAction::ImportCsv => self.import_csv_into_active_table(window, cx),
+            PaletteAction::SetTheme(preset) => self.apply_theme_preset(preset, window, cx),
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
         }
     }
@@ -1106,11 +1127,15 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn apply_inspector_cell_edit(&mut self, set_null: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_inspector_cell_edit(
+        &mut self,
+        set_null: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_active_tab_editable() {
-            self.status_notice = Some(
-                "Editing requires a writable Table Viewer tab with a Primary Key".to_string(),
-            );
+            self.status_notice =
+                Some("Editing requires a writable Table Viewer tab with a Primary Key".to_string());
             cx.notify();
             return;
         }
@@ -1493,7 +1518,8 @@ impl OpenGripWorkspace {
                     return;
                 }
             };
-            let stmts = match csv_to_insert_statements(&info.schema, &info.name, engine, &csv_text) {
+            let stmts = match csv_to_insert_statements(&info.schema, &info.name, engine, &csv_text)
+            {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = this.update(cx, |ws, cx| {
@@ -1656,7 +1682,11 @@ impl OpenGripWorkspace {
         self.execute_statements_in_active_tab(statements, cx);
     }
 
-    fn execute_statements_in_active_tab(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
+    fn execute_statements_in_active_tab(
+        &mut self,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let tab_id = self.active_tab().id;
         let conn_id = self.active_tab().connection_id;
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
@@ -1725,9 +1755,8 @@ impl OpenGripWorkspace {
                     match res {
                         Ok(qres) => {
                             total_ms += qres.elapsed_ms;
-                            let row_count = qres
-                                .rows_affected
-                                .or_else(|| Some(qres.rows.len() as u64));
+                            let row_count =
+                                qres.rows_affected.or_else(|| Some(qres.rows.len() as u64));
                             let _ = ws.store.record_history(&NewHistoryEntry {
                                 connection_id: conn_id,
                                 connection_name: conn_name.clone(),
@@ -2179,55 +2208,63 @@ impl OpenGripWorkspace {
         self.execute_statements_in_active_tab(vec![sql], cx);
     }
 
+    fn open_external_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if ext == "sql" {
+            self.open_script_tab(path.to_path_buf(), window, cx);
+            return;
+        }
+
+        if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db" | "db3") {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "SQLite DB".to_string());
+            let cfg = ConnectionConfig::sqlite_file(name, path.to_path_buf());
+            self.connect_and_add(cfg, true, cx);
+            return;
+        }
+
+        if matches!(ext.as_str(), "duckdb" | "ddb") {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "DuckDB".to_string());
+            let cfg = ConnectionConfig::duckdb_file(name, path.to_path_buf());
+            self.connect_and_add(cfg, true, cx);
+            return;
+        }
+
+        if ext == "parquet" {
+            self.open_analytics_file_with_duckdb(path, "read_parquet", window, cx);
+            return;
+        }
+        if matches!(ext.as_str(), "csv" | "tsv") {
+            self.open_analytics_file_with_duckdb(path, "read_csv_auto", window, cx);
+            return;
+        }
+        if matches!(ext.as_str(), "json" | "jsonl" | "ndjson") {
+            self.open_analytics_file_with_duckdb(path, "read_json_auto", window, cx);
+        }
+    }
+
     fn handle_dropped_paths(
         &mut self,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for path in paths.paths() {
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-
-            if ext == "sql" {
-                self.open_script_tab(path.clone(), window, cx);
-                return;
-            }
-
-            if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db" | "db3") {
-                let name = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "SQLite DB".to_string());
-                let cfg = ConnectionConfig::sqlite_file(name, path.clone());
-                self.connect_and_add(cfg, true, cx);
-                return;
-            }
-
-            if matches!(ext.as_str(), "duckdb" | "ddb") {
-                let name = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "DuckDB".to_string());
-                let cfg = ConnectionConfig::duckdb_file(name, path.clone());
-                self.connect_and_add(cfg, true, cx);
-                return;
-            }
-
-            if ext == "parquet" {
-                self.open_analytics_file_with_duckdb(path, "read_parquet", window, cx);
-                return;
-            }
-            if matches!(ext.as_str(), "csv" | "tsv") {
-                self.open_analytics_file_with_duckdb(path, "read_csv_auto", window, cx);
-                return;
-            }
-            if matches!(ext.as_str(), "json" | "jsonl" | "ndjson") {
-                self.open_analytics_file_with_duckdb(path, "read_json_auto", window, cx);
-                return;
-            }
+        if let Some(first) = paths.paths().first() {
+            self.open_external_path(first, window, cx);
         }
     }
 
@@ -2242,7 +2279,8 @@ impl OpenGripWorkspace {
         let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
 
         if target_str.is_empty() && self.connect_engine != ConnectFormEngine::DuckDb {
-            self.connect_error = Some("Please enter a connection URI or database file path.".into());
+            self.connect_error =
+                Some("Please enter a connection URI or database file path.".into());
             cx.notify();
             return;
         }
@@ -2462,15 +2500,22 @@ impl OpenGripWorkspace {
         }
     }
 
-    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_dark = !self.is_dark;
-        let mode = if self.is_dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, Some(window), cx);
+    fn apply_theme_preset(
+        &mut self,
+        preset: ThemePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_preset = preset;
+        preset.apply(Some(window), cx);
+        let _ = self.store.set_setting(THEME_SETTING_KEY, preset.id());
+        self.status_notice = Some(format!("Theme switched to {}", preset.label()));
         cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.theme_preset.next();
+        self.apply_theme_preset(next, window, cx);
     }
 
     fn env_colors(&self, env: EnvironmentTag, cx: &App) -> (Hsla, Hsla) {
@@ -2690,7 +2735,7 @@ impl OpenGripWorkspace {
                         Button::new("toggle-theme")
                             .ghost()
                             .small()
-                            .label(if self.is_dark { "☀" } else { "☾" })
+                            .label(self.theme_preset.label())
                             .on_click(cx.listener(|ws, _, window, cx| {
                                 ws.toggle_theme(window, cx);
                             })),
@@ -2710,12 +2755,19 @@ impl OpenGripWorkspace {
         let uri_label = match self.connect_engine {
             ConnectFormEngine::Postgres => "PostgreSQL URI (supports ?sslmode=...)",
             ConnectFormEngine::MySql => "MySQL / MariaDB URI (mysql://user:pass@host:3306/db)",
-            ConnectFormEngine::ClickHouse => "ClickHouse HTTP(S) URL (http://user:pass@host:8123/db)",
-            ConnectFormEngine::DuckDb => "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)",
+            ConnectFormEngine::ClickHouse => {
+                "ClickHouse HTTP(S) URL (http://user:pass@host:8123/db)"
+            }
+            ConnectFormEngine::DuckDb => {
+                "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)"
+            }
             ConnectFormEngine::Sqlite => "SQLite File Path",
         };
 
-        let engine_btn = |id: &'static str, label: &'static str, eng: ConnectFormEngine, cx: &mut Context<Self>| {
+        let engine_btn = |id: &'static str,
+                          label: &'static str,
+                          eng: ConnectFormEngine,
+                          cx: &mut Context<Self>| {
             Button::new(id)
                 .xsmall()
                 .with_variant(if self.connect_engine == eng {
@@ -2753,11 +2805,36 @@ impl OpenGripWorkspace {
                                     .mr_1()
                                     .child("Connect"),
                             )
-                            .child(engine_btn("pick-pg", "PostgreSQL", ConnectFormEngine::Postgres, cx))
-                            .child(engine_btn("pick-mysql", "MySQL", ConnectFormEngine::MySql, cx))
-                            .child(engine_btn("pick-ch", "ClickHouse", ConnectFormEngine::ClickHouse, cx))
-                            .child(engine_btn("pick-duck", "DuckDB", ConnectFormEngine::DuckDb, cx))
-                            .child(engine_btn("pick-sqlite", "SQLite", ConnectFormEngine::Sqlite, cx)),
+                            .child(engine_btn(
+                                "pick-pg",
+                                "PostgreSQL",
+                                ConnectFormEngine::Postgres,
+                                cx,
+                            ))
+                            .child(engine_btn(
+                                "pick-mysql",
+                                "MySQL",
+                                ConnectFormEngine::MySql,
+                                cx,
+                            ))
+                            .child(engine_btn(
+                                "pick-ch",
+                                "ClickHouse",
+                                ConnectFormEngine::ClickHouse,
+                                cx,
+                            ))
+                            .child(engine_btn(
+                                "pick-duck",
+                                "DuckDB",
+                                ConnectFormEngine::DuckDb,
+                                cx,
+                            ))
+                            .child(engine_btn(
+                                "pick-sqlite",
+                                "SQLite",
+                                ConnectFormEngine::Sqlite,
+                                cx,
+                            )),
                     )
                     .child(
                         h_flex()
@@ -3141,30 +3218,27 @@ impl OpenGripWorkspace {
                                             .xsmall()
                                             .label("DDL")
                                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                                ws.open_ddl_modal(table_for_ddl.clone(), window, cx);
+                                                ws.open_ddl_modal(
+                                                    table_for_ddl.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
-                                        Button::new(SharedString::from(format!(
-                                            "preview-{qname}"
-                                        )))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("▶")
-                                        .on_click(cx.listener(move |ws, _, window, cx| {
-                                            ws.preview_table(&table_for_preview, window, cx);
-                                        })),
+                                        Button::new(SharedString::from(format!("preview-{qname}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("▶")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.preview_table(&table_for_preview, window, cx);
+                                            })),
                                     ),
                             ),
                     );
 
                     if expanded {
-                        let mut cols_list = v_flex()
-                            .w_full()
-                            .pl_5()
-                            .pr_2()
-                            .py_0p5()
-                            .gap_0p5();
+                        let mut cols_list = v_flex().w_full().pl_5().pr_2().py_0p5().gap_0p5();
                         for col in &table.columns {
                             let is_fk = table.foreign_key_for_column(&col.name).is_some();
                             cols_list = cols_list.child(
@@ -3497,16 +3571,11 @@ impl OpenGripWorkspace {
                 )
             })
             .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .p_1()
-                    .overflow_hidden()
-                    .child(
-                        Editor::new(&active_tab.editor_state)
-                            .bordered(false)
-                            .h(relative(1.)),
-                    ),
+                div().flex_1().w_full().p_1().overflow_hidden().child(
+                    Editor::new(&active_tab.editor_state)
+                        .bordered(false)
+                        .h(relative(1.)),
+                ),
             )
     }
 
@@ -3670,7 +3739,8 @@ impl OpenGripWorkspace {
         let editable = self.is_active_tab_editable();
         let selected = tab.selected_cell;
 
-        let (col_title, col_type, is_dirty, is_deleted, fk_target) = if let Some((r, c)) = selected {
+        let (col_title, col_type, is_dirty, is_deleted, fk_target) = if let Some((r, c)) = selected
+        {
             let meta = tab.active_result().and_then(|res| res.columns.get(c));
             let col_name = meta
                 .map(|m| m.name.clone())
@@ -3767,17 +3837,12 @@ impl OpenGripWorkspace {
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .p_2()
-                    .overflow_hidden()
-                    .child(
-                        Editor::new(&self.inspector_editor)
-                            .readonly(!editable || selected.is_none())
-                            .bordered(true)
-                            .h(relative(1.)),
-                    ),
+                div().flex_1().w_full().p_2().overflow_hidden().child(
+                    Editor::new(&self.inspector_editor)
+                        .readonly(!editable || selected.is_none())
+                        .bordered(true)
+                        .h(relative(1.)),
+                ),
             )
             .when_some(fk_target, |panel, (fk, val)| {
                 let label = format!(
@@ -3909,10 +3974,8 @@ impl OpenGripWorkspace {
                                             .unwrap_or_else(|| {
                                                 (String::new(), "table_name".to_string())
                                             });
-                                        if let Some(sql) = ws
-                                            .active_tab()
-                                            .active_result()
-                                            .and_then(|r| {
+                                        if let Some(sql) =
+                                            ws.active_tab().active_result().and_then(|r| {
                                                 r.row_to_sql_insert(row_ix, &schema, &table, engine)
                                             })
                                         {
@@ -4426,7 +4489,10 @@ impl OpenGripWorkspace {
 
             cards = cards.child(
                 v_flex()
-                    .id(SharedString::from(format!("er-card-{}", tbl.qualified_name())))
+                    .id(SharedString::from(format!(
+                        "er-card-{}",
+                        tbl.qualified_name()
+                    )))
                     .w(px(230.))
                     .rounded_md()
                     .bg(cx.theme().sidebar)
@@ -4720,17 +4786,12 @@ impl OpenGripWorkspace {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .p_2()
-                            .overflow_hidden()
-                            .child(
-                                Editor::new(&self.ddl_editor)
-                                    .readonly(true)
-                                    .bordered(true)
-                                    .h(relative(1.)),
-                            ),
+                        div().flex_1().w_full().p_2().overflow_hidden().child(
+                            Editor::new(&self.ddl_editor)
+                                .readonly(true)
+                                .bordered(true)
+                                .h(relative(1.)),
+                        ),
                     )
                     .when(is_table, |card| {
                         card.child(
@@ -4969,17 +5030,12 @@ impl OpenGripWorkspace {
                                     .child(change_rows),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .h_full()
-                                    .p_2()
-                                    .overflow_hidden()
-                                    .child(
-                                        Editor::new(&self.schema_diff_editor)
-                                            .readonly(true)
-                                            .bordered(true)
-                                            .h(relative(1.)),
-                                    ),
+                                div().flex_1().h_full().p_2().overflow_hidden().child(
+                                    Editor::new(&self.schema_diff_editor)
+                                        .readonly(true)
+                                        .bordered(true)
+                                        .h(relative(1.)),
+                                ),
                             ),
                     )
                     .child(
@@ -4998,14 +5054,10 @@ impl OpenGripWorkspace {
                                     .small()
                                     .label("Copy Migration SQL")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        let txt = ws
-                                            .schema_diff_editor
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
+                                        let txt =
+                                            ws.schema_diff_editor.read(cx).value().to_string();
                                         cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                                        ws.status_notice =
-                                            Some("Copied migration SQL".to_string());
+                                        ws.status_notice = Some("Copied migration SQL".to_string());
                                         cx.notify();
                                     })),
                             )
@@ -5015,11 +5067,8 @@ impl OpenGripWorkspace {
                                     .small()
                                     .label("Open in New SQL Tab")
                                     .on_click(cx.listener(|ws, _, window, cx| {
-                                        let txt = ws
-                                            .schema_diff_editor
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
+                                        let txt =
+                                            ws.schema_diff_editor.read(cx).value().to_string();
                                         ws.show_schema_diff_modal = false;
                                         ws.open_sql_in_new_tab("migration.sql", txt, window, cx);
                                     })),
@@ -5069,9 +5118,7 @@ impl OpenGripWorkspace {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
-                                    .child(format!(
-                                        "SQL Diff Preview · {count} pending change(s)"
-                                    )),
+                                    .child(format!("SQL Diff Preview · {count} pending change(s)")),
                             )
                             .child(
                                 Button::new("close-diff-modal")
@@ -5085,17 +5132,12 @@ impl OpenGripWorkspace {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .p_2()
-                            .overflow_hidden()
-                            .child(
-                                Editor::new(&self.diff_preview_editor)
-                                    .readonly(true)
-                                    .bordered(true)
-                                    .h(relative(1.)),
-                            ),
+                        div().flex_1().w_full().p_2().overflow_hidden().child(
+                            Editor::new(&self.diff_preview_editor)
+                                .readonly(true)
+                                .bordered(true)
+                                .h(relative(1.)),
+                        ),
                     )
                     .child(
                         h_flex()
@@ -5203,16 +5245,11 @@ impl OpenGripWorkspace {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .p_2()
-                            .overflow_hidden()
-                            .child(
-                                Editor::new(&self.insert_row_editor)
-                                    .bordered(true)
-                                    .h(relative(1.)),
-                            ),
+                        div().flex_1().w_full().p_2().overflow_hidden().child(
+                            Editor::new(&self.insert_row_editor)
+                                .bordered(true)
+                                .h(relative(1.)),
+                        ),
                     )
                     .when_some(self.insert_error.clone(), |card, err| {
                         card.child(
@@ -5429,19 +5466,15 @@ impl OpenGripWorkspace {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .w(px(8.))
-                            .h(px(8.))
-                            .rounded_full()
-                            .bg(if tab.last_error.is_some() {
-                                cx.theme().danger
-                            } else if tab.is_running || self.is_connecting || self.is_committing {
-                                cx.theme().warning
-                            } else {
-                                cx.theme().success
-                            }),
-                    )
+                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(
+                        if tab.last_error.is_some() {
+                            cx.theme().danger
+                        } else if tab.is_running || self.is_connecting || self.is_committing {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().success
+                        },
+                    ))
                     .child(
                         div()
                             .text_xs()
@@ -5477,7 +5510,9 @@ impl Render for OpenGripWorkspace {
             .on_action(cx.listener(|ws, _: &RunQuery, _, cx| ws.run_active_tab_smart(cx)))
             .on_action(cx.listener(|ws, _: &RunScript, _, cx| ws.run_active_tab_full_script(cx)))
             .on_action(cx.listener(|ws, _: &ExplainQuery, _, cx| ws.explain_active_query(cx)))
-            .on_action(cx.listener(|ws, _: &FormatSql, window, cx| ws.format_active_sql(window, cx)))
+            .on_action(
+                cx.listener(|ws, _: &FormatSql, window, cx| ws.format_active_sql(window, cx)),
+            )
             .on_action(cx.listener(|ws, _: &CancelQuery, _, cx| ws.cancel_active_query(cx)))
             .on_action(cx.listener(|ws, _: &TogglePalette, window, cx| {
                 if ws.show_palette {
@@ -5573,10 +5608,7 @@ impl Render for OpenGripWorkspace {
                                             .size_range(px(110.)..px(580.))
                                             .child(self.render_editor_pane(cx)),
                                     )
-                                    .child(
-                                        resizable_panel()
-                                            .child(self.render_results_pane(cx)),
-                                    ),
+                                    .child(resizable_panel().child(self.render_results_pane(cx))),
                             ),
                         ),
                 ),

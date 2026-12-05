@@ -98,7 +98,13 @@ fn render_plan_node(
     let indent_px = px((depth as f32) * 20.0);
     let bar_ratio = match node.actual_time_ms {
         Some(ms) => ((ms / ref_ms) as f32).clamp(0.06, 1.0),
-        None => if node.is_bottleneck { 0.85 } else { 0.25 },
+        None => {
+            if node.is_bottleneck {
+                0.85
+            } else {
+                0.25
+            }
+        }
     };
 
     let bar_color = if node.is_bottleneck {

@@ -353,11 +353,7 @@ impl DatabaseDriver for PostgresDriver {
         let stmt = self.client.prepare(trimmed).await.map_err(map_pg_err)?;
 
         if stmt.columns().is_empty() {
-            let affected = self
-                .client
-                .execute(&stmt, &[])
-                .await
-                .map_err(map_pg_err)?;
+            let affected = self.client.execute(&stmt, &[]).await.map_err(map_pg_err)?;
             return Ok(QueryResult::command_ok(
                 affected,
                 start.elapsed().as_millis() as u64,
@@ -374,11 +370,7 @@ impl DatabaseDriver for PostgresDriver {
             })
             .collect();
 
-        let pg_rows = self
-            .client
-            .query(&stmt, &[])
-            .await
-            .map_err(map_pg_err)?;
+        let pg_rows = self.client.query(&stmt, &[]).await.map_err(map_pg_err)?;
 
         let truncated = pg_rows.len() > max_rows;
         let rows: Vec<Vec<CellValue>> = pg_rows

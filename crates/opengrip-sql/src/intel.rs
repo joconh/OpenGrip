@@ -126,9 +126,35 @@ const SQL_FUNCTIONS: &[(&str, &str)] = &[
 ];
 
 const RESERVED_NON_ALIAS: &[&str] = &[
-    "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "ON", "GROUP", "ORDER",
-    "HAVING", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "SET", "VALUES", "SELECT",
-    "FROM", "AND", "OR", "RETURNING", "USING", "NATURAL", "WINDOW", "FETCH", "FOR",
+    "WHERE",
+    "JOIN",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "FULL",
+    "CROSS",
+    "ON",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "SET",
+    "VALUES",
+    "SELECT",
+    "FROM",
+    "AND",
+    "OR",
+    "RETURNING",
+    "USING",
+    "NATURAL",
+    "WINDOW",
+    "FETCH",
+    "FOR",
 ];
 
 #[derive(Debug, Clone)]
@@ -315,7 +341,9 @@ fn extract_scope<'a>(sql: &str, schemas: &'a [SchemaInfo]) -> QueryScope<'a> {
                 (None, first)
             };
 
-            if is_ident_like(table_name) && !RESERVED_NON_ALIAS.contains(&table_name.to_ascii_uppercase().as_str()) {
+            if is_ident_like(table_name)
+                && !RESERVED_NON_ALIAS.contains(&table_name.to_ascii_uppercase().as_str())
+            {
                 let raw_name = if let Some(sh) = schema_hint {
                     format!("{sh}.{table_name}")
                 } else {
@@ -341,11 +369,9 @@ fn extract_scope<'a>(sql: &str, schemas: &'a [SchemaInfo]) -> QueryScope<'a> {
                 }
 
                 if let Some(table_info) = find_table(schemas, schema_hint, table_name) {
-                    if !scope
-                        .bound_tables
-                        .iter()
-                        .any(|b| b.alias.eq_ignore_ascii_case(&alias) && b.table.name == table_info.name)
-                    {
+                    if !scope.bound_tables.iter().any(|b| {
+                        b.alias.eq_ignore_ascii_case(&alias) && b.table.name == table_info.name
+                    }) {
                         scope.bound_tables.push(BoundTable {
                             alias,
                             table: table_info,
@@ -479,7 +505,9 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
     let mut seen: HashSet<String> = HashSet::new();
 
     // 1. Automatic Foreign-Key JOIN ON suggestions
-    if prev_kw == "ON" || prev2_kw == "JOIN" || (prev_kw == "JOIN" && !scope.bound_tables.is_empty())
+    if prev_kw == "ON"
+        || prev2_kw == "JOIN"
+        || (prev_kw == "JOIN" && !scope.bound_tables.is_empty())
     {
         if scope.bound_tables.len() >= 2 {
             let newest = &scope.bound_tables[scope.bound_tables.len() - 1];
@@ -522,7 +550,9 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
         }
         for schema in schemas {
             for tbl in &schema.tables {
-                if matches_prefix(&tbl.name, &prefix_lower) && seen.insert(tbl.qualified_name().to_lowercase()) {
+                if matches_prefix(&tbl.name, &prefix_lower)
+                    && seen.insert(tbl.qualified_name().to_lowercase())
+                {
                     let rows_hint = tbl
                         .row_estimate
                         .map(|n| format!(" · ~{n} rows"))
@@ -554,7 +584,8 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
                 } else {
                     col.name.clone()
                 };
-                if (matches_prefix(&col.name, &prefix_lower) || matches_prefix(&label, &prefix_lower))
+                if (matches_prefix(&col.name, &prefix_lower)
+                    || matches_prefix(&label, &prefix_lower))
                     && seen.insert(label.to_lowercase())
                 {
                     items.push(SqlCompletion {
@@ -584,7 +615,8 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
         }
         for schema in schemas {
             for tbl in &schema.tables {
-                if matches_prefix(&tbl.name, &prefix_lower) && seen.insert(tbl.name.to_lowercase()) {
+                if matches_prefix(&tbl.name, &prefix_lower) && seen.insert(tbl.name.to_lowercase())
+                {
                     items.push(SqlCompletion {
                         label: tbl.name.clone(),
                         insert_text: tbl.name.clone(),
@@ -646,16 +678,28 @@ fn fk_join_expressions(a: &BoundTable<'_>, b: &BoundTable<'_>) -> Vec<(String, S
     for fk in &a.table.foreign_keys {
         if fk.target_table.eq_ignore_ascii_case(&b.table.name) {
             out.push((
-                format!("{}.{} = {}.{}", a.alias, fk.column, b.alias, fk.target_column),
-                format!("FK: {}.{} → {}.{}", a.table.name, fk.column, b.table.name, fk.target_column),
+                format!(
+                    "{}.{} = {}.{}",
+                    a.alias, fk.column, b.alias, fk.target_column
+                ),
+                format!(
+                    "FK: {}.{} → {}.{}",
+                    a.table.name, fk.column, b.table.name, fk.target_column
+                ),
             ));
         }
     }
     for fk in &b.table.foreign_keys {
         if fk.target_table.eq_ignore_ascii_case(&a.table.name) {
             out.push((
-                format!("{}.{} = {}.{}", a.alias, fk.target_column, b.alias, fk.column),
-                format!("FK: {}.{} → {}.{}", b.table.name, fk.column, a.table.name, fk.target_column),
+                format!(
+                    "{}.{} = {}.{}",
+                    a.alias, fk.target_column, b.alias, fk.column
+                ),
+                format!(
+                    "FK: {}.{} → {}.{}",
+                    b.table.name, fk.column, a.table.name, fk.target_column
+                ),
             ));
         }
     }
@@ -950,7 +994,10 @@ fn extract_parser_line_col(msg: &str) -> Option<(u32, u32)> {
     let line_1based: u32 = rest[..comma].trim().parse().ok()?;
     let col_pos = rest.find("Column: ")?;
     let col_rest = &rest[col_pos + 8..];
-    let col_digits: String = col_rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let col_digits: String = col_rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     let col_1based: u32 = col_digits.parse().ok()?;
     Some((line_1based.saturating_sub(1), col_1based.saturating_sub(1)))
 }
@@ -1045,7 +1092,8 @@ mod tests {
         assert!(
             res.items
                 .iter()
-                .any(|i| i.kind == CompletionKind::JoinSnippet && i.label.contains("o.id = p.org_id"))
+                .any(|i| i.kind == CompletionKind::JoinSnippet
+                    && i.label.contains("o.id = p.org_id"))
         );
     }
 

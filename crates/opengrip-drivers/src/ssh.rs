@@ -35,9 +35,10 @@ impl SshTunnel {
         let mut cfg = Config::default();
         cfg.keepalive_interval = Some(std::time::Duration::from_secs(30));
 
-        let mut session = client::connect(Arc::new(cfg), (ssh.host.as_str(), ssh.port), TunnelHandler)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("SSH connect failed: {e}")))?;
+        let mut session =
+            client::connect(Arc::new(cfg), (ssh.host.as_str(), ssh.port), TunnelHandler)
+                .await
+                .map_err(|e| DbError::ConnectionFailed(format!("SSH connect failed: {e}")))?;
 
         authenticate_session(&mut session, ssh).await?;
 
@@ -151,7 +152,9 @@ async fn authenticate_session(
             let best_hash = session
                 .best_supported_rsa_hash()
                 .await
-                .map_err(|e| DbError::ConnectionFailed(format!("SSH hash negotiation failed: {e}")))?
+                .map_err(|e| {
+                    DbError::ConnectionFailed(format!("SSH hash negotiation failed: {e}"))
+                })?
                 .flatten();
             let res = session
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), best_hash))

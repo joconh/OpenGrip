@@ -73,8 +73,9 @@ impl SecretStore for MacOsKeychain {
         match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account) {
             Ok(()) => Ok(()),
             Err(err) if err.code() == -25300 => Ok(()), // already deleted
-            Err(err) => Err(err)
-                .with_context(|| format!("Failed to delete Keychain item for {account}")),
+            Err(err) => {
+                Err(err).with_context(|| format!("Failed to delete Keychain item for {account}"))
+            }
         }
     }
 }

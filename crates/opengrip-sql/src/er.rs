@@ -124,7 +124,10 @@ impl ErDiagram {
             out.push('\n');
             for edge in &self.edges {
                 let from = sanitize_mermaid_ident(
-                    edge.from_table.rsplit('.').next().unwrap_or(&edge.from_table),
+                    edge.from_table
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&edge.from_table),
                 );
                 let to = sanitize_mermaid_ident(
                     edge.to_table.rsplit('.').next().unwrap_or(&edge.to_table),
@@ -177,14 +180,29 @@ impl ErDiagram {
         for edge in &self.edges {
             let Some(from_n) = node_lookup
                 .get(&edge.from_table.to_lowercase())
-                .or_else(|| node_lookup.get(&edge.from_table.rsplit('.').next().unwrap_or("").to_lowercase()))
+                .or_else(|| {
+                    node_lookup.get(
+                        &edge
+                            .from_table
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or("")
+                            .to_lowercase(),
+                    )
+                })
             else {
                 continue;
             };
-            let Some(to_n) = node_lookup
-                .get(&edge.to_table.to_lowercase())
-                .or_else(|| node_lookup.get(&edge.to_table.rsplit('.').next().unwrap_or("").to_lowercase()))
-            else {
+            let Some(to_n) = node_lookup.get(&edge.to_table.to_lowercase()).or_else(|| {
+                node_lookup.get(
+                    &edge
+                        .to_table
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_lowercase(),
+                )
+            }) else {
                 continue;
             };
 
@@ -254,14 +272,26 @@ impl ErDiagram {
 
 fn sanitize_mermaid_ident(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
 fn sanitize_mermaid_type(s: &str) -> String {
     let clean: String = s
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if clean.is_empty() {
         "any".to_string()

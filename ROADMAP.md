@@ -118,18 +118,25 @@ Advanced DataGrip power features rendered natively on GPU.
 
 ---
 
-## Phase 7 — Packaging, Cross-Platform & Open-Source 1.0 (`v0.8–v1.0`)
+## Phase 7 — Packaging, Themes & Open-Source Readiness (`v0.8`, Completed; `v1.0` Next)
 
-- [ ] **macOS App Bundle & Distribution**:
-  - `.app` bundle with custom icon, `Info.plist`, file-type associations (`.sql`, `.sqlite`, `.db`, `.duckdb`), code signing, and notarized `.dmg`
-  - Homebrew Cask (`brew install --cask opengrip`) & automated GitHub Releases
+### Shipped in `v0.8.0`
+- [x] **macOS App Bundle & Distribution**:
+  - `.app` bundle (`packaging/macos/Info.plist`, vector `icon.svg`, `.icns` generation, file-type associations for `.sql`, `.sqlite`, `.sqlite3`, `.db`, `.duckdb`, `.parquet`, `.csv`), CLI file opening (`opengrip <files...>`), optional `codesign`, and `.dmg` + `.sha256` packager (`scripts/bundle-macos.sh`)
+  - Homebrew Cask formula (`packaging/homebrew/opengrip.rb`) & GitHub Actions CI + tagged Release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)
+- [x] **Theme Presets**:
+  - 5 built-in persisted themes (`OpenGrip Dark`, `Darcula`, `Tokyo Night`, `Catppuccin Mocha`, `OpenGrip Light`) switchable from the toolbar and `⌘K` Command Palette
+- [x] **Open-Source Community Readiness**:
+  - MIT `LICENSE`, `CONTRIBUTING.md` (workspace layout, packaging, driver authoring guide), and `CHANGELOG.md`
+
+### Remaining for `v1.0`
+- [ ] **Signed & Notarized macOS Releases**: Apple Developer ID notarization (`notarytool`) in Release CI
 - [ ] **Cross-Platform Desktop**: Linux (Wayland/X11) and Windows builds with OS-native credential stores (`keyring`)
 - [ ] **Power-User Polish**:
   - Vim motions mode in the SQL editor
-  - Custom theme JSON files (Darcula, Catppuccin, Tokyo Night, One Dark, macOS Light/Dark)
+  - User-defined external theme JSON files
   - Optional BYO-key / local-Ollama natural-language-to-SQL assistant (strictly opt-in, schema-only context, zero telemetry)
-- [ ] **Open-Source Community Readiness**:
-  - `CONTRIBUTING.md`, architecture docs, driver authoring guide, and published memory/startup benchmarks vs. DataGrip & DBeaver
+  - Published memory/startup benchmarks vs. DataGrip & DBeaver
 
 ---
 

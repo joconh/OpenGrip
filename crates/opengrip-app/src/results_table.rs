@@ -97,9 +97,7 @@ fn compare_cells(a: &CellValue, b: &CellValue) -> Ordering {
         (CellValue::Null, _) => Ordering::Greater,
         (_, CellValue::Null) => Ordering::Less,
         (CellValue::Int(x), CellValue::Int(y)) => x.cmp(y),
-        (CellValue::Float(x), CellValue::Float(y)) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
+        (CellValue::Float(x), CellValue::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
         (CellValue::Bool(x), CellValue::Bool(y)) => x.cmp(y),
         _ => a.display_text().cmp(&b.display_text()),
     }

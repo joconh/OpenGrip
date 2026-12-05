@@ -77,9 +77,8 @@ impl QueryTab {
         let filter_where_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("WHERE filter (e.g. status = 'active')")
         });
-        let filter_order_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("ORDER BY (e.g. id DESC)")
-        });
+        let filter_order_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ORDER BY (e.g. id DESC)"));
 
         let changeset = table_info
             .as_ref()

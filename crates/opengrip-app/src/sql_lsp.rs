@@ -1,6 +1,8 @@
 use anyhow::Result;
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{CompletionProvider, EditorState, HoverProvider, Rope, RopeExt as _};
+use gpui_kit::component::input::{
+    CompletionProvider, EditorState, HoverProvider, Rope, RopeExt as _,
+};
 use gpui_kit::*;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,

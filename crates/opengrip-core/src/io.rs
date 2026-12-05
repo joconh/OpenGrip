@@ -25,11 +25,7 @@ impl QueryResult {
             return String::new();
         }
         let mut out = String::new();
-        let headers: Vec<String> = self
-            .columns
-            .iter()
-            .map(|c| escape_md(&c.name))
-            .collect();
+        let headers: Vec<String> = self.columns.iter().map(|c| escape_md(&c.name)).collect();
         out.push_str(&format!("| {} |\n", headers.join(" | ")));
         let sep: Vec<&str> = self.columns.iter().map(|_| "---").collect();
         out.push_str(&format!("| {} |\n", sep.join(" | ")));
@@ -230,8 +226,8 @@ mod tests {
     #[test]
     fn parses_quoted_csv_and_generates_inserts() {
         let csv = "name,plan,seats\n\"Acme, Inc.\",\"pro \"\"tier\"\"\",25\nFerris,free,NULL\n";
-        let stmts = csv_to_insert_statements("main", "organizations", EngineKind::Sqlite, csv)
-            .unwrap();
+        let stmts =
+            csv_to_insert_statements("main", "organizations", EngineKind::Sqlite, csv).unwrap();
         assert_eq!(stmts.len(), 2);
         assert_eq!(
             stmts[0],
@@ -258,7 +254,10 @@ mod tests {
                     nullable: Some(false),
                 },
             ],
-            rows: vec![vec![CellValue::Int(1), CellValue::Text(Arc::from("OpenGrip"))]],
+            rows: vec![vec![
+                CellValue::Int(1),
+                CellValue::Text(Arc::from("OpenGrip")),
+            ]],
             rows_affected: None,
             elapsed_ms: 2,
             truncated: false,

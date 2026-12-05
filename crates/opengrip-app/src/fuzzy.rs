@@ -8,7 +8,11 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 
     let q_chars: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
     let c_orig: Vec<char> = candidate.chars().collect();
-    let c_lower: Vec<char> = c_orig.iter().copied().flat_map(char::to_lowercase).collect();
+    let c_lower: Vec<char> = c_orig
+        .iter()
+        .copied()
+        .flat_map(char::to_lowercase)
+        .collect();
 
     let mut score: i32 = 0;
     let mut qi = 0usize;

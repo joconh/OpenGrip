@@ -50,7 +50,10 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
     match value {
         CellValue::Null => "NULL".to_string(),
         CellValue::Bool(b) => match engine {
-            EngineKind::Postgres | EngineKind::MySql | EngineKind::DuckDb | EngineKind::ClickHouse => {
+            EngineKind::Postgres
+            | EngineKind::MySql
+            | EngineKind::DuckDb
+            | EngineKind::ClickHouse => {
                 if *b {
                     "TRUE".to_string()
                 } else {
@@ -202,7 +205,11 @@ impl ChangeSet {
         self.cell_edits.remove(&(row_ix, col_ix)).is_some()
     }
 
-    pub fn toggle_delete_row(&mut self, row_ix: usize, pk_values: Vec<(String, CellValue)>) -> bool {
+    pub fn toggle_delete_row(
+        &mut self,
+        row_ix: usize,
+        pk_values: Vec<(String, CellValue)>,
+    ) -> bool {
         if self.deleted_rows.remove(&row_ix).is_some() {
             false
         } else {
@@ -362,7 +369,10 @@ mod tests {
         });
         cs.toggle_delete_row(1, vec![("id".to_string(), CellValue::Int(99))]);
         cs.add_insert_row(vec![
-            ("email".to_string(), CellValue::Text(Arc::from("new@acme.dev"))),
+            (
+                "email".to_string(),
+                CellValue::Text(Arc::from("new@acme.dev")),
+            ),
             ("role".to_string(), CellValue::Text(Arc::from("engineer"))),
         ]);
 

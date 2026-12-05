@@ -4,11 +4,14 @@ mod results_table;
 mod runtime;
 mod sql_lsp;
 mod tabs;
+mod themes;
 mod visuals;
 mod workspace;
 
 use gpui_kit::component::input::language_config::LanguageConfig;
-use gpui_kit::component::input::{AutoClosingPair, BracketPair, SyntaxContext, set_language_config};
+use gpui_kit::component::input::{
+    AutoClosingPair, BracketPair, SyntaxContext, set_language_config,
+};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
@@ -41,12 +44,19 @@ fn main() {
         )
         .init();
 
+    // Collect optional file paths passed on the CLI (e.g. `opengrip data.parquet`).
+    let cli_paths: Vec<std::path::PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+
     // Ensure background Tokio runtime is ready before opening windows.
     let _ = runtime::runtime();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             configure_sql_editor(cx);
             Theme::change(ThemeMode::Dark, None, cx);
@@ -76,15 +86,16 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("OpenGrip")),
+                    title: Some(SharedString::from("OpenGrip 0.8")),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| OpenGripWorkspace::new(window, cx))
+            let startup_paths = cli_paths.clone();
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| OpenGripWorkspace::new(startup_paths, window, cx))
             })
             .expect("Failed to open OpenGrip window");
 

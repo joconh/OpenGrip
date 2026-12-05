@@ -29,7 +29,11 @@ impl PlanNode {
     }
 
     pub fn count_nodes(&self) -> usize {
-        1 + self.children.iter().map(PlanNode::count_nodes).sum::<usize>()
+        1 + self
+            .children
+            .iter()
+            .map(PlanNode::count_nodes)
+            .sum::<usize>()
     }
 
     pub fn count_bottlenecks(&self) -> usize {
@@ -209,7 +213,9 @@ fn parse_sqlite_query_plan(sql: &str, result: &QueryResult) -> QueryPlan {
         raw_lines.push(format!("[{id} -> {parent}] {detail_text}"));
 
         let upper = detail_text.to_uppercase();
-        let is_full_scan = upper.starts_with("SCAN ") && !upper.contains("USING INDEX") && !upper.contains("USING COVERING INDEX");
+        let is_full_scan = upper.starts_with("SCAN ")
+            && !upper.contains("USING INDEX")
+            && !upper.contains("USING COVERING INDEX");
         let node_type = if upper.starts_with("SCAN ") {
             "SCAN (Full Table Scan)".to_string()
         } else if upper.starts_with("SEARCH ") {

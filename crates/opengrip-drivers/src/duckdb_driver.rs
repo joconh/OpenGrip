@@ -28,8 +28,7 @@ impl DuckDbDriver {
         };
 
         let conn = if in_memory {
-            Connection::open_in_memory()
-                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+            Connection::open_in_memory().map_err(|e| DbError::ConnectionFailed(e.to_string()))?
         } else {
             let mut duck_cfg = Config::default();
             if config.read_only {
@@ -197,10 +196,7 @@ impl DatabaseDriver for DuckDbDriver {
                 .query([])
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-            let col_count = rows_cursor
-                .as_ref()
-                .map(|s| s.column_count())
-                .unwrap_or(0);
+            let col_count = rows_cursor.as_ref().map(|s| s.column_count()).unwrap_or(0);
 
             if col_count == 0 {
                 return Ok(QueryResult::command_ok(
@@ -294,7 +290,8 @@ impl DatabaseDriver for DuckDbDriver {
             for sql in &stmts {
                 let n = tx
                     .execute(sql, [])
-                    .map_err(|e| DbError::QueryFailed(e.to_string()))? as u64;
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?
+                    as u64;
                 total += n;
             }
             tx.commit()
@@ -353,7 +350,11 @@ mod tests {
             .unwrap();
 
         let schemas = driver.load_schema().await.unwrap();
-        assert!(schemas.iter().any(|s| s.tables.iter().any(|t| t.name == "metrics")));
+        assert!(
+            schemas
+                .iter()
+                .any(|s| s.tables.iter().any(|t| t.name == "metrics"))
+        );
 
         let res = driver
             .execute_query("SELECT service, p99 FROM metrics ORDER BY p99 ASC;", 100)

@@ -1,4 +1,5 @@
 use crate::fuzzy::fuzzy_score;
+use crate::themes::ThemePreset;
 use opengrip_core::{ConnectionConfig, SchemaInfo, TableInfo};
 use opengrip_storage::SavedScript;
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ pub enum PaletteAction {
     OpenInsertRow,
     ExportFile(ExportFormat),
     ImportCsv,
+    SetTheme(ThemePreset),
     ToggleTheme,
 }
 
@@ -216,12 +218,21 @@ pub fn build_palette_items(
         action: PaletteAction::ShowHistory,
     });
     candidates.push(PaletteItem {
-        category: "ACTION",
-        title: "Toggle Dark / Light Theme".to_string(),
-        subtitle: "Switch OpenGrip UI appearance".to_string(),
+        category: "THEME",
+        title: "Cycle UI Theme Preset".to_string(),
+        subtitle: "Switch between Dark, Darcula, Tokyo Night, Catppuccin, Light".to_string(),
         shortcut: None,
         action: PaletteAction::ToggleTheme,
     });
+    for &preset in ThemePreset::ALL {
+        candidates.push(PaletteItem {
+            category: "THEME",
+            title: format!("Theme: {}", preset.label()),
+            subtitle: format!("Apply {} color palette", preset.label()),
+            shortcut: None,
+            action: PaletteAction::SetTheme(preset),
+        });
+    }
 
     // Connections
     for cfg in connections {

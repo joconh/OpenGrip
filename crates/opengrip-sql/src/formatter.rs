@@ -1,8 +1,19 @@
 use crate::split_statements;
 
 const MAJOR_SINGLE_CLAUSES: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "HAVING", "LIMIT", "OFFSET", "VALUES", "SET", "RETURNING", "UNION",
-    "EXCEPT", "INTERSECT", "JOIN",
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "VALUES",
+    "SET",
+    "RETURNING",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "JOIN",
 ];
 
 const UPPER_KEYWORDS: &[&str] = &[
@@ -180,12 +191,10 @@ fn format_single_statement(stmt: &str) -> String {
             FmtTok::Punct(ch) => {
                 match *ch {
                     '(' => {
-                        let prev_word = idx
-                            .checked_sub(1)
-                            .and_then(|p| match &toks[p] {
-                                FmtTok::Word(w) => Some(w.to_ascii_uppercase()),
-                                _ => None,
-                            });
+                        let prev_word = idx.checked_sub(1).and_then(|p| match &toks[p] {
+                            FmtTok::Word(w) => Some(w.to_ascii_uppercase()),
+                            _ => None,
+                        });
                         let attach = prev_word
                             .as_deref()
                             .is_some_and(|w| !UPPER_KEYWORDS.contains(&w));

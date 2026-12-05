@@ -364,7 +364,9 @@ impl ConnectionConfig {
         } else if let Some(r) = trimmed.strip_prefix("clickhouse://") {
             ("http", r)
         } else {
-            return Err("ClickHouse URL must start with http://, https://, or clickhouse://".into());
+            return Err(
+                "ClickHouse URL must start with http://, https://, or clickhouse://".into(),
+            );
         };
 
         let (auth_part, host_db_part) = match rest.rsplit_once('@') {

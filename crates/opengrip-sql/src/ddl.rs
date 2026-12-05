@@ -326,7 +326,10 @@ mod tests {
                 schema: "public".to_string(),
                 name: "users".to_string(),
                 kind: TableKind::Table,
-                columns: vec![mk_col("id", "INTEGER", true), mk_col("email", "TEXT", false)],
+                columns: vec![
+                    mk_col("id", "INTEGER", true),
+                    mk_col("email", "TEXT", false),
+                ],
                 foreign_keys: vec![],
                 row_estimate: None,
             }],
@@ -334,8 +337,17 @@ mod tests {
 
         let diff = diff_schemas(&desired, &current, EngineKind::Postgres);
         assert_eq!(diff.changes.len(), 3);
-        assert!(diff.migration_sql.contains("CREATE TABLE \"public\".\"audit_logs\""));
-        assert!(diff.migration_sql.contains("ADD COLUMN \"avatar_url\" TEXT"));
-        assert!(diff.migration_sql.contains("ALTER COLUMN \"id\" TYPE BIGINT"));
+        assert!(
+            diff.migration_sql
+                .contains("CREATE TABLE \"public\".\"audit_logs\"")
+        );
+        assert!(
+            diff.migration_sql
+                .contains("ADD COLUMN \"avatar_url\" TEXT")
+        );
+        assert!(
+            diff.migration_sql
+                .contains("ALTER COLUMN \"id\" TYPE BIGINT")
+        );
     }
 }

@@ -5996,7 +5996,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-app"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6014,7 +6014,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-core"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -6025,7 +6025,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-drivers"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6053,7 +6053,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-sql"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "opengrip-core",
  "serde_json",
@@ -6062,7 +6062,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-storage"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",

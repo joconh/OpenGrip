@@ -27,9 +27,11 @@ impl CellValue {
             Self::Bool(b) => b.to_string(),
             Self::Int(i) => i.to_string(),
             Self::Float(f) => format!("{f}"),
-            Self::Decimal(s) | Self::Text(s) | Self::Json(s) | Self::Timestamp(s) | Self::Uuid(s) => {
-                s.to_string()
-            }
+            Self::Decimal(s)
+            | Self::Text(s)
+            | Self::Json(s)
+            | Self::Timestamp(s)
+            | Self::Uuid(s) => s.to_string(),
             Self::Bytes(b) => {
                 if b.len() <= 24 {
                     let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -52,8 +54,9 @@ impl CellValue {
             Self::Decimal(s) | Self::Text(s) | Self::Timestamp(s) | Self::Uuid(s) => {
                 serde_json::Value::String(s.to_string())
             }
-            Self::Json(s) => serde_json::from_str(s)
-                .unwrap_or_else(|_| serde_json::Value::String(s.to_string())),
+            Self::Json(s) => {
+                serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.to_string()))
+            }
             Self::Bytes(_) => serde_json::Value::String(self.display_text()),
         }
     }
@@ -63,7 +66,10 @@ impl CellValue {
             Self::Null => String::new(),
             _ => {
                 let raw = self.display_text();
-                if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r')
+                if raw.contains(',')
+                    || raw.contains('"')
+                    || raw.contains('\n')
+                    || raw.contains('\r')
                 {
                     format!("\"{}\"", raw.replace('"', "\"\""))
                 } else {

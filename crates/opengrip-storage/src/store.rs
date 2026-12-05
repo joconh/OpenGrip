@@ -387,7 +387,9 @@ mod tests {
         {
             let guard = store.conn.lock().unwrap();
             let raw_json: String = guard
-                .query_row("SELECT config_json FROM saved_connections", [], |r| r.get(0))
+                .query_row("SELECT config_json FROM saved_connections", [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             assert!(!raw_json.contains("super-secret-pw"));
             assert!(!raw_json.contains("key-passphrase"));

@@ -118,10 +118,7 @@ impl DatabaseDriver for MySqlDriver {
             "TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
                 .to_string()
         } else {
-            format!(
-                "TABLE_SCHEMA = '{}'",
-                self.database.replace('\'', "''")
-            )
+            format!("TABLE_SCHEMA = '{}'", self.database.replace('\'', "''"))
         };
 
         let table_rows: Vec<(String, String, String, Option<i64>)> = conn
