@@ -33,8 +33,10 @@ use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 const DEFAULT_MAX_ROWS: usize = 5_000;
+const MAX_ROWS_OPTIONS: &[usize] = &[500, 2_000, 5_000, 10_000, 25_000];
 const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
 const THEME_SETTING_KEY: &str = "theme_preset";
+const MAX_ROWS_SETTING_KEY: &str = "max_rows";
 
 const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
 -- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
@@ -70,6 +72,7 @@ actions!(
         CancelQuery,
         TogglePalette,
         ToggleConnect,
+        OpenSettings,
         NewTab,
         CloseTab,
         SaveScript,
@@ -164,8 +167,9 @@ pub struct OpenGripWorkspace {
     palette_items: Vec<PaletteItem>,
     palette_selected: usize,
 
-    // Connection Drawer
-    show_connect_panel: bool,
+    // Connection Dialog (New & Edit)
+    show_connect_modal: bool,
+    editing_connection_id: Option<Uuid>,
     connect_engine: ConnectFormEngine,
     connect_read_only: bool,
     connect_save: bool,
@@ -180,9 +184,17 @@ pub struct OpenGripWorkspace {
     connect_ssh_user_input: Entity<InputState>,
     connect_ssh_key_input: Entity<InputState>,
     connect_error: Option<String>,
+    connect_test_result: Option<Result<String, String>>,
+    is_testing_connection: bool,
     is_connecting: bool,
 
+    // Right-click Context Menu for Sidebar Connections
+    conn_context_menu: Option<(Uuid, Point<Pixels>)>,
+
+    // Settings Dialog & Persisted Preferences
+    show_settings_modal: bool,
     theme_preset: ThemePreset,
+    max_rows: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -200,6 +212,14 @@ impl OpenGripWorkspace {
             .map(|id| ThemePreset::from_id(&id))
             .unwrap_or_default();
         theme_preset.apply(Some(window), cx);
+
+        let max_rows = store
+            .get_setting(MAX_ROWS_SETTING_KEY)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_ROWS);
 
         let scripts_dir = store
             .get_setting(SCRIPTS_DIR_SETTING_KEY)
@@ -361,7 +381,8 @@ impl OpenGripWorkspace {
             palette_input,
             palette_items: Vec::new(),
             palette_selected: 0,
-            show_connect_panel: false,
+            show_connect_modal: false,
+            editing_connection_id: None,
             connect_engine: ConnectFormEngine::Postgres,
             connect_read_only: false,
             connect_save: true,
@@ -376,8 +397,13 @@ impl OpenGripWorkspace {
             connect_ssh_user_input,
             connect_ssh_key_input,
             connect_error: None,
+            connect_test_result: None,
+            is_testing_connection: false,
             is_connecting: false,
+            conn_context_menu: None,
+            show_settings_modal: false,
             theme_preset,
+            max_rows,
             _subscriptions: vec![hist_sub, pal_sub],
         };
 
@@ -539,10 +565,9 @@ impl OpenGripWorkspace {
         ));
         cx.notify();
 
+        let max_rows = self.max_rows;
         let rx =
-            runtime::spawn_db(
-                async move { driver.execute_query(&explain_sql, DEFAULT_MAX_ROWS).await },
-            );
+            runtime::spawn_db(async move { driver.execute_query(&explain_sql, max_rows).await });
 
         cx.spawn(async move |this, cx| {
             let Ok(outcome) = rx.await else {
@@ -927,9 +952,12 @@ impl OpenGripWorkspace {
             }
             PaletteAction::SaveScript => self.save_active_tab_script(window, cx),
             PaletteAction::ToggleConnect => {
-                self.show_connect_panel = !self.show_connect_panel;
-                self.connect_error = None;
-                cx.notify();
+                if self.show_connect_modal {
+                    self.show_connect_modal = false;
+                    cx.notify();
+                } else {
+                    self.open_new_connection_modal(window, cx);
+                }
             }
             PaletteAction::RefreshSchema => self.refresh_schema(cx),
             PaletteAction::ReconnectActive => self.reconnect_active_connection(cx),
@@ -948,6 +976,10 @@ impl OpenGripWorkspace {
             PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
             PaletteAction::ExportFile(fmt) => self.export_results_to_file(fmt, window, cx),
             PaletteAction::ImportCsv => self.import_csv_into_active_table(window, cx),
+            PaletteAction::OpenSettings => {
+                self.show_settings_modal = true;
+                cx.notify();
+            }
             PaletteAction::SetTheme(preset) => self.apply_theme_preset(preset, window, cx),
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
         }
@@ -1728,10 +1760,11 @@ impl OpenGripWorkspace {
         });
         cx.notify();
 
+        let max_rows = self.max_rows;
         let rx = runtime::spawn_db(async move {
             let mut outcomes = Vec::with_capacity(statements.len());
             for (idx, sql) in statements.into_iter().enumerate() {
-                match driver.execute_query(&sql, DEFAULT_MAX_ROWS).await {
+                match driver.execute_query(&sql, max_rows).await {
                     Ok(res) => outcomes.push((idx + 1, sql, Ok(res))),
                     Err(err) => {
                         outcomes.push((idx + 1, sql, Err(err.to_string())));
@@ -1936,11 +1969,16 @@ impl OpenGripWorkspace {
     }
 
     fn reconnect_active_connection(&mut self, cx: &mut Context<Self>) {
-        let id = self.active_connection_id;
+        self.reconnect_connection(self.active_connection_id, cx);
+    }
+
+    fn reconnect_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
             if entry.is_demo {
                 if let Ok(driver) = opengrip_drivers::connect_demo() {
                     entry.driver = Some(driver);
+                    self.active_connection_id = id;
+                    self.active_tab_mut().connection_id = id;
                     self.status_notice = Some("Reset built-in Demo SQLite database".to_string());
                     self.refresh_schema(cx);
                     cx.notify();
@@ -1950,6 +1988,35 @@ impl OpenGripWorkspace {
             entry.driver = None;
         }
         self.connect_existing_entry(id, cx);
+    }
+
+    fn disconnect_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) else {
+            return;
+        };
+        let name = entry.config.name.clone();
+        entry.driver = None;
+
+        for tab in &mut self.tabs {
+            if tab.connection_id == id {
+                if let Some(cancel) = tab.active_cancel.take() {
+                    cancel.cancel();
+                }
+                tab.is_running = false;
+            }
+        }
+
+        if self.active_connection_id == id {
+            self.schemas.clear();
+            if let Ok(mut guard) = self.shared_schemas.write() {
+                guard.clear();
+            }
+            self.expanded_tables.clear();
+            self.selected_table = None;
+        }
+
+        self.status_notice = Some(format!("Disconnected from {name}"));
+        cx.notify();
     }
 
     fn connect_existing_entry(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -2268,7 +2335,115 @@ impl OpenGripWorkspace {
         }
     }
 
-    fn submit_new_connection(&mut self, cx: &mut Context<Self>) {
+    fn open_new_connection_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_connection_id = None;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.is_testing_connection = false;
+        self.connect_read_only = false;
+        self.connect_save = true;
+        self.connect_env = EnvironmentTag::Development;
+        self.connect_ssl = SslMode::Prefer;
+        self.connect_use_ssh = false;
+        self.connect_ssh_use_agent = false;
+        self.connect_folder_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_ssh_host_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.switch_connect_engine(ConnectFormEngine::Postgres, window, cx);
+        self.show_connect_modal = true;
+        cx.notify();
+    }
+
+    fn open_edit_connection_modal(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            self.status_notice = Some("Built-in Demo SQLite connection cannot be edited".into());
+            cx.notify();
+            return;
+        }
+
+        let cfg = entry.config;
+        let engine = match cfg.engine() {
+            EngineKind::Postgres => ConnectFormEngine::Postgres,
+            EngineKind::MySql => ConnectFormEngine::MySql,
+            EngineKind::ClickHouse => ConnectFormEngine::ClickHouse,
+            EngineKind::DuckDb => ConnectFormEngine::DuckDb,
+            EngineKind::Sqlite => ConnectFormEngine::Sqlite,
+        };
+        let ssl_mode = match &cfg.target {
+            ConnectionTarget::Postgres { ssl_mode, .. }
+            | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
+            _ => SslMode::Prefer,
+        };
+        let uri_str = cfg.connection_string();
+        let folder_str = cfg.folder.clone().unwrap_or_default();
+
+        self.editing_connection_id = Some(id);
+        self.connect_engine = engine;
+        self.connect_read_only = cfg.read_only;
+        self.connect_save = true;
+        self.connect_env = cfg.environment;
+        self.connect_ssl = ssl_mode;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.is_testing_connection = false;
+
+        self.connect_name_input.update(cx, |inp, cx| {
+            inp.set_value(cfg.name.clone(), window, cx);
+        });
+        self.connect_folder_input.update(cx, |inp, cx| {
+            inp.set_value(folder_str, window, cx);
+        });
+        self.connect_uri_input.update(cx, |inp, cx| {
+            inp.set_value(uri_str, window, cx);
+        });
+
+        if let Some(ssh) = cfg.ssh_tunnel {
+            self.connect_use_ssh = true;
+            let host_port = format!("{}:{}", ssh.host, ssh.port);
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value(host_port, window, cx);
+            });
+            self.connect_ssh_user_input.update(cx, |inp, cx| {
+                inp.set_value(ssh.username, window, cx);
+            });
+            match ssh.auth {
+                SshAuth::Agent => {
+                    self.connect_ssh_use_agent = true;
+                }
+                SshAuth::KeyFile { path, .. } => {
+                    self.connect_ssh_use_agent = false;
+                    self.connect_ssh_key_input.update(cx, |inp, cx| {
+                        inp.set_value(path.display().to_string(), window, cx);
+                    });
+                }
+                SshAuth::Password(_) => {
+                    self.connect_ssh_use_agent = false;
+                }
+            }
+        } else {
+            self.connect_use_ssh = false;
+            self.connect_ssh_use_agent = false;
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+
+        self.show_connect_modal = true;
+        cx.notify();
+    }
+
+    fn build_connection_config_from_form(&self, cx: &App) -> Result<ConnectionConfig, String> {
         let name = self.connect_name_input.read(cx).value().trim().to_string();
         let folder = self
             .connect_folder_input
@@ -2279,10 +2454,7 @@ impl OpenGripWorkspace {
         let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
 
         if target_str.is_empty() && self.connect_engine != ConnectFormEngine::DuckDb {
-            self.connect_error =
-                Some("Please enter a connection URI or database file path.".into());
-            cx.notify();
-            return;
+            return Err("Please enter a connection URI or database file path.".into());
         }
 
         let display_name = if name.is_empty() {
@@ -2299,50 +2471,27 @@ impl OpenGripWorkspace {
 
         let mut cfg = match self.connect_engine {
             ConnectFormEngine::Postgres => {
-                match ConnectionConfig::from_postgres_uri(display_name, &target_str) {
-                    Ok(mut c) => {
-                        if let ConnectionTarget::Postgres {
-                            ref mut ssl_mode, ..
-                        } = c.target
-                        {
-                            *ssl_mode = self.connect_ssl;
-                        }
-                        c
-                    }
-                    Err(msg) => {
-                        self.connect_error = Some(msg);
-                        cx.notify();
-                        return;
-                    }
+                let mut c = ConnectionConfig::from_postgres_uri(display_name, &target_str)?;
+                if let ConnectionTarget::Postgres {
+                    ref mut ssl_mode, ..
+                } = c.target
+                {
+                    *ssl_mode = self.connect_ssl;
                 }
+                c
             }
             ConnectFormEngine::MySql => {
-                match ConnectionConfig::from_mysql_uri(display_name, &target_str) {
-                    Ok(mut c) => {
-                        if let ConnectionTarget::MySql {
-                            ref mut ssl_mode, ..
-                        } = c.target
-                        {
-                            *ssl_mode = self.connect_ssl;
-                        }
-                        c
-                    }
-                    Err(msg) => {
-                        self.connect_error = Some(msg);
-                        cx.notify();
-                        return;
-                    }
+                let mut c = ConnectionConfig::from_mysql_uri(display_name, &target_str)?;
+                if let ConnectionTarget::MySql {
+                    ref mut ssl_mode, ..
+                } = c.target
+                {
+                    *ssl_mode = self.connect_ssl;
                 }
+                c
             }
             ConnectFormEngine::ClickHouse => {
-                match ConnectionConfig::from_clickhouse_url(display_name, &target_str) {
-                    Ok(c) => c,
-                    Err(msg) => {
-                        self.connect_error = Some(msg);
-                        cx.notify();
-                        return;
-                    }
-                }
+                ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
             }
             ConnectFormEngine::DuckDb => {
                 if target_str.is_empty() || target_str == ":memory:" {
@@ -2354,6 +2503,9 @@ impl OpenGripWorkspace {
             ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
         };
 
+        if let Some(existing_id) = self.editing_connection_id {
+            cfg.id = existing_id;
+        }
         cfg.read_only = self.connect_read_only;
         cfg.environment = self.connect_env;
         cfg.folder = (!folder.is_empty()).then_some(folder);
@@ -2377,19 +2529,13 @@ impl OpenGripWorkspace {
                 .to_string();
 
             if ssh_host_raw.is_empty() || ssh_user.is_empty() {
-                self.connect_error = Some("SSH tunnel requires host and username.".into());
-                cx.notify();
-                return;
+                return Err("SSH tunnel requires host and username.".into());
             }
 
             let (ssh_host, ssh_port) = match ssh_host_raw.rsplit_once(':') {
                 Some((h, p)) => match p.parse::<u16>() {
                     Ok(port) => (h.to_string(), port),
-                    Err(_) => {
-                        self.connect_error = Some(format!("Invalid SSH port: {p}"));
-                        cx.notify();
-                        return;
-                    }
+                    Err(_) => return Err(format!("Invalid SSH port: {p}")),
                 },
                 None => (ssh_host_raw, 22),
             };
@@ -2404,10 +2550,7 @@ impl OpenGripWorkspace {
                     .trim()
                     .to_string();
                 if key_path.is_empty() {
-                    self.connect_error =
-                        Some("Provide an SSH key path or enable ssh-agent.".into());
-                    cx.notify();
-                    return;
+                    return Err("Provide an SSH key path or enable ssh-agent.".into());
                 }
                 SshAuth::KeyFile {
                     path: PathBuf::from(key_path),
@@ -2423,6 +2566,69 @@ impl OpenGripWorkspace {
             });
         }
 
+        Ok(cfg)
+    }
+
+    fn test_connection_from_form(&mut self, cx: &mut Context<Self>) {
+        if self.is_testing_connection {
+            return;
+        }
+        let cfg = match self.build_connection_config_from_form(cx) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.connect_error = Some(msg);
+                self.connect_test_result = None;
+                cx.notify();
+                return;
+            }
+        };
+
+        self.is_testing_connection = true;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        cx.notify();
+
+        let engine_name = cfg.engine().display_name();
+        let subtitle = cfg.subtitle();
+        let rx = runtime::spawn_db(async move {
+            let started = std::time::Instant::now();
+            let driver = opengrip_drivers::connect(&cfg).await?;
+            driver.test_connection().await?;
+            Ok::<_, opengrip_core::DbError>(started.elapsed().as_millis())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.is_testing_connection = false;
+                match outcome {
+                    Ok(ms) => {
+                        ws.connect_test_result = Some(Ok(format!(
+                            "Succeeded in {ms} ms · {engine_name} ({subtitle})"
+                        )));
+                    }
+                    Err(err) => {
+                        ws.connect_test_result = Some(Err(format!("Test failed: {err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_new_connection(&mut self, cx: &mut Context<Self>) {
+        let cfg = match self.build_connection_config_from_form(cx) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.connect_error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
         let persist = self.connect_save;
         self.connect_and_add(cfg, persist, cx);
     }
@@ -2430,6 +2636,7 @@ impl OpenGripWorkspace {
     fn connect_and_add(&mut self, cfg: ConnectionConfig, persist: bool, cx: &mut Context<Self>) {
         self.is_connecting = true;
         self.connect_error = None;
+        self.connect_test_result = None;
         self.status_notice = Some(format!("Connecting to {}...", cfg.name));
         cx.notify();
 
@@ -2453,17 +2660,30 @@ impl OpenGripWorkspace {
                                 tracing::warn!("Failed to persist connection: {err}");
                             }
                         }
-                        let new_id = cfg.id;
+                        let target_id = cfg.id;
                         let name = cfg.name.clone();
-                        ws.connections.push(ConnectionEntry {
-                            config: cfg,
-                            driver: Some(driver),
-                            is_demo: false,
-                        });
-                        ws.show_connect_panel = false;
+                        let was_edit = if let Some(slot) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            slot.config = cfg;
+                            slot.driver = Some(driver);
+                            true
+                        } else {
+                            ws.connections.push(ConnectionEntry {
+                                config: cfg,
+                                driver: Some(driver),
+                                is_demo: false,
+                            });
+                            false
+                        };
+                        ws.show_connect_modal = false;
+                        ws.editing_connection_id = None;
                         ws.connect_error = None;
-                        ws.switch_connection(new_id, cx);
-                        ws.status_notice = Some(if persist {
+                        ws.connect_test_result = None;
+                        ws.switch_connection(target_id, cx);
+                        ws.status_notice = Some(if was_edit {
+                            format!("Updated & reconnected to {name}")
+                        } else if persist {
                             format!("Connected & saved {name} (secrets in macOS Keychain)")
                         } else {
                             format!("Connected to {name}")
@@ -2478,6 +2698,15 @@ impl OpenGripWorkspace {
             });
         })
         .detach();
+    }
+
+    fn set_max_rows(&mut self, max_rows: usize, cx: &mut Context<Self>) {
+        self.max_rows = max_rows;
+        let _ = self
+            .store
+            .set_setting(MAX_ROWS_SETTING_KEY, &max_rows.to_string());
+        self.status_notice = Some(format!("Default query row limit set to {max_rows}"));
+        cx.notify();
     }
 
     fn copy_results_csv(&mut self, cx: &mut Context<Self>) {
@@ -2683,29 +2912,6 @@ impl OpenGripWorkspace {
                             .label("⌘K Palette")
                             .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx))),
                     )
-                    .child(
-                        Button::new("connect-btn")
-                            .small()
-                            .label(if self.show_connect_panel {
-                                "Close Connect"
-                            } else {
-                                "+ Connect"
-                            })
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_connect_panel = !ws.show_connect_panel;
-                                ws.connect_error = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("reconnect-btn")
-                            .ghost()
-                            .small()
-                            .label("↻ Reconnect")
-                            .on_click(
-                                cx.listener(|ws, _, _, cx| ws.reconnect_active_connection(cx)),
-                            ),
-                    )
                     .when(has_rows, |this| {
                         this.child(
                             Button::new("copy-csv")
@@ -2732,18 +2938,20 @@ impl OpenGripWorkspace {
                         )
                     })
                     .child(
-                        Button::new("toggle-theme")
+                        Button::new("settings-btn")
                             .ghost()
                             .small()
-                            .label(self.theme_preset.label())
-                            .on_click(cx.listener(|ws, _, window, cx| {
-                                ws.toggle_theme(window, cx);
+                            .label("⚙ Settings")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_settings_modal = true;
+                                cx.notify();
                             })),
                     ),
             )
     }
 
-    fn render_connect_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_connect_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_editing = self.editing_connection_id.is_some();
         let supports_ssl_ssh = matches!(
             self.connect_engine,
             ConnectFormEngine::Postgres | ConnectFormEngine::MySql
@@ -2777,83 +2985,188 @@ impl OpenGripWorkspace {
                 })
                 .label(label)
                 .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.connect_test_result = None;
                     ws.switch_connect_engine(eng, window, cx);
                 }))
         };
 
-        v_flex()
-            .w_full()
-            .px_4()
-            .py_3()
-            .gap_2p5()
-            .bg(cx.theme().sidebar)
-            .border_b_1()
+        let mut card = v_flex()
+            .id("connect-modal-card")
+            .w(px(680.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
             .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 h_flex()
-                    .justify_between()
+                    .w_full()
+                    .px_4()
+                    .py_3()
                     .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
+                        v_flex()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
-                                    .mr_1()
-                                    .child("Connect"),
+                                    .child(if is_editing {
+                                        "Edit Database Connection"
+                                    } else {
+                                        "New Database Connection"
+                                    }),
                             )
-                            .child(engine_btn(
-                                "pick-pg",
-                                "PostgreSQL",
-                                ConnectFormEngine::Postgres,
-                                cx,
-                            ))
-                            .child(engine_btn(
-                                "pick-mysql",
-                                "MySQL",
-                                ConnectFormEngine::MySql,
-                                cx,
-                            ))
-                            .child(engine_btn(
-                                "pick-ch",
-                                "ClickHouse",
-                                ConnectFormEngine::ClickHouse,
-                                cx,
-                            ))
-                            .child(engine_btn(
-                                "pick-duck",
-                                "DuckDB",
-                                ConnectFormEngine::DuckDb,
-                                cx,
-                            ))
-                            .child(engine_btn(
-                                "pick-sqlite",
-                                "SQLite",
-                                ConnectFormEngine::Sqlite,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Configure target engine, TLS/SSH options, and test connectivity before saving"),
+                            ),
                     )
                     .child(
+                        Button::new("close-connect-modal")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_connect_modal = false;
+                                ws.editing_connection_id = None;
+                                ws.connect_error = None;
+                                ws.connect_test_result = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
                         h_flex()
-                            .gap_1p5()
+                            .w_full()
+                            .justify_between()
                             .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(engine_btn(
+                                        "pick-pg",
+                                        "PostgreSQL",
+                                        ConnectFormEngine::Postgres,
+                                        cx,
+                                    ))
+                                    .child(engine_btn(
+                                        "pick-mysql",
+                                        "MySQL",
+                                        ConnectFormEngine::MySql,
+                                        cx,
+                                    ))
+                                    .child(engine_btn(
+                                        "pick-ch",
+                                        "ClickHouse",
+                                        ConnectFormEngine::ClickHouse,
+                                        cx,
+                                    ))
+                                    .child(engine_btn(
+                                        "pick-duck",
+                                        "DuckDB",
+                                        ConnectFormEngine::DuckDb,
+                                        cx,
+                                    ))
+                                    .child(engine_btn(
+                                        "pick-sqlite",
+                                        "SQLite",
+                                        ConnectFormEngine::Sqlite,
+                                        cx,
+                                    )),
+                            )
                             .child(
                                 Button::new("cycle-env")
-                                    .small()
-                                    .ghost()
+                                    .xsmall()
+                                    .secondary()
                                     .label(format!("Env: {}", self.connect_env.label()))
                                     .on_click(cx.listener(|ws, _, _, cx| {
                                         ws.connect_env = ws.connect_env.next();
                                         cx.notify();
                                     })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Display Name"),
+                                    )
+                                    .child(Input::new(&self.connect_name_input).small()),
                             )
+                            .child(
+                                v_flex()
+                                    .w(px(190.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Folder (Optional)"),
+                                    )
+                                    .child(Input::new(&self.connect_folder_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_end()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(uri_label),
+                                    )
+                                    .child(Input::new(&self.connect_uri_input).small()),
+                            )
+                            .when(is_file_engine, |this| {
+                                this.child(
+                                    Button::new("browse-local-db")
+                                        .small()
+                                        .label("Browse...")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.browse_local_db_file(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
                             .when(supports_ssl_ssh, |this| {
                                 this.child(
                                     Button::new("cycle-ssl")
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .label(format!("SSL: {}", self.connect_ssl.label()))
                                         .on_click(cx.listener(|ws, _, _, cx| {
@@ -2863,7 +3176,7 @@ impl OpenGripWorkspace {
                                 )
                                 .child(
                                     Button::new("toggle-ssh")
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .label(if self.connect_use_ssh {
                                             "☑ SSH Tunnel"
@@ -2878,7 +3191,7 @@ impl OpenGripWorkspace {
                             })
                             .child(
                                 Button::new("toggle-ro")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .label(if self.connect_read_only {
                                         "☑ Read-Only"
@@ -2892,7 +3205,7 @@ impl OpenGripWorkspace {
                             )
                             .child(
                                 Button::new("toggle-save")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .label(if self.connect_save {
                                         "☑ Save (Keychain)"
@@ -2904,151 +3217,675 @@ impl OpenGripWorkspace {
                                         cx.notify();
                                     })),
                             ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .w(px(190.))
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Display Name"),
-                            )
-                            .child(Input::new(&self.connect_name_input).small()),
                     )
-                    .child(
-                        v_flex()
-                            .w(px(130.))
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Folder"),
-                            )
-                            .child(Input::new(&self.connect_folder_input).small()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(uri_label),
-                            )
-                            .child(Input::new(&self.connect_uri_input).small()),
-                    )
-                    .when(is_file_engine, |this| {
+                    .when(supports_ssl_ssh && self.connect_use_ssh, |this| {
                         this.child(
-                            Button::new("browse-local-db")
+                            v_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_end()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("SSH Host:Port"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.connect_ssh_host_input)
+                                                        .small(),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .w(px(160.))
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("SSH User"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.connect_ssh_user_input)
+                                                        .small(),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("toggle-ssh-agent")
+                                                .small()
+                                                .ghost()
+                                                .label(if self.connect_ssh_use_agent {
+                                                    "☑ ssh-agent"
+                                                } else {
+                                                    "☐ ssh-agent"
+                                                })
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.connect_ssh_use_agent =
+                                                        !ws.connect_ssh_use_agent;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(!self.connect_ssh_use_agent, |box_el| {
+                                    box_el.child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .items_end()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("SSH Private Key Path"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.connect_ssh_key_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("browse-ssh-key")
+                                                    .small()
+                                                    .label("Browse Key...")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.browse_ssh_key_file(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                        )
+                    }),
+            );
+
+        if let Some(res) = &self.connect_test_result {
+            card = card.child(match res {
+                Ok(msg) => div()
+                    .mx_4()
+                    .mb_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(cx.theme().sidebar)
+                    .border_1()
+                    .border_color(cx.theme().success)
+                    .text_xs()
+                    .text_color(cx.theme().success)
+                    .child(format!("✓ {msg}")),
+                Err(err) => div()
+                    .mx_4()
+                    .mb_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(cx.theme().danger)
+                    .text_xs()
+                    .text_color(cx.theme().danger_foreground)
+                    .child(err.clone()),
+            });
+        }
+
+        if let Some(err) = &self.connect_error {
+            card = card.child(
+                div()
+                    .mx_4()
+                    .mb_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(cx.theme().danger)
+                    .text_xs()
+                    .text_color(cx.theme().danger_foreground)
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_3()
+                .justify_between()
+                .items_center()
+                .bg(cx.theme().status_bar)
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Button::new("test-connect-btn")
+                        .secondary()
+                        .small()
+                        .label(if self.is_testing_connection {
+                            "Testing..."
+                        } else {
+                            "Test Connection"
+                        })
+                        .on_click(cx.listener(|ws, _, _, cx| ws.test_connection_from_form(cx))),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("cancel-connect-btn")
+                                .ghost()
                                 .small()
-                                .label("Browse...")
-                                .on_click(cx.listener(|ws, _, window, cx| {
-                                    ws.browse_local_db_file(window, cx);
+                                .label("Cancel")
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.show_connect_modal = false;
+                                    ws.editing_connection_id = None;
+                                    ws.connect_error = None;
+                                    ws.connect_test_result = None;
+                                    cx.notify();
                                 })),
                         )
+                        .child(
+                            Button::new("submit-connect")
+                                .primary()
+                                .small()
+                                .label(if self.is_connecting {
+                                    "Connecting..."
+                                } else if is_editing {
+                                    "Save & Connect"
+                                } else {
+                                    "Connect"
+                                })
+                                .on_click(cx.listener(|ws, _, _, cx| ws.submit_new_connection(cx))),
+                        ),
+                ),
+        );
+
+        div()
+            .id("connect-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_connect_modal = false;
+                ws.editing_connection_id = None;
+                ws.connect_error = None;
+                ws.connect_test_result = None;
+                cx.notify();
+            }))
+            .child(card)
+    }
+
+    fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut theme_list = v_flex().w_full().gap_1p5();
+        for &preset in ThemePreset::ALL {
+            let is_active = self.theme_preset == preset;
+            let swatches = preset.preview_swatches();
+            theme_list = theme_list.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "settings-theme-{}",
+                        preset.id()
+                    )))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
                     })
+                    .bg(if is_active {
+                        cx.theme().sidebar_accent
+                    } else {
+                        cx.theme().sidebar
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.apply_theme_preset(preset, window, cx);
+                    }))
                     .child(
-                        Button::new("submit-connect")
-                            .primary()
-                            .small()
-                            .label(if self.is_connecting {
-                                "Connecting..."
-                            } else {
-                                "Connect"
-                            })
-                            .on_click(cx.listener(|ws, _, _, cx| ws.submit_new_connection(cx))),
-                    ),
-            )
-            .when(supports_ssl_ssh && self.connect_use_ssh, |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_end()
-                        .child(
-                            v_flex()
-                                .w(px(210.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("SSH Host:Port"),
-                                )
-                                .child(Input::new(&self.connect_ssh_host_input).small()),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(140.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("SSH User"),
-                                )
-                                .child(Input::new(&self.connect_ssh_user_input).small()),
-                        )
-                        .when(!self.connect_ssh_use_agent, |row| {
-                            row.child(
-                                v_flex()
-                                    .flex_1()
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(
+                                h_flex()
                                     .gap_1()
+                                    .items_center()
+                                    .p_1()
+                                    .rounded_sm()
+                                    .bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .children(swatches.into_iter().map(|hex| {
+                                        div().w(px(12.)).h(px(12.)).rounded_full().bg(rgb(hex))
+                                    })),
+                            )
+                            .child(
+                                v_flex()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(preset.label()),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("SSH Private Key Path"),
+                                            .child(preset.description()),
+                                    ),
+                            ),
+                    )
+                    .when(is_active, |row| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().primary)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().primary_foreground)
+                                .child("Active"),
+                        )
+                    }),
+            );
+        }
+
+        let mut max_rows_pills = h_flex().gap_1p5().items_center();
+        for &opt in MAX_ROWS_OPTIONS {
+            let is_selected = self.max_rows == opt;
+            max_rows_pills = max_rows_pills.child(
+                Button::new(SharedString::from(format!("settings-maxrows-{opt}")))
+                    .xsmall()
+                    .with_variant(if is_selected {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .label(format!("{opt}"))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.set_max_rows(opt, cx);
+                    })),
+            );
+        }
+
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_settings_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("settings-card")
+                    .w(px(580.))
+                    .max_h(px(640.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("Settings"),
                                     )
-                                    .child(Input::new(&self.connect_ssh_key_input).small()),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Appearance, SQL scripts folder, and query execution defaults (⌘,)"),
+                                    ),
                             )
                             .child(
-                                Button::new("browse-ssh-key")
-                                    .small()
-                                    .label("Browse Key...")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.browse_ssh_key_file(window, cx);
+                                Button::new("close-settings-modal")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_settings_modal = false;
+                                        cx.notify();
                                     })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("settings-body")
+                            .flex_1()
+                            .w_full()
+                            .p_4()
+                            .gap_4()
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("APPEARANCE · THEME"),
+                                    )
+                                    .child(theme_list),
                             )
-                        })
+                            .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("WORKSPACE · SAVED SQL SCRIPTS FOLDER"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded_md()
+                                                    .bg(cx.theme().sidebar)
+                                                    .border_1()
+                                                    .border_color(cx.theme().border)
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(self.scripts_dir.display().to_string()),
+                                            )
+                                            .child(
+                                                Button::new("settings-choose-scripts-dir")
+                                                    .secondary()
+                                                    .small()
+                                                    .label("Choose Folder...")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.choose_scripts_folder(window, cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("QUERY EXECUTION · DEFAULT MAX ROWS"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Maximum rows fetched per query result"),
+                                            )
+                                            .child(max_rows_pills),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .justify_between()
+                            .items_center()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Changes are saved automatically to your local workspace"),
+                            )
+                            .child(
+                                Button::new("settings-done-btn")
+                                    .primary()
+                                    .small()
+                                    .label("Done")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_settings_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_connection_context_menu(
+        &self,
+        conn_id: Uuid,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(entry) = self.connection_by_id(conn_id) else {
+            return div().id("conn-ctx-empty");
+        };
+        let is_connected = entry.driver.is_some();
+        let is_demo = entry.is_demo;
+        let conn_name = entry.config.name.clone();
+
+        let mut menu = v_flex()
+            .id("conn-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(210.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(conn_name),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+
+        if is_connected {
+            menu = menu
+                .child(
+                    h_flex()
+                        .id("ctx-reconnect")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.reconnect_connection(conn_id, cx);
+                        }))
+                        .child(div().text_xs().text_color(cx.theme().foreground).child(
+                            if is_demo {
+                                "↻ Reset Demo DB"
+                            } else {
+                                "↻ Reconnect"
+                            },
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .id("ctx-disconnect")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.disconnect_connection(conn_id, cx);
+                        }))
                         .child(
-                            Button::new("toggle-ssh-agent")
-                                .small()
-                                .ghost()
-                                .label(if self.connect_ssh_use_agent {
-                                    "☑ ssh-agent"
-                                } else {
-                                    "☐ ssh-agent"
-                                })
-                                .on_click(cx.listener(|ws, _, _, cx| {
-                                    ws.connect_ssh_use_agent = !ws.connect_ssh_use_agent;
-                                    cx.notify();
-                                })),
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⏏ Disconnect"),
+                        ),
+                );
+        } else {
+            menu = menu.child(
+                h_flex()
+                    .id("ctx-connect")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.conn_context_menu = None;
+                        ws.reconnect_connection(conn_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⚡ Connect"),
+                    ),
+            );
+        }
+
+        if !is_demo {
+            menu = menu
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .id("ctx-edit")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.conn_context_menu = None;
+                            ws.open_edit_connection_modal(conn_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("✎ Edit Connection..."),
                         ),
                 )
-            })
-            .when_some(self.connect_error.clone(), |this, err| {
-                this.child(
-                    div()
-                        .px_2p5()
+                .child(
+                    h_flex()
+                        .id("ctx-delete")
+                        .w_full()
+                        .px_3()
                         .py_1p5()
-                        .rounded_md()
-                        .bg(cx.theme().danger)
-                        .text_xs()
-                        .text_color(cx.theme().danger_foreground)
-                        .child(err),
-                )
-            })
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.delete_saved_connection(conn_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child("✕ Delete Connection"),
+                        ),
+                );
+        }
+
+        div()
+            .id("conn-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.conn_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.conn_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3057,7 +3894,6 @@ impl OpenGripWorkspace {
             let id = entry.config.id;
             let is_active = id == self.active_connection_id;
             let is_connected = entry.driver.is_some();
-            let is_demo = entry.is_demo;
             let engine_tag = entry.config.engine().short_tag();
             let label = match &entry.config.folder {
                 Some(folder) => format!("{folder} / {}", entry.config.name),
@@ -3075,6 +3911,14 @@ impl OpenGripWorkspace {
                     .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| ws.switch_connection(id, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                            ws.conn_context_menu = Some((id, ev.position));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -3112,26 +3956,10 @@ impl OpenGripWorkspace {
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(engine_tag),
-                                    )
-                                    .when(!is_demo, |row| {
-                                        row.child(
-                                            Button::new(SharedString::from(format!("del-{id}")))
-                                                .ghost()
-                                                .xsmall()
-                                                .label("×")
-                                                .on_click(cx.listener(move |ws, _, _, cx| {
-                                                    ws.delete_saved_connection(id, cx);
-                                                })),
-                                        )
-                                    }),
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(engine_tag),
                             ),
                     ),
             );
@@ -3364,12 +4192,27 @@ impl OpenGripWorkspace {
                     .w_full()
                     .gap_1()
                     .child(
-                        div()
+                        h_flex()
+                            .w_full()
                             .px_2()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().muted_foreground)
-                            .child("CONNECTIONS"),
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("CONNECTIONS"),
+                            )
+                            .child(
+                                Button::new("new-connection-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("+ New")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.open_new_connection_modal(window, cx);
+                                    })),
+                            ),
                     )
                     .child(conn_list),
             )
@@ -5469,7 +6312,11 @@ impl OpenGripWorkspace {
                     .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(
                         if tab.last_error.is_some() {
                             cx.theme().danger
-                        } else if tab.is_running || self.is_connecting || self.is_committing {
+                        } else if tab.is_running
+                            || self.is_connecting
+                            || self.is_testing_connection
+                            || self.is_committing
+                        {
                             cx.theme().warning
                         } else {
                             cx.theme().success
@@ -5521,9 +6368,17 @@ impl Render for OpenGripWorkspace {
                     ws.open_palette(window, cx);
                 }
             }))
-            .on_action(cx.listener(|ws, _: &ToggleConnect, _, cx| {
-                ws.show_connect_panel = !ws.show_connect_panel;
-                ws.connect_error = None;
+            .on_action(cx.listener(|ws, _: &ToggleConnect, window, cx| {
+                if ws.show_connect_modal {
+                    ws.show_connect_modal = false;
+                    ws.editing_connection_id = None;
+                    cx.notify();
+                } else {
+                    ws.open_new_connection_modal(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &OpenSettings, _, cx| {
+                ws.show_settings_modal = !ws.show_settings_modal;
                 cx.notify();
             }))
             .on_action(cx.listener(|ws, _: &NewTab, window, cx| ws.new_console_tab(window, cx)))
@@ -5540,7 +6395,19 @@ impl Render for OpenGripWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &RefreshSchema, _, cx| ws.refresh_schema(cx)))
             .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
-                if ws.show_diff_modal {
+                if ws.conn_context_menu.is_some() {
+                    ws.conn_context_menu = None;
+                    cx.notify();
+                } else if ws.show_settings_modal {
+                    ws.show_settings_modal = false;
+                    cx.notify();
+                } else if ws.show_connect_modal {
+                    ws.show_connect_modal = false;
+                    ws.editing_connection_id = None;
+                    ws.connect_error = None;
+                    ws.connect_test_result = None;
+                    cx.notify();
+                } else if ws.show_diff_modal {
                     ws.show_diff_modal = false;
                     cx.notify();
                 } else if ws.show_insert_modal {
@@ -5557,9 +6424,6 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_palette {
                     ws.close_palette(window, cx);
-                } else if ws.show_connect_panel {
-                    ws.show_connect_panel = false;
-                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|ws, _: &PaletteUp, _, cx| {
@@ -5587,9 +6451,6 @@ impl Render for OpenGripWorkspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
-            .when(self.show_connect_panel, |this| {
-                this.child(self.render_connect_panel(cx))
-            })
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     h_resizable("main-horizontal-split")
@@ -5631,6 +6492,15 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_schema_diff_modal, |this| {
                 this.child(self.render_schema_diff_modal(cx))
+            })
+            .when(self.show_connect_modal, |this| {
+                this.child(self.render_connect_modal(cx))
+            })
+            .when(self.show_settings_modal, |this| {
+                this.child(self.render_settings_modal(cx))
+            })
+            .when_some(self.conn_context_menu, |this, (conn_id, pos)| {
+                this.child(self.render_connection_context_menu(conn_id, pos, cx))
             })
     }
 }

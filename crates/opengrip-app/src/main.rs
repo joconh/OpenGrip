@@ -16,8 +16,8 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
     CancelQuery, CloseTab, DismissOverlay, ExplainQuery, FormatSql, NewTab, OpenGripWorkspace,
-    PaletteConfirm, PaletteDown, PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript,
-    ToggleConnect, TogglePalette,
+    OpenSettings, PaletteConfirm, PaletteDown, PaletteUp, Quit, RefreshSchema, RunQuery, RunScript,
+    SaveScript, ToggleConnect, TogglePalette,
 };
 
 fn configure_sql_editor(cx: &mut App) {
@@ -67,6 +67,7 @@ fn main() {
                 KeyBinding::new("cmd-e", ExplainQuery, None),
                 KeyBinding::new("cmd-.", CancelQuery, None),
                 KeyBinding::new("cmd-k", TogglePalette, None),
+                KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("cmd-shift-n", ToggleConnect, None),
                 KeyBinding::new("cmd-t", NewTab, None),
                 KeyBinding::new("cmd-w", CloseTab, None),

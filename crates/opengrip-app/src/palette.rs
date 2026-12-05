@@ -55,6 +55,7 @@ pub enum PaletteAction {
     OpenInsertRow,
     ExportFile(ExportFormat),
     ImportCsv,
+    OpenSettings,
     SetTheme(ThemePreset),
     ToggleTheme,
 }
@@ -216,6 +217,13 @@ pub fn build_palette_items(
         subtitle: "Browse and filter past SQL executions".to_string(),
         shortcut: None,
         action: PaletteAction::ShowHistory,
+    });
+    candidates.push(PaletteItem {
+        category: "SETTINGS",
+        title: "Open Settings".to_string(),
+        subtitle: "Configure UI theme, SQL scripts folder, and row limits".to_string(),
+        shortcut: Some("⌘,"),
+        action: PaletteAction::OpenSettings,
     });
     candidates.push(PaletteItem {
         category: "THEME",

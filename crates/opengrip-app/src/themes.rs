@@ -42,11 +42,32 @@ impl ThemePreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::OpenGripDark => "Dark",
+            Self::OpenGripDark => "OpenGrip Dark",
             Self::Darcula => "Darcula",
             Self::TokyoNight => "Tokyo Night",
-            Self::CatppuccinMocha => "Catppuccin",
-            Self::OpenGripLight => "Light",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::OpenGripLight => "OpenGrip Light",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::OpenGripDark => "Default dark theme with crisp contrast",
+            Self::Darcula => "Classic JetBrains-inspired warm charcoal",
+            Self::TokyoNight => "Deep indigo canvas with neon blue accents",
+            Self::CatppuccinMocha => "Soothing pastel palette on dark mocha",
+            Self::OpenGripLight => "Clean macOS light appearance",
+        }
+    }
+
+    /// Preview swatch hex colors: `(background, sidebar, primary, success/accent)`.
+    pub fn preview_swatches(self) -> [u32; 4] {
+        match self {
+            Self::OpenGripDark => [0x111318, 0x181b22, 0x3b82f6, 0x22c55e],
+            Self::Darcula => [0x2b2b2b, 0x3c3f41, 0x3574f0, 0x6a8759],
+            Self::TokyoNight => [0x1a1b26, 0x16161e, 0x7aa2f7, 0x9ece6a],
+            Self::CatppuccinMocha => [0x1e1e2e, 0x181825, 0x89b4fa, 0xa6e3a1],
+            Self::OpenGripLight => [0xffffff, 0xf4f5f7, 0x2563eb, 0x16a34a],
         }
     }
 

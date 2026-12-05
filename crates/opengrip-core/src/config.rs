@@ -465,6 +465,68 @@ impl ConnectionConfig {
         })
     }
 
+    /// Reconstruct an editable URI or file path string for prefilling the Edit Connection dialog.
+    pub fn connection_string(&self) -> String {
+        match &self.target {
+            ConnectionTarget::Sqlite { path, in_memory }
+            | ConnectionTarget::DuckDb { path, in_memory } => {
+                if *in_memory {
+                    ":memory:".to_string()
+                } else {
+                    path.display().to_string()
+                }
+            }
+            ConnectionTarget::Postgres {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } => {
+                if password.is_empty() {
+                    format!("postgres://{user}@{host}:{port}/{database}")
+                } else {
+                    format!("postgres://{user}:{password}@{host}:{port}/{database}")
+                }
+            }
+            ConnectionTarget::MySql {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } => {
+                if password.is_empty() {
+                    format!("mysql://{user}@{host}:{port}/{database}")
+                } else {
+                    format!("mysql://{user}:{password}@{host}:{port}/{database}")
+                }
+            }
+            ConnectionTarget::ClickHouse {
+                url,
+                database,
+                user,
+                password,
+            } => {
+                let (scheme, host_part) = if let Some(rest) = url.strip_prefix("https://") {
+                    ("https", rest)
+                } else if let Some(rest) = url.strip_prefix("http://") {
+                    ("http", rest)
+                } else {
+                    ("http", url.as_str())
+                };
+                let host_clean = host_part.trim_end_matches('/');
+                if password.is_empty() {
+                    format!("{scheme}://{user}@{host_clean}/{database}")
+                } else {
+                    format!("{scheme}://{user}:{password}@{host_clean}/{database}")
+                }
+            }
+        }
+    }
+
     pub fn subtitle(&self) -> String {
         let base = match &self.target {
             ConnectionTarget::Sqlite { path, in_memory } => {
@@ -622,5 +684,18 @@ mod tests {
         .unwrap();
         assert_eq!(ch.engine(), EngineKind::ClickHouse);
         assert_eq!(ch.db_password(), Some("tok"));
+
+        assert_eq!(
+            pg.connection_string(),
+            "postgres://alice:secret@db.example.com:5433/app_db"
+        );
+        assert_eq!(
+            my.connection_string(),
+            "mysql://root:pw@127.0.0.1:3306/shop"
+        );
+        assert_eq!(
+            ch.connection_string(),
+            "https://analyst:tok@ch.example.com:8443/events"
+        );
     }
 }
