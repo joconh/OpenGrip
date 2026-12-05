@@ -40,18 +40,18 @@ Make OpenGrip usable for real remote databases every day.
 
 ---
 
-## Phase 2 — Multi-Tab IDE & Keyboard-First UX (`v0.3`)
+## Phase 2 — Multi-Tab IDE & Keyboard-First UX (`v0.3`, Completed)
 
 Bring the workspace ergonomics up to IDE standards.
 
-- [ ] **Multi-tab workspace**: multiple SQL console tabs + pinned table-viewer tabs, each showing its bound connection and environment color stripe
-- [ ] **Smart query execution**:
+- [x] **Multi-tab workspace**: multiple SQL console tabs + table-viewer tabs, each showing its bound connection and environment color indicator (`⌘T` new tab, `⌘W` close tab)
+- [x] **Smart query execution**:
   - Run statement under cursor (`⌘↵`) using `opengrip-sql::statement_at_offset`
   - Run selected text when a selection exists
-  - Run full script with multi-result tabs
-- [ ] **Command Palette (`⌘K`)** powered by fuzzy matching (`nucleo-matcher`) to jump to any table, view, column, connection, or saved query
-- [ ] **Saved SQL scripts** backed by a real folder of `.sql` files (version-controllable in Git)
-- [ ] **Cancel & reconnect UX**: per-tab query timers, live row-count streaming, and auto-reconnect on dropped idle sockets
+  - Run full script (`⌘⇧↵`) with multi-result tabs (`Result 1`, `Result 2`, ...) and comment/`$$` dollar-quote splitting
+- [x] **Command Palette (`⌘K`)** with fuzzy scoring to jump to any table, view, connection, saved `.sql` script, or IDE command (`↑`/`↓`, `↵`, `Esc`)
+- [x] **Saved SQL scripts** backed by a real folder of `.sql` files (Git-friendly, configurable via native folder picker, `⌘S` save)
+- [x] **Cancel & reconnect UX**: per-tab cancellation (`⌘.`), error-banner reconnect, and one-click `↻ Reconnect` to reset TLS/SSH tunnels
 
 ---
 

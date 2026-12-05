@@ -1,0 +1,164 @@
+use crate::fuzzy::fuzzy_score;
+use opengrip_core::{ConnectionConfig, SchemaInfo, TableInfo};
+use opengrip_storage::SavedScript;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    PreviewTable(TableInfo),
+    SwitchConnection(Uuid),
+    OpenScript(PathBuf),
+    NewTab,
+    RunScript,
+    SaveScript,
+    ToggleConnect,
+    RefreshSchema,
+    ReconnectActive,
+    ShowHistory,
+    ToggleTheme,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub category: &'static str,
+    pub title: String,
+    pub subtitle: String,
+    pub shortcut: Option<&'static str>,
+    pub action: PaletteAction,
+}
+
+pub fn build_palette_items(
+    query: &str,
+    connections: &[ConnectionConfig],
+    schemas: &[SchemaInfo],
+    scripts: &[SavedScript],
+) -> Vec<PaletteItem> {
+    let mut candidates = Vec::new();
+
+    // Built-in commands
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "New SQL Console Tab".to_string(),
+        subtitle: "Open a new query editor tab".to_string(),
+        shortcut: Some("⌘T"),
+        action: PaletteAction::NewTab,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Run Full SQL Script".to_string(),
+        subtitle: "Execute every statement in the active tab".to_string(),
+        shortcut: Some("⌘⇧↵"),
+        action: PaletteAction::RunScript,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Save SQL Script".to_string(),
+        subtitle: "Save current tab to a .sql file".to_string(),
+        shortcut: Some("⌘S"),
+        action: PaletteAction::SaveScript,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "New Database Connection".to_string(),
+        subtitle: "Connect to PostgreSQL (TLS/SSH) or SQLite".to_string(),
+        shortcut: Some("⌘⇧N"),
+        action: PaletteAction::ToggleConnect,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Refresh Database Schema".to_string(),
+        subtitle: "Reload schemas, tables, views, and columns".to_string(),
+        shortcut: Some("⌘R"),
+        action: PaletteAction::RefreshSchema,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Reconnect Active Database".to_string(),
+        subtitle: "Reset TCP/TLS/SSH tunnel and reconnect".to_string(),
+        shortcut: None,
+        action: PaletteAction::ReconnectActive,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Open Query History".to_string(),
+        subtitle: "Browse and filter past SQL executions".to_string(),
+        shortcut: None,
+        action: PaletteAction::ShowHistory,
+    });
+    candidates.push(PaletteItem {
+        category: "ACTION",
+        title: "Toggle Dark / Light Theme".to_string(),
+        subtitle: "Switch OpenGrip UI appearance".to_string(),
+        shortcut: None,
+        action: PaletteAction::ToggleTheme,
+    });
+
+    // Connections
+    for cfg in connections {
+        candidates.push(PaletteItem {
+            category: "CONN",
+            title: cfg.name.clone(),
+            subtitle: cfg.subtitle(),
+            shortcut: None,
+            action: PaletteAction::SwitchConnection(cfg.id),
+        });
+    }
+
+    // Tables & Views
+    for schema in schemas {
+        for table in &schema.tables {
+            let cols_preview: String = table
+                .columns
+                .iter()
+                .take(4)
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            candidates.push(PaletteItem {
+                category: table.kind.badge(),
+                title: table.qualified_name(),
+                subtitle: if cols_preview.is_empty() {
+                    format!("Preview {}", table.name)
+                } else {
+                    format!("Columns: {cols_preview}")
+                },
+                shortcut: None,
+                action: PaletteAction::PreviewTable(table.clone()),
+            });
+        }
+    }
+
+    // Saved .sql scripts
+    for script in scripts {
+        candidates.push(PaletteItem {
+            category: "SCRIPT",
+            title: script.name.clone(),
+            subtitle: script.path.display().to_string(),
+            shortcut: None,
+            action: PaletteAction::OpenScript(script.path.clone()),
+        });
+    }
+
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return candidates.into_iter().take(24).collect();
+    }
+
+    let mut scored: Vec<(i32, PaletteItem)> = candidates
+        .into_iter()
+        .filter_map(|item| {
+            let title_score = fuzzy_score(trimmed, &item.title);
+            let sub_score = fuzzy_score(trimmed, &item.subtitle).map(|s| s - 8);
+            let cat_score = fuzzy_score(trimmed, item.category).map(|s| s - 12);
+            let best = [title_score, sub_score, cat_score]
+                .into_iter()
+                .flatten()
+                .max()?;
+            Some((best, item))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    scored.into_iter().take(20).map(|(_, item)| item).collect()
+}

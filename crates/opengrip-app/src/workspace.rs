@@ -1,8 +1,9 @@
-use crate::results_table::QueryTableDelegate;
+use crate::palette::{PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
+use crate::tabs::{QueryTab, StatementResult, TabKind};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::input::{Editor, Input, InputEvent, InputState};
+use gpui_kit::component::table::DataTable;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, Theme, ThemeMode, h_flex, h_resizable, resizable_panel, v_flex,
     v_resizable,
@@ -10,20 +11,26 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use opengrip_core::{
-    CancelHandle, ConnectionConfig, ConnectionTarget, DatabaseDriver, EngineKind, EnvironmentTag,
-    QueryResult, SchemaInfo, SshAuth, SshTunnelConfig, SslMode, TableInfo,
+    ConnectionConfig, ConnectionTarget, DatabaseDriver, EngineKind, EnvironmentTag, SchemaInfo,
+    SshAuth, SshTunnelConfig, SslMode, TableInfo,
 };
-use opengrip_sql::{SafetyWarning, analyze_sql};
-use opengrip_storage::{NewHistoryEntry, QueryHistoryEntry, WorkspaceStore};
+use opengrip_sql::{SafetyWarning, analyze_sql, split_statements, statement_at_offset};
+use opengrip_storage::{
+    NewHistoryEntry, QueryHistoryEntry, SavedScript, WorkspaceStore, default_scripts_dir,
+    list_scripts, read_script, write_script,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
 const DEFAULT_MAX_ROWS: usize = 5_000;
+const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
 
-const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip! Press Cmd+Enter (or click Run) to execute.
--- Drop any .sqlite or .sql file onto this window, or press Cmd+K to connect to Postgres/SQLite.
+const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.3!
+-- Cmd+Enter runs the statement under cursor (or selection).
+-- Cmd+Shift+Enter runs the entire script with multi-result tabs.
+-- Press Cmd+K for the Command Palette, Cmd+T for a new tab, Cmd+S to save as .sql.
 SELECT
     o.name AS organization,
     p.slug AS project,
@@ -36,11 +43,33 @@ JOIN organizations o ON o.id = p.org_id
 LEFT JOIN deployments d ON d.project_id = p.id
 GROUP BY p.id
 ORDER BY p.monthly_requests DESC;
+
+SELECT
+    role,
+    COUNT(*) AS member_count
+FROM users
+GROUP BY role
+ORDER BY member_count DESC;
 "#;
 
 actions!(
     opengrip,
-    [RunQuery, CancelQuery, ToggleConnect, RefreshSchema, Quit]
+    [
+        RunQuery,
+        RunScript,
+        CancelQuery,
+        TogglePalette,
+        ToggleConnect,
+        NewTab,
+        CloseTab,
+        SaveScript,
+        RefreshSchema,
+        DismissOverlay,
+        PaletteUp,
+        PaletteDown,
+        PaletteConfirm,
+        Quit
+    ]
 );
 
 #[derive(Clone)]
@@ -71,19 +100,22 @@ pub struct OpenGripWorkspace {
     expanded_tables: HashSet<String>,
     selected_table: Option<String>,
 
-    editor_state: Entity<EditorState>,
-    table_state: Entity<TableState<QueryTableDelegate>>,
+    scripts_dir: PathBuf,
+    saved_scripts: Vec<SavedScript>,
 
-    is_running: bool,
-    active_cancel: Option<CancelHandle>,
-    last_result: Option<QueryResult>,
-    last_error: Option<String>,
+    tabs: Vec<QueryTab>,
+    active_tab_idx: usize,
+    next_console_num: usize,
+
     status_notice: Option<String>,
-    safety_warnings: Vec<SafetyWarning>,
-
     bottom_tab: BottomTab,
     history_entries: Vec<QueryHistoryEntry>,
     history_search_input: Entity<InputState>,
+
+    show_palette: bool,
+    palette_input: Entity<InputState>,
+    palette_items: Vec<PaletteItem>,
+    palette_selected: usize,
 
     show_connect_panel: bool,
     connect_engine: ConnectFormEngine,
@@ -103,6 +135,7 @@ pub struct OpenGripWorkspace {
     is_connecting: bool,
 
     is_dark: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl OpenGripWorkspace {
@@ -113,6 +146,17 @@ impl OpenGripWorkspace {
                 WorkspaceStore::open_in_memory().expect("In-memory workspace store must open")
             }),
         );
+
+        let scripts_dir = store
+            .get_setting(SCRIPTS_DIR_SETTING_KEY)
+            .ok()
+            .flatten()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| {
+                default_scripts_dir().unwrap_or_else(|_| PathBuf::from("/tmp/opengrip-scripts"))
+            });
+        let saved_scripts = list_scripts(&scripts_dir).unwrap_or_default();
 
         let demo_config = ConnectionConfig::demo_sqlite();
         let demo_id = demo_config.id;
@@ -137,21 +181,22 @@ impl OpenGripWorkspace {
 
         let history_entries = store.list_history(None, 100).unwrap_or_default();
 
-        let editor_state = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("sql")
-                .default_value(DEMO_INITIAL_SQL)
-        });
-
-        let table_state = cx.new(|cx| {
-            TableState::new(QueryTableDelegate::empty(), window, cx)
-                .cell_selectable(true)
-                .row_selectable(true)
-                .col_resizable(true)
-        });
+        let first_tab = QueryTab::new(
+            "console-1.sql",
+            TabKind::Console,
+            demo_id,
+            DEMO_INITIAL_SQL,
+            None,
+            window,
+            cx,
+        );
 
         let history_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter history by SQL or connection...")
+        });
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Jump to table, connection, script, or command...")
         });
 
         let connect_name_input = cx.new(|cx| {
@@ -159,16 +204,13 @@ impl OpenGripWorkspace {
                 .placeholder("Connection name (e.g. Prod Postgres)")
                 .default_value("Local Postgres")
         });
-
         let connect_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Folder (optional)"));
-
         let connect_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("postgres://user:pass@localhost:5432/postgres?sslmode=prefer")
                 .default_value("postgres://postgres@localhost:5432/postgres")
         });
-
         let connect_ssh_host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("bastion.example.com:22"));
         let connect_ssh_user_input = cx.new(|cx| {
@@ -182,11 +224,26 @@ impl OpenGripWorkspace {
                 .default_value("~/.ssh/id_ed25519")
         });
 
+        let hist_sub = cx.subscribe(&history_search_input, |ws, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                ws.reload_history(cx);
+            }
+        });
+        let pal_sub = cx.subscribe_in(
+            &palette_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => ws.refresh_palette_items(cx),
+                InputEvent::PressEnter { .. } => ws.confirm_palette_selection(window, cx),
+                _ => {}
+            },
+        );
+
         let saved_count = connections.len().saturating_sub(1);
         let init_notice = if saved_count > 0 {
-            format!("Ready — Demo SQLite active · {saved_count} saved connection(s) loaded")
+            format!("Ready — Demo SQLite · {saved_count} saved connection(s) · ⌘K Palette")
         } else {
-            "Ready — connected to built-in Demo SQLite".to_string()
+            "Ready — Demo SQLite active · Press ⌘K for Command Palette".to_string()
         };
 
         let mut workspace = Self {
@@ -197,17 +254,19 @@ impl OpenGripWorkspace {
             schemas: Vec::new(),
             expanded_tables: HashSet::new(),
             selected_table: None,
-            editor_state,
-            table_state,
-            is_running: false,
-            active_cancel: None,
-            last_result: None,
-            last_error: None,
+            scripts_dir,
+            saved_scripts,
+            tabs: vec![first_tab],
+            active_tab_idx: 0,
+            next_console_num: 2,
             status_notice: Some(init_notice),
-            safety_warnings: Vec::new(),
             bottom_tab: BottomTab::Results,
             history_entries,
             history_search_input,
+            show_palette: false,
+            palette_input,
+            palette_items: Vec::new(),
+            palette_selected: 0,
             show_connect_panel: false,
             connect_engine: ConnectFormEngine::Postgres,
             connect_read_only: false,
@@ -225,17 +284,32 @@ impl OpenGripWorkspace {
             connect_error: None,
             is_connecting: false,
             is_dark: true,
+            _subscriptions: vec![hist_sub, pal_sub],
         };
 
         workspace.refresh_schema(cx);
-        workspace.run_editor_query(cx);
+        workspace.run_active_tab_smart(cx);
         workspace
     }
 
+    fn active_tab(&self) -> &QueryTab {
+        &self.tabs[self.active_tab_idx]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut QueryTab {
+        &mut self.tabs[self.active_tab_idx]
+    }
+
+    fn tab_idx_by_id(&self, tab_id: Uuid) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == tab_id)
+    }
+
+    fn connection_by_id(&self, id: Uuid) -> Option<&ConnectionEntry> {
+        self.connections.iter().find(|c| c.config.id == id)
+    }
+
     fn active_entry(&self) -> Option<&ConnectionEntry> {
-        self.connections
-            .iter()
-            .find(|c| c.config.id == self.active_connection_id)
+        self.connection_by_id(self.active_connection_id)
     }
 
     fn active_driver(&self) -> Option<Arc<dyn DatabaseDriver>> {
@@ -248,6 +322,11 @@ impl OpenGripWorkspace {
             .unwrap_or(EngineKind::Sqlite)
     }
 
+    fn reload_scripts(&mut self, cx: &mut Context<Self>) {
+        self.saved_scripts = list_scripts(&self.scripts_dir).unwrap_or_default();
+        cx.notify();
+    }
+
     fn reload_history(&mut self, cx: &mut Context<Self>) {
         let query = self.history_search_input.read(cx).value().to_string();
         let filter = (!query.trim().is_empty()).then_some(query.as_str());
@@ -255,6 +334,234 @@ impl OpenGripWorkspace {
             self.history_entries = entries;
         }
         cx.notify();
+    }
+
+    fn refresh_palette_items(&mut self, cx: &mut Context<Self>) {
+        let query = self.palette_input.read(cx).value().to_string();
+        let configs: Vec<ConnectionConfig> = self
+            .connections
+            .iter()
+            .map(|c| c.config.clone())
+            .collect();
+        self.palette_items = build_palette_items(&query, &configs, &self.schemas, &self.saved_scripts);
+        self.palette_selected = 0;
+        cx.notify();
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_palette = true;
+        self.palette_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        self.refresh_palette_items(cx);
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_palette = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.palette_items.get(self.palette_selected).cloned() else {
+            return;
+        };
+        self.close_palette(window, cx);
+        self.execute_palette_action(item.action, window, cx);
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::PreviewTable(table) => self.preview_table(&table, window, cx),
+            PaletteAction::SwitchConnection(id) => self.switch_connection(id, cx),
+            PaletteAction::OpenScript(path) => self.open_script_tab(path, window, cx),
+            PaletteAction::NewTab => self.new_console_tab(window, cx),
+            PaletteAction::RunScript => self.run_active_tab_full_script(cx),
+            PaletteAction::SaveScript => self.save_active_tab_script(window, cx),
+            PaletteAction::ToggleConnect => {
+                self.show_connect_panel = !self.show_connect_panel;
+                self.connect_error = None;
+                cx.notify();
+            }
+            PaletteAction::RefreshSchema => self.refresh_schema(cx),
+            PaletteAction::ReconnectActive => self.reconnect_active_connection(cx),
+            PaletteAction::ShowHistory => {
+                self.bottom_tab = BottomTab::History;
+                self.reload_history(cx);
+            }
+            PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
+        }
+    }
+
+    fn new_console_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = format!("console-{}.sql", self.next_console_num);
+        self.next_console_num += 1;
+        let tab = QueryTab::new(
+            title,
+            TabKind::Console,
+            self.active_connection_id,
+            "-- New SQL console\n",
+            None,
+            window,
+            cx,
+        );
+        self.tabs.push(tab);
+        self.active_tab_idx = self.tabs.len() - 1;
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return;
+        }
+        if let Some(cancel) = self.tabs[idx].active_cancel.take() {
+            cancel.cancel();
+        }
+        self.tabs.remove(idx);
+        if self.active_tab_idx >= self.tabs.len() {
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+        let next_conn = self.active_tab().connection_id;
+        if next_conn != self.active_connection_id {
+            self.active_connection_id = next_conn;
+            self.refresh_schema(cx);
+        }
+        cx.notify();
+    }
+
+    fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active_tab_idx = idx;
+        let tab_conn = self.tabs[idx].connection_id;
+        if tab_conn != self.active_connection_id {
+            self.active_connection_id = tab_conn;
+            self.refresh_schema(cx);
+        }
+        cx.notify();
+    }
+
+    fn open_script_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.file_path.as_ref() == Some(&path))
+        {
+            self.select_tab(existing_idx, cx);
+            return;
+        }
+
+        match read_script(&path) {
+            Ok(contents) => {
+                let title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "script.sql".to_string());
+                let tab = QueryTab::new(
+                    title,
+                    TabKind::Console,
+                    self.active_connection_id,
+                    contents,
+                    Some(path.clone()),
+                    window,
+                    cx,
+                );
+                self.tabs.push(tab);
+                self.active_tab_idx = self.tabs.len() - 1;
+                self.status_notice = Some(format!("Opened {}", path.display()));
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed to open script: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn save_active_tab_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        let contents = self.active_tab().editor_state.read(cx).value().to_string();
+        if let Some(existing_path) = self.active_tab().file_path.clone() {
+            match write_script(&existing_path, &contents) {
+                Ok(()) => {
+                    self.status_notice = Some(format!("Saved {}", existing_path.display()));
+                    self.reload_scripts(cx);
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let suggested = self.active_tab().title.clone();
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("sql");
+            }
+            let write_res = write_script(&path, &contents);
+            let _ = this.update(cx, |ws, cx| {
+                match write_res {
+                    Ok(()) => {
+                        if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "script.sql".to_string());
+                            ws.tabs[idx].title = name;
+                            ws.tabs[idx].file_path = Some(path.clone());
+                        }
+                        ws.status_notice = Some(format!("Saved {}", path.display()));
+                        ws.reload_scripts(cx);
+                    }
+                    Err(err) => {
+                        ws.status_notice = Some(format!("Save failed: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn choose_scripts_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose SQL Scripts Folder (Git-friendly)".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.scripts_dir = dir.clone();
+                let _ = ws
+                    .store
+                    .set_setting(SCRIPTS_DIR_SETTING_KEY, &dir.display().to_string());
+                ws.status_notice = Some(format!("Scripts folder: {}", dir.display()));
+                ws.reload_scripts(cx);
+            });
+        })
+        .detach();
     }
 
     fn refresh_schema(&mut self, cx: &mut Context<Self>) {
@@ -275,10 +582,9 @@ impl OpenGripWorkspace {
                 match outcome {
                     Ok(schemas) => {
                         ws.schemas = schemas;
-                        ws.last_error = None;
                     }
                     Err(err) => {
-                        ws.last_error = Some(format!("Schema load failed: {err}"));
+                        ws.active_tab_mut().last_error = Some(format!("Schema load failed: {err}"));
                     }
                 }
                 cx.notify();
@@ -287,114 +593,193 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn run_editor_query(&mut self, cx: &mut Context<Self>) {
-        let sql = self.editor_state.read(cx).value().to_string();
-        self.execute_sql(sql, cx);
+    /// Runs the selected SQL if a selection exists, otherwise runs only the statement under the cursor.
+    fn run_active_tab_smart(&mut self, cx: &mut Context<Self>) {
+        let (selected, full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (
+                ed.selected_text().to_string(),
+                ed.value().to_string(),
+                ed.cursor(),
+            )
+        };
+
+        let target_sql = if !selected.trim().is_empty() {
+            selected.trim().to_string()
+        } else {
+            statement_at_offset(&full_sql, cursor).to_string()
+        };
+
+        if !target_sql.is_empty() {
+            self.execute_statements_in_active_tab(vec![target_sql], cx);
+        }
     }
 
-    fn execute_sql(&mut self, sql: String, cx: &mut Context<Self>) {
-        let trimmed = sql.trim();
-        if trimmed.is_empty() {
+    /// Runs every statement in the active tab sequentially, creating multi-result tabs.
+    fn run_active_tab_full_script(&mut self, cx: &mut Context<Self>) {
+        let full_sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let statements: Vec<String> = split_statements(&full_sql)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if statements.is_empty() {
             return;
         }
-        let Some(entry) = self.active_entry().cloned() else {
-            self.last_error = Some("No active database connection".to_string());
+        self.execute_statements_in_active_tab(statements, cx);
+    }
+
+    fn execute_statements_in_active_tab(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        let conn_id = self.active_tab().connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            self.active_tab_mut().last_error = Some("No active database connection".to_string());
             cx.notify();
             return;
         };
         let Some(driver) = entry.driver else {
-            self.last_error = Some("Connection is not active yet — click it in the sidebar to connect.".to_string());
+            self.active_tab_mut().last_error =
+                Some("Connection is disconnected — click it in the sidebar to connect.".to_string());
             cx.notify();
             return;
         };
 
         let engine = entry.config.engine();
-        let conn_id = entry.config.id;
         let conn_name = entry.config.name.clone();
-        let analysis = analyze_sql(trimmed, engine);
-        self.safety_warnings = analysis.warnings;
-        self.is_running = true;
-        self.last_error = None;
+        let mut combined_warnings = Vec::new();
+        let mut any_write = false;
+        for sql in &statements {
+            let analysis = analyze_sql(sql, engine);
+            any_write |= analysis.is_write;
+            combined_warnings.extend(analysis.warnings);
+        }
+
+        let stmt_count = statements.len();
+        {
+            let tab = self.active_tab_mut();
+            tab.safety_warnings = combined_warnings;
+            tab.is_running = true;
+            tab.last_error = None;
+            tab.active_cancel = driver.cancel_handle();
+        }
         self.bottom_tab = BottomTab::Results;
-        self.status_notice = Some("Running query...".to_string());
-        self.active_cancel = driver.cancel_handle();
+        self.status_notice = Some(if stmt_count > 1 {
+            format!("Running {stmt_count} statements...")
+        } else {
+            "Running query...".to_string()
+        });
         cx.notify();
 
-        let sql_owned = trimmed.to_string();
-        let sql_for_history = sql_owned.clone();
         let rx = runtime::spawn_db(async move {
-            driver.execute_query(&sql_owned, DEFAULT_MAX_ROWS).await
+            let mut outcomes = Vec::with_capacity(statements.len());
+            for (idx, sql) in statements.into_iter().enumerate() {
+                match driver.execute_query(&sql, DEFAULT_MAX_ROWS).await {
+                    Ok(res) => outcomes.push((idx + 1, sql, Ok(res))),
+                    Err(err) => {
+                        outcomes.push((idx + 1, sql, Err(err.to_string())));
+                        break;
+                    }
+                }
+            }
+            outcomes
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(outcome) = rx.await else {
+            let Ok(outcomes) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                ws.is_running = false;
-                ws.active_cancel = None;
+                let mut results = Vec::new();
+                let mut total_ms = 0u64;
+                let mut err_out: Option<String> = None;
 
-                match outcome {
-                    Ok(result) => {
-                        let row_count = result
-                            .rows_affected
-                            .or_else(|| Some(result.rows.len() as u64));
-                        let _ = ws.store.record_history(&NewHistoryEntry {
-                            connection_id: conn_id,
-                            connection_name: conn_name,
-                            engine,
-                            sql: sql_for_history,
-                            elapsed_ms: result.elapsed_ms,
-                            row_count,
-                            succeeded: true,
-                            error_message: None,
-                        });
+                for (num, sql, res) in outcomes {
+                    match res {
+                        Ok(qres) => {
+                            total_ms += qres.elapsed_ms;
+                            let row_count = qres
+                                .rows_affected
+                                .or_else(|| Some(qres.rows.len() as u64));
+                            let _ = ws.store.record_history(&NewHistoryEntry {
+                                connection_id: conn_id,
+                                connection_name: conn_name.clone(),
+                                engine,
+                                sql,
+                                elapsed_ms: qres.elapsed_ms,
+                                row_count,
+                                succeeded: true,
+                                error_message: None,
+                            });
+                            let label = if stmt_count == 1 {
+                                "Result".to_string()
+                            } else {
+                                format!("Result {num}")
+                            };
+                            results.push(StatementResult {
+                                label,
+                                result: qres,
+                            });
+                        }
+                        Err(err_str) => {
+                            let _ = ws.store.record_history(&NewHistoryEntry {
+                                connection_id: conn_id,
+                                connection_name: conn_name.clone(),
+                                engine,
+                                sql,
+                                elapsed_ms: 0,
+                                row_count: None,
+                                succeeded: false,
+                                error_message: Some(err_str.clone()),
+                            });
+                            err_out = Some(err_str);
+                        }
+                    }
+                }
 
-                        let notice = if let Some(affected) = result.rows_affected {
+                if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
+                    let tab = &mut ws.tabs[tab_idx];
+                    tab.is_running = false;
+                    tab.active_cancel = None;
+                    tab.last_error = err_out.clone();
+                    if !results.is_empty() {
+                        tab.results = results;
+                        tab.active_result_idx = 0;
+                        tab.sync_active_result_to_table(cx);
+                    }
+                }
+
+                if let Some(err) = err_out {
+                    ws.status_notice = Some(format!("Query failed: {err}"));
+                } else if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
+                    let count = ws.tabs[tab_idx].results.len();
+                    if count > 1 {
+                        ws.status_notice =
+                            Some(format!("Executed {count} statements in {total_ms} ms"));
+                    } else if let Some(res) = ws.tabs[tab_idx].active_result() {
+                        ws.status_notice = Some(if let Some(affected) = res.rows_affected {
                             format!(
                                 "Executed OK — {affected} row(s) affected in {} ms",
-                                result.elapsed_ms
+                                res.elapsed_ms
                             )
-                        } else if result.truncated {
+                        } else if res.truncated {
                             format!(
                                 "Showing first {} rows (truncated) · {} ms",
-                                result.rows.len(),
-                                result.elapsed_ms
+                                res.rows.len(),
+                                res.elapsed_ms
                             )
                         } else {
                             format!(
                                 "{} row(s) · {} col(s) · {} ms",
-                                result.rows.len(),
-                                result.columns.len(),
-                                result.elapsed_ms
+                                res.rows.len(),
+                                res.columns.len(),
+                                res.elapsed_ms
                             )
-                        };
-                        ws.status_notice = Some(notice);
-                        ws.last_result = Some(result.clone());
-                        ws.table_state.update(cx, |table, cx| {
-                            table.delegate_mut().set_result(result);
-                            table.refresh(cx);
                         });
-                        if analysis.is_write {
-                            ws.refresh_schema(cx);
-                        }
                     }
-                    Err(err) => {
-                        let err_str = err.to_string();
-                        let _ = ws.store.record_history(&NewHistoryEntry {
-                            connection_id: conn_id,
-                            connection_name: conn_name,
-                            engine,
-                            sql: sql_for_history,
-                            elapsed_ms: 0,
-                            row_count: None,
-                            succeeded: false,
-                            error_message: Some(err_str.clone()),
-                        });
-                        ws.last_error = Some(err_str);
-                        ws.status_notice = Some("Query failed".to_string());
+                    if any_write {
+                        ws.refresh_schema(cx);
                     }
                 }
+
                 ws.reload_history(cx);
                 cx.notify();
             });
@@ -402,20 +787,15 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn cancel_query(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.active_cancel.take() {
+    fn cancel_active_query(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.active_tab_mut().active_cancel.take() {
             cancel.cancel();
             self.status_notice = Some("Cancelling query...".to_string());
             cx.notify();
         }
     }
 
-    fn preview_table(
-        &mut self,
-        table: &TableInfo,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn preview_table(&mut self, table: &TableInfo, window: &mut Window, cx: &mut Context<Self>) {
         let qname = match self.active_engine() {
             EngineKind::Sqlite => format!("\"{}\"", table.name.replace('"', "\"\"")),
             EngineKind::Postgres => {
@@ -432,35 +812,81 @@ impl OpenGripWorkspace {
         };
 
         let sql = format!("SELECT * FROM {qname} LIMIT 200;");
-        self.selected_table = Some(table.qualified_name());
-        self.editor_state.update(cx, |ed, cx| {
-            ed.set_value(sql.clone(), window, cx);
-        });
-        self.execute_sql(sql, cx);
+        let title = table.qualified_name();
+        self.selected_table = Some(title.clone());
+
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.kind == TabKind::TableViewer
+                && t.title == title
+                && t.connection_id == self.active_connection_id
+        }) {
+            self.active_tab_idx = existing_idx;
+            self.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(sql.clone(), window, cx);
+            });
+        } else {
+            let tab = QueryTab::new(
+                title,
+                TabKind::TableViewer,
+                self.active_connection_id,
+                sql.clone(),
+                None,
+                window,
+                cx,
+            );
+            self.tabs.push(tab);
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+
+        self.execute_statements_in_active_tab(vec![sql], cx);
     }
 
     fn switch_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(entry) = self.connections.iter().find(|c| c.config.id == id).cloned() else {
+        let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
 
         if entry.driver.is_some() {
             self.active_connection_id = id;
+            self.active_tab_mut().connection_id = id;
             self.schemas.clear();
             self.expanded_tables.clear();
             self.selected_table = None;
-            self.last_error = None;
+            self.active_tab_mut().last_error = None;
             self.status_notice = Some(format!("Switched to {}", entry.config.name));
             self.refresh_schema(cx);
             cx.notify();
             return;
         }
 
-        // Lazy-connect a saved connection (handles TLS + SSH tunnel automatically)
+        self.connect_existing_entry(id, cx);
+    }
+
+    fn reconnect_active_connection(&mut self, cx: &mut Context<Self>) {
+        let id = self.active_connection_id;
+        if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            if entry.is_demo {
+                if let Ok(driver) = opengrip_drivers::connect_demo() {
+                    entry.driver = Some(driver);
+                    self.status_notice = Some("Reset built-in Demo SQLite database".to_string());
+                    self.refresh_schema(cx);
+                    cx.notify();
+                }
+                return;
+            }
+            entry.driver = None;
+        }
+        self.connect_existing_entry(id, cx);
+    }
+
+    fn connect_existing_entry(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
         let cfg = entry.config.clone();
         let name = cfg.name.clone();
         self.is_connecting = true;
-        self.last_error = None;
+        self.active_tab_mut().last_error = None;
         self.status_notice = Some(format!("Connecting to {name}..."));
         cx.notify();
 
@@ -478,21 +904,21 @@ impl OpenGripWorkspace {
                 ws.is_connecting = false;
                 match outcome {
                     Ok(driver) => {
-                        if let Some(slot) =
-                            ws.connections.iter_mut().find(|c| c.config.id == id)
-                        {
+                        if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == id) {
                             slot.driver = Some(driver);
                         }
                         ws.active_connection_id = id;
+                        ws.active_tab_mut().connection_id = id;
                         ws.schemas.clear();
                         ws.expanded_tables.clear();
                         ws.selected_table = None;
-                        ws.last_error = None;
+                        ws.active_tab_mut().last_error = None;
                         ws.status_notice = Some(format!("Connected to {name}"));
                         ws.refresh_schema(cx);
                     }
                     Err(err) => {
-                        ws.last_error = Some(format!("Failed to connect to {name}: {err}"));
+                        ws.active_tab_mut().last_error =
+                            Some(format!("Failed to connect to {name}: {err}"));
                         ws.status_notice = Some(format!("Connection failed ({name})"));
                     }
                 }
@@ -503,10 +929,13 @@ impl OpenGripWorkspace {
     }
 
     fn delete_saved_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if let Some(entry) = self.connections.iter().find(|c| c.config.id == id) {
-            if entry.is_demo {
-                return;
-            }
+        if self
+            .connections
+            .iter()
+            .find(|c| c.config.id == id)
+            .is_some_and(|e| e.is_demo)
+        {
+            return;
         }
         let _ = self.store.delete_connection(id);
         self.connections.retain(|c| c.config.id != id);
@@ -624,13 +1053,7 @@ impl OpenGripWorkspace {
                 .unwrap_or_default();
 
             if ext == "sql" {
-                if let Ok(contents) = std::fs::read_to_string(path) {
-                    self.editor_state.update(cx, |ed, cx| {
-                        ed.set_value(contents, window, cx);
-                    });
-                    self.status_notice = Some(format!("Loaded SQL file: {}", path.display()));
-                    cx.notify();
-                }
+                self.open_script_tab(path.clone(), window, cx);
                 return;
             }
 
@@ -648,7 +1071,12 @@ impl OpenGripWorkspace {
 
     fn submit_new_connection(&mut self, cx: &mut Context<Self>) {
         let name = self.connect_name_input.read(cx).value().trim().to_string();
-        let folder = self.connect_folder_input.read(cx).value().trim().to_string();
+        let folder = self
+            .connect_folder_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
 
         if target_str.is_empty() {
@@ -757,12 +1185,7 @@ impl OpenGripWorkspace {
         self.connect_and_add(cfg, persist, cx);
     }
 
-    fn connect_and_add(
-        &mut self,
-        cfg: ConnectionConfig,
-        persist: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn connect_and_add(&mut self, cfg: ConnectionConfig, persist: bool, cx: &mut Context<Self>) {
         self.is_connecting = true;
         self.connect_error = None;
         self.status_notice = Some(format!("Connecting to {}...", cfg.name));
@@ -816,17 +1239,21 @@ impl OpenGripWorkspace {
     }
 
     fn copy_results_csv(&mut self, cx: &mut Context<Self>) {
-        if let Some(res) = &self.last_result {
-            cx.write_to_clipboard(ClipboardItem::new_string(res.to_csv()));
-            self.status_notice = Some(format!("Copied {} rows as CSV", res.rows.len()));
+        if let Some(res) = self.active_tab().active_result() {
+            let csv = res.to_csv();
+            let count = res.rows.len();
+            cx.write_to_clipboard(ClipboardItem::new_string(csv));
+            self.status_notice = Some(format!("Copied {count} rows as CSV"));
             cx.notify();
         }
     }
 
     fn copy_results_json(&mut self, cx: &mut Context<Self>) {
-        if let Some(res) = &self.last_result {
-            cx.write_to_clipboard(ClipboardItem::new_string(res.to_json_pretty()));
-            self.status_notice = Some(format!("Copied {} rows as JSON", res.rows.len()));
+        if let Some(res) = self.active_tab().active_result() {
+            let json = res.to_json_pretty();
+            let count = res.rows.len();
+            cx.write_to_clipboard(ClipboardItem::new_string(json));
+            self.status_notice = Some(format!("Copied {count} rows as JSON"));
             cx.notify();
         }
     }
@@ -842,6 +1269,15 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    fn env_colors(&self, env: EnvironmentTag, cx: &App) -> (Hsla, Hsla) {
+        match env {
+            EnvironmentTag::Production => (cx.theme().danger, cx.theme().danger_foreground),
+            EnvironmentTag::Staging => (cx.theme().warning, cx.theme().background),
+            EnvironmentTag::Development => (cx.theme().info, cx.theme().background),
+            EnvironmentTag::Local => (cx.theme().muted, cx.theme().muted_foreground),
+        }
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_entry();
         let active_name = active
@@ -855,13 +1291,9 @@ impl OpenGripWorkspace {
             .unwrap_or(EnvironmentTag::Local);
         let is_read_only = active.is_some_and(|e| e.config.read_only);
         let has_ssh = active.is_some_and(|e| e.config.ssh_tunnel.is_some());
-        let has_rows = self.last_result.as_ref().is_some_and(|r| !r.rows.is_empty());
-
-        let (env_bg, env_fg) = match env_tag {
-            EnvironmentTag::Production => (cx.theme().danger, cx.theme().danger_foreground),
-            EnvironmentTag::Staging => (cx.theme().warning, cx.theme().background),
-            _ => (cx.theme().muted, cx.theme().muted_foreground),
-        };
+        let tab = self.active_tab();
+        let has_rows = tab.active_result().is_some_and(|r| !r.rows.is_empty());
+        let (env_bg, env_fg) = self.env_colors(env_tag, cx);
 
         h_flex()
             .w_full()
@@ -943,25 +1375,41 @@ impl OpenGripWorkspace {
                     .gap_1p5()
                     .items_center()
                     .child(
-                        Button::new("run-query")
+                        Button::new("run-smart")
                             .primary()
                             .small()
-                            .label(if self.is_running {
+                            .label(if tab.is_running {
                                 "Running..."
                             } else {
                                 "▶ Run (⌘↵)"
                             })
-                            .on_click(cx.listener(|ws, _, _, cx| ws.run_editor_query(cx))),
+                            .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
                     )
-                    .when(self.is_running, |this| {
+                    .child(
+                        Button::new("run-all")
+                            .secondary()
+                            .small()
+                            .label("▶▶ Script")
+                            .on_click(
+                                cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx)),
+                            ),
+                    )
+                    .when(tab.is_running, |this| {
                         this.child(
                             Button::new("cancel-query")
                                 .danger()
                                 .small()
                                 .label("Stop")
-                                .on_click(cx.listener(|ws, _, _, cx| ws.cancel_query(cx))),
+                                .on_click(cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx))),
                         )
                     })
+                    .child(
+                        Button::new("palette-btn")
+                            .small()
+                            .ghost()
+                            .label("⌘K Palette")
+                            .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx))),
+                    )
                     .child(
                         Button::new("connect-btn")
                             .small()
@@ -977,25 +1425,27 @@ impl OpenGripWorkspace {
                             })),
                     )
                     .child(
-                        Button::new("refresh-schema")
+                        Button::new("reconnect-btn")
                             .ghost()
                             .small()
-                            .label("↻ Schema")
-                            .on_click(cx.listener(|ws, _, _, cx| ws.refresh_schema(cx))),
+                            .label("↻ Reconnect")
+                            .on_click(
+                                cx.listener(|ws, _, _, cx| ws.reconnect_active_connection(cx)),
+                            ),
                     )
                     .when(has_rows, |this| {
                         this.child(
                             Button::new("copy-csv")
                                 .ghost()
                                 .small()
-                                .label("Copy CSV")
+                                .label("CSV")
                                 .on_click(cx.listener(|ws, _, _, cx| ws.copy_results_csv(cx))),
                         )
                         .child(
                             Button::new("copy-json")
                                 .ghost()
                                 .small()
-                                .label("Copy JSON")
+                                .label("JSON")
                                 .on_click(cx.listener(|ws, _, _, cx| ws.copy_results_json(cx))),
                         )
                     })
@@ -1003,7 +1453,7 @@ impl OpenGripWorkspace {
                         Button::new("toggle-theme")
                             .ghost()
                             .small()
-                            .label(if self.is_dark { "☀ Light" } else { "☾ Dark" })
+                            .label(if self.is_dark { "☀" } else { "☾" })
                             .on_click(cx.listener(|ws, _, window, cx| {
                                 ws.toggle_theme(window, cx);
                             })),
@@ -1537,13 +1987,59 @@ impl OpenGripWorkspace {
             }
         }
 
+        let mut scripts_list = v_flex().w_full().gap_0p5();
+        if self.saved_scripts.is_empty() {
+            scripts_list = scripts_list.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Press ⌘S to save a .sql script"),
+            );
+        } else {
+            for script in &self.saved_scripts {
+                let path = script.path.clone();
+                let is_open = self.active_tab().file_path.as_ref() == Some(&path);
+                scripts_list = scripts_list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("script-{}", script.name)))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .when(is_open, |el| el.bg(cx.theme().sidebar_accent))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.open_script_tab(path.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().info)
+                                .child("SQL"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(script.name.clone()),
+                        ),
+                );
+            }
+        }
+
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .p_2()
-            .gap_3()
+            .gap_2p5()
             .overflow_hidden()
             .child(
                 v_flex()
@@ -1559,12 +2055,7 @@ impl OpenGripWorkspace {
                     )
                     .child(conn_list),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(1.))
-                    .bg(cx.theme().sidebar_border),
-            )
+            .child(div().w_full().h(px(1.)).bg(cx.theme().sidebar_border))
             .child(
                 v_flex()
                     .id("schema-scroll")
@@ -1573,32 +2064,152 @@ impl OpenGripWorkspace {
                     .overflow_y_scroll()
                     .child(schema_tree),
             )
+            .child(div().w_full().h(px(1.)).bg(cx.theme().sidebar_border))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_h(px(160.))
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("SCRIPTS (.sql)"),
+                            )
+                            .child(
+                                Button::new("choose-scripts-dir")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Folder...")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.choose_scripts_folder(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("scripts-scroll")
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(scripts_list),
+                    ),
+            )
     }
 
     fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab();
+        let can_close = self.tabs.len() > 1;
+
+        let mut tab_strip = h_flex().gap_1().items_center().overflow_hidden();
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let is_active = idx == self.active_tab_idx;
+            let env_tag = self
+                .connection_by_id(tab.connection_id)
+                .map(|c| c.config.environment)
+                .unwrap_or(EnvironmentTag::Local);
+            let (dot_color, _) = self.env_colors(env_tag, cx);
+            let badge_prefix = if tab.kind == TabKind::TableViewer {
+                "⊞ "
+            } else {
+                ""
+            };
+
+            tab_strip = tab_strip.child(
+                h_flex()
+                    .id(SharedString::from(format!("editor-tab-{}", tab.id)))
+                    .h(px(26.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_t_md()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        cx.theme().tab_active
+                    } else {
+                        cx.theme().tab
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        cx.theme().border
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .on_click(cx.listener(move |ws, _, _, cx| ws.select_tab(idx, cx)))
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                cx.theme().tab_active_foreground
+                            } else {
+                                cx.theme().tab_foreground
+                            })
+                            .child(format!("{badge_prefix}{}", tab.title)),
+                    )
+                    .when(can_close, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("close-tab-{}", tab.id)))
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(move |ws, _, _, cx| ws.close_tab(idx, cx))),
+                        )
+                    }),
+            );
+        }
+
+        tab_strip = tab_strip.child(
+            Button::new("add-console-tab")
+                .ghost()
+                .xsmall()
+                .label("+")
+                .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
+        );
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(30.))
-                    .px_3()
+                    .h(px(34.))
+                    .px_2()
                     .items_center()
                     .justify_between()
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(tab_strip)
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().foreground)
-                                    .child("console.sql"),
+                                Button::new("save-script-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Save (⌘S)")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.save_active_tab_script(window, cx);
+                                    })),
                             )
                             .child(
                                 div()
@@ -1610,16 +2221,10 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("SQL · Tree-sitter"),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("⌘↵ Run Query · Drop .sqlite/.sql files"),
                     ),
             )
-            .when(!self.safety_warnings.is_empty(), |this| {
-                let warning_text = self
+            .when(!active_tab.safety_warnings.is_empty(), |this| {
+                let warning_text = active_tab
                     .safety_warnings
                     .iter()
                     .map(SafetyWarning::message)
@@ -1644,7 +2249,7 @@ impl OpenGripWorkspace {
                     .p_1()
                     .overflow_hidden()
                     .child(
-                        Editor::new(&self.editor_state)
+                        Editor::new(&active_tab.editor_state)
                             .bordered(false)
                             .h(relative(1.)),
                     ),
@@ -1740,7 +2345,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("Load")
                                     .on_click(cx.listener(move |ws, _, window, cx| {
-                                        ws.editor_state.update(cx, |ed, cx| {
+                                        ws.active_tab().editor_state.update(cx, |ed, cx| {
                                             ed.set_value(sql_load.clone(), window, cx);
                                         });
                                         ws.status_notice =
@@ -1757,10 +2362,13 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("▶ Run")
                                     .on_click(cx.listener(move |ws, _, window, cx| {
-                                        ws.editor_state.update(cx, |ed, cx| {
+                                        ws.active_tab().editor_state.update(cx, |ed, cx| {
                                             ed.set_value(sql_run.clone(), window, cx);
                                         });
-                                        ws.execute_sql(sql_run.clone(), cx);
+                                        ws.execute_statements_in_active_tab(
+                                            vec![sql_run.clone()],
+                                            cx,
+                                        );
                                     })),
                                 ),
                         ),
@@ -1783,12 +2391,6 @@ impl OpenGripWorkspace {
                         div()
                             .flex_1()
                             .child(Input::new(&self.history_search_input).small()),
-                    )
-                    .child(
-                        Button::new("hist-search")
-                            .small()
-                            .label("Filter")
-                            .on_click(cx.listener(|ws, _, _, cx| ws.reload_history(cx))),
                     )
                     .child(
                         Button::new("hist-clear")
@@ -1815,9 +2417,10 @@ impl OpenGripWorkspace {
     }
 
     fn render_results_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header_summary = if self.is_running {
+        let tab = self.active_tab();
+        let header_summary = if tab.is_running {
             "Executing...".to_string()
-        } else if let Some(res) = &self.last_result {
+        } else if let Some(res) = tab.active_result() {
             if let Some(affected) = res.rows_affected {
                 format!("{affected} row(s) affected · {} ms", res.elapsed_ms)
             } else {
@@ -1832,25 +2435,97 @@ impl OpenGripWorkspace {
             "No results yet".to_string()
         };
 
+        let mut bottom_tabs = h_flex().gap_1().items_center();
+        if tab.results.len() <= 1 {
+            bottom_tabs = bottom_tabs.child(
+                Button::new("tab-results")
+                    .xsmall()
+                    .with_variant(if self.bottom_tab == BottomTab::Results {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .label("Results")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.bottom_tab = BottomTab::Results;
+                        cx.notify();
+                    })),
+            );
+        } else {
+            for (ridx, stmt_res) in tab.results.iter().enumerate() {
+                let is_selected =
+                    self.bottom_tab == BottomTab::Results && tab.active_result_idx == ridx;
+                bottom_tabs = bottom_tabs.child(
+                    Button::new(SharedString::from(format!("res-tab-{ridx}")))
+                        .xsmall()
+                        .with_variant(if is_selected {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .label(format!(
+                            "{} ({})",
+                            stmt_res.label,
+                            stmt_res.result.rows.len()
+                        ))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.bottom_tab = BottomTab::Results;
+                            ws.active_tab_mut().active_result_idx = ridx;
+                            ws.active_tab().sync_active_result_to_table(cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        bottom_tabs = bottom_tabs.child(
+            Button::new("tab-history")
+                .xsmall()
+                .with_variant(if self.bottom_tab == BottomTab::History {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .label(format!("History ({})", self.history_entries.len()))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.bottom_tab = BottomTab::History;
+                    ws.reload_history(cx);
+                })),
+        );
+
         let body: AnyElement = match self.bottom_tab {
             BottomTab::History => self.render_history_view(cx),
             BottomTab::Results => {
-                if let Some(err) = &self.last_error {
+                if let Some(err) = &tab.last_error {
                     div()
                         .size_full()
                         .p_4()
                         .child(
                             v_flex()
                                 .p_3()
-                                .gap_1()
+                                .gap_2()
                                 .rounded_md()
                                 .bg(cx.theme().danger)
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(cx.theme().danger_foreground)
-                                        .child("SQL Error"),
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().danger_foreground)
+                                                .child("SQL / Connection Error"),
+                                        )
+                                        .child(
+                                            Button::new("err-reconnect")
+                                                .secondary()
+                                                .xsmall()
+                                                .label("↻ Reconnect")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.reconnect_active_connection(cx);
+                                                })),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1860,7 +2535,7 @@ impl OpenGripWorkspace {
                                 ),
                         )
                         .into_any_element()
-                } else if let Some(res) = &self.last_result {
+                } else if let Some(res) = tab.active_result() {
                     if res.columns.is_empty() {
                         div()
                             .size_full()
@@ -1881,7 +2556,7 @@ impl OpenGripWorkspace {
                         div()
                             .size_full()
                             .child(
-                                DataTable::new(&self.table_state)
+                                DataTable::new(&tab.table_state)
                                     .stripe(true)
                                     .bordered(true)
                                     .small(),
@@ -1896,7 +2571,7 @@ impl OpenGripWorkspace {
                         .justify_center()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Press ⌘↵ to run your SQL query")
+                        .child("Press ⌘↵ to run statement under cursor · ⌘⇧↵ to run full script")
                         .into_any_element()
                 }
             }
@@ -1916,39 +2591,7 @@ impl OpenGripWorkspace {
                     .border_t_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                Button::new("tab-results")
-                                    .xsmall()
-                                    .with_variant(if self.bottom_tab == BottomTab::Results {
-                                        ButtonVariant::Secondary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .label("Results")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.bottom_tab = BottomTab::Results;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("tab-history")
-                                    .xsmall()
-                                    .with_variant(if self.bottom_tab == BottomTab::History {
-                                        ButtonVariant::Secondary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .label(format!("History ({})", self.history_entries.len()))
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.bottom_tab = BottomTab::History;
-                                        ws.reload_history(cx);
-                                    })),
-                            ),
-                    )
+                    .child(bottom_tabs)
                     .child(
                         div()
                             .px_1()
@@ -1960,6 +2603,154 @@ impl OpenGripWorkspace {
             .child(div().flex_1().w_full().overflow_hidden().child(body))
     }
 
+    fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().w_full().gap_0p5().p_2();
+        if self.palette_items.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No matching tables, connections, scripts, or commands."),
+            );
+        } else {
+            for (idx, item) in self.palette_items.iter().enumerate() {
+                let is_selected = idx == self.palette_selected;
+                let action = item.action.clone();
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("pal-item-{idx}")))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .when(is_selected, |el| el.bg(cx.theme().list_active))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.close_palette(window, cx);
+                            ws.execute_palette_action(action.clone(), window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(54.))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().secondary_foreground)
+                                        .child(item.category),
+                                )
+                                .child(
+                                    v_flex()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(item.subtitle.clone()),
+                                        ),
+                                ),
+                        )
+                        .when_some(item.shortcut, |row, sc| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().muted)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(sc),
+                            )
+                        }),
+                );
+            }
+        }
+
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.45))
+            .flex()
+            .justify_center()
+            .pt(px(76.))
+            .on_click(cx.listener(|ws, _, window, cx| ws.close_palette(window, cx)))
+            .child(
+                v_flex()
+                    .id("palette-card")
+                    .key_context("CommandPalette")
+                    .w(px(620.))
+                    .max_h(px(460.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2p5()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(Input::new(&self.palette_input)),
+                    )
+                    .child(
+                        v_flex()
+                            .id("palette-scroll")
+                            .flex_1()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .justify_between()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("↑↓ Navigate · ↵ Select · Esc Close"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} matches", self.palette_items.len())),
+                            ),
+                    ),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let subtitle = self
             .active_entry()
@@ -1969,6 +2760,7 @@ impl OpenGripWorkspace {
             .status_notice
             .clone()
             .unwrap_or_else(|| "Ready".to_string());
+        let tab = self.active_tab();
 
         h_flex()
             .w_full()
@@ -1988,9 +2780,9 @@ impl OpenGripWorkspace {
                             .w(px(8.))
                             .h(px(8.))
                             .rounded_full()
-                            .bg(if self.last_error.is_some() {
+                            .bg(if tab.last_error.is_some() {
                                 cx.theme().danger
-                            } else if self.is_running || self.is_connecting {
+                            } else if tab.is_running || self.is_connecting {
                                 cx.theme().warning
                             } else {
                                 cx.theme().success
@@ -2021,19 +2813,66 @@ impl Focusable for OpenGripWorkspace {
 impl Render for OpenGripWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
+            .relative()
             .size_full()
             .key_context("OpenGrip")
             .track_focus(&self.focus_handle)
             .on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
                 ws.handle_dropped_paths(paths, window, cx);
             }))
-            .on_action(cx.listener(|ws, _: &RunQuery, _, cx| ws.run_editor_query(cx)))
-            .on_action(cx.listener(|ws, _: &CancelQuery, _, cx| ws.cancel_query(cx)))
+            .on_action(cx.listener(|ws, _: &RunQuery, _, cx| ws.run_active_tab_smart(cx)))
+            .on_action(cx.listener(|ws, _: &RunScript, _, cx| ws.run_active_tab_full_script(cx)))
+            .on_action(cx.listener(|ws, _: &CancelQuery, _, cx| ws.cancel_active_query(cx)))
+            .on_action(cx.listener(|ws, _: &TogglePalette, window, cx| {
+                if ws.show_palette {
+                    ws.close_palette(window, cx);
+                } else {
+                    ws.open_palette(window, cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &ToggleConnect, _, cx| {
                 ws.show_connect_panel = !ws.show_connect_panel;
+                ws.connect_error = None;
                 cx.notify();
             }))
+            .on_action(cx.listener(|ws, _: &NewTab, window, cx| ws.new_console_tab(window, cx)))
+            .on_action(cx.listener(|ws, _: &CloseTab, _, cx| {
+                let idx = ws.active_tab_idx;
+                ws.close_tab(idx, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &SaveScript, window, cx| {
+                ws.save_active_tab_script(window, cx);
+            }))
             .on_action(cx.listener(|ws, _: &RefreshSchema, _, cx| ws.refresh_schema(cx)))
+            .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
+                if ws.show_palette {
+                    ws.close_palette(window, cx);
+                } else if ws.show_connect_panel {
+                    ws.show_connect_panel = false;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &PaletteUp, _, cx| {
+                if ws.show_palette && !ws.palette_items.is_empty() {
+                    ws.palette_selected = if ws.palette_selected == 0 {
+                        ws.palette_items.len() - 1
+                    } else {
+                        ws.palette_selected - 1
+                    };
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &PaletteDown, _, cx| {
+                if ws.show_palette && !ws.palette_items.is_empty() {
+                    ws.palette_selected = (ws.palette_selected + 1) % ws.palette_items.len();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &PaletteConfirm, window, cx| {
+                if ws.show_palette {
+                    ws.confirm_palette_selection(window, cx);
+                }
+            }))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -2055,7 +2894,7 @@ impl Render for OpenGripWorkspace {
                                 v_resizable("editor-results-split")
                                     .child(
                                         resizable_panel()
-                                            .size(px(280.))
+                                            .size(px(290.))
                                             .size_range(px(120.)..px(600.))
                                             .child(self.render_editor_pane(cx)),
                                     )
@@ -2068,5 +2907,8 @@ impl Render for OpenGripWorkspace {
                 ),
             )
             .child(self.render_status_bar(cx))
+            .when(self.show_palette, |this| {
+                this.child(self.render_palette_overlay(cx))
+            })
     }
 }

@@ -1,12 +1,18 @@
+mod fuzzy;
+mod palette;
 mod results_table;
 mod runtime;
+mod tabs;
 mod workspace;
 
 use gpui_kit::component::input::language_config::LanguageConfig;
 use gpui_kit::component::input::{AutoClosingPair, BracketPair, SyntaxContext, set_language_config};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
-use workspace::{CancelQuery, OpenGripWorkspace, Quit, RefreshSchema, RunQuery, ToggleConnect};
+use workspace::{
+    CancelQuery, CloseTab, DismissOverlay, NewTab, OpenGripWorkspace, PaletteConfirm, PaletteDown,
+    PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, ToggleConnect, TogglePalette,
+};
 
 fn configure_sql_editor(cx: &mut App) {
     let sql_config = LanguageConfig::default()
@@ -44,9 +50,18 @@ fn main() {
 
             cx.bind_keys([
                 KeyBinding::new("cmd-enter", RunQuery, None),
+                KeyBinding::new("cmd-shift-enter", RunScript, None),
                 KeyBinding::new("cmd-.", CancelQuery, None),
-                KeyBinding::new("cmd-k", ToggleConnect, None),
+                KeyBinding::new("cmd-k", TogglePalette, None),
+                KeyBinding::new("cmd-shift-n", ToggleConnect, None),
+                KeyBinding::new("cmd-t", NewTab, None),
+                KeyBinding::new("cmd-w", CloseTab, None),
+                KeyBinding::new("cmd-s", SaveScript, None),
                 KeyBinding::new("cmd-r", RefreshSchema, None),
+                KeyBinding::new("escape", DismissOverlay, None),
+                KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
+                KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
+                KeyBinding::new("enter", PaletteConfirm, Some("CommandPalette")),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
 

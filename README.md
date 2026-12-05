@@ -10,16 +10,18 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.2`)
+## Features (`v0.3`)
 
+- **Multi-Tab SQL IDE** — open multiple SQL console tabs (`⌘T` / `⌘W`) and dedicated table-viewer tabs with per-tab environment indicators (`LOCAL` / `DEV` / `STAGING` / `PROD`).
+- **Smart Execution & Multi-Result Tabs** — `⌘↵` runs your selection or the SQL statement under the cursor; `⌘⇧↵` executes the entire multi-statement script (supporting comments and Postgres `$$` dollar quotes) into separate `Result 1`, `Result 2`, ... tabs.
+- **`⌘K` Fuzzy Command Palette** — jump instantly to any table, view, connection, saved `.sql` script, or action with keyboard navigation (`↑`/`↓`/`↵`/`Esc`).
+- **Git-Friendly Saved `.sql` Scripts** — browse and edit `.sql` files from any folder in the sidebar, and save directly with `⌘S`.
 - **Instant Demo SQLite DB** built-in on launch so you can query immediately.
-- **SQLite & PostgreSQL connections** with **TLS/SSL** (`Disable` / `Prefer` / `Require`), built-in **SSH tunneling** (key file, password, or `ssh-agent`), environment badges (`LOCAL` / `DEV` / `STAGING` / `PROD`), and Read-Only guardrails.
+- **SQLite & PostgreSQL connections** with **TLS/SSL** (`Disable` / `Prefer` / `Require`), built-in **SSH tunneling** (key file, password, or `ssh-agent`), Read-Only guardrails, and one-click `↻ Reconnect`.
 - **Persistent Saved Connections & macOS Keychain** — connections persist in `~/Library/Application Support/OpenGrip/opengrip.db` while passwords and SSH passphrases stay in macOS Keychain.
-- **Searchable Query History** — every query execution is recorded with timing, row counts, and one-click Load / Re-run.
+- **Live-Filtered Query History** — every query execution is recorded with timing, row counts, and one-click Load / Re-run.
 - **Native macOS File Picker & Drag-and-Drop** — browse for `.sqlite` files or SSH keys, or drop `.sqlite`/`.db`/`.sql` files directly onto the window.
-- **Schema Explorer** showing schemas, tables, views, and column types.
-- **SQL Editor** with Tree-sitter SQL syntax highlighting, smart bracket/quote pairing, `Cmd+Enter` execution, statement safety warnings, and query timing/row counts.
-- **Virtualized Results Grid** backed by `gpui-component`'s `DataTable` for smooth scrolling over large result sets, plus one-click CSV/JSON export to clipboard.
+- **Schema Explorer & Virtualized Results Grid** — expandable schemas/tables/columns, Tree-sitter SQL syntax highlighting, sortable/resizable `DataTable`, and one-click CSV/JSON export.
 
 ## Running
 

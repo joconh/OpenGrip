@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS query_history (
 
 CREATE INDEX IF NOT EXISTS idx_query_history_executed_at
     ON query_history (executed_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
 
 pub struct WorkspaceStore {
@@ -263,6 +268,35 @@ impl WorkspaceStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
         guard.execute("DELETE FROM query_history", [])?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        match guard.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
         Ok(())
     }
 

@@ -2,6 +2,7 @@ use opengrip_core::EngineKind;
 use sqlparser::ast::Statement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
+use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SafetyWarning {
@@ -40,7 +41,6 @@ fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
 pub fn analyze_sql(sql: &str, engine: EngineKind) -> SqlAnalysis {
     let dialect = dialect_for(engine);
     let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
-        // Fallback heuristic when parsing incomplete/dialect-specific SQL
         let upper = sql.trim().to_uppercase();
         let is_write = [
             "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE",
@@ -94,19 +94,23 @@ pub fn analyze_sql(sql: &str, engine: EngineKind) -> SqlAnalysis {
     analysis
 }
 
-/// Extract the SQL statement at a given byte offset (cursor position) in a multi-statement script.
-pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
+/// Locate byte ranges of each top-level SQL statement in `sql`, respecting strings,
+/// quoted identifiers, `--` line comments, `/* ... */` block comments, and Postgres `$$` dollar quotes.
+fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
     let bytes = sql.as_bytes();
-    let clamped = cursor_byte.min(bytes.len());
-
+    let mut ranges = Vec::new();
     let mut start = 0usize;
+
     let mut in_single = false;
     let mut in_double = false;
     let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let mut dollar_tag: Option<Vec<u8>> = None;
 
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+
         if in_line_comment {
             if b == b'\n' {
                 in_line_comment = false;
@@ -114,25 +118,155 @@ pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
             i += 1;
             continue;
         }
-        if !in_single && !in_double && b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(ref tag) = dollar_tag {
+            if bytes[i..].starts_with(tag) {
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             in_line_comment = true;
             i += 2;
             continue;
         }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if b == b';' && !in_single && !in_double {
-            if clamped <= i {
-                return sql[start..=i].trim();
-            }
-            start = i + 1;
+
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
         }
+
+        if b == b'$' {
+            if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
+                dollar_tag = Some(bytes[i..i + tag_len].to_vec());
+                i += tag_len;
+                continue;
+            }
+        }
+
+        if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b';' {
+            let end = i + 1;
+            if has_executable_sql(&sql[start..end]) {
+                ranges.push(start..end);
+            }
+            start = end;
+        }
+
         i += 1;
     }
 
-    sql[start..].trim()
+    if start < bytes.len() && has_executable_sql(&sql[start..]) {
+        ranges.push(start..bytes.len());
+    }
+
+    ranges
+}
+
+fn match_dollar_tag(slice: &[u8]) -> Option<usize> {
+    if slice.first() != Some(&b'$') {
+        return None;
+    }
+    let mut j = 1;
+    while j < slice.len() {
+        let ch = slice[j];
+        if ch == b'$' {
+            return Some(j + 1);
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == b'_') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn has_executable_sql(chunk: &str) -> bool {
+    let trimmed = chunk.trim();
+    if trimmed.is_empty() || trimmed == ";" {
+        return false;
+    }
+    // Ignore chunks consisting purely of `--` comments and whitespace
+    trimmed.lines().any(|line| {
+        let l = line.trim();
+        !l.is_empty() && !l.starts_with("--")
+    })
+}
+
+/// Split a multi-statement SQL script into individual executable SQL statements.
+pub fn split_statements(sql: &str) -> Vec<&str> {
+    statement_ranges(sql)
+        .into_iter()
+        .map(|r| sql[r].trim())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Extract the SQL statement at a given byte offset (cursor position) in a multi-statement script.
+/// If the cursor sits past the final semicolon, falls back to the last statement.
+pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
+    let ranges = statement_ranges(sql);
+    if ranges.is_empty() {
+        return sql.trim();
+    }
+    let clamped = cursor_byte.min(sql.len());
+    for range in &ranges {
+        if clamped >= range.start && clamped <= range.end {
+            return sql[range.clone()].trim();
+        }
+    }
+    // If cursor is in whitespace before a statement, pick the nearest preceding or next statement
+    if let Some(prev) = ranges.iter().rev().find(|r| r.end <= clamped) {
+        return sql[prev.clone()].trim();
+    }
+    sql[ranges[0].clone()].trim()
 }
 
 #[cfg(test)]
@@ -157,5 +291,26 @@ mod tests {
     fn extracts_statement_under_cursor() {
         let script = "SELECT 1;\nSELECT 2;\nSELECT 3;";
         assert_eq!(statement_at_offset(script, 14), "SELECT 2;");
+        assert_eq!(statement_at_offset(script, script.len()), "SELECT 3;");
+    }
+
+    #[test]
+    fn splits_multi_statements_with_comments_and_dollar_quotes() {
+        let script = r#"
+            -- header comment
+            SELECT 'a;b' AS semi;
+            /* multi-line ; comment */
+            CREATE FUNCTION demo() RETURNS int AS $$
+            BEGIN
+                RETURN 42;
+            END;
+            $$ LANGUAGE plpgsql;
+            SELECT 99;
+        "#;
+        let stmts = split_statements(script);
+        assert_eq!(stmts.len(), 3);
+        assert!(stmts[0].contains("'a;b'"));
+        assert!(stmts[1].contains("RETURN 42;"));
+        assert_eq!(stmts[2], "SELECT 99;");
     }
 }
