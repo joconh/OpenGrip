@@ -1,0 +1,9 @@
+[package]
+name = "opengrip-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opengrip-core.workspace = true
+sqlparser.workspace = true

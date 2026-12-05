@@ -1,0 +1,20 @@
+[package]
+name = "opengrip-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opengrip"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+opengrip-core.workspace = true
+opengrip-drivers.workspace = true
+opengrip-sql.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

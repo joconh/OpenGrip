@@ -1,0 +1,399 @@
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use opengrip_core::{
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
+};
+use opengrip_sql::analyze_sql;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio_postgres::types::{FromSql, Type};
+use tokio_postgres::{CancelToken, Client, NoTls, Row};
+use uuid::Uuid;
+
+pub struct PostgresDriver {
+    label: String,
+    read_only: bool,
+    client: Arc<Client>,
+    cancel_token: CancelToken,
+}
+
+impl PostgresDriver {
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
+        let (host, port, database, user, password) = match &config.target {
+            ConnectionTarget::Postgres {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } => (host, *port, database, user, password),
+            _ => {
+                return Err(DbError::InvalidConfig(
+                    "Expected PostgreSQL connection config".to_string(),
+                ));
+            }
+        };
+
+        let mut pg_cfg = tokio_postgres::Config::new();
+        pg_cfg
+            .host(host)
+            .port(port)
+            .dbname(database)
+            .user(user)
+            .application_name("OpenGrip");
+
+        if !password.is_empty() {
+            pg_cfg.password(password);
+        }
+
+        let (client, connection) = pg_cfg
+            .connect(NoTls)
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+
+        let cancel_token = client.cancel_token();
+
+        tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                tracing::warn!("PostgreSQL connection closed: {err}");
+            }
+        });
+
+        if config.read_only {
+            client
+                .batch_execute("SET default_transaction_read_only = on;")
+                .await
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        }
+
+        Ok(Self {
+            label: config.name.clone(),
+            read_only: config.read_only,
+            client: Arc::new(client),
+            cancel_token,
+        })
+    }
+}
+
+#[async_trait]
+impl DatabaseDriver for PostgresDriver {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Postgres
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let token = self.cancel_token.clone();
+        Some(CancelHandle::new(move || {
+            let token = token.clone();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = token.cancel_query(NoTls).await;
+                });
+            }
+        }))
+    }
+
+    async fn test_connection(&self) -> Result<(), DbError> {
+        self.client
+            .simple_query("SELECT 1")
+            .await
+            .map(|_| ())
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))
+    }
+
+    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+        let tables_rows = self
+            .client
+            .query(
+                "SELECT table_schema, table_name, table_type
+                 FROM information_schema.tables
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY table_schema, table_type, table_name",
+                &[],
+            )
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let col_rows = self
+            .client
+            .query(
+                "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default
+                 FROM information_schema.columns
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY table_schema, table_name, ordinal_position",
+                &[],
+            )
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+        let pk_rows = self
+            .client
+            .query(
+                "SELECT n.nspname, c.relname, a.attname
+                 FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+                 WHERE i.indisprimary
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let pk_set: HashSet<(String, String, String)> = pk_rows
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+
+        let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
+        for row in col_rows {
+            let schema: String = row.get(0);
+            let table: String = row.get(1);
+            let name: String = row.get(2);
+            let data_type: String = row.get(3);
+            let is_nullable: String = row.get(4);
+            let default_value: Option<String> = row.get(5);
+            let is_primary_key = pk_set.contains(&(schema.clone(), table.clone(), name.clone()));
+
+            cols_by_table
+                .entry((schema, table))
+                .or_default()
+                .push(ColumnInfo {
+                    name,
+                    data_type,
+                    nullable: is_nullable.eq_ignore_ascii_case("YES"),
+                    is_primary_key,
+                    default_value,
+                });
+        }
+
+        let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
+        for row in tables_rows {
+            let schema: String = row.get(0);
+            let name: String = row.get(1);
+            let table_type: String = row.get(2);
+            let kind = match table_type.as_str() {
+                "VIEW" => TableKind::View,
+                "MATERIALIZED VIEW" => TableKind::MaterializedView,
+                _ => TableKind::Table,
+            };
+            let columns = cols_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+
+            schemas.entry(schema.clone()).or_default().push(TableInfo {
+                schema,
+                name,
+                kind,
+                columns,
+                row_estimate: None,
+            });
+        }
+
+        Ok(schemas
+            .into_iter()
+            .map(|(name, tables)| SchemaInfo { name, tables })
+            .collect())
+    }
+
+    async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Ok(QueryResult::empty(0));
+        }
+
+        if self.read_only {
+            let analysis = analyze_sql(trimmed, EngineKind::Postgres);
+            if analysis.is_write {
+                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+            }
+        }
+
+        let start = Instant::now();
+
+        let stmt = self
+            .client
+            .prepare(trimmed)
+            .await
+            .map_err(map_pg_err)?;
+
+        if stmt.columns().is_empty() {
+            let affected = self
+                .client
+                .execute(&stmt, &[])
+                .await
+                .map_err(map_pg_err)?;
+            return Ok(QueryResult::command_ok(
+                affected,
+                start.elapsed().as_millis() as u64,
+            ));
+        }
+
+        let columns: Vec<ColumnMeta> = stmt
+            .columns()
+            .iter()
+            .map(|col| ColumnMeta {
+                name: col.name().to_string(),
+                type_name: col.type_().name().to_string(),
+                nullable: None,
+            })
+            .collect();
+
+        let pg_rows = self
+            .client
+            .query(&stmt, &[])
+            .await
+            .map_err(map_pg_err)?;
+
+        let truncated = pg_rows.len() > max_rows;
+        let rows: Vec<Vec<CellValue>> = pg_rows
+            .iter()
+            .take(max_rows)
+            .map(|row| {
+                (0..columns.len())
+                    .map(|idx| decode_pg_cell(row, idx))
+                    .collect()
+            })
+            .collect();
+
+        Ok(QueryResult {
+            columns,
+            rows,
+            rows_affected: None,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            truncated,
+        })
+    }
+
+    async fn preview_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: usize,
+    ) -> Result<QueryResult, DbError> {
+        let qualified = if schema.is_empty() {
+            quote_pg_ident(table)
+        } else {
+            format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(table))
+        };
+        let sql = format!("SELECT * FROM {qualified} LIMIT {limit};");
+        self.execute_query(&sql, limit).await
+    }
+}
+
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn map_pg_err(err: tokio_postgres::Error) -> DbError {
+    if let Some(code) = err.code() {
+        if code.code() == "57014" {
+            return DbError::Cancelled;
+        }
+    }
+    DbError::QueryFailed(err.to_string())
+}
+
+/// Fallback binary/text decoder so arbitrary Postgres types never crash the grid.
+struct RawPgBytes(Vec<u8>);
+
+impl<'a> FromSql<'a> for RawPgBytes {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(raw.to_vec()))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+fn decode_pg_cell(row: &Row, idx: usize) -> CellValue {
+    let ty = row.columns()[idx].type_();
+
+    match *ty {
+        Type::BOOL => match row.try_get::<_, Option<bool>>(idx) {
+            Ok(Some(v)) => CellValue::Bool(v),
+            _ => CellValue::Null,
+        },
+        Type::INT2 => match row.try_get::<_, Option<i16>>(idx) {
+            Ok(Some(v)) => CellValue::Int(i64::from(v)),
+            _ => CellValue::Null,
+        },
+        Type::INT4 => match row.try_get::<_, Option<i32>>(idx) {
+            Ok(Some(v)) => CellValue::Int(i64::from(v)),
+            _ => CellValue::Null,
+        },
+        Type::INT8 => match row.try_get::<_, Option<i64>>(idx) {
+            Ok(Some(v)) => CellValue::Int(v),
+            _ => CellValue::Null,
+        },
+        Type::OID => match row.try_get::<_, Option<u32>>(idx) {
+            Ok(Some(v)) => CellValue::Int(i64::from(v)),
+            _ => CellValue::Null,
+        },
+        Type::FLOAT4 => match row.try_get::<_, Option<f32>>(idx) {
+            Ok(Some(v)) => CellValue::Float(f64::from(v)),
+            _ => CellValue::Null,
+        },
+        Type::FLOAT8 => match row.try_get::<_, Option<f64>>(idx) {
+            Ok(Some(v)) => CellValue::Float(v),
+            _ => CellValue::Null,
+        },
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+            match row.try_get::<_, Option<String>>(idx) {
+                Ok(Some(v)) => CellValue::Text(Arc::from(v)),
+                _ => CellValue::Null,
+            }
+        }
+        Type::JSON | Type::JSONB => match row.try_get::<_, Option<serde_json::Value>>(idx) {
+            Ok(Some(v)) => CellValue::Json(Arc::from(v.to_string())),
+            _ => CellValue::Null,
+        },
+        Type::UUID => match row.try_get::<_, Option<Uuid>>(idx) {
+            Ok(Some(v)) => CellValue::Uuid(Arc::from(v.to_string())),
+            _ => CellValue::Null,
+        },
+        Type::TIMESTAMPTZ => match row.try_get::<_, Option<DateTime<Utc>>>(idx) {
+            Ok(Some(v)) => CellValue::Timestamp(Arc::from(v.to_rfc3339())),
+            _ => CellValue::Null,
+        },
+        Type::TIMESTAMP => match row.try_get::<_, Option<NaiveDateTime>>(idx) {
+            Ok(Some(v)) => CellValue::Timestamp(Arc::from(v.to_string())),
+            _ => CellValue::Null,
+        },
+        Type::DATE => match row.try_get::<_, Option<NaiveDate>>(idx) {
+            Ok(Some(v)) => CellValue::Timestamp(Arc::from(v.to_string())),
+            _ => CellValue::Null,
+        },
+        Type::TIME => match row.try_get::<_, Option<NaiveTime>>(idx) {
+            Ok(Some(v)) => CellValue::Timestamp(Arc::from(v.to_string())),
+            _ => CellValue::Null,
+        },
+        Type::BYTEA => match row.try_get::<_, Option<Vec<u8>>>(idx) {
+            Ok(Some(v)) => CellValue::Bytes(Arc::from(v)),
+            _ => CellValue::Null,
+        },
+        _ => match row.try_get::<_, Option<RawPgBytes>>(idx) {
+            Ok(Some(RawPgBytes(bytes))) => match String::from_utf8(bytes) {
+                Ok(s) => CellValue::Text(Arc::from(s)),
+                Err(err) => CellValue::Bytes(Arc::from(err.into_bytes())),
+            },
+            _ => CellValue::Null,
+        },
+    }
+}

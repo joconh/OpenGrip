@@ -1,0 +1,60 @@
+use crate::{EngineKind, QueryResult, SchemaInfo};
+use async_trait::async_trait;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("Connection failed: {0}")]
+    ConnectionFailed(String),
+
+    #[error("Query error: {0}")]
+    QueryFailed(String),
+
+    #[error("Query was cancelled")]
+    Cancelled,
+
+    #[error("Read-only connection blocked write statement: {0}")]
+    ReadOnlyViolation(String),
+
+    #[error("Invalid configuration: {0}")]
+    InvalidConfig(String),
+}
+
+#[derive(Clone)]
+pub struct CancelHandle {
+    cancel_fn: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl CancelHandle {
+    pub fn new(cancel_fn: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            cancel_fn: Arc::new(cancel_fn),
+        }
+    }
+
+    pub fn cancel(&self) {
+        (self.cancel_fn)();
+    }
+}
+
+#[async_trait]
+pub trait DatabaseDriver: Send + Sync {
+    fn engine(&self) -> EngineKind;
+    fn label(&self) -> &str;
+    fn is_read_only(&self) -> bool;
+
+    async fn test_connection(&self) -> Result<(), DbError>;
+    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError>;
+    async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError>;
+    async fn preview_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: usize,
+    ) -> Result<QueryResult, DbError>;
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        None
+    }
+}

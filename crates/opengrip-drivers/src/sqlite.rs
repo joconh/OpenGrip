@@ -1,0 +1,409 @@
+use async_trait::async_trait;
+use opengrip_core::{
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
+};
+use opengrip_sql::analyze_sql;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub struct SqliteDriver {
+    label: String,
+    read_only: bool,
+    conn: Arc<Mutex<Connection>>,
+    interrupt: Arc<rusqlite::InterruptHandle>,
+}
+
+impl SqliteDriver {
+    pub fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
+        let (path, in_memory) = match &config.target {
+            ConnectionTarget::Sqlite { path, in_memory } => (path, *in_memory),
+            _ => {
+                return Err(DbError::InvalidConfig(
+                    "Expected SQLite connection config".to_string(),
+                ));
+            }
+        };
+
+        let conn = if in_memory {
+            Connection::open_in_memory()
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+        } else if config.read_only {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+        } else {
+            Connection::open(path).map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+        };
+
+        if config.read_only {
+            let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        }
+
+        let interrupt = Arc::new(conn.get_interrupt_handle());
+
+        Ok(Self {
+            label: config.name.clone(),
+            read_only: config.read_only,
+            conn: Arc::new(Mutex::new(conn)),
+            interrupt,
+        })
+    }
+
+    /// Creates an in-memory SQLite database pre-populated with realistic sample tables.
+    pub fn demo() -> Result<Self, DbError> {
+        let cfg = ConnectionConfig::demo_sqlite();
+        let driver = Self::connect(&cfg)?;
+        {
+            let conn = driver
+                .conn
+                .lock()
+                .map_err(|_| DbError::ConnectionFailed("SQLite mutex poisoned".to_string()))?;
+            conn.execute_batch(DEMO_SEED_SQL)
+                .map_err(|e| DbError::ConnectionFailed(format!("Failed to seed demo DB: {e}")))?;
+        }
+        Ok(driver)
+    }
+}
+
+#[async_trait]
+impl DatabaseDriver for SqliteDriver {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Sqlite
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let handle = Arc::clone(&self.interrupt);
+        Some(CancelHandle::new(move || handle.interrupt()))
+    }
+
+    async fn test_connection(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::ConnectionFailed("Mutex poisoned".to_string()))?;
+            guard
+                .query_row("SELECT 1", [], |_| Ok(()))
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+    }
+
+    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+
+            let mut stmt = guard
+                .prepare(
+                    "SELECT name, type FROM sqlite_master
+                     WHERE type IN ('table', 'view')
+                       AND name NOT LIKE 'sqlite_%'
+                     ORDER BY type ASC, name ASC",
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+            let table_entries: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+            let mut tables = Vec::with_capacity(table_entries.len());
+            for (name, kind_str) in table_entries {
+                let kind = if kind_str == "view" {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                };
+
+                let quoted = quote_sqlite_ident(&name);
+                let mut col_stmt = guard
+                    .prepare(&format!("PRAGMA table_info({quoted})"))
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+                let columns: Vec<ColumnInfo> = col_stmt
+                    .query_map([], |row| {
+                        let col_name: String = row.get(1)?;
+                        let data_type: String = row.get::<_, String>(2).unwrap_or_default();
+                        let not_null: i64 = row.get(3)?;
+                        let default_value: Option<String> = row.get(4)?;
+                        let pk: i64 = row.get(5)?;
+                        Ok(ColumnInfo {
+                            name: col_name,
+                            data_type: if data_type.is_empty() {
+                                "ANY".to_string()
+                            } else {
+                                data_type
+                            },
+                            nullable: not_null == 0,
+                            is_primary_key: pk > 0,
+                            default_value,
+                        })
+                    })
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+                let row_estimate = if kind == TableKind::Table {
+                    guard
+                        .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                        .ok()
+                } else {
+                    None
+                };
+
+                tables.push(TableInfo {
+                    schema: "main".to_string(),
+                    name,
+                    kind,
+                    columns,
+                    row_estimate,
+                });
+            }
+
+            Ok(vec![SchemaInfo {
+                name: "main".to_string(),
+                tables,
+            }])
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Ok(QueryResult::empty(0));
+        }
+
+        if self.read_only {
+            let analysis = analyze_sql(trimmed, EngineKind::Sqlite);
+            if analysis.is_write {
+                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+            }
+        }
+
+        let conn = Arc::clone(&self.conn);
+        let sql_owned = trimmed.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+
+            let mut stmt = guard.prepare(&sql_owned).map_err(map_sqlite_err)?;
+            let col_count = stmt.column_count();
+
+            if col_count == 0 {
+                let affected = stmt.execute([]).map_err(map_sqlite_err)? as u64;
+                return Ok(QueryResult::command_ok(
+                    affected,
+                    start.elapsed().as_millis() as u64,
+                ));
+            }
+
+            let columns: Vec<ColumnMeta> = stmt
+                .column_names()
+                .into_iter()
+                .map(|name| ColumnMeta {
+                    name: name.to_string(),
+                    type_name: "SQLITE".to_string(),
+                    nullable: None,
+                })
+                .collect();
+
+            let mut rows_cursor = stmt.query([]).map_err(map_sqlite_err)?;
+            let mut rows = Vec::new();
+            let mut truncated = false;
+
+            while let Some(row) = rows_cursor.next().map_err(map_sqlite_err)? {
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    break;
+                }
+                let mut cells = Vec::with_capacity(col_count);
+                for i in 0..col_count {
+                    let val = match row.get_ref(i).map_err(map_sqlite_err)? {
+                        ValueRef::Null => CellValue::Null,
+                        ValueRef::Integer(v) => CellValue::Int(v),
+                        ValueRef::Real(v) => CellValue::Float(v),
+                        ValueRef::Text(bytes) => {
+                            CellValue::Text(Arc::from(String::from_utf8_lossy(bytes).as_ref()))
+                        }
+                        ValueRef::Blob(bytes) => CellValue::Bytes(Arc::from(bytes)),
+                    };
+                    cells.push(val);
+                }
+                rows.push(cells);
+            }
+
+            Ok(QueryResult {
+                columns,
+                rows,
+                rows_affected: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                truncated,
+            })
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn preview_table(
+        &self,
+        _schema: &str,
+        table: &str,
+        limit: usize,
+    ) -> Result<QueryResult, DbError> {
+        let quoted = quote_sqlite_ident(table);
+        let sql = format!("SELECT * FROM {quoted} LIMIT {limit};");
+        self.execute_query(&sql, limit).await
+    }
+}
+
+fn quote_sqlite_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> DbError {
+    if let rusqlite::Error::SqliteFailure(inner, _) = &err {
+        if inner.code == rusqlite::ErrorCode::OperationInterrupted {
+            return DbError::Cancelled;
+        }
+    }
+    DbError::QueryFailed(err.to_string())
+}
+
+const DEMO_SEED_SQL: &str = r#"
+CREATE TABLE organizations (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    seats INTEGER NOT NULL DEFAULT 5,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    org_id INTEGER NOT NULL REFERENCES organizations(id),
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    last_login_at TEXT
+);
+
+CREATE TABLE projects (
+    id INTEGER PRIMARY KEY,
+    org_id INTEGER NOT NULL REFERENCES organizations(id),
+    slug TEXT NOT NULL,
+    language TEXT NOT NULL,
+    monthly_requests INTEGER NOT NULL,
+    p99_latency_ms REAL NOT NULL,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE deployments (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    version TEXT NOT NULL,
+    region TEXT NOT NULL,
+    deployed_by INTEGER NOT NULL REFERENCES users(id),
+    duration_sec REAL NOT NULL,
+    succeeded INTEGER NOT NULL,
+    deployed_at TEXT NOT NULL
+);
+
+CREATE VIEW active_project_metrics AS
+SELECT
+    o.name AS organization,
+    p.slug AS project,
+    p.language,
+    p.monthly_requests,
+    p.p99_latency_ms,
+    COUNT(d.id) AS total_deployments
+FROM projects p
+JOIN organizations o ON o.id = p.org_id
+LEFT JOIN deployments d ON d.project_id = p.id
+WHERE p.status = 'active'
+GROUP BY p.id;
+
+INSERT INTO organizations (id, name, plan, seats, created_at) VALUES
+    (1, 'Acme Cloud', 'enterprise', 48, '2024-02-14T09:15:00Z'),
+    (2, 'Ferris Labs', 'pro', 14, '2025-01-08T14:30:00Z'),
+    (3, 'Nordic Data Co', 'pro', 22, '2025-06-21T11:00:00Z');
+
+INSERT INTO users (id, org_id, email, full_name, role, active, last_login_at) VALUES
+    (1, 1, 'elena@acme.dev', 'Elena Navarro', 'admin', 1, '2026-12-05T18:10:00Z'),
+    (2, 1, 'marcus@acme.dev', 'Marcus Vance', 'engineer', 1, '2026-12-05T17:42:00Z'),
+    (3, 2, 'sora@ferrislabs.io', 'Sora Takahashi', 'admin', 1, '2026-12-05T19:05:00Z'),
+    (4, 2, 'liam@ferrislabs.io', 'Liam OConnor', 'engineer', 1, '2026-12-04T22:19:00Z'),
+    (5, 3, 'freja@nordicdata.se', 'Freja Lindqvist', 'analyst', 1, '2026-12-05T16:50:00Z'),
+    (6, 1, 'archived@acme.dev', 'Old Service Bot', 'bot', 0, NULL);
+
+INSERT INTO projects (id, org_id, slug, language, monthly_requests, p99_latency_ms, status) VALUES
+    (1, 1, 'edge-gateway', 'Rust', 84200000, 4.2, 'active'),
+    (2, 1, 'billing-api', 'Go', 12400000, 18.7, 'active'),
+    (3, 2, 'opengrip-sync', 'Rust', 31500000, 2.9, 'active'),
+    (4, 2, 'query-planner', 'Rust', 9800000, 6.4, 'active'),
+    (5, 3, 'telemetry-ingest', 'Rust', 156000000, 5.1, 'active'),
+    (6, 3, 'legacy-etl', 'Python', 450000, 142.3, 'deprecated');
+
+INSERT INTO deployments (id, project_id, version, region, deployed_by, duration_sec, succeeded, deployed_at) VALUES
+    (1, 1, 'v2.14.0', 'eu-west-1', 1, 24.5, 1, '2026-12-03T10:12:00Z'),
+    (2, 1, 'v2.14.1', 'us-east-1', 2, 21.8, 1, '2026-12-04T15:40:00Z'),
+    (3, 2, 'v1.9.3', 'eu-west-1', 2, 38.2, 1, '2026-12-04T19:00:00Z'),
+    (4, 3, 'v0.1.0', 'eu-central-1', 3, 12.1, 1, '2026-12-05T08:30:00Z'),
+    (5, 3, 'v0.1.1', 'us-west-2', 4, 14.0, 0, '2026-12-05T11:15:00Z'),
+    (6, 3, 'v0.1.2', 'us-west-2', 3, 11.4, 1, '2026-12-05T11:45:00Z'),
+    (7, 5, 'v4.2.0', 'eu-north-1', 5, 19.6, 1, '2026-12-05T16:00:00Z');
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn demo_sqlite_loads_schema_and_queries() {
+        let driver = SqliteDriver::demo().unwrap();
+        driver.test_connection().await.unwrap();
+
+        let schemas = driver.load_schema().await.unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert!(schemas[0].tables.iter().any(|t| t.name == "projects"));
+        assert!(
+            schemas[0]
+                .tables
+                .iter()
+                .any(|t| t.name == "active_project_metrics" && t.kind == TableKind::View)
+        );
+
+        let result = driver
+            .execute_query("SELECT slug, language FROM projects ORDER BY id LIMIT 3;", 100)
+            .await
+            .unwrap();
+        assert_eq!(result.columns.len(), 2);
+        assert_eq!(result.rows.len(), 3);
+        assert_eq!(result.rows[0][0].display_text(), "edge-gateway");
+    }
+}
