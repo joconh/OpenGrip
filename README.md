@@ -14,7 +14,7 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - **Instant Demo SQLite DB** built-in on launch so you can query immediately.
 - **SQLite & PostgreSQL connections** (open local `.db`/`.sqlite` files or connect to PostgreSQL via host/port/URI).
 - **Schema Explorer** showing schemas, tables, views, and column types.
-- **SQL Editor** with `Cmd+Enter` execution, statement safety warnings, and query timing/row counts.
+- **SQL Editor** with Tree-sitter SQL syntax highlighting, smart bracket/quote pairing, `Cmd+Enter` execution, statement safety warnings, and query timing/row counts.
 - **Virtualized Results Grid** backed by `gpui-component`'s `Table` for smooth scrolling over large result sets, plus one-click CSV/JSON export to clipboard.
 
 ## Running

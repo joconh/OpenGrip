@@ -992,11 +992,26 @@ impl OpenGripWorkspace {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().foreground)
-                            .child("console.sql"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("console.sql"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().muted)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("SQL · Tree-sitter"),
+                            ),
                     )
                     .child(
                         div()

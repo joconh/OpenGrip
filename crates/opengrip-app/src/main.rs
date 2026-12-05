@@ -2,9 +2,27 @@ mod results_table;
 mod runtime;
 mod workspace;
 
+use gpui_kit::component::input::language_config::LanguageConfig;
+use gpui_kit::component::input::{AutoClosingPair, BracketPair, SyntaxContext, set_language_config};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{CancelQuery, OpenGripWorkspace, Quit, RefreshSchema, RunQuery, ToggleConnect};
+
+fn configure_sql_editor(cx: &mut App) {
+    let sql_config = LanguageConfig::default()
+        .brackets([BracketPair::new("(", ")"), BracketPair::new("[", "]")])
+        .auto_closing_pairs(
+            [
+                AutoClosingPair::new("(", ")"),
+                AutoClosingPair::new("[", "]"),
+                AutoClosingPair::new("'", "'"),
+                AutoClosingPair::new("\"", "\""),
+            ]
+            .into_iter()
+            .map(|pair| pair.not_in([SyntaxContext::String, SyntaxContext::Comment])),
+        );
+    set_language_config("sql", sql_config, cx);
+}
 
 fn main() {
     tracing_subscriber::fmt()
@@ -21,6 +39,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            configure_sql_editor(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
             cx.bind_keys([
@@ -51,4 +70,33 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::Rope;
+    use gpui_kit::component::highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter};
+
+    #[test]
+    fn tree_sitter_sql_highlighter_produces_spans() {
+        assert!(
+            LanguageRegistry::singleton()
+                .language("sql")
+                .is_some_and(|cfg| cfg.has_grammar()),
+            "SQL tree-sitter grammar must be registered"
+        );
+
+        let sql = "SELECT id, name FROM users WHERE active = 1 -- active users\nORDER BY id DESC;";
+        let rope = Rope::from(sql);
+        let mut highlighter = SyntaxHighlighter::new("sql");
+        assert!(highlighter.update(None, &rope, None));
+
+        let theme = HighlightTheme::default_dark();
+        let spans = highlighter.styles(&(0..sql.len()), theme.as_ref());
+        assert!(
+            spans.len() >= 5,
+            "Expected multiple SQL syntax highlight spans, got {}",
+            spans.len()
+        );
+    }
 }
