@@ -57,6 +57,35 @@ pub trait DatabaseDriver: Send + Sync {
     /// Execute a batch of write statements atomically inside a single database transaction.
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError>;
 
+    /// Whether this engine supports explicit multi-statement session transactions (BEGIN/COMMIT/ROLLBACK).
+    fn supports_transactions(&self) -> bool {
+        false
+    }
+
+    /// Start an explicit session transaction (used in Manual transaction mode).
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        Err(DbError::QueryFailed(format!(
+            "{} does not support manual transactions",
+            self.engine().display_name()
+        )))
+    }
+
+    /// Commit the open session transaction.
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        Err(DbError::QueryFailed(format!(
+            "{} does not support manual transactions",
+            self.engine().display_name()
+        )))
+    }
+
+    /// Roll back the open session transaction.
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        Err(DbError::QueryFailed(format!(
+            "{} does not support manual transactions",
+            self.engine().display_name()
+        )))
+    }
+
     fn cancel_handle(&self) -> Option<CancelHandle> {
         None
     }

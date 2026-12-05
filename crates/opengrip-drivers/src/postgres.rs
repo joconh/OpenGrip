@@ -10,6 +10,7 @@ use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
@@ -22,6 +23,7 @@ pub struct PostgresDriver {
     client: Arc<Client>,
     cancel_token: CancelToken,
     tls_connector: Option<MakeRustlsConnect>,
+    in_manual_tx: Arc<AtomicBool>,
     _ssh_tunnel: Option<SshTunnel>,
 }
 
@@ -104,6 +106,7 @@ impl PostgresDriver {
             client: Arc::new(client),
             cancel_token,
             tls_connector,
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -407,12 +410,78 @@ impl DatabaseDriver for PostgresDriver {
         self.execute_query(&sql, limit).await
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        if self.in_manual_tx.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.client
+            .batch_execute("BEGIN")
+            .await
+            .map_err(map_pg_err)?;
+        self.in_manual_tx.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        let res = self
+            .client
+            .batch_execute("COMMIT")
+            .await
+            .map_err(map_pg_err);
+        self.in_manual_tx.store(false, Ordering::SeqCst);
+        res
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        let res = self
+            .client
+            .batch_execute("ROLLBACK")
+            .await
+            .map_err(map_pg_err);
+        self.in_manual_tx.store(false, Ordering::SeqCst);
+        res
+    }
+
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
         if statements.is_empty() {
             return Ok(0);
         }
         if self.read_only {
             return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+
+        let already_in_tx = self.in_manual_tx.load(Ordering::SeqCst);
+        if already_in_tx {
+            self.client
+                .batch_execute("SAVEPOINT opengrip_apply")
+                .await
+                .map_err(map_pg_err)?;
+
+            let mut total_affected = 0u64;
+            for sql in statements {
+                match self.client.execute(sql.as_str(), &[]).await {
+                    Ok(n) => total_affected += n,
+                    Err(err) => {
+                        let _ = self
+                            .client
+                            .batch_execute(
+                                "ROLLBACK TO SAVEPOINT opengrip_apply; RELEASE SAVEPOINT opengrip_apply;",
+                            )
+                            .await;
+                        return Err(map_pg_err(err));
+                    }
+                }
+            }
+
+            self.client
+                .batch_execute("RELEASE SAVEPOINT opengrip_apply")
+                .await
+                .map_err(map_pg_err)?;
+            return Ok(total_affected);
         }
 
         self.client

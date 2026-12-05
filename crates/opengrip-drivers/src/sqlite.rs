@@ -7,6 +7,7 @@ use opengrip_core::{
 use opengrip_sql::analyze_sql;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -15,6 +16,7 @@ pub struct SqliteDriver {
     read_only: bool,
     conn: Arc<Mutex<Connection>>,
     interrupt: Arc<rusqlite::InterruptHandle>,
+    in_manual_tx: Arc<AtomicBool>,
 }
 
 impl SqliteDriver {
@@ -51,6 +53,7 @@ impl SqliteDriver {
             read_only: config.read_only,
             conn: Arc::new(Mutex::new(conn)),
             interrupt,
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -300,6 +303,58 @@ impl DatabaseDriver for SqliteDriver {
         self.execute_query(&sql, limit).await
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        if self.in_manual_tx.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+            guard.execute_batch("BEGIN").map_err(map_sqlite_err)?;
+            in_tx.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+            let res = guard.execute_batch("COMMIT").map_err(map_sqlite_err);
+            in_tx.store(false, Ordering::SeqCst);
+            res
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+            let res = guard.execute_batch("ROLLBACK").map_err(map_sqlite_err);
+            in_tx.store(false, Ordering::SeqCst);
+            res
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
         if statements.is_empty() {
             return Ok(0);
@@ -310,19 +365,42 @@ impl DatabaseDriver for SqliteDriver {
 
         let conn = Arc::clone(&self.conn);
         let stmts = statements.to_vec();
+        let already_in_tx = self.in_manual_tx.load(Ordering::SeqCst);
 
         tokio::task::spawn_blocking(move || {
             let mut guard = conn
                 .lock()
                 .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
-            let tx = guard.transaction().map_err(map_sqlite_err)?;
-            let mut total_affected = 0u64;
-            for sql in &stmts {
-                let affected = tx.execute(sql, []).map_err(map_sqlite_err)? as u64;
-                total_affected += affected;
+            if already_in_tx {
+                guard
+                    .execute_batch("SAVEPOINT opengrip_apply")
+                    .map_err(map_sqlite_err)?;
+                let mut total_affected = 0u64;
+                for sql in &stmts {
+                    match guard.execute(sql, []) {
+                        Ok(affected) => total_affected += affected as u64,
+                        Err(err) => {
+                            let _ = guard.execute_batch(
+                                "ROLLBACK TO SAVEPOINT opengrip_apply; RELEASE SAVEPOINT opengrip_apply;",
+                            );
+                            return Err(map_sqlite_err(err));
+                        }
+                    }
+                }
+                guard
+                    .execute_batch("RELEASE SAVEPOINT opengrip_apply")
+                    .map_err(map_sqlite_err)?;
+                Ok(total_affected)
+            } else {
+                let tx = guard.transaction().map_err(map_sqlite_err)?;
+                let mut total_affected = 0u64;
+                for sql in &stmts {
+                    let affected = tx.execute(sql, []).map_err(map_sqlite_err)? as u64;
+                    total_affected += affected;
+                }
+                tx.commit().map_err(map_sqlite_err)?;
+                Ok(total_affected)
             }
-            tx.commit().map_err(map_sqlite_err)?;
-            Ok(total_affected)
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
@@ -483,5 +561,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(check2.rows[0][0].display_text(), "64");
+    }
+
+    #[tokio::test]
+    async fn sqlite_manual_transaction_rollback_and_commit() {
+        let driver = SqliteDriver::demo().unwrap();
+        assert!(driver.supports_transactions());
+
+        // Start manual tx, apply changes via savepoint, then rollback.
+        driver.begin_transaction().await.unwrap();
+        driver
+            .execute_transaction(&[
+                "UPDATE organizations SET plan = 'staged-plan' WHERE id = 1;".to_string(),
+            ])
+            .await
+            .unwrap();
+        let mid = driver
+            .execute_query("SELECT plan FROM organizations WHERE id = 1;", 10)
+            .await
+            .unwrap();
+        assert_eq!(mid.rows[0][0].display_text(), "staged-plan");
+
+        driver.rollback_transaction().await.unwrap();
+        let after_rb = driver
+            .execute_query("SELECT plan FROM organizations WHERE id = 1;", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_rb.rows[0][0].display_text(), "enterprise");
+
+        // Now start manual tx and commit.
+        driver.begin_transaction().await.unwrap();
+        driver
+            .execute_transaction(&[
+                "UPDATE organizations SET plan = 'committed-plan' WHERE id = 1;".to_string(),
+            ])
+            .await
+            .unwrap();
+        driver.commit_transaction().await.unwrap();
+        let after_commit = driver
+            .execute_query("SELECT plan FROM organizations WHERE id = 1;", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_commit.rows[0][0].display_text(), "committed-plan");
     }
 }

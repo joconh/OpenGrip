@@ -7,6 +7,7 @@ use opengrip_core::{
 };
 use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ pub struct DuckDbDriver {
     label: String,
     read_only: bool,
     conn: Arc<Mutex<Connection>>,
+    in_manual_tx: Arc<AtomicBool>,
 }
 
 impl DuckDbDriver {
@@ -44,6 +46,7 @@ impl DuckDbDriver {
             label: config.name.clone(),
             read_only: config.read_only,
             conn: Arc::new(Mutex::new(conn)),
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -268,6 +271,64 @@ impl DatabaseDriver for DuckDbDriver {
         self.execute_query(&sql, limit).await
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        if self.in_manual_tx.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("DuckDB mutex poisoned".to_string()))?;
+            guard
+                .execute_batch("BEGIN TRANSACTION")
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            in_tx.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("DuckDB mutex poisoned".to_string()))?;
+            let res = guard
+                .execute_batch("COMMIT")
+                .map_err(|e| DbError::QueryFailed(e.to_string()));
+            in_tx.store(false, Ordering::SeqCst);
+            res
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("DuckDB mutex poisoned".to_string()))?;
+            let res = guard
+                .execute_batch("ROLLBACK")
+                .map_err(|e| DbError::QueryFailed(e.to_string()));
+            in_tx.store(false, Ordering::SeqCst);
+            res
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
         if statements.is_empty() {
             return Ok(0);
@@ -278,25 +339,38 @@ impl DatabaseDriver for DuckDbDriver {
 
         let conn = Arc::clone(&self.conn);
         let stmts = statements.to_vec();
+        let already_in_tx = self.in_manual_tx.load(Ordering::SeqCst);
 
         tokio::task::spawn_blocking(move || {
             let mut guard = conn
                 .lock()
                 .map_err(|_| DbError::QueryFailed("DuckDB mutex poisoned".to_string()))?;
-            let tx = guard
-                .transaction()
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            let mut total = 0u64;
-            for sql in &stmts {
-                let n = tx
-                    .execute(sql, [])
-                    .map_err(|e| DbError::QueryFailed(e.to_string()))?
-                    as u64;
-                total += n;
+            if already_in_tx {
+                let mut total = 0u64;
+                for sql in &stmts {
+                    let n = guard
+                        .execute(sql, [])
+                        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+                        as u64;
+                    total += n;
+                }
+                Ok(total)
+            } else {
+                let tx = guard
+                    .transaction()
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let mut total = 0u64;
+                for sql in &stmts {
+                    let n = tx
+                        .execute(sql, [])
+                        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+                        as u64;
+                    total += n;
+                }
+                tx.commit()
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                Ok(total)
             }
-            tx.commit()
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            Ok(total)
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
@@ -362,5 +436,41 @@ mod tests {
             .unwrap();
         assert_eq!(res.rows.len(), 2);
         assert_eq!(res.rows[0][0].display_text(), "edge");
+    }
+
+    #[tokio::test]
+    async fn duckdb_manual_transaction_rollback_and_commit() {
+        let cfg = ConnectionConfig::duckdb_memory("DuckDB Tx");
+        let driver = DuckDbDriver::connect(&cfg).unwrap();
+        assert!(driver.supports_transactions());
+
+        driver
+            .execute_query("CREATE TABLE items (id INT, name VARCHAR);", 10)
+            .await
+            .unwrap();
+
+        driver.begin_transaction().await.unwrap();
+        driver
+            .execute_transaction(&["INSERT INTO items VALUES (1, 'temp');".to_string()])
+            .await
+            .unwrap();
+        driver.rollback_transaction().await.unwrap();
+        let after_rb = driver
+            .execute_query("SELECT COUNT(*) FROM items;", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_rb.rows[0][0].display_text(), "0");
+
+        driver.begin_transaction().await.unwrap();
+        driver
+            .execute_transaction(&["INSERT INTO items VALUES (2, 'kept');".to_string()])
+            .await
+            .unwrap();
+        driver.commit_transaction().await.unwrap();
+        let after_commit = driver
+            .execute_query("SELECT name FROM items WHERE id = 2;", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_commit.rows[0][0].display_text(), "kept");
     }
 }

@@ -18,15 +18,15 @@ use opengrip_core::{
     build_table_query, csv_to_insert_statements, parse_cell_input, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
-    ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas, format_sql,
-    generate_add_column_sql, generate_table_ddl, parse_explain_result, split_statements,
-    statement_at_offset,
+    ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
+    extract_single_select_table, format_sql, generate_add_column_sql, generate_table_ddl,
+    parse_explain_result, split_statements, statement_at_offset,
 };
 use opengrip_storage::{
     NewHistoryEntry, QueryHistoryEntry, SavedScript, WorkspaceStore, default_scripts_dir,
     list_scripts, read_script, write_script,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
@@ -90,6 +90,9 @@ struct ConnectionEntry {
     config: ConnectionConfig,
     driver: Option<Arc<dyn DatabaseDriver>>,
     is_demo: bool,
+    auto_commit: bool,
+    in_transaction: bool,
+    uncommitted_changes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +127,8 @@ pub struct OpenGripWorkspace {
 
     tabs: Vec<QueryTab>,
     active_tab_idx: usize,
-    next_console_num: usize,
+    active_tab_by_conn: HashMap<Uuid, Uuid>,
+    next_console_by_conn: HashMap<Uuid, usize>,
 
     status_notice: Option<String>,
     bottom_tab: BottomTab,
@@ -241,6 +245,9 @@ impl OpenGripWorkspace {
             config: demo_config,
             driver: Some(demo_driver),
             is_demo: true,
+            auto_commit: true,
+            in_transaction: false,
+            uncommitted_changes: 0,
         }];
 
         if let Ok(saved) = store.list_connections() {
@@ -249,6 +256,9 @@ impl OpenGripWorkspace {
                     config: cfg,
                     driver: None,
                     is_demo: false,
+                    auto_commit: true,
+                    in_transaction: false,
+                    uncommitted_changes: 0,
                 });
             }
         }
@@ -337,6 +347,12 @@ impl OpenGripWorkspace {
             "Ready — Demo SQLite active · Click ▶ on a table to filter & edit rows".to_string()
         };
 
+        let first_tab_id = first_tab.id;
+        let mut active_tab_by_conn = HashMap::new();
+        active_tab_by_conn.insert(demo_id, first_tab_id);
+        let mut next_console_by_conn = HashMap::new();
+        next_console_by_conn.insert(demo_id, 2);
+
         let mut workspace = Self {
             focus_handle: cx.focus_handle(),
             store,
@@ -351,7 +367,8 @@ impl OpenGripWorkspace {
             saved_scripts,
             tabs: vec![first_tab],
             active_tab_idx: 0,
-            next_console_num: 2,
+            active_tab_by_conn,
+            next_console_by_conn,
             status_notice: Some(init_notice),
             bottom_tab: BottomTab::Results,
             history_entries,
@@ -518,9 +535,12 @@ impl OpenGripWorkspace {
             window,
             cx,
         );
+        let tab_id = tab.id;
+        let conn_id = self.active_connection_id;
         self.tabs.push(tab);
         let new_idx = self.tabs.len() - 1;
         self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(conn_id, tab_id);
         self.subscribe_tab_events(new_idx, window, cx);
         cx.notify();
     }
@@ -869,9 +889,23 @@ impl OpenGripWorkspace {
         let is_ro = self
             .connection_by_id(self.active_tab().connection_id)
             .is_some_and(|e| e.config.read_only);
-        !is_ro
-            && self.active_tab().kind == TabKind::TableViewer
-            && self.active_tab().has_primary_key()
+        !is_ro && self.active_tab().has_editable_result()
+    }
+
+    fn resolve_table_for_select(&self, sql: &str, engine: EngineKind) -> Option<TableInfo> {
+        let (schema_opt, table_name) = extract_single_select_table(sql, engine)?;
+        self.schemas
+            .iter()
+            .flat_map(|s| s.tables.iter())
+            .find(|t| {
+                t.kind == opengrip_core::TableKind::Table
+                    && t.name.eq_ignore_ascii_case(&table_name)
+                    && match &schema_opt {
+                        Some(sc) => t.schema.eq_ignore_ascii_case(sc),
+                        None => true,
+                    }
+            })
+            .cloned()
     }
 
     fn reload_scripts(&mut self, cx: &mut Context<Self>) {
@@ -929,7 +963,7 @@ impl OpenGripWorkspace {
     ) {
         match action {
             PaletteAction::PreviewTable(table) => self.preview_table(&table, window, cx),
-            PaletteAction::SwitchConnection(id) => self.switch_connection(id, cx),
+            PaletteAction::SwitchConnection(id) => self.switch_connection(id, window, cx),
             PaletteAction::OpenScript(path) => self.open_script_tab(path, window, cx),
             PaletteAction::NewTab => self.new_console_tab(window, cx),
             PaletteAction::RunScript => self.run_active_tab_full_script(cx),
@@ -960,7 +994,7 @@ impl OpenGripWorkspace {
                 }
             }
             PaletteAction::RefreshSchema => self.refresh_schema(cx),
-            PaletteAction::ReconnectActive => self.reconnect_active_connection(cx),
+            PaletteAction::ReconnectActive => self.reconnect_active_connection(window, cx),
             PaletteAction::ShowHistory => {
                 self.bottom_tab = BottomTab::History;
                 self.reload_history(cx);
@@ -985,13 +1019,73 @@ impl OpenGripWorkspace {
         }
     }
 
-    fn new_console_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = format!("console-{}.sql", self.next_console_num);
-        self.next_console_num += 1;
+    fn next_console_title_for(&mut self, conn_id: Uuid) -> String {
+        let num = self.next_console_by_conn.entry(conn_id).or_insert(1);
+        let title = format!("console-{}.sql", *num);
+        *num += 1;
+        title
+    }
+
+    fn ensure_active_tab_for_connection(
+        &mut self,
+        conn_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(&tab_id) = self.active_tab_by_conn.get(&conn_id) {
+            if let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id && t.connection_id == conn_id)
+            {
+                self.active_tab_idx = idx;
+                return;
+            }
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.connection_id == conn_id) {
+            self.active_tab_idx = idx;
+            let tab_id = self.tabs[idx].id;
+            self.active_tab_by_conn.insert(conn_id, tab_id);
+            return;
+        }
+
+        let conn_header = self
+            .connection_by_id(conn_id)
+            .map(|c| {
+                format!(
+                    "-- {} ({}) SQL console\n",
+                    c.config.name,
+                    c.config.engine().display_name()
+                )
+            })
+            .unwrap_or_else(|| "-- New SQL console\n".to_string());
+        let title = self.next_console_title_for(conn_id);
         let tab = QueryTab::new(
             title,
             TabKind::Console,
-            self.active_connection_id,
+            conn_id,
+            conn_header,
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        let tab_id = tab.id;
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(conn_id, tab_id);
+        self.subscribe_tab_events(new_idx, window, cx);
+    }
+
+    fn new_console_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let title = self.next_console_title_for(conn_id);
+        let tab = QueryTab::new(
+            title,
+            TabKind::Console,
+            conn_id,
             "-- New SQL console\n",
             None,
             None,
@@ -999,28 +1093,49 @@ impl OpenGripWorkspace {
             window,
             cx,
         );
+        let tab_id = tab.id;
         self.tabs.push(tab);
         let new_idx = self.tabs.len() - 1;
         self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(conn_id, tab_id);
         self.subscribe_tab_events(new_idx, window, cx);
         cx.notify();
     }
 
     fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let tab_conn = self.tabs[idx].connection_id;
+        let conn_tab_count = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == tab_conn)
+            .count();
+        if conn_tab_count <= 1 {
             return;
         }
         if let Some(cancel) = self.tabs[idx].active_cancel.take() {
             cancel.cancel();
         }
+        let removed_id = self.tabs[idx].id;
         self.tabs.remove(idx);
-        if self.active_tab_idx >= self.tabs.len() {
-            self.active_tab_idx = self.tabs.len() - 1;
+
+        if self.active_tab_by_conn.get(&tab_conn) == Some(&removed_id) {
+            self.active_tab_by_conn.remove(&tab_conn);
         }
-        let next_conn = self.active_tab().connection_id;
-        if next_conn != self.active_connection_id {
-            self.active_connection_id = next_conn;
-            self.refresh_schema(cx);
+
+        if let Some(next_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.connection_id == self.active_connection_id)
+        {
+            self.active_tab_idx = next_idx;
+            let next_id = self.tabs[next_idx].id;
+            self.active_tab_by_conn
+                .insert(self.active_connection_id, next_id);
+        } else if self.active_tab_idx >= self.tabs.len() {
+            self.active_tab_idx = self.tabs.len().saturating_sub(1);
         }
         cx.notify();
     }
@@ -1031,6 +1146,8 @@ impl OpenGripWorkspace {
         }
         self.active_tab_idx = idx;
         let tab_conn = self.tabs[idx].connection_id;
+        let tab_id = self.tabs[idx].id;
+        self.active_tab_by_conn.insert(tab_conn, tab_id);
         if tab_conn != self.active_connection_id {
             self.active_connection_id = tab_conn;
             self.refresh_schema(cx);
@@ -1042,10 +1159,11 @@ impl OpenGripWorkspace {
     }
 
     fn open_script_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
         if let Some(existing_idx) = self
             .tabs
             .iter()
-            .position(|t| t.file_path.as_ref() == Some(&path))
+            .position(|t| t.connection_id == conn_id && t.file_path.as_ref() == Some(&path))
         {
             self.select_tab(existing_idx, window, cx);
             return;
@@ -1060,7 +1178,7 @@ impl OpenGripWorkspace {
                 let tab = QueryTab::new(
                     title,
                     TabKind::Console,
-                    self.active_connection_id,
+                    conn_id,
                     contents,
                     Some(path.clone()),
                     None,
@@ -1068,9 +1186,11 @@ impl OpenGripWorkspace {
                     window,
                     cx,
                 );
+                let tab_id = tab.id;
                 self.tabs.push(tab);
                 let new_idx = self.tabs.len() - 1;
                 self.active_tab_idx = new_idx;
+                self.active_tab_by_conn.insert(conn_id, tab_id);
                 self.subscribe_tab_events(new_idx, window, cx);
                 self.status_notice = Some(format!("Opened {}", path.display()));
                 cx.notify();
@@ -1288,6 +1408,188 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    fn refresh_active_result_after_mutation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab().kind == TabKind::TableViewer {
+            self.apply_table_filters(false, window, cx);
+        } else if let Some(src_sql) = self
+            .active_tab()
+            .active_statement_result()
+            .map(|r| r.source_sql.clone())
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.execute_statements_in_active_tab(vec![src_sql], cx);
+        }
+    }
+
+    fn toggle_auto_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        let Some(driver) = entry.driver.clone() else {
+            self.status_notice = Some("Connect to the database before changing Tx mode".into());
+            cx.notify();
+            return;
+        };
+        if !driver.supports_transactions() {
+            self.status_notice = Some(format!(
+                "{} uses auto-commit (multi-statement transactions not supported)",
+                entry.config.engine().display_name()
+            ));
+            cx.notify();
+            return;
+        }
+
+        if entry.auto_commit {
+            if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
+                slot.auto_commit = false;
+            }
+            self.status_notice = Some(format!(
+                "Switched {} to Manual Tx — writes stay uncommitted until Commit/Rollback",
+                entry.config.name
+            ));
+            cx.notify();
+        } else if entry.in_transaction {
+            // Switching from Manual -> Auto commits any open transaction first (DataGrip behavior).
+            let name = entry.config.name.clone();
+            self.is_committing = true;
+            self.status_notice = Some(format!(
+                "Committing open transaction on {name} before switching to Auto..."
+            ));
+            cx.notify();
+            let rx = runtime::spawn_db(async move { driver.commit_transaction().await });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(outcome) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_committing = false;
+                    match outcome {
+                        Ok(()) => {
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                            {
+                                slot.auto_commit = true;
+                                slot.in_transaction = false;
+                                slot.uncommitted_changes = 0;
+                            }
+                            ws.status_notice = Some(format!(
+                                "Committed open transaction on {name} and switched to Auto-commit"
+                            ));
+                            ws.refresh_schema(cx);
+                        }
+                        Err(err) => {
+                            ws.status_notice = Some(format!("Commit failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
+                slot.auto_commit = true;
+            }
+            self.status_notice = Some(format!("Switched {} to Auto-commit", entry.config.name));
+            cx.notify();
+        }
+    }
+
+    fn commit_manual_transaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        if !entry.in_transaction || entry.uncommitted_changes == 0 {
+            return;
+        }
+        let Some(driver) = entry.driver else {
+            return;
+        };
+        let name = entry.config.name.clone();
+        self.is_committing = true;
+        self.status_notice = Some(format!("Committing transaction on {name}..."));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move { driver.commit_transaction().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.is_committing = false;
+                match outcome {
+                    Ok(()) => {
+                        if let Some(slot) =
+                            ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                        {
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
+                        }
+                        ws.status_notice = Some(format!("Committed transaction on {name}"));
+                        ws.refresh_schema(cx);
+                    }
+                    Err(err) => {
+                        ws.active_tab_mut().last_error = Some(format!("Commit failed: {err}"));
+                        ws.status_notice = Some("Commit failed".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rollback_manual_transaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        if !entry.in_transaction || entry.uncommitted_changes == 0 {
+            return;
+        }
+        let Some(driver) = entry.driver else {
+            return;
+        };
+        let name = entry.config.name.clone();
+        self.is_committing = true;
+        self.status_notice = Some(format!("Rolling back transaction on {name}..."));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move { driver.rollback_transaction().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.is_committing = false;
+                match outcome {
+                    Ok(()) => {
+                        if let Some(slot) =
+                            ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                        {
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
+                        }
+                        ws.status_notice = Some(format!("Rolled back transaction on {name}"));
+                        ws.refresh_schema(cx);
+                        ws.refresh_active_result_after_mutation(window, cx);
+                    }
+                    Err(err) => {
+                        ws.active_tab_mut().last_error = Some(format!("Rollback failed: {err}"));
+                        ws.status_notice = Some("Rollback failed".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab_id = self.active_tab().id;
         let conn_id = self.active_tab().connection_id;
@@ -1299,6 +1601,9 @@ impl OpenGripWorkspace {
         };
         let engine = entry.config.engine();
         let conn_name = entry.config.name.clone();
+        let manual_mode = !entry.auto_commit && driver.supports_transactions();
+        let already_in_tx = entry.in_transaction;
+
         let Some(cs) = self.active_tab().changeset.as_ref() else {
             return;
         };
@@ -1308,16 +1613,23 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         }
+        let stmt_count = stmts.len();
 
         let combined_sql = cs.preview_script(engine);
         self.is_committing = true;
-        self.status_notice = Some(format!(
-            "Committing {} statement(s) in transaction...",
-            stmts.len()
-        ));
+        self.status_notice = Some(if manual_mode {
+            format!("Applying {stmt_count} change(s) in manual transaction...")
+        } else {
+            format!("Applying & committing {stmt_count} change(s)...")
+        });
         cx.notify();
 
-        let rx = runtime::spawn_db(async move { driver.execute_transaction(&stmts).await });
+        let rx = runtime::spawn_db(async move {
+            if manual_mode && !already_in_tx {
+                driver.begin_transaction().await?;
+            }
+            driver.execute_transaction(&stmts).await
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.await else {
@@ -1337,6 +1649,14 @@ impl OpenGripWorkspace {
                             succeeded: true,
                             error_message: None,
                         });
+                        if manual_mode {
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                            {
+                                slot.in_transaction = true;
+                                slot.uncommitted_changes += stmt_count;
+                            }
+                        }
                         if let Some(idx) = ws.tab_idx_by_id(tab_id) {
                             if let Some(cs) = ws.tabs[idx].changeset.as_mut() {
                                 cs.clear();
@@ -1344,11 +1664,15 @@ impl OpenGripWorkspace {
                             ws.tabs[idx].sync_overlays_to_table(cx);
                         }
                         ws.show_diff_modal = false;
-                        ws.status_notice = Some(format!(
-                            "Committed transaction ({affected} row(s) affected)"
-                        ));
+                        ws.status_notice = Some(if manual_mode {
+                            format!(
+                                "Applied {affected} row(s) in open transaction — click Commit or Rollback"
+                            )
+                        } else {
+                            format!("Applied & committed ({affected} row(s) affected)")
+                        });
                         ws.reload_history(cx);
-                        ws.apply_table_filters(false, window, cx);
+                        ws.refresh_active_result_after_mutation(window, cx);
                         ws.refresh_schema(cx);
                     }
                     Err(err) => {
@@ -1365,8 +1689,8 @@ impl OpenGripWorkspace {
                         });
                         ws.show_diff_modal = false;
                         ws.active_tab_mut().last_error =
-                            Some(format!("Transaction rolled back: {err_str}"));
-                        ws.status_notice = Some("Transaction rolled back".to_string());
+                            Some(format!("Apply failed (rolled back): {err_str}"));
+                        ws.status_notice = Some("Apply failed (rolled back)".to_string());
                         ws.reload_history(cx);
                     }
                 }
@@ -1736,11 +2060,15 @@ impl OpenGripWorkspace {
 
         let engine = entry.config.engine();
         let conn_name = entry.config.name.clone();
+        let manual_mode = !entry.auto_commit && driver.supports_transactions();
+        let mut in_tx_now = entry.in_transaction;
         let mut combined_warnings = Vec::new();
         let mut any_write = false;
+        let mut stmt_is_write = Vec::with_capacity(statements.len());
         for sql in &statements {
             let analysis = analyze_sql(sql, engine);
             any_write |= analysis.is_write;
+            stmt_is_write.push(analysis.is_write);
             combined_warnings.extend(analysis.warnings);
         }
 
@@ -1763,23 +2091,106 @@ impl OpenGripWorkspace {
         let max_rows = self.max_rows;
         let rx = runtime::spawn_db(async move {
             let mut outcomes = Vec::with_capacity(statements.len());
-            for (idx, sql) in statements.into_iter().enumerate() {
+            let mut tx_delta_writes: usize = 0;
+            let mut ended_tx = false;
+
+            for (idx, (sql, is_write)) in statements
+                .into_iter()
+                .zip(stmt_is_write.into_iter())
+                .enumerate()
+            {
+                let upper = sql.trim().to_ascii_uppercase();
+                let is_commit_cmd = upper.starts_with("COMMIT");
+                let is_rollback_cmd = upper.starts_with("ROLLBACK");
+                let is_begin_cmd =
+                    upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION");
+
+                if is_commit_cmd && in_tx_now {
+                    match driver.commit_transaction().await {
+                        Ok(()) => {
+                            in_tx_now = false;
+                            tx_delta_writes = 0;
+                            ended_tx = true;
+                            outcomes.push((
+                                idx + 1,
+                                sql,
+                                Ok(opengrip_core::QueryResult::command_ok(0, 0)),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            outcomes.push((idx + 1, sql, Err(err.to_string())));
+                            break;
+                        }
+                    }
+                }
+                if is_rollback_cmd && in_tx_now {
+                    match driver.rollback_transaction().await {
+                        Ok(()) => {
+                            in_tx_now = false;
+                            tx_delta_writes = 0;
+                            ended_tx = true;
+                            outcomes.push((
+                                idx + 1,
+                                sql,
+                                Ok(opengrip_core::QueryResult::command_ok(0, 0)),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            outcomes.push((idx + 1, sql, Err(err.to_string())));
+                            break;
+                        }
+                    }
+                }
+
+                if manual_mode && is_write && !is_begin_cmd && !in_tx_now {
+                    if let Err(err) = driver.begin_transaction().await {
+                        outcomes.push((idx + 1, sql, Err(err.to_string())));
+                        break;
+                    }
+                    in_tx_now = true;
+                }
+
                 match driver.execute_query(&sql, max_rows).await {
-                    Ok(res) => outcomes.push((idx + 1, sql, Ok(res))),
+                    Ok(res) => {
+                        if is_begin_cmd {
+                            in_tx_now = true;
+                        } else if in_tx_now && is_write {
+                            tx_delta_writes += 1;
+                        }
+                        outcomes.push((idx + 1, sql, Ok(res)));
+                    }
                     Err(err) => {
                         outcomes.push((idx + 1, sql, Err(err.to_string())));
                         break;
                     }
                 }
             }
-            outcomes
+            (outcomes, in_tx_now, tx_delta_writes, ended_tx)
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok(outcomes) = rx.await else {
+            let Ok((outcomes, final_in_tx, tx_delta_writes, ended_tx)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
+                if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == conn_id) {
+                    slot.in_transaction = final_in_tx;
+                    if ended_tx || !final_in_tx {
+                        slot.uncommitted_changes = 0;
+                    } else if tx_delta_writes > 0 {
+                        slot.uncommitted_changes += tx_delta_writes;
+                    }
+                }
+
+                let tab_is_table_viewer = ws
+                    .tab_idx_by_id(tab_id)
+                    .is_some_and(|i| ws.tabs[i].kind == TabKind::TableViewer);
+                let existing_table_info = ws
+                    .tab_idx_by_id(tab_id)
+                    .and_then(|i| ws.tabs[i].table_info.clone());
+
                 let mut results = Vec::new();
                 let mut total_ms = 0u64;
                 let mut err_out: Option<String> = None;
@@ -1794,12 +2205,19 @@ impl OpenGripWorkspace {
                                 connection_id: conn_id,
                                 connection_name: conn_name.clone(),
                                 engine,
-                                sql,
+                                sql: sql.clone(),
                                 elapsed_ms: qres.elapsed_ms,
                                 row_count,
                                 succeeded: true,
                                 error_message: None,
                             });
+                            let resolved_table = if tab_is_table_viewer {
+                                existing_table_info.clone()
+                            } else if !qres.columns.is_empty() {
+                                ws.resolve_table_for_select(&sql, engine)
+                            } else {
+                                None
+                            };
                             let label = if stmt_count == 1 {
                                 "Result".to_string()
                             } else {
@@ -1807,7 +2225,9 @@ impl OpenGripWorkspace {
                             };
                             results.push(StatementResult {
                                 label,
+                                source_sql: sql,
                                 result: qres,
+                                resolved_table,
                             });
                         }
                         Err(err_str) => {
@@ -1834,6 +2254,7 @@ impl OpenGripWorkspace {
                     if !results.is_empty() {
                         tab.results = results;
                         tab.active_result_idx = 0;
+                        tab.sync_editable_table_from_active_result();
                         tab.sync_active_result_to_table(cx);
                     }
                 }
@@ -1933,9 +2354,12 @@ impl OpenGripWorkspace {
                 window,
                 cx,
             );
+            let tab_id = tab.id;
+            let conn_id = self.active_connection_id;
             self.tabs.push(tab);
             let new_idx = self.tabs.len() - 1;
             self.active_tab_idx = new_idx;
+            self.active_tab_by_conn.insert(conn_id, tab_id);
             self.subscribe_tab_events(new_idx, window, cx);
         }
 
@@ -1947,38 +2371,39 @@ impl OpenGripWorkspace {
         self.execute_statements_in_active_tab(vec![sql], cx);
     }
 
-    fn switch_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn switch_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
 
         if entry.driver.is_some() {
             self.active_connection_id = id;
-            self.active_tab_mut().connection_id = id;
+            self.ensure_active_tab_for_connection(id, window, cx);
             self.schemas.clear();
             self.expanded_tables.clear();
             self.selected_table = None;
-            self.active_tab_mut().last_error = None;
             self.status_notice = Some(format!("Switched to {}", entry.config.name));
             self.refresh_schema(cx);
             cx.notify();
             return;
         }
 
-        self.connect_existing_entry(id, cx);
+        self.connect_existing_entry(id, window, cx);
     }
 
-    fn reconnect_active_connection(&mut self, cx: &mut Context<Self>) {
-        self.reconnect_connection(self.active_connection_id, cx);
+    fn reconnect_active_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconnect_connection(self.active_connection_id, window, cx);
     }
 
-    fn reconnect_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn reconnect_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            entry.in_transaction = false;
+            entry.uncommitted_changes = 0;
             if entry.is_demo {
                 if let Ok(driver) = opengrip_drivers::connect_demo() {
                     entry.driver = Some(driver);
                     self.active_connection_id = id;
-                    self.active_tab_mut().connection_id = id;
+                    self.ensure_active_tab_for_connection(id, window, cx);
                     self.status_notice = Some("Reset built-in Demo SQLite database".to_string());
                     self.refresh_schema(cx);
                     cx.notify();
@@ -1987,7 +2412,7 @@ impl OpenGripWorkspace {
             }
             entry.driver = None;
         }
-        self.connect_existing_entry(id, cx);
+        self.connect_existing_entry(id, window, cx);
     }
 
     fn disconnect_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -1996,6 +2421,8 @@ impl OpenGripWorkspace {
         };
         let name = entry.config.name.clone();
         entry.driver = None;
+        entry.in_transaction = false;
+        entry.uncommitted_changes = 0;
 
         for tab in &mut self.tabs {
             if tab.connection_id == id {
@@ -2019,14 +2446,13 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
-    fn connect_existing_entry(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn connect_existing_entry(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
         let cfg = entry.config.clone();
         let name = cfg.name.clone();
         self.is_connecting = true;
-        self.active_tab_mut().last_error = None;
         self.status_notice = Some(format!("Connecting to {name}..."));
         cx.notify();
 
@@ -2036,19 +2462,21 @@ impl OpenGripWorkspace {
             Ok::<_, opengrip_core::DbError>(driver)
         });
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.await else {
                 return;
             };
-            let _ = this.update(cx, |ws, cx| {
+            let _ = this.update_in(cx, |ws, window, cx| {
                 ws.is_connecting = false;
                 match outcome {
                     Ok(driver) => {
                         if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == id) {
                             slot.driver = Some(driver);
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
                         }
                         ws.active_connection_id = id;
-                        ws.active_tab_mut().connection_id = id;
+                        ws.ensure_active_tab_for_connection(id, window, cx);
                         ws.schemas.clear();
                         ws.expanded_tables.clear();
                         ws.selected_table = None;
@@ -2068,7 +2496,7 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn delete_saved_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn delete_saved_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .connections
             .iter()
@@ -2079,10 +2507,23 @@ impl OpenGripWorkspace {
         }
         let _ = self.store.delete_connection(id);
         self.connections.retain(|c| c.config.id != id);
+        for tab in &mut self.tabs {
+            if tab.connection_id == id {
+                if let Some(cancel) = tab.active_cancel.take() {
+                    cancel.cancel();
+                }
+            }
+        }
+        self.tabs.retain(|t| t.connection_id != id);
+        self.active_tab_by_conn.remove(&id);
+        self.next_console_by_conn.remove(&id);
+
         if self.active_connection_id == id {
             if let Some(first_id) = self.connections.first().map(|c| c.config.id) {
-                self.switch_connection(first_id, cx);
+                self.switch_connection(first_id, window, cx);
             }
+        } else {
+            self.ensure_active_tab_for_connection(self.active_connection_id, window, cx);
         }
         self.status_notice = Some("Removed saved connection & Keychain entry".to_string());
         cx.notify();
@@ -2244,6 +2685,9 @@ impl OpenGripWorkspace {
                         config: cfg,
                         driver: Some(Arc::new(driver)),
                         is_demo: false,
+                        auto_commit: true,
+                        in_transaction: false,
+                        uncommitted_changes: 0,
                     });
                     id
                 }
@@ -2267,9 +2711,11 @@ impl OpenGripWorkspace {
             window,
             cx,
         );
+        let tab_id = tab.id;
         self.tabs.push(tab);
         let new_idx = self.tabs.len() - 1;
         self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(duck_id, tab_id);
         self.subscribe_tab_events(new_idx, window, cx);
         self.refresh_schema(cx);
         self.execute_statements_in_active_tab(vec![sql], cx);
@@ -2297,7 +2743,7 @@ impl OpenGripWorkspace {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "SQLite DB".to_string());
             let cfg = ConnectionConfig::sqlite_file(name, path.to_path_buf());
-            self.connect_and_add(cfg, true, cx);
+            self.connect_and_add(cfg, true, window, cx);
             return;
         }
 
@@ -2307,7 +2753,7 @@ impl OpenGripWorkspace {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "DuckDB".to_string());
             let cfg = ConnectionConfig::duckdb_file(name, path.to_path_buf());
-            self.connect_and_add(cfg, true, cx);
+            self.connect_and_add(cfg, true, window, cx);
             return;
         }
 
@@ -2619,7 +3065,7 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn submit_new_connection(&mut self, cx: &mut Context<Self>) {
+    fn submit_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = match self.build_connection_config_from_form(cx) {
             Ok(c) => c,
             Err(msg) => {
@@ -2630,10 +3076,16 @@ impl OpenGripWorkspace {
         };
 
         let persist = self.connect_save;
-        self.connect_and_add(cfg, persist, cx);
+        self.connect_and_add(cfg, persist, window, cx);
     }
 
-    fn connect_and_add(&mut self, cfg: ConnectionConfig, persist: bool, cx: &mut Context<Self>) {
+    fn connect_and_add(
+        &mut self,
+        cfg: ConnectionConfig,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.is_connecting = true;
         self.connect_error = None;
         self.connect_test_result = None;
@@ -2647,11 +3099,11 @@ impl OpenGripWorkspace {
             Ok::<_, opengrip_core::DbError>(driver)
         });
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.await else {
                 return;
             };
-            let _ = this.update(cx, |ws, cx| {
+            let _ = this.update_in(cx, |ws, window, cx| {
                 ws.is_connecting = false;
                 match outcome {
                     Ok(driver) => {
@@ -2667,12 +3119,17 @@ impl OpenGripWorkspace {
                         {
                             slot.config = cfg;
                             slot.driver = Some(driver);
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
                             true
                         } else {
                             ws.connections.push(ConnectionEntry {
                                 config: cfg,
                                 driver: Some(driver),
                                 is_demo: false,
+                                auto_commit: true,
+                                in_transaction: false,
+                                uncommitted_changes: 0,
                             });
                             false
                         };
@@ -2680,7 +3137,7 @@ impl OpenGripWorkspace {
                         ws.editing_connection_id = None;
                         ws.connect_error = None;
                         ws.connect_test_result = None;
-                        ws.switch_connection(target_id, cx);
+                        ws.switch_connection(target_id, window, cx);
                         ws.status_notice = Some(if was_edit {
                             format!("Updated & reconnected to {name}")
                         } else if persist {
@@ -2769,6 +3226,15 @@ impl OpenGripWorkspace {
             .unwrap_or(EnvironmentTag::Local);
         let is_read_only = active.is_some_and(|e| e.config.read_only);
         let has_ssh = active.is_some_and(|e| e.config.ssh_tunnel.is_some());
+        let supports_tx = active
+            .and_then(|e| e.driver.as_ref())
+            .is_some_and(|d| d.supports_transactions());
+        let auto_commit = active.is_none_or(|e| e.auto_commit);
+        let uncommitted_count = active
+            .filter(|e| e.in_transaction)
+            .map(|e| e.uncommitted_changes)
+            .unwrap_or(0);
+        let has_uncommitted_tx = uncommitted_count > 0;
         let tab = self.active_tab();
         let has_rows = tab.active_result().is_some_and(|r| !r.rows.is_empty());
         let (env_bg, env_fg) = self.env_colors(env_tag, cx);
@@ -2886,6 +3352,47 @@ impl OpenGripWorkspace {
                                 .small()
                                 .label("Stop")
                                 .on_click(cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("tx-mode-toggle")
+                            .small()
+                            .with_variant(if !auto_commit && supports_tx {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .label(if !supports_tx {
+                                "Tx: Auto"
+                            } else if auto_commit {
+                                "Tx: Auto"
+                            } else if has_uncommitted_tx {
+                                "Tx: Manual ●"
+                            } else {
+                                "Tx: Manual"
+                            })
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.toggle_auto_commit(window, cx);
+                            })),
+                    )
+                    .when(has_uncommitted_tx, |this| {
+                        this.child(
+                            Button::new("tx-commit-btn")
+                                .primary()
+                                .small()
+                                .label(format!("✓ Commit ({uncommitted_count})"))
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.commit_manual_transaction(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tx-rollback-btn")
+                                .danger()
+                                .small()
+                                .label("↩ Rollback")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.rollback_manual_transaction(window, cx);
+                                })),
                         )
                     })
                     .child(
@@ -3405,7 +3912,9 @@ impl OpenGripWorkspace {
                                 } else {
                                     "Connect"
                                 })
-                                .on_click(cx.listener(|ws, _, _, cx| ws.submit_new_connection(cx))),
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.submit_new_connection(window, cx);
+                                })),
                         ),
                 ),
         );
@@ -3763,9 +4272,9 @@ impl OpenGripWorkspace {
                         .gap_2()
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
+                        .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.conn_context_menu = None;
-                            ws.reconnect_connection(conn_id, cx);
+                            ws.reconnect_connection(conn_id, window, cx);
                         }))
                         .child(div().text_xs().text_color(cx.theme().foreground).child(
                             if is_demo {
@@ -3807,9 +4316,9 @@ impl OpenGripWorkspace {
                     .gap_2()
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
+                    .on_click(cx.listener(move |ws, _, window, cx| {
                         ws.conn_context_menu = None;
-                        ws.reconnect_connection(conn_id, cx);
+                        ws.reconnect_connection(conn_id, window, cx);
                     }))
                     .child(
                         div()
@@ -3854,9 +4363,9 @@ impl OpenGripWorkspace {
                         .gap_2()
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
+                        .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.conn_context_menu = None;
-                            ws.delete_saved_connection(conn_id, cx);
+                            ws.delete_saved_connection(conn_id, window, cx);
                         }))
                         .child(
                             div()
@@ -3910,7 +4419,9 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
                     .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, _, cx| ws.switch_connection(id, cx)))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.switch_connection(id, window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
@@ -4266,10 +4777,17 @@ impl OpenGripWorkspace {
 
     fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab();
-        let can_close = self.tabs.len() > 1;
+        let active_conn_id = self.active_connection_id;
+        let conn_tabs: Vec<(usize, &QueryTab)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.connection_id == active_conn_id)
+            .collect();
+        let can_close = conn_tabs.len() > 1;
 
         let mut tab_strip = h_flex().gap_1().items_center().overflow_hidden();
-        for (idx, tab) in self.tabs.iter().enumerate() {
+        for (idx, tab) in conn_tabs {
             let is_active = idx == self.active_tab_idx;
             let env_tag = self
                 .connection_by_id(tab.connection_id)
@@ -4534,6 +5052,9 @@ impl OpenGripWorkspace {
 
     fn render_pending_changes_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.active_tab().pending_edits_count();
+        let manual_mode = self.active_entry().is_some_and(|e| {
+            !e.auto_commit && e.driver.as_ref().is_some_and(|d| d.supports_transactions())
+        });
 
         h_flex()
             .w_full()
@@ -4549,9 +5070,15 @@ impl OpenGripWorkspace {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cx.theme().warning)
-                    .child(format!(
-                        "● {count} pending change(s) staged — review SQL before committing"
-                    )),
+                    .child(if manual_mode {
+                        format!(
+                            "● {count} staged row edit(s) — click ↑ Apply to write into open transaction (then Commit/Rollback)"
+                        )
+                    } else {
+                        format!(
+                            "● {count} staged row edit(s) — click ↑ Apply to write changes to database"
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -4560,18 +5087,31 @@ impl OpenGripWorkspace {
                         Button::new("discard-changes")
                             .ghost()
                             .xsmall()
-                            .label("Discard All")
+                            .label("↩ Revert")
                             .on_click(cx.listener(|ws, _, window, cx| {
                                 ws.discard_pending_edits(window, cx);
                             })),
                     )
                     .child(
                         Button::new("review-commit")
-                            .primary()
+                            .secondary()
                             .xsmall()
-                            .label("Review SQL & Commit")
+                            .label("Preview SQL")
                             .on_click(cx.listener(|ws, _, window, cx| {
                                 ws.open_diff_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("apply-changes-bar")
+                            .primary()
+                            .xsmall()
+                            .label(if self.is_committing {
+                                "Applying..."
+                            } else {
+                                "↑ Apply"
+                            })
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.commit_pending_edits(window, cx);
                             })),
                     ),
             )
@@ -5073,6 +5613,7 @@ impl OpenGripWorkspace {
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.bottom_tab = BottomTab::Results;
                             ws.active_tab_mut().active_result_idx = ridx;
+                            ws.active_tab_mut().sync_editable_table_from_active_result();
                             ws.active_tab().sync_active_result_to_table(cx);
                             cx.notify();
                         })),
@@ -5158,8 +5699,8 @@ impl OpenGripWorkspace {
                                                 .secondary()
                                                 .xsmall()
                                                 .label("↻ Reconnect")
-                                                .on_click(cx.listener(|ws, _, _, cx| {
-                                                    ws.reconnect_active_connection(cx);
+                                                .on_click(cx.listener(|ws, _, window, cx| {
+                                                    ws.reconnect_active_connection(window, cx);
                                                 })),
                                         ),
                                 )
@@ -5222,6 +5763,14 @@ impl OpenGripWorkspace {
             }
         };
 
+        let editable = self.is_active_tab_editable();
+        let pending_count = tab.pending_edits_count();
+        let selected_row_deleted = tab.selected_cell.is_some_and(|(r, _)| {
+            tab.changeset
+                .as_ref()
+                .is_some_and(|cs| cs.deleted_rows.contains_key(&r))
+        });
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -5239,8 +5788,99 @@ impl OpenGripWorkspace {
                     .child(bottom_tabs)
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
+                            .when(self.bottom_tab == BottomTab::Results && editable, |row| {
+                                row.child(
+                                    Button::new("res-add-row")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("+ Row")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.open_insert_modal(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("res-edit-cell")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("✎ Edit")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            if ws.active_tab().selected_cell.is_none() {
+                                                if ws
+                                                    .active_tab()
+                                                    .active_result()
+                                                    .is_some_and(|r| !r.rows.is_empty() && !r.columns.is_empty())
+                                                {
+                                                    ws.active_tab_mut().selected_cell = Some((0, 0));
+                                                } else {
+                                                    ws.status_notice =
+                                                        Some("Select a cell in the results grid to edit".into());
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
+                                            ws.show_inspector = true;
+                                            ws.load_selected_cell_into_inspector(window, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("res-del-row")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(if selected_row_deleted {
+                                            "Undo Del"
+                                        } else {
+                                            "− Delete"
+                                        })
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            if ws.active_tab().selected_cell.is_none() {
+                                                ws.status_notice = Some(
+                                                    "Click a row in the results grid first to delete it"
+                                                        .into(),
+                                                );
+                                                cx.notify();
+                                                return;
+                                            }
+                                            ws.toggle_delete_selected_row(cx);
+                                        })),
+                                )
+                                .when(pending_count > 0, |r| {
+                                    r.child(
+                                        Button::new("res-apply-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .label(if self.is_committing {
+                                                "Applying...".to_string()
+                                            } else {
+                                                format!("↑ Apply ({pending_count})")
+                                            })
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.commit_pending_edits(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("res-preview-sql-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("SQL")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.open_diff_modal(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("res-revert-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("↩")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.discard_pending_edits(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                            })
                             .child(
                                 div()
                                     .text_xs()

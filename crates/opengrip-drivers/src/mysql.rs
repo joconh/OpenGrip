@@ -1,7 +1,7 @@
 use crate::ssh::SshTunnel;
 use async_trait::async_trait;
 use mysql_async::prelude::*;
-use mysql_async::{OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
+use mysql_async::{Conn, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
     EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, SslMode, TableInfo, TableKind,
@@ -11,12 +11,14 @@ use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Mutex as AsyncMutex;
 
 pub struct MySqlDriver {
     label: String,
     read_only: bool,
     database: String,
     pool: Pool,
+    tx_conn: Arc<AsyncMutex<Option<Conn>>>,
     _ssh_tunnel: Option<SshTunnel>,
 }
 
@@ -75,6 +77,7 @@ impl MySqlDriver {
             read_only: config.read_only,
             database: database.clone(),
             pool,
+            tx_conn: Arc::new(AsyncMutex::new(None)),
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -221,60 +224,18 @@ impl DatabaseDriver for MySqlDriver {
         }
 
         let start = Instant::now();
+        let mut tx_guard = self.tx_conn.lock().await;
+        if let Some(conn) = tx_guard.as_mut() {
+            return run_mysql_query(conn, trimmed, max_rows, start).await;
+        }
+        drop(tx_guard);
+
         let mut conn = self
             .pool
             .get_conn()
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-        let mut result = conn
-            .query_iter(trimmed)
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-        let cols = result.columns_ref();
-        if cols.is_empty() {
-            let affected = result.affected_rows();
-            drop(result);
-            return Ok(QueryResult::command_ok(
-                affected,
-                start.elapsed().as_millis() as u64,
-            ));
-        }
-
-        let columns: Vec<ColumnMeta> = cols
-            .iter()
-            .map(|col| ColumnMeta {
-                name: col.name_str().into_owned(),
-                type_name: format!("{:?}", col.column_type()),
-                nullable: None,
-            })
-            .collect();
-
-        let raw_rows: Vec<Row> = result
-            .collect()
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-
-        let truncated = raw_rows.len() > max_rows;
-        let rows: Vec<Vec<CellValue>> = raw_rows
-            .into_iter()
-            .take(max_rows)
-            .map(|row| {
-                let vals = row.unwrap_raw();
-                vals.into_iter()
-                    .map(|v| v.map(decode_mysql_value).unwrap_or(CellValue::Null))
-                    .collect()
-            })
-            .collect();
-
-        Ok(QueryResult {
-            columns,
-            rows,
-            rows_affected: None,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            truncated,
-        })
+        run_mysql_query(&mut conn, trimmed, max_rows, start).await
     }
 
     async fn preview_table(
@@ -296,6 +257,47 @@ impl DatabaseDriver for MySqlDriver {
         self.execute_query(&sql, limit).await
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        let mut guard = self.tx_conn.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        *guard = Some(conn);
+        Ok(())
+    }
+
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        let mut guard = self.tx_conn.lock().await;
+        if let Some(mut conn) = guard.take() {
+            conn.query_drop("COMMIT")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        let mut guard = self.tx_conn.lock().await;
+        if let Some(mut conn) = guard.take() {
+            conn.query_drop("ROLLBACK")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
         if statements.is_empty() {
             return Ok(0);
@@ -303,6 +305,29 @@ impl DatabaseDriver for MySqlDriver {
         if self.read_only {
             return Err(DbError::ReadOnlyViolation(statements[0].clone()));
         }
+
+        let mut tx_guard = self.tx_conn.lock().await;
+        if let Some(conn) = tx_guard.as_mut() {
+            conn.query_drop("SAVEPOINT opengrip_apply")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let mut total = 0u64;
+            for sql in statements {
+                if let Err(err) = conn.query_drop(sql.as_str()).await {
+                    let _ = conn
+                        .query_drop("ROLLBACK TO SAVEPOINT opengrip_apply")
+                        .await;
+                    let _ = conn.query_drop("RELEASE SAVEPOINT opengrip_apply").await;
+                    return Err(DbError::QueryFailed(err.to_string()));
+                }
+                total += conn.affected_rows();
+            }
+            conn.query_drop("RELEASE SAVEPOINT opengrip_apply")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            return Ok(total);
+        }
+        drop(tx_guard);
 
         let mut conn = self
             .pool
@@ -326,6 +351,62 @@ impl DatabaseDriver for MySqlDriver {
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         Ok(total)
     }
+}
+
+async fn run_mysql_query(
+    conn: &mut Conn,
+    trimmed: &str,
+    max_rows: usize,
+    start: Instant,
+) -> Result<QueryResult, DbError> {
+    let mut result = conn
+        .query_iter(trimmed)
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let cols = result.columns_ref();
+    if cols.is_empty() {
+        let affected = result.affected_rows();
+        drop(result);
+        return Ok(QueryResult::command_ok(
+            affected,
+            start.elapsed().as_millis() as u64,
+        ));
+    }
+
+    let columns: Vec<ColumnMeta> = cols
+        .iter()
+        .map(|col| ColumnMeta {
+            name: col.name_str().into_owned(),
+            type_name: format!("{:?}", col.column_type()),
+            nullable: None,
+        })
+        .collect();
+
+    let raw_rows: Vec<Row> = result
+        .collect()
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let truncated = raw_rows.len() > max_rows;
+    let rows: Vec<Vec<CellValue>> = raw_rows
+        .into_iter()
+        .take(max_rows)
+        .map(|row| {
+            let vals = row.unwrap_raw();
+            vals.into_iter()
+                .map(|v| v.map(decode_mysql_value).unwrap_or(CellValue::Null))
+                .collect()
+        })
+        .collect();
+
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: None,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        truncated,
+    })
 }
 
 fn decode_mysql_value(val: Value) -> CellValue {

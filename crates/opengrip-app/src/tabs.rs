@@ -12,7 +12,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct StatementResult {
     pub label: String,
+    pub source_sql: String,
     pub result: QueryResult,
+    pub resolved_table: Option<TableInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +115,10 @@ impl QueryTab {
         self.results.get(self.active_result_idx).map(|r| &r.result)
     }
 
+    pub fn active_statement_result(&self) -> Option<&StatementResult> {
+        self.results.get(self.active_result_idx)
+    }
+
     pub fn pending_edits_count(&self) -> usize {
         self.changeset
             .as_ref()
@@ -120,10 +126,40 @@ impl QueryTab {
             .unwrap_or(0)
     }
 
-    pub fn has_primary_key(&self) -> bool {
-        self.table_info
-            .as_ref()
-            .is_some_and(|ti| ti.columns.iter().any(|c| c.is_primary_key))
+    /// True if the currently displayed result has an associated table whose PK columns
+    /// are all present in the result set (so UPDATE/DELETE can target exact rows).
+    pub fn has_editable_result(&self) -> bool {
+        let Some(info) = self.table_info.as_ref() else {
+            return false;
+        };
+        let pk_cols: Vec<&str> = info
+            .columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.as_str())
+            .collect();
+        if pk_cols.is_empty() {
+            return false;
+        }
+        match self.active_result() {
+            Some(res) => pk_cols
+                .iter()
+                .all(|pk| res.columns.iter().any(|c| c.name.eq_ignore_ascii_case(pk))),
+            None => self.kind == TabKind::TableViewer,
+        }
+    }
+
+    /// Keep `table_info` and `changeset` synced with the active result tab on Console tabs.
+    pub fn sync_editable_table_from_active_result(&mut self) {
+        if self.kind != TabKind::Console {
+            return;
+        }
+        let next_table = self
+            .results
+            .get(self.active_result_idx)
+            .and_then(|r| r.resolved_table.clone());
+        self.table_info = next_table.clone();
+        self.changeset = next_table.map(|ti| ChangeSet::new(ti.schema, ti.name));
     }
 
     pub fn extract_pk_values(&self, row_ix: usize) -> Option<Vec<(String, CellValue)>> {

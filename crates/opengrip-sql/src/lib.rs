@@ -14,7 +14,7 @@ pub use intel::{
 };
 
 use opengrip_core::EngineKind;
-use sqlparser::ast::Statement;
+use sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::{
     ClickHouseDialect, Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
 };
@@ -260,6 +260,51 @@ fn has_executable_sql(chunk: &str) -> bool {
     })
 }
 
+/// If `sql` is a single-table `SELECT` (no JOINs, no CTEs, no DISTINCT, no GROUP BY),
+/// return `(optional_schema, table_name)` so query results can be edited/deleted in place.
+pub fn extract_single_select_table(
+    sql: &str,
+    engine: EngineKind,
+) -> Option<(Option<String>, String)> {
+    let dialect = dialect_for(engine);
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Statement::Query(query) = &statements[0] else {
+        return None;
+    };
+    if query.with.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if select.distinct.is_some() {
+        return None;
+    }
+    match &select.group_by {
+        GroupByExpr::Expressions(exprs, _) if exprs.is_empty() => {}
+        _ => return None,
+    }
+    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+        return None;
+    }
+    let TableFactor::Table { name, .. } = &select.from[0].relation else {
+        return None;
+    };
+    let parts: Vec<String> = name
+        .0
+        .iter()
+        .filter_map(|p| p.as_ident().map(|id| id.value.clone()))
+        .collect();
+    match parts.as_slice() {
+        [table] => Some((None, table.clone())),
+        [.., schema, table] => Some((Some(schema.clone()), table.clone())),
+        _ => None,
+    }
+}
+
 /// Split a multi-statement SQL script into individual executable SQL statements.
 pub fn split_statements(sql: &str) -> Vec<&str> {
     statement_ranges(sql)
@@ -332,5 +377,35 @@ mod tests {
         assert!(stmts[0].contains("'a;b'"));
         assert!(stmts[1].contains("RETURN 42;"));
         assert_eq!(stmts[2], "SELECT 99;");
+    }
+
+    #[test]
+    fn detects_editable_single_table_select_and_rejects_joins() {
+        assert_eq!(
+            extract_single_select_table(
+                "SELECT id, email FROM public.users WHERE active = 1 ORDER BY id;",
+                EngineKind::Postgres,
+            ),
+            Some((Some("public".to_string()), "users".to_string()))
+        );
+        assert_eq!(
+            extract_single_select_table("SELECT * FROM projects LIMIT 50;", EngineKind::Sqlite),
+            Some((None, "projects".to_string()))
+        );
+        // Joins and GROUP BY queries are not directly row-editable.
+        assert_eq!(
+            extract_single_select_table(
+                "SELECT * FROM projects p JOIN organizations o ON o.id = p.org_id;",
+                EngineKind::Sqlite,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_single_select_table(
+                "SELECT role, COUNT(*) FROM users GROUP BY role;",
+                EngineKind::Sqlite,
+            ),
+            None
+        );
     }
 }
