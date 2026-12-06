@@ -2,6 +2,7 @@ mod ai;
 mod assets;
 mod charts;
 mod fuzzy;
+mod m1_helpers;
 mod palette;
 mod results_table;
 mod runtime;
@@ -20,14 +21,14 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
     CancelQuery, CloseTab, CopyConnection, CopyGridSelection, DismissOverlay, DuplicateConnection,
-    EditSelectedCell, ExpandSelectStar, ExplainQuery, ExtractCte, FormatSql, HideApp,
-    HideOtherApps, MinimizeWindow, NewTab, OpenAbout, OpenAiAssistant, OpenDataCompare,
-    OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace, OpenImportWizard,
-    OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner, OpenTransfer,
-    PaletteConfirm, PaletteDown, PaletteUp, PasteConnection, QualifyColumns, Quit, RefreshSchema,
-    RunQuery, RunScript, SaveScript, SelectAllGrid, ShowAllApps, ToggleChartView, ToggleConnect,
-    ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTranspose,
-    WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
+    EditSelectedCell, ExpandSelectStar, ExplainQuery, ExtractCte, FormatSql, GoToDefinition,
+    HideApp, HideOtherApps, JumpToForeignKey, MinimizeWindow, NewTab, OpenAbout, OpenAiAssistant,
+    OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace,
+    OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner,
+    OpenTransfer, PaletteConfirm, PaletteDown, PaletteUp, PasteConnection, QualifyColumns, Quit,
+    RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid, ShowAllApps, ToggleChartView,
+    ToggleConnect, ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar,
+    ToggleTranspose, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
 };
 
 fn build_app_menus() -> Vec<Menu> {
@@ -228,6 +229,8 @@ fn main() {
                 KeyBinding::new("cmd-c", CopyGridSelection, Some("ResultsGrid")),
                 KeyBinding::new("cmd-a", SelectAllGrid, Some("ResultsGrid")),
                 KeyBinding::new("enter", EditSelectedCell, Some("ResultsGrid")),
+                KeyBinding::new("cmd-down", JumpToForeignKey, Some("ResultsGrid")),
+                KeyBinding::new("f12", GoToDefinition, None),
                 KeyBinding::new("cmd-c", CopyConnection, Some("DatabaseExplorer")),
                 KeyBinding::new("cmd-v", PasteConnection, Some("DatabaseExplorer")),
                 KeyBinding::new("cmd-d", DuplicateConnection, Some("DatabaseExplorer")),

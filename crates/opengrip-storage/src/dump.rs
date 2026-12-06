@@ -86,6 +86,9 @@ pub fn parse_import_file(path: &Path) -> Result<ParsedImportData> {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if ext == "xlsx" {
+        return crate::xlsx::parse_xlsx_file(path);
+    }
     let raw = std::fs::read_to_string(path)?;
     match ext.as_str() {
         "json" => parse_json_array_import(&raw),

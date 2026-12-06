@@ -1878,6 +1878,204 @@ fn extract_parser_line_col(msg: &str) -> Option<(u32, u32)> {
     Some((line_1based.saturating_sub(1), col_1based.saturating_sub(1)))
 }
 
+/// Resolved schema definition target for Go to Definition (`⌘B` / `⌘Click`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefinitionTarget {
+    Table {
+        schema: String,
+        name: String,
+    },
+    Column {
+        schema: String,
+        table: String,
+        column: String,
+    },
+    Routine {
+        schema: String,
+        name: String,
+    },
+    Sequence {
+        schema: String,
+        name: String,
+    },
+}
+
+/// Occurrence of a SQL identifier across consoles and saved scripts (Find Usages).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptUsage {
+    pub source_name: String,
+    pub line: usize,
+    pub col: usize,
+    pub snippet: String,
+}
+
+/// Resolve the database object (table, column, routine, or sequence) under `cursor_byte`.
+pub fn resolve_definition_at_offset(
+    sql: &str,
+    cursor_byte: usize,
+    schemas: &[SchemaInfo],
+) -> Option<DefinitionTarget> {
+    if schemas.is_empty() || sql.is_empty() {
+        return None;
+    }
+    let clamped = floor_char_boundary(sql, cursor_byte);
+    let bytes = sql.as_bytes();
+
+    let mut start = clamped;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let mut end = clamped;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    if start == end {
+        return None;
+    }
+
+    let word = &sql[start..end];
+    let active_stmt = statement_at_offset(sql, clamped);
+    let scope = extract_scope(active_stmt, schemas);
+
+    // 1. Qualified `alias.column` or `schema.table`
+    if start > 0 && bytes[start - 1] == b'.' {
+        let mut q_start = start - 1;
+        while q_start > 0
+            && (bytes[q_start - 1].is_ascii_alphanumeric() || bytes[q_start - 1] == b'_')
+        {
+            q_start -= 1;
+        }
+        let qualifier = &sql[q_start..start - 1];
+        if let Some(bound) = scope
+            .bound_tables
+            .iter()
+            .find(|b| b.alias.eq_ignore_ascii_case(qualifier))
+        {
+            if let Some(col) = bound
+                .table
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(word))
+            {
+                return Some(DefinitionTarget::Column {
+                    schema: bound.table.schema.clone(),
+                    table: bound.table.name.clone(),
+                    column: col.name.clone(),
+                });
+            }
+        }
+        if let Some(s) = schemas
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(qualifier))
+        {
+            if let Some(t) = s.tables.iter().find(|t| t.name.eq_ignore_ascii_case(word)) {
+                return Some(DefinitionTarget::Table {
+                    schema: t.schema.clone(),
+                    name: t.name.clone(),
+                });
+            }
+            if let Some(r) = s
+                .routines
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(word))
+            {
+                return Some(DefinitionTarget::Routine {
+                    schema: s.name.clone(),
+                    name: r.name.clone(),
+                });
+            }
+        }
+    }
+
+    // 2. Bound table alias -> underlying table
+    if let Some(bound) = scope
+        .bound_tables
+        .iter()
+        .find(|b| b.alias.eq_ignore_ascii_case(word))
+    {
+        return Some(DefinitionTarget::Table {
+            schema: bound.table.schema.clone(),
+            name: bound.table.name.clone(),
+        });
+    }
+
+    // 3. Direct table / view match
+    for s in schemas {
+        if let Some(t) = s.tables.iter().find(|t| t.name.eq_ignore_ascii_case(word)) {
+            return Some(DefinitionTarget::Table {
+                schema: t.schema.clone(),
+                name: t.name.clone(),
+            });
+        }
+    }
+
+    // 4. Unqualified column in bound tables
+    for bound in &scope.bound_tables {
+        if let Some(col) = bound
+            .table
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(word))
+        {
+            return Some(DefinitionTarget::Column {
+                schema: bound.table.schema.clone(),
+                table: bound.table.name.clone(),
+                column: col.name.clone(),
+            });
+        }
+    }
+
+    // 5. Routine or Sequence
+    for s in schemas {
+        if let Some(r) = s
+            .routines
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(word))
+        {
+            return Some(DefinitionTarget::Routine {
+                schema: s.name.clone(),
+                name: r.name.clone(),
+            });
+        }
+        if let Some(seq) = s
+            .sequences
+            .iter()
+            .find(|seq| seq.name.eq_ignore_ascii_case(word))
+        {
+            return Some(DefinitionTarget::Sequence {
+                schema: s.name.clone(),
+                name: seq.name.clone(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Find whole-identifier usages of `ident` across named SQL sources (open consoles + saved scripts).
+pub fn find_usages_in_sources(ident: &str, sources: &[(String, String)]) -> Vec<ScriptUsage> {
+    let needle = ident.trim();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (source_name, text) in sources {
+        for (line_idx, line_str) in text.lines().enumerate() {
+            for tok in tokenize_sql(line_str) {
+                if unquote(tok.text).eq_ignore_ascii_case(needle) {
+                    out.push(ScriptUsage {
+                        source_name: source_name.clone(),
+                        line: line_idx + 1,
+                        col: tok.start + 1,
+                        snippet: line_str.trim().chars().take(120).collect(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

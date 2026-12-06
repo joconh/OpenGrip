@@ -278,6 +278,215 @@ pub fn diff_schemas(
     }
 }
 
+/// High-level table modification operation for the Visual `ALTER TABLE` Designer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterTableOp {
+    AddColumn {
+        name: String,
+        data_type: String,
+        nullable: bool,
+        default_value: Option<String>,
+    },
+    DropColumn {
+        name: String,
+    },
+    RenameColumn {
+        from: String,
+        to: String,
+    },
+    AlterColumnType {
+        name: String,
+        new_type: String,
+        nullable: bool,
+    },
+    SetColumnNullable {
+        name: String,
+        nullable: bool,
+        data_type: String,
+    },
+    AddForeignKey {
+        constraint_name: String,
+        column: String,
+        target_table: String,
+        target_column: String,
+    },
+    AddUniqueConstraint {
+        constraint_name: String,
+        columns: Vec<String>,
+    },
+    AddCheckConstraint {
+        constraint_name: String,
+        expression: String,
+    },
+    AddIndex {
+        index_name: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropIndex {
+        index_name: String,
+    },
+}
+
+/// Generate dialect-accurate `ALTER TABLE` / `CREATE INDEX` / `DROP INDEX` statements.
+pub fn generate_alter_table_sql(
+    schema: &str,
+    table: &str,
+    ops: &[AlterTableOp],
+    engine: EngineKind,
+) -> Vec<String> {
+    let qtable = qualified_table(schema, table, engine);
+    let mut stmts = Vec::new();
+    for op in ops {
+        let sql = match op {
+            AlterTableOp::AddColumn {
+                name,
+                data_type,
+                nullable,
+                default_value,
+            } => {
+                let qcol = quote_ident_for(name, engine);
+                let mut s = match engine {
+                    EngineKind::Oracle => format!("ALTER TABLE {qtable} ADD ({qcol} {data_type}"),
+                    _ => format!("ALTER TABLE {qtable} ADD COLUMN {qcol} {data_type}"),
+                };
+                if !nullable {
+                    s.push_str(" NOT NULL");
+                }
+                if let Some(def) = default_value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                {
+                    s.push_str(&format!(" DEFAULT {def}"));
+                }
+                if matches!(engine, EngineKind::Oracle) {
+                    s.push(')');
+                }
+                s.push(';');
+                s
+            }
+            AlterTableOp::DropColumn { name } => {
+                let qcol = quote_ident_for(name, engine);
+                format!("ALTER TABLE {qtable} DROP COLUMN {qcol};")
+            }
+            AlterTableOp::RenameColumn { from, to } => {
+                let qfrom = quote_ident_for(from, engine);
+                let qto = quote_ident_for(to, engine);
+                format!("ALTER TABLE {qtable} RENAME COLUMN {qfrom} TO {qto};")
+            }
+            AlterTableOp::AlterColumnType {
+                name,
+                new_type,
+                nullable,
+            } => {
+                let qcol = quote_ident_for(name, engine);
+                let null_clause = if *nullable { "NULL" } else { "NOT NULL" };
+                match engine {
+                    EngineKind::MySql => {
+                        format!(
+                            "ALTER TABLE {qtable} MODIFY COLUMN {qcol} {new_type} {null_clause};"
+                        )
+                    }
+                    EngineKind::Oracle => {
+                        format!("ALTER TABLE {qtable} MODIFY ({qcol} {new_type} {null_clause});")
+                    }
+                    EngineKind::ClickHouse => {
+                        format!("ALTER TABLE {qtable} MODIFY COLUMN {qcol} {new_type};")
+                    }
+                    EngineKind::Sqlite | EngineKind::LibSql => {
+                        format!(
+                            "-- SQLite/LibSQL requires table rebuild to change column type of {qcol} -> {new_type};"
+                        )
+                    }
+                    _ => format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} TYPE {new_type};"),
+                }
+            }
+            AlterTableOp::SetColumnNullable {
+                name,
+                nullable,
+                data_type,
+            } => {
+                let qcol = quote_ident_for(name, engine);
+                match engine {
+                    EngineKind::MySql => {
+                        let nc = if *nullable { "NULL" } else { "NOT NULL" };
+                        format!("ALTER TABLE {qtable} MODIFY COLUMN {qcol} {data_type} {nc};")
+                    }
+                    EngineKind::Oracle => {
+                        let nc = if *nullable { "NULL" } else { "NOT NULL" };
+                        format!("ALTER TABLE {qtable} MODIFY ({qcol} {nc});")
+                    }
+                    _ => {
+                        let action = if *nullable {
+                            "DROP NOT NULL"
+                        } else {
+                            "SET NOT NULL"
+                        };
+                        format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} {action};")
+                    }
+                }
+            }
+            AlterTableOp::AddForeignKey {
+                constraint_name,
+                column,
+                target_table,
+                target_column,
+            } => {
+                let qc = quote_ident_for(constraint_name, engine);
+                let qcol = quote_ident_for(column, engine);
+                let qtt = quote_ident_for(target_table, engine);
+                let qtc = quote_ident_for(target_column, engine);
+                format!(
+                    "ALTER TABLE {qtable} ADD CONSTRAINT {qc} FOREIGN KEY ({qcol}) REFERENCES {qtt} ({qtc});"
+                )
+            }
+            AlterTableOp::AddUniqueConstraint {
+                constraint_name,
+                columns,
+            } => {
+                let qc = quote_ident_for(constraint_name, engine);
+                let cols: Vec<String> =
+                    columns.iter().map(|c| quote_ident_for(c, engine)).collect();
+                format!(
+                    "ALTER TABLE {qtable} ADD CONSTRAINT {qc} UNIQUE ({});",
+                    cols.join(", ")
+                )
+            }
+            AlterTableOp::AddCheckConstraint {
+                constraint_name,
+                expression,
+            } => {
+                let qc = quote_ident_for(constraint_name, engine);
+                format!("ALTER TABLE {qtable} ADD CONSTRAINT {qc} CHECK ({expression});")
+            }
+            AlterTableOp::AddIndex {
+                index_name,
+                columns,
+                unique,
+            } => {
+                let qix = quote_ident_for(index_name, engine);
+                let cols: Vec<String> =
+                    columns.iter().map(|c| quote_ident_for(c, engine)).collect();
+                let uniq = if *unique { "UNIQUE " } else { "" };
+                format!(
+                    "CREATE {uniq}INDEX {qix} ON {qtable} ({});",
+                    cols.join(", ")
+                )
+            }
+            AlterTableOp::DropIndex { index_name } => {
+                let qix = quote_ident_for(index_name, engine);
+                match engine {
+                    EngineKind::MySql => format!("DROP INDEX {qix} ON {qtable};"),
+                    _ => format!("DROP INDEX IF EXISTS {qix};"),
+                }
+            }
+        };
+        stmts.push(sql);
+    }
+    stmts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

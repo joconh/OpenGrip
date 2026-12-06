@@ -134,3 +134,101 @@ pub struct SessionInfo {
     pub duration: String,
     pub query: String,
 }
+
+/// Incoming (reverse) foreign key pointing at a parent table/column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReverseForeignKeyRef {
+    pub source_schema: String,
+    pub source_table: String,
+    pub source_column: String,
+    pub target_column: String,
+}
+
+/// Find a table across schemas by optional schema name and table name (case-insensitive).
+pub fn find_table_in_schemas<'a>(
+    schemas: &'a [SchemaInfo],
+    schema_name: &str,
+    table_name: &str,
+) -> Option<&'a TableInfo> {
+    if !schema_name.is_empty() {
+        if let Some(tbl) = schemas
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(schema_name))
+            .flat_map(|s| s.tables.iter())
+            .find(|t| t.name.eq_ignore_ascii_case(table_name))
+        {
+            return Some(tbl);
+        }
+    }
+    schemas
+        .iter()
+        .flat_map(|s| s.tables.iter())
+        .find(|t| t.name.eq_ignore_ascii_case(table_name))
+}
+
+/// Find all foreign keys across `schemas` that reference `(target_schema, target_table, target_column)`.
+pub fn find_referencing_foreign_keys(
+    schemas: &[SchemaInfo],
+    target_schema: &str,
+    target_table: &str,
+    target_column: &str,
+) -> Vec<ReverseForeignKeyRef> {
+    let mut out = Vec::new();
+    for s in schemas {
+        for tbl in &s.tables {
+            for fk in &tbl.foreign_keys {
+                let table_matches = fk.target_table.eq_ignore_ascii_case(target_table);
+                let col_matches = fk.target_column.eq_ignore_ascii_case(target_column);
+                let schema_matches = fk.target_schema.is_empty()
+                    || target_schema.is_empty()
+                    || fk.target_schema.eq_ignore_ascii_case(target_schema);
+                if table_matches && col_matches && schema_matches {
+                    out.push(ReverseForeignKeyRef {
+                        source_schema: tbl.schema.clone(),
+                        source_table: tbl.name.clone(),
+                        source_column: fk.column.clone(),
+                        target_column: fk.target_column.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Category of an entry in the wire-level SQL Audit / Execution Log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SqlAuditCategory {
+    UserQuery,
+    Ddl,
+    Commit,
+    FkNavigation,
+    Import,
+    Introspection,
+}
+
+impl SqlAuditCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UserQuery => "QUERY",
+            Self::Ddl => "DDL",
+            Self::Commit => "COMMIT",
+            Self::FkNavigation => "FK JUMP",
+            Self::Import => "IMPORT",
+            Self::Introspection => "META",
+        }
+    }
+}
+
+/// Wire-level SQL Audit / Execution Log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlAuditEntry {
+    pub id: u64,
+    pub timestamp: String,
+    pub connection_name: String,
+    pub category: SqlAuditCategory,
+    pub sql: String,
+    pub elapsed_ms: u64,
+    pub row_count: Option<usize>,
+    pub error: Option<String>,
+}

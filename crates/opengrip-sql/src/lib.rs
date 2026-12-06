@@ -8,13 +8,17 @@ pub mod params;
 pub mod refactor;
 
 pub use compare::{DataDiff, RowDiffEntry, RowDiffKind, compare_query_results};
-pub use ddl::{DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql, generate_table_ddl};
+pub use ddl::{
+    AlterTableOp, DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql,
+    generate_alter_table_sql, generate_table_ddl,
+};
 pub use er::{ErDiagram, ErEdge, ErNode};
 pub use explain::{PlanNode, QueryPlan, build_explain_sql, parse_explain_result};
 pub use formatter::format_sql;
 pub use intel::{
-    CompletionKind, CompletionResult, DiagSeverity, SqlCompletion, SqlDiagnostic, SqlHover,
-    complete_sql, diagnose_sql, hover_sql,
+    CompletionKind, CompletionResult, DefinitionTarget, DiagSeverity, ScriptUsage, SqlCompletion,
+    SqlDiagnostic, SqlHover, complete_sql, diagnose_sql, find_usages_in_sources, hover_sql,
+    resolve_definition_at_offset,
 };
 pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
 pub use refactor::{

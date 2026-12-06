@@ -6,6 +6,9 @@ use crate::assets::{
     render_ui_icon,
 };
 use crate::charts::{ChartKind, build_chart_svg, extract_chart_series, render_chart_canvas};
+use crate::m1_helpers::{
+    format_hex_dump, format_json_preview, format_xml_preview, minify_json_value,
+};
 use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
 use crate::sql_lsp::{SharedEngine, SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
@@ -32,17 +35,19 @@ use gpui_kit::*;
 use opengrip_core::{
     CellEdit, CellSelectionStats, CellValue, ColumnInputKind, ConnectionConfig, ConnectionTarget,
     CsvDelimiter, DataExtractorFormat, DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions,
-    ForeignKeyInfo, SchemaInfo, SessionInfo, SshAuth, SshTunnelConfig, SslMode,
-    StructuredConnectionFields, TableInfo, TableKind, build_table_query, calendar_month_grid,
-    classify_column_type, csv_to_insert_statements, qualified_table, quote_ident_for, sql_literal,
-    validate_and_parse_cell_input,
+    ForeignKeyInfo, ReverseForeignKeyRef, SchemaInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry,
+    SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind,
+    build_table_query, calendar_month_grid, classify_column_type, csv_to_insert_statements,
+    find_referencing_foreign_keys, find_table_in_schemas, qualified_table, quote_ident_for,
+    sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
-    DataDiff, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff, analyze_sql, bind_query_params,
-    build_explain_sql, compare_query_results, diff_schemas, expand_select_star,
-    extract_single_select_table, extract_subquery_to_cte, format_sql, generate_add_column_sql,
-    generate_table_ddl, parse_explain_result, qualify_columns, split_statements,
-    statement_at_offset, unique_param_names, wrap_paginated_select,
+    AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff,
+    ScriptUsage, analyze_sql, bind_query_params, build_explain_sql, compare_query_results,
+    diff_schemas, expand_select_star, extract_single_select_table, extract_subquery_to_cte,
+    find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
+    generate_table_ddl, parse_explain_result, qualify_columns, resolve_definition_at_offset,
+    split_statements, statement_at_offset, unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, DetectedDataGripDir, NativeDumpTools, NewAiHistoryEntry, NewHistoryEntry,
@@ -50,7 +55,7 @@ use opengrip_storage::{
     WorkspaceStore, build_import_inserts, build_sql_dump, default_scripts_dir,
     detect_datagrip_dirs, detect_native_dump_tools, export_connections_json,
     import_connections_json, import_from_datagrip_path, infer_create_table_sql, list_scripts,
-    parse_import_file, read_script, write_script,
+    parse_import_file, read_script, write_script, write_xlsx_file,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -150,6 +155,8 @@ actions!(
         CopyGridSelection,
         SelectAllGrid,
         EditSelectedCell,
+        JumpToForeignKey,
+        GoToDefinition,
         CopyConnection,
         PasteConnection,
         DuplicateConnection,
@@ -227,6 +234,15 @@ struct DesignerColumn {
 enum BottomTab {
     Output,
     History,
+    AuditLog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellInspectorMode {
+    Raw,
+    Json,
+    Xml,
+    Hex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +318,7 @@ enum NativeDialogKind {
     ImportWizard,
     ProdConfirm,
     Sessions,
+    FindUsages,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -421,7 +438,15 @@ pub struct OpenGripWorkspace {
 
     // Cell Inspector & Inline Editor
     show_inspector: bool,
+    inspector_mode: CellInspectorMode,
     inspector_editor: Entity<EditorState>,
+    audit_log: Vec<SqlAuditEntry>,
+    next_audit_id: u64,
+    show_usages_modal: bool,
+    usages_symbol: String,
+    usages_results: Vec<ScriptUsage>,
+    designer_alter_target: Option<TableInfo>,
+    designer_alter_ops: Vec<AlterTableOp>,
     inline_edit_active: bool,
     inline_edit_input: Entity<InputState>,
     cell_edit_error: Option<String>,
@@ -1162,7 +1187,15 @@ impl OpenGripWorkspace {
             renaming_tab_id: None,
             tab_rename_input,
             show_inspector: false,
+            inspector_mode: CellInspectorMode::Raw,
             inspector_editor,
+            audit_log: Vec::new(),
+            next_audit_id: 1,
+            show_usages_modal: false,
+            usages_symbol: String::new(),
+            usages_results: Vec::new(),
+            designer_alter_target: None,
+            designer_alter_ops: Vec::new(),
             inline_edit_active: false,
             inline_edit_input,
             cell_edit_error: None,
@@ -1685,6 +1718,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::ImportWizard)
         } else if self.show_sessions_modal {
             Some(NativeDialogKind::Sessions)
+        } else if self.show_usages_modal {
+            Some(NativeDialogKind::FindUsages)
         } else {
             None
         }
@@ -1788,11 +1823,14 @@ impl OpenGripWorkspace {
                 size(px(640.), px(500.)),
                 true,
             ),
-            NativeDialogKind::TableDesigner => (
-                "Visual Table Designer".to_string(),
-                size(px(780.), px(600.)),
-                true,
-            ),
+            NativeDialogKind::TableDesigner => {
+                let title = if let Some(tbl) = &self.designer_alter_target {
+                    format!("Modify Table (ALTER) — {}", tbl.qualified_name())
+                } else {
+                    "Visual Table Designer (CREATE TABLE)".to_string()
+                };
+                (title, size(px(780.), px(620.)), true)
+            }
             NativeDialogKind::DumpRestore => (
                 "Database Dump & SQL Restore".to_string(),
                 size(px(560.), px(380.)),
@@ -1811,6 +1849,11 @@ impl OpenGripWorkspace {
             NativeDialogKind::Sessions => (
                 "Live Server Session Monitor".to_string(),
                 size(px(760.), px(520.)),
+                true,
+            ),
+            NativeDialogKind::FindUsages => (
+                format!("Find Usages — {}", self.usages_symbol),
+                size(px(640.), px(460.)),
                 true,
             ),
         }
@@ -1851,7 +1894,11 @@ impl OpenGripWorkspace {
             NativeDialogKind::DeleteConnectionConfirm => self.confirm_delete_connection = None,
             NativeDialogKind::DataCompare => self.show_data_compare_modal = false,
             NativeDialogKind::DbSearch => self.show_db_search_modal = false,
-            NativeDialogKind::TableDesigner => self.show_table_designer_modal = false,
+            NativeDialogKind::TableDesigner => {
+                self.show_table_designer_modal = false;
+                self.designer_alter_target = None;
+                self.designer_alter_ops.clear();
+            }
             NativeDialogKind::DumpRestore => self.show_dump_modal = false,
             NativeDialogKind::ImportWizard => self.show_import_wizard_modal = false,
             NativeDialogKind::ProdConfirm => {
@@ -1863,6 +1910,7 @@ impl OpenGripWorkspace {
                 }
             }
             NativeDialogKind::Sessions => self.show_sessions_modal = false,
+            NativeDialogKind::FindUsages => self.show_usages_modal = false,
         }
         if matches!(
             self.dialog_window_state,
@@ -2019,7 +2067,521 @@ impl OpenGripWorkspace {
             }
             NativeDialogKind::ProdConfirm => self.render_prod_confirm_modal(cx).into_any_element(),
             NativeDialogKind::Sessions => self.render_sessions_modal(cx).into_any_element(),
+            NativeDialogKind::FindUsages => self.render_usages_modal(cx).into_any_element(),
         }
+    }
+
+    fn record_audit_log(
+        &mut self,
+        category: SqlAuditCategory,
+        sql: String,
+        elapsed_ms: u64,
+        row_count: Option<usize>,
+        error: Option<String>,
+    ) {
+        let id = self.next_audit_id;
+        self.next_audit_id += 1;
+        let conn_name = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Workspace".to_string());
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ts = format!(
+            "{:02}:{:02}:{:02}",
+            (secs / 3600) % 24,
+            (secs / 60) % 60,
+            secs % 60
+        );
+        self.audit_log.insert(
+            0,
+            SqlAuditEntry {
+                id,
+                timestamp: ts,
+                connection_name: conn_name,
+                category,
+                sql,
+                elapsed_ms,
+                row_count,
+                error,
+            },
+        );
+        if self.audit_log.len() > 500 {
+            self.audit_log.truncate(500);
+        }
+    }
+
+    fn render_audit_log_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = v_flex().w_full().gap_1().p_2();
+        if self.audit_log.is_empty() {
+            rows = rows.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No SQL statements logged yet. Queries, DDL, commits, and FK jumps will appear here in chronological order."),
+            );
+        } else {
+            for entry in self.audit_log.iter().take(200) {
+                let sql_copy = entry.sql.clone();
+                let is_err = entry.error.is_some();
+                let status_txt = if let Some(err) = &entry.error {
+                    format!("ERR · {}", err.chars().take(80).collect::<String>())
+                } else if let Some(rc) = entry.row_count {
+                    format!("{rc} rows · {} ms", entry.elapsed_ms)
+                } else {
+                    format!("OK · {} ms", entry.elapsed_ms)
+                };
+                rows = rows.child(
+                    h_flex()
+                        .id(SharedString::from(format!("audit-row-{}", entry.id)))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_sm()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .gap_2()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(entry.timestamp.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().primary)
+                                        .child(entry.category.label()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(
+                                            entry
+                                                .sql
+                                                .lines()
+                                                .map(str::trim)
+                                                .collect::<Vec<_>>()
+                                                .join(" "),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(if is_err {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(status_txt),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "audit-copy-{}",
+                                        entry.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            sql_copy.clone(),
+                                        ));
+                                        ws.status_notice =
+                                            Some("Copied SQL from Audit Log".to_string());
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Wire-level SQL Audit Log · {} statement(s)",
+                                self.audit_log.len()
+                            )),
+                    )
+                    .child(
+                        Button::new("clear-audit-log")
+                            .ghost()
+                            .xsmall()
+                            .label("Clear Log")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.audit_log.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("audit-log-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    fn selected_cell_fk_context(
+        &self,
+        _cx: &App,
+    ) -> Option<(CellValue, Option<ForeignKeyInfo>, Vec<ReverseForeignKeyRef>)> {
+        let tab = self.active_tab();
+        let tbl = tab.table_info.as_ref()?;
+        let (row_ix, col_ix) = tab.selected_cell?;
+        let res = tab.active_result()?;
+        let col_meta = res.columns.get(col_ix)?;
+        let cell_val = res.rows.get(row_ix)?.get(col_ix)?.clone();
+        if matches!(cell_val, CellValue::Null) {
+            return None;
+        }
+        let outgoing = tbl.foreign_key_for_column(&col_meta.name).cloned();
+        let incoming =
+            find_referencing_foreign_keys(&self.schemas, &tbl.schema, &tbl.name, &col_meta.name);
+        if outgoing.is_none() && incoming.is_empty() {
+            return None;
+        }
+        Some((cell_val, outgoing, incoming))
+    }
+
+    fn jump_to_selected_foreign_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((val, outgoing, incoming)) = self.selected_cell_fk_context(cx) else {
+            self.status_notice = Some(
+                "Selected cell has no foreign key relationship (or value is NULL)".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let engine = self.active_engine();
+        if let Some(fk) = outgoing {
+            let qtarget = qualified_table(&fk.target_schema, &fk.target_table, engine);
+            let qcol = quote_ident_for(&fk.target_column, engine);
+            let lit = sql_literal(&val, engine);
+            let sql = format!("SELECT * FROM {qtarget} WHERE {qcol} = {lit} LIMIT 500;\n");
+            self.record_audit_log(SqlAuditCategory::FkNavigation, sql.clone(), 0, None, None);
+            if let Some(target_tbl) =
+                find_table_in_schemas(&self.schemas, &fk.target_schema, &fk.target_table).cloned()
+            {
+                self.open_sql_in_new_tab(
+                    &format!("fk_{}.sql", target_tbl.name),
+                    sql.clone(),
+                    window,
+                    cx,
+                );
+                self.execute_statements_in_active_tab(vec![sql], cx);
+                self.status_notice = Some(format!(
+                    "Jumped via FK → {}.{} = {}",
+                    fk.target_table,
+                    fk.target_column,
+                    val.display_text()
+                ));
+            } else {
+                self.open_sql_in_new_tab(
+                    &format!("fk_{}.sql", fk.target_table),
+                    sql.clone(),
+                    window,
+                    cx,
+                );
+                self.execute_statements_in_active_tab(vec![sql], cx);
+            }
+            cx.notify();
+        } else if let Some(rev) = incoming.first() {
+            self.jump_to_referencing_table(rev, &val, window, cx);
+        }
+    }
+
+    fn jump_to_referencing_table(
+        &mut self,
+        rev: &ReverseForeignKeyRef,
+        val: &CellValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self.active_engine();
+        let qsrc = qualified_table(&rev.source_schema, &rev.source_table, engine);
+        let qcol = quote_ident_for(&rev.source_column, engine);
+        let lit = sql_literal(val, engine);
+        let sql = format!("SELECT * FROM {qsrc} WHERE {qcol} = {lit} LIMIT 500;\n");
+        self.record_audit_log(SqlAuditCategory::FkNavigation, sql.clone(), 0, None, None);
+        self.open_sql_in_new_tab(
+            &format!("refs_{}.sql", rev.source_table),
+            sql.clone(),
+            window,
+            cx,
+        );
+        self.execute_statements_in_active_tab(vec![sql], cx);
+        self.status_notice = Some(format!(
+            "Showing referencing rows in {}.{} = {}",
+            rev.source_table,
+            rev.source_column,
+            val.display_text()
+        ));
+        cx.notify();
+    }
+
+    fn go_to_definition_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let Some(target) = resolve_definition_at_offset(&sql, cursor, &self.schemas) else {
+            self.status_notice =
+                Some("No matching schema definition under editor cursor".to_string());
+            cx.notify();
+            return;
+        };
+        match target {
+            DefinitionTarget::Table { schema, name }
+            | DefinitionTarget::Column {
+                schema,
+                table: name,
+                ..
+            } => {
+                if let Some(tbl) = find_table_in_schemas(&self.schemas, &schema, &name).cloned() {
+                    self.selected_table = Some(tbl.qualified_name());
+                    self.expanded_tables.insert(tbl.qualified_name());
+                    self.open_ddl_modal(tbl, window, cx);
+                }
+            }
+            DefinitionTarget::Routine { schema, name } => {
+                self.open_object_ddl_modal(schema, name, "ROUTINE".to_string(), window, cx);
+            }
+            DefinitionTarget::Sequence { schema, name } => {
+                self.open_object_ddl_modal(schema, name, "SEQUENCE".to_string(), window, cx);
+            }
+        }
+    }
+
+    fn find_usages_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let (sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let bytes = sql.as_bytes();
+        let mut c = cursor.min(sql.len());
+        while c > 0 && !sql.is_char_boundary(c) {
+            c -= 1;
+        }
+        let mut s = c;
+        while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') {
+            s -= 1;
+        }
+        let mut e = c;
+        while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
+            e += 1;
+        }
+        let ident = sql[s..e].trim().to_string();
+        if ident.is_empty() {
+            self.status_notice = Some("Place cursor on an identifier to Find Usages".to_string());
+            cx.notify();
+            return;
+        }
+        let mut sources: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.title.clone(), t.editor_state.read(cx).value().to_string()))
+            .collect();
+        for sc in &self.saved_scripts {
+            if let Ok(content) = read_script(&sc.path) {
+                sources.push((sc.name.clone(), content));
+            }
+        }
+        self.usages_symbol = ident.clone();
+        self.usages_results = find_usages_in_sources(&ident, &sources);
+        self.close_all_modals();
+        self.show_usages_modal = true;
+        cx.notify();
+    }
+
+    fn render_usages_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().w_full().gap_1().p_3();
+        if self.usages_results.is_empty() {
+            list = list.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "No usages of \"{}\" found across open consoles or saved scripts.",
+                        self.usages_symbol
+                    )),
+            );
+        } else {
+            for (idx, u) in self.usages_results.iter().enumerate() {
+                list = list.child(
+                    v_flex()
+                        .id(SharedString::from(format!("usage-row-{idx}")))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_0p5()
+                        .rounded_md()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().primary)
+                                        .child(u.source_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Line {}:{}", u.line, u.col)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(u.snippet.clone()),
+                        ),
+                );
+            }
+        }
+
+        v_flex()
+            .id("usages-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{} usage(s) of \"{}\" across open consoles & saved scripts",
+                                self.usages_results.len(),
+                                self.usages_symbol
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("usages-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+    }
+
+    fn open_alter_table_designer(
+        &mut self,
+        table: &TableInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        self.designer_alter_target = Some(table.clone());
+        self.designer_alter_ops.clear();
+        self.designer_table_name
+            .update(cx, |i, cx| i.set_value(table.name.clone(), window, cx));
+        self.designer_columns = table
+            .columns
+            .iter()
+            .map(|c| DesignerColumn {
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+                is_pk: c.is_primary_key,
+                nullable: c.nullable,
+                default_val: c.default_value.clone().unwrap_or_default(),
+            })
+            .collect();
+        self.show_table_designer_modal = true;
+        cx.notify();
+    }
+
+    fn save_xlsx_from_export_modal(&mut self, cx: &mut Context<Self>) {
+        let (_, table_name) = self.active_export_table_meta();
+        let result = {
+            let tbl = self.active_tab().table_state.read(cx);
+            tbl.delegate().current_result().clone()
+        };
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&format!("{table_name}.xlsx")));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let res = write_xlsx_file(&path, &table_name, &result);
+                let _ = this.update(cx, |ws, cx| {
+                    match res {
+                        Ok(()) => {
+                            ws.show_export_modal = false;
+                            ws.status_notice = Some(format!(
+                                "Exported {} row(s) to Excel: {}",
+                                result.rows.len(),
+                                path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            ws.status_notice = Some(format!("Excel export failed: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn has_transient_menu(&self) -> bool {
@@ -2054,6 +2616,9 @@ impl OpenGripWorkspace {
         self.show_import_wizard_modal = false;
         self.show_prod_confirm_modal = false;
         self.show_sessions_modal = false;
+        self.show_usages_modal = false;
+        self.designer_alter_target = None;
+        self.designer_alter_ops.clear();
         self.confirm_delete_connection = None;
         self.history_detail_entry = None;
         // Also close any transient menus, popovers, or inline cell editors
@@ -4493,6 +5058,22 @@ impl OpenGripWorkspace {
                                 succeeded: true,
                                 error_message: None,
                             });
+                            let up = sql.trim_start().to_ascii_uppercase();
+                            let cat = if up.starts_with("CREATE")
+                                || up.starts_with("ALTER")
+                                || up.starts_with("DROP")
+                            {
+                                SqlAuditCategory::Ddl
+                            } else {
+                                SqlAuditCategory::UserQuery
+                            };
+                            ws.record_audit_log(
+                                cat,
+                                sql.clone(),
+                                qres.elapsed_ms,
+                                Some(qres.rows.len()),
+                                None,
+                            );
                             let resolved_table = if tab_is_table_viewer {
                                 existing_table_info.clone()
                             } else if !qres.columns.is_empty() {
@@ -11209,12 +11790,224 @@ impl OpenGripWorkspace {
                 )
             })
             .child(
-                div().flex_1().w_full().p_2().overflow_hidden().child(
-                    Editor::new(&self.inspector_editor)
-                        .readonly(!editable || selected.is_none())
-                        .bordered(true)
-                        .h(relative(1.)),
-                ),
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .children(
+                        [
+                            (CellInspectorMode::Raw, "Raw"),
+                            (CellInspectorMode::Json, "JSON"),
+                            (CellInspectorMode::Xml, "XML"),
+                            (CellInspectorMode::Hex, "Hex"),
+                        ]
+                        .into_iter()
+                        .map(|(mode, label)| {
+                            let active = self.inspector_mode == mode;
+                            Button::new(SharedString::from(format!("insp-mode-{label}")))
+                                .xsmall()
+                                .with_variant(if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .label(label)
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    ws.inspector_mode = mode;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+            )
+            .child({
+                let raw_val = self.inspector_editor.read(cx).value().to_string();
+                match self.inspector_mode {
+                    CellInspectorMode::Raw => div()
+                        .flex_1()
+                        .w_full()
+                        .p_2()
+                        .overflow_hidden()
+                        .child(
+                            Editor::new(&self.inspector_editor)
+                                .readonly(!editable || selected.is_none())
+                                .bordered(true)
+                                .h(relative(1.)),
+                        )
+                        .into_any_element(),
+                    CellInspectorMode::Json => {
+                        let (pretty, valid) = format_json_preview(&raw_val);
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .p_2()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if valid {
+                                                cx.theme().success
+                                            } else {
+                                                cx.theme().warning
+                                            })
+                                            .child(if valid { "Valid JSON" } else { "Not JSON" }),
+                                    )
+                                    .when(valid && editable, |row| {
+                                        let pretty_apply = pretty.clone();
+                                        let mini = minify_json_value(&raw_val);
+                                        row.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("insp-json-pretty")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Pretty")
+                                                        .on_click(cx.listener(
+                                                            move |ws, _, window, cx| {
+                                                                ws.inspector_editor.update(
+                                                                    cx,
+                                                                    |e, cx| {
+                                                                        e.set_value(
+                                                                            pretty_apply.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .when_some(mini, |r, m| {
+                                                    r.child(
+                                                        Button::new("insp-json-mini")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Minify")
+                                                            .on_click(cx.listener(
+                                                                move |ws, _, window, cx| {
+                                                                    ws.inspector_editor.update(
+                                                                        cx,
+                                                                        |e, cx| {
+                                                                            e.set_value(
+                                                                                m.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("insp-json-scroll")
+                                    .flex_1()
+                                    .w_full()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .overflow_y_scroll()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(pretty),
+                            )
+                            .into_any_element()
+                    }
+                    CellInspectorMode::Xml => {
+                        let xml_txt = format_xml_preview(&raw_val);
+                        div()
+                            .id("insp-xml-scroll")
+                            .flex_1()
+                            .w_full()
+                            .m_2()
+                            .p_2()
+                            .rounded_sm()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .overflow_y_scroll()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.))
+                            .text_color(cx.theme().foreground)
+                            .child(xml_txt)
+                            .into_any_element()
+                    }
+                    CellInspectorMode::Hex => {
+                        let hex_txt = format_hex_dump(raw_val.as_bytes());
+                        div()
+                            .id("insp-hex-scroll")
+                            .flex_1()
+                            .w_full()
+                            .m_2()
+                            .p_2()
+                            .rounded_sm()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .overflow_y_scroll()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(10.5))
+                            .text_color(cx.theme().foreground)
+                            .child(hex_txt)
+                            .into_any_element()
+                    }
+                }
+            })
+            .when_some(
+                self.selected_cell_fk_context(cx)
+                    .and_then(|(val, _, incoming)| {
+                        if incoming.is_empty() {
+                            None
+                        } else {
+                            Some((val, incoming))
+                        }
+                    }),
+                |panel, (val, incoming)| {
+                    let first_rev = incoming[0].clone();
+                    let label = format!(
+                        "↙ Show Referencing Rows ({}.{} = {})",
+                        first_rev.source_table,
+                        first_rev.source_column,
+                        val.display_text()
+                    );
+                    panel.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("fk-rev-jump-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .w_full()
+                                    .label(label)
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        ws.jump_to_referencing_table(&first_rev, &val, window, cx);
+                                    })),
+                            ),
+                    )
+                },
             )
             .when_some(fk_target, |panel, (fk, val)| {
                 let label = format!(
@@ -11920,6 +12713,22 @@ impl OpenGripWorkspace {
                     |ws, _, window, cx| {
                         ws.editor_context_menu = None;
                         ws.format_active_sql(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-goto-def", "Go to Definition", "F12", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.go_to_definition_at_cursor(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-find-usages", "Find Usages", "", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.find_usages_at_cursor(cx);
                     },
                 )),
             )
@@ -12758,68 +13567,112 @@ impl OpenGripWorkspace {
             .iter()
             .any(|t| t.connection_id == self.active_connection_id && t.is_running);
         let hist_selected = self.bottom_tab == BottomTab::History;
+        let audit_selected = self.bottom_tab == BottomTab::AuditLog;
 
-        bottom_tabs = bottom_tabs.child(jb_hairline_v(cx)).child(
-            h_flex()
-                .id("tab-history")
-                .h_full()
-                .px_2p5()
-                .gap_1()
-                .items_center()
-                .cursor_pointer()
-                .bg(if hist_selected {
-                    cx.theme().tab_active
-                } else {
-                    cx.theme().transparent
-                })
-                .border_b_2()
-                .border_color(if hist_selected {
-                    tokens.tab_underline
-                } else {
-                    cx.theme().transparent
-                })
-                .hover(|s| s.bg(cx.theme().list_hover))
-                .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.bottom_tab = BottomTab::History;
-                    ws.reload_history(cx);
-                }))
-                .when(any_running_for_conn, |row| {
-                    row.child(
-                        div()
-                            .w(px(6.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(tokens.run_green),
-                    )
-                })
-                .child(render_ui_icon(
-                    UiIcon::History,
-                    12.,
-                    if hist_selected {
-                        cx.theme().primary
+        bottom_tabs = bottom_tabs
+            .child(jb_hairline_v(cx))
+            .child(
+                h_flex()
+                    .id("tab-history")
+                    .h_full()
+                    .px_2p5()
+                    .gap_1()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(if hist_selected {
+                        cx.theme().tab_active
                     } else {
-                        cx.theme().muted_foreground
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if hist_selected {
-                            FontWeight::MEDIUM
+                        cx.theme().transparent
+                    })
+                    .border_b_2()
+                    .border_color(if hist_selected {
+                        tokens.tab_underline
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.bottom_tab = BottomTab::History;
+                        ws.reload_history(cx);
+                    }))
+                    .when(any_running_for_conn, |row| {
+                        row.child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(tokens.run_green),
+                        )
+                    })
+                    .child(render_ui_icon(
+                        UiIcon::History,
+                        12.,
+                        if hist_selected {
+                            cx.theme().primary
                         } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if hist_selected {
-                            cx.theme().tab_active_foreground
-                        } else {
-                            cx.theme().tab_foreground
-                        })
-                        .child(format!("History ({})", self.history_entries.len())),
-                ),
-        );
+                            cx.theme().muted_foreground
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if hist_selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if hist_selected {
+                                cx.theme().tab_active_foreground
+                            } else {
+                                cx.theme().tab_foreground
+                            })
+                            .child(format!("History ({})", self.history_entries.len())),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tab-audit-log")
+                    .h_full()
+                    .px_2p5()
+                    .gap_1()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(if audit_selected {
+                        cx.theme().tab_active
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .border_b_2()
+                    .border_color(if audit_selected {
+                        tokens.tab_underline
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.bottom_tab = BottomTab::AuditLog;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if audit_selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if audit_selected {
+                                cx.theme().tab_active_foreground
+                            } else {
+                                cx.theme().tab_foreground
+                            })
+                            .child(format!("SQL Log ({})", self.audit_log.len())),
+                    ),
+            );
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::History => self.render_history_view(cx),
+            BottomTab::AuditLog => self.render_audit_log_view(cx),
             BottomTab::Output => {
                 if let Some(err) = &tab.last_error {
                     let tokens = DataGripTokens::for_theme(cx);
@@ -14503,6 +15356,15 @@ impl OpenGripWorkspace {
                                             })),
                                     )
                                     .child(
+                                        Button::new("exp-save-xlsx")
+                                            .secondary()
+                                            .small()
+                                            .label("Export Excel (.xlsx)...")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.save_xlsx_from_export_modal(cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("exp-save-file")
                                             .primary()
                                             .small()
@@ -15536,6 +16398,7 @@ impl OpenGripWorkspace {
         let is_table = table.kind == TableKind::Table;
 
         let tbl_open = table.clone();
+        let tbl_alter = table.clone();
         let tbl_export = table.clone();
         let tbl_ddl = table.clone();
         let tbl_copy_ddl = table.clone();
@@ -15634,6 +16497,29 @@ impl OpenGripWorkspace {
                             .child("▶ Open Data"),
                     ),
             )
+            .when(is_table, |m| {
+                m.child(
+                    h_flex()
+                        .id("tbl-ctx-modify-alter")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.table_context_menu = None;
+                            ws.open_alter_table_designer(&tbl_alter, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Modify Table (ALTER)..."),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .id("tbl-ctx-export")
@@ -18004,6 +18890,62 @@ impl OpenGripWorkspace {
     }
     fn build_designer_ddl(&self, cx: &App) -> String {
         let engine = self.active_engine();
+        if let Some(orig) = &self.designer_alter_target {
+            let mut ops = self.designer_alter_ops.clone();
+            // Diff current designer_columns against original table columns
+            for orig_col in &orig.columns {
+                if !self
+                    .designer_columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&orig_col.name))
+                {
+                    ops.push(AlterTableOp::DropColumn {
+                        name: orig_col.name.clone(),
+                    });
+                }
+            }
+            for cur_col in &self.designer_columns {
+                if let Some(orig_col) = orig
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&cur_col.name))
+                {
+                    if !orig_col.data_type.eq_ignore_ascii_case(&cur_col.data_type) {
+                        ops.push(AlterTableOp::AlterColumnType {
+                            name: cur_col.name.clone(),
+                            new_type: cur_col.data_type.clone(),
+                            nullable: cur_col.nullable,
+                        });
+                    }
+                    if orig_col.nullable != cur_col.nullable {
+                        ops.push(AlterTableOp::SetColumnNullable {
+                            name: cur_col.name.clone(),
+                            nullable: cur_col.nullable,
+                            data_type: cur_col.data_type.clone(),
+                        });
+                    }
+                } else {
+                    ops.push(AlterTableOp::AddColumn {
+                        name: cur_col.name.clone(),
+                        data_type: cur_col.data_type.clone(),
+                        nullable: cur_col.nullable,
+                        default_value: if cur_col.default_val.trim().is_empty() {
+                            None
+                        } else {
+                            Some(cur_col.default_val.trim().to_string())
+                        },
+                    });
+                }
+            }
+            let stmts = generate_alter_table_sql(&orig.schema, &orig.name, &ops, engine);
+            if stmts.is_empty() {
+                return format!(
+                    "-- No changes yet for {}. Add, drop, or modify columns above.",
+                    orig.qualified_name()
+                );
+            }
+            return stmts.join("\n");
+        }
         let schema = self
             .active_schema
             .clone()
@@ -20582,6 +21524,18 @@ impl Render for OpenGripWorkspace {
                     return;
                 }
                 ws.open_inline_cell_editor(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &JumpToForeignKey, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.jump_to_selected_foreign_key(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &GoToDefinition, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.go_to_definition_at_cursor(window, cx);
             }))
             .on_action(cx.listener(|ws, _: &Quit, window, cx| {
                 ws.persist_all_consoles(cx);
