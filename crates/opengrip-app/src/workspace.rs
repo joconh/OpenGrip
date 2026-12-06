@@ -9147,6 +9147,7 @@ impl OpenGripWorkspace {
     }
 
     fn render_results_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
         let tab = self.active_tab();
         let is_table_tab = tab.kind == TabKind::TableViewer;
         let has_pending = tab.pending_edits_count() > 0;
@@ -9179,21 +9180,42 @@ impl OpenGripWorkspace {
             "No results yet".to_string()
         };
 
-        let mut bottom_tabs = h_flex().gap_1().items_center().overflow_hidden();
+        let mut bottom_tabs = h_flex().h_full().items_center().overflow_hidden();
         if tab.results.is_empty() {
+            let sel = self.bottom_tab == BottomTab::Output;
             bottom_tabs = bottom_tabs.child(
-                Button::new("tab-results-empty")
-                    .xsmall()
-                    .with_variant(if self.bottom_tab == BottomTab::Output {
-                        ButtonVariant::Secondary
+                h_flex()
+                    .id("tab-results-empty")
+                    .h_full()
+                    .px_2p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_b_2()
+                    .border_color(if sel {
+                        tokens.tab_underline
                     } else {
-                        ButtonVariant::Ghost
+                        cx.theme().transparent
                     })
-                    .label("Results")
+                    .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, _, cx| {
                         ws.bottom_tab = BottomTab::Output;
                         cx.notify();
-                    })),
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if sel {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if sel {
+                                cx.theme().tab_active_foreground
+                            } else {
+                                cx.theme().tab_foreground
+                            })
+                            .child("Results"),
+                    ),
             );
         } else {
             for (ridx, stmt_res) in tab.results.iter().enumerate() {
@@ -9212,22 +9234,19 @@ impl OpenGripWorkspace {
                 bottom_tabs = bottom_tabs.child(
                     h_flex()
                         .id(SharedString::from(format!("res-tab-{item_id}")))
-                        .h(px(24.))
-                        .px_2()
-                        .gap_1()
+                        .h_full()
+                        .px_2p5()
+                        .gap_1p5()
                         .items_center()
-                        .rounded_sm()
                         .cursor_pointer()
                         .bg(if is_selected {
                             cx.theme().tab_active
                         } else {
                             cx.theme().transparent
                         })
-                        .border_1()
+                        .border_b_2()
                         .border_color(if is_selected {
-                            cx.theme().border
-                        } else if is_pinned {
-                            cx.theme().primary.opacity(0.4)
+                            tokens.tab_underline
                         } else {
                             cx.theme().transparent
                         })
@@ -9240,13 +9259,13 @@ impl OpenGripWorkspace {
                             cx.notify();
                         }))
                         .when(is_explain, |el| {
-                            el.child(div().text_xs().text_color(cx.theme().warning).child("⚡"))
+                            el.child(render_ui_icon(UiIcon::Explain, 11., cx.theme().warning))
                         })
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(if is_selected {
-                                    FontWeight::SEMIBOLD
+                                    FontWeight::MEDIUM
                                 } else {
                                     FontWeight::NORMAL
                                 })
@@ -9260,11 +9279,10 @@ impl OpenGripWorkspace {
                         .child(
                             div()
                                 .id(SharedString::from(format!("pin-res-{item_id}")))
-                                .px_0p5()
+                                .p_0p5()
                                 .rounded_sm()
                                 .cursor_pointer()
-                                .text_xs()
-                                .when(!is_pinned, |el| el.opacity(0.35))
+                                .when(!is_pinned, |el| el.opacity(0.4))
                                 .hover(|s| s.opacity(1.0).bg(cx.theme().secondary))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -9283,7 +9301,19 @@ impl OpenGripWorkspace {
                                         cx.notify();
                                     }),
                                 )
-                                .child("📌"),
+                                .child(render_ui_icon(
+                                    if is_pinned {
+                                        UiIcon::PinFilled
+                                    } else {
+                                        UiIcon::Pin
+                                    },
+                                    11.,
+                                    if is_pinned {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                )),
                         )
                         .when(!is_pinned, |el| {
                             el.child(
@@ -9317,27 +9347,66 @@ impl OpenGripWorkspace {
             .tabs
             .iter()
             .any(|t| t.connection_id == self.active_connection_id && t.is_running);
+        let hist_selected = self.bottom_tab == BottomTab::History;
 
-        bottom_tabs = bottom_tabs
-            .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(cx.theme().border))
-            .child(
-                Button::new("tab-history")
-                    .xsmall()
-                    .with_variant(if self.bottom_tab == BottomTab::History {
-                        ButtonVariant::Secondary
+        bottom_tabs = bottom_tabs.child(jb_hairline_v(cx)).child(
+            h_flex()
+                .id("tab-history")
+                .h_full()
+                .px_2p5()
+                .gap_1()
+                .items_center()
+                .cursor_pointer()
+                .bg(if hist_selected {
+                    cx.theme().tab_active
+                } else {
+                    cx.theme().transparent
+                })
+                .border_b_2()
+                .border_color(if hist_selected {
+                    tokens.tab_underline
+                } else {
+                    cx.theme().transparent
+                })
+                .hover(|s| s.bg(cx.theme().list_hover))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.bottom_tab = BottomTab::History;
+                    ws.reload_history(cx);
+                }))
+                .when(any_running_for_conn, |row| {
+                    row.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(tokens.run_green),
+                    )
+                })
+                .child(render_ui_icon(
+                    UiIcon::History,
+                    12.,
+                    if hist_selected {
+                        cx.theme().primary
                     } else {
-                        ButtonVariant::Ghost
-                    })
-                    .label(if any_running_for_conn {
-                        format!("● History ({})", self.history_entries.len())
-                    } else {
-                        format!("History ({})", self.history_entries.len())
-                    })
-                    .on_click(cx.listener(|ws, _, _, cx| {
-                        ws.bottom_tab = BottomTab::History;
-                        ws.reload_history(cx);
-                    })),
-            );
+                        cx.theme().muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if hist_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if hist_selected {
+                            cx.theme().tab_active_foreground
+                        } else {
+                            cx.theme().tab_foreground
+                        })
+                        .child(format!("History ({})", self.history_entries.len())),
+                ),
+        );
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::History => self.render_history_view(cx),
@@ -9576,7 +9645,7 @@ impl OpenGripWorkspace {
                 h_flex()
                     .w_full()
                     .h(px(32.))
-                    .px_2()
+                    .pr_2()
                     .items_center()
                     .justify_between()
                     .bg(cx.theme().tab_bar)
@@ -9586,75 +9655,99 @@ impl OpenGripWorkspace {
                     .child(bottom_tabs)
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .items_center()
                             .when(editable, |row| {
                                 row.child(
-                                    Button::new("res-add-row")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("+ Row")
+                                    jb_icon_btn("res-add-row", UiIcon::Plus, 13., false, None, cx)
                                         .on_click(cx.listener(|ws, _, window, cx| {
                                             ws.open_insert_modal(window, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new("res-edit-cell")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("✎ Edit")
-                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                    jb_icon_btn(
+                                        "res-edit-cell",
+                                        UiIcon::Edit,
+                                        13.,
+                                        false,
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
                                             if ws.active_tab().selected_cell.is_none() {
-                                                if ws
-                                                    .active_tab()
-                                                    .active_result()
-                                                    .is_some_and(|r| !r.rows.is_empty() && !r.columns.is_empty())
-                                                {
-                                                    ws.active_tab_mut().selected_cell = Some((0, 0));
+                                                if ws.active_tab().active_result().is_some_and(
+                                                    |r| !r.rows.is_empty() && !r.columns.is_empty(),
+                                                ) {
+                                                    ws.active_tab_mut().selected_cell =
+                                                        Some((0, 0));
                                                 } else {
-                                                    ws.status_notice =
-                                                        Some("Select a cell in the results grid to edit".into());
+                                                    ws.status_notice = Some(
+                                                        "Select a cell in the results grid to edit"
+                                                            .into(),
+                                                    );
                                                     cx.notify();
                                                     return;
                                                 }
                                             }
                                             ws.open_inspector_focused(window, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new("res-del-row")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if selected_row_deleted {
-                                            "Undo Del"
+                                    jb_icon_btn(
+                                        "res-del-row",
+                                        UiIcon::Minus,
+                                        13.,
+                                        selected_row_deleted,
+                                        if selected_row_deleted {
+                                            Some(tokens.stop_red)
                                         } else {
-                                            "− Delete"
-                                        })
-                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            None
+                                        },
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, _, cx| {
                                             if ws.active_tab().selected_cell.is_none() {
                                                 ws.status_notice = Some(
-                                                    "Click a row in the results grid first to delete it"
-                                                        .into(),
-                                                );
+                                                "Click a row in the results grid first to delete it"
+                                                    .into(),
+                                            );
                                                 cx.notify();
                                                 return;
                                             }
                                             ws.toggle_delete_selected_row(cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .when(pending_count > 0, |r| {
                                     r.child(
-                                        Button::new("res-apply-btn")
-                                            .primary()
-                                            .xsmall()
-                                            .label(if self.is_committing {
-                                                "Applying...".to_string()
-                                            } else {
-                                                format!("↑ Apply ({pending_count})")
-                                            })
+                                        h_flex()
+                                            .id("res-apply-btn")
+                                            .h(px(22.))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(cx.theme().primary)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().primary_foreground)
                                             .on_click(cx.listener(|ws, _, window, cx| {
                                                 ws.commit_pending_edits(window, cx);
-                                            })),
+                                            }))
+                                            .child(render_ui_icon(
+                                                UiIcon::Upload,
+                                                12.,
+                                                cx.theme().primary_foreground,
+                                            ))
+                                            .child(if self.is_committing {
+                                                "Applying...".to_string()
+                                            } else {
+                                                format!("Apply ({pending_count})")
+                                            }),
                                     )
                                     .child(
                                         Button::new("res-preview-sql-btn")
@@ -9666,16 +9759,22 @@ impl OpenGripWorkspace {
                                             })),
                                     )
                                     .child(
-                                        Button::new("res-revert-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("↩")
-                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                        jb_icon_btn(
+                                            "res-revert-btn",
+                                            UiIcon::Rollback,
+                                            13.,
+                                            false,
+                                            Some(tokens.stop_red),
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|ws, _, window, cx| {
                                                 ws.discard_pending_edits(window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 })
-                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                                .child(jb_hairline_v(cx))
                             })
                             .when(has_rows, |row| {
                                 row.when_some(
@@ -9693,14 +9792,7 @@ impl OpenGripWorkspace {
                                     },
                                 )
                                 .child(
-                                    Button::new("res-copy-btn")
-                                        .secondary()
-                                        .xsmall()
-                                        .label(if sel_count > 1 {
-                                            "Copy Sel"
-                                        } else {
-                                            "Copy"
-                                        })
+                                    jb_icon_btn("res-copy-btn", UiIcon::Copy, 13., false, None, cx)
                                         .on_click(cx.listener(|ws, _, _, cx| {
                                             ws.copy_selection_formatted(cx);
                                         })),
@@ -9708,15 +9800,17 @@ impl OpenGripWorkspace {
                                 .child(
                                     div()
                                         .id("res-copy-fmt-trigger")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
+                                        .h(px(22.))
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .rounded_sm()
                                         .cursor_pointer()
                                         .bg(cx.theme().secondary)
                                         .border_1()
                                         .border_color(cx.theme().border)
                                         .hover(|s| s.bg(cx.theme().list_hover))
-                                        .text_xs()
+                                        .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(cx.theme().secondary_foreground)
                                         .on_mouse_down(
@@ -9731,48 +9825,58 @@ impl OpenGripWorkspace {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(format!("▾ {}", self.copy_format.short_label())),
+                                        .child(format!("{} ▾", self.copy_format.short_label())),
                                 )
                                 .child(
-                                    Button::new("res-download-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("↓ Download")
-                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                    jb_icon_btn(
+                                        "res-download-btn",
+                                        UiIcon::Download,
+                                        13.,
+                                        false,
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
                                             ws.open_export_modal(window, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new("res-chart-toggle-btn")
-                                        .xsmall()
-                                        .with_variant(if self.show_chart_view {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        })
-                                        .label(if self.show_chart_view {
-                                            "▤ Table"
-                                        } else {
-                                            "📊 Chart"
-                                        })
-                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                    jb_icon_btn(
+                                        "res-chart-toggle-btn",
+                                        UiIcon::Chart,
+                                        13.,
+                                        self.show_chart_view,
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, _, cx| {
                                             ws.show_chart_view = !ws.show_chart_view;
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
-                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                                .child(jb_hairline_v(cx))
                             })
                             .when(tab.is_running, |row| {
                                 row.child(
-                                    Button::new("res-stop-btn")
-                                        .danger()
-                                        .xsmall()
-                                        .label("■ Stop")
-                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                    jb_icon_btn(
+                                        "res-stop-btn",
+                                        UiIcon::Stop,
+                                        12.,
+                                        false,
+                                        Some(tokens.stop_red),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, _, cx| {
                                             ws.cancel_active_query(cx);
-                                        })),
+                                        },
+                                    )),
                                 )
-                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                                .child(jb_hairline_v(cx))
                             })
                             .when_some(active_page, |row, page| {
                                 let has_prev = page.has_prev() && !tab.is_running;
@@ -9781,9 +9885,9 @@ impl OpenGripWorkspace {
                                     h_flex()
                                         .gap_1()
                                         .items_center()
+                                        .h(px(22.))
                                         .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
+                                        .rounded_sm()
                                         .bg(cx.theme().secondary)
                                         .border_1()
                                         .border_color(cx.theme().border)
@@ -9792,7 +9896,7 @@ impl OpenGripWorkspace {
                                                 .id("res-pager-prev")
                                                 .px_1()
                                                 .rounded_sm()
-                                                .text_xs()
+                                                .text_size(px(10.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(if has_prev {
                                                     cx.theme().foreground
@@ -9803,16 +9907,20 @@ impl OpenGripWorkspace {
                                                 .when(has_prev, |el| {
                                                     el.cursor_pointer()
                                                         .hover(|s| s.bg(cx.theme().list_hover))
-                                                        .on_click(cx.listener(|ws, _, window, cx| {
-                                                            ws.paginate_active_result(-1, window, cx);
-                                                        }))
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.paginate_active_result(
+                                                                    -1, window, cx,
+                                                                );
+                                                            },
+                                                        ))
                                                 })
                                                 .child("◀"),
                                         )
                                         .child(
                                             div()
                                                 .px_1()
-                                                .text_xs()
+                                                .text_size(px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(cx.theme().foreground)
                                                 .child(page.range_label()),
@@ -9822,7 +9930,7 @@ impl OpenGripWorkspace {
                                                 .id("res-pager-next")
                                                 .px_1()
                                                 .rounded_sm()
-                                                .text_xs()
+                                                .text_size(px(10.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(if has_next {
                                                     cx.theme().foreground
@@ -9833,34 +9941,40 @@ impl OpenGripWorkspace {
                                                 .when(has_next, |el| {
                                                     el.cursor_pointer()
                                                         .hover(|s| s.bg(cx.theme().list_hover))
-                                                        .on_click(cx.listener(|ws, _, window, cx| {
-                                                            ws.paginate_active_result(1, window, cx);
-                                                        }))
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.paginate_active_result(
+                                                                    1, window, cx,
+                                                                );
+                                                            },
+                                                        ))
                                                 })
                                                 .child("▶"),
                                         ),
                                 )
-                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                                .child(jb_hairline_v(cx))
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(header_summary),
                             )
                             .when(is_output_query && has_rows, |row| {
                                 row.child(
-                                    Button::new("res-transpose-btn")
-                                        .xsmall()
-                                        .with_variant(if is_transposed {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        })
-                                        .label("⇄")
-                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                    jb_icon_btn(
+                                        "res-transpose-btn",
+                                        UiIcon::Transpose,
+                                        13.,
+                                        is_transposed,
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, _, cx| {
                                             ws.toggle_transpose_active_grid(cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .when(hidden_cols > 0, |r| {
                                     r.child(
@@ -9879,61 +9993,67 @@ impl OpenGripWorkspace {
                                 })
                             })
                             .child(
-                                Button::new("toggle-inspector")
-                                    .xsmall()
-                                    .with_variant(if self.show_inspector {
-                                        ButtonVariant::Secondary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .label("Inspector")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                jb_icon_btn(
+                                    "toggle-inspector",
+                                    UiIcon::Inspector,
+                                    13.,
+                                    self.show_inspector,
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
                                         if ws.show_inspector {
                                             ws.show_inspector = false;
                                             cx.notify();
                                         } else {
                                             ws.open_inspector_focused(window, cx);
                                         }
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
             .when(is_output_query && (is_table_tab || editable), |v| {
                 v.child(self.render_table_filter_bar(cx))
             })
-            .when(is_output_query && self.inline_edit_active && editable, |v| {
-                v.child(self.render_inline_cell_editor_bar(cx))
-            })
+            .when(
+                is_output_query && self.inline_edit_active && editable,
+                |v| v.child(self.render_inline_cell_editor_bar(cx)),
+            )
             .when(is_output_query && has_pending, |v| {
                 v.child(self.render_pending_changes_bar(cx))
             })
             .child(div().flex_1().w_full().overflow_hidden().child(body))
-            .when_some(sel_stats_bar.filter(|_| is_output_query), |v, stats_text| {
-                v.child(
-                    h_flex()
-                        .w_full()
-                        .h(px(24.))
-                        .px_3()
-                        .items_center()
-                        .justify_between()
-                        .bg(cx.theme().sidebar)
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().info)
-                                .child(stats_text),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Press Enter to inline-edit · ⌘C to copy"),
-                        ),
-                )
-            })
+            .when_some(
+                sel_stats_bar.filter(|_| is_output_query),
+                |v, stats_text| {
+                    v.child(
+                        h_flex()
+                            .w_full()
+                            .h(px(24.))
+                            .px_3()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().sidebar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().info)
+                                    .child(stats_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Press Enter to inline-edit · ⌘C to copy"),
+                            ),
+                    )
+                },
+            )
     }
 
     fn render_inline_cell_editor_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11556,7 +11676,8 @@ impl OpenGripWorkspace {
     }
 
     fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().w_full().gap_0p5().p_2();
+        let tokens = DataGripTokens::for_theme(cx);
+        let mut list = v_flex().w_full().gap_0p5().p_1p5();
         if self.palette_items.is_empty() {
             list = list.child(
                 div()
@@ -11564,7 +11685,7 @@ impl OpenGripWorkspace {
                     .py_4()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No matching tables, connections, scripts, or commands."),
+                    .child("No matching tables, connections, scripts, or actions."),
             );
         } else {
             for (idx, item) in self.palette_items.iter().enumerate() {
@@ -11574,14 +11695,14 @@ impl OpenGripWorkspace {
                     h_flex()
                         .id(SharedString::from(format!("pal-item-{idx}")))
                         .w_full()
-                        .px_3()
-                        .py_2()
+                        .px_2p5()
+                        .py_1p5()
                         .rounded_md()
                         .items_center()
                         .justify_between()
                         .gap_3()
                         .cursor_pointer()
-                        .when(is_selected, |el| el.bg(cx.theme().list_active))
+                        .when(is_selected, |el| el.bg(tokens.selection_bg))
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.close_palette(window, cx);
@@ -11599,9 +11720,9 @@ impl OpenGripWorkspace {
                                         .py_0p5()
                                         .rounded_sm()
                                         .bg(cx.theme().secondary)
-                                        .text_xs()
+                                        .text_size(px(10.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(cx.theme().secondary_foreground)
+                                        .text_color(cx.theme().muted_foreground)
                                         .child(item.category),
                                 )
                                 .child(
@@ -11617,7 +11738,7 @@ impl OpenGripWorkspace {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(11.))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .truncate()
                                                 .child(item.subtitle.clone()),
@@ -11630,8 +11751,10 @@ impl OpenGripWorkspace {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
-                                    .bg(cx.theme().muted)
-                                    .text_xs()
+                                    .bg(cx.theme().secondary)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_size(px(10.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(sc),
                             )
@@ -11647,25 +11770,55 @@ impl OpenGripWorkspace {
             .bg(hsla(0., 0., 0., 0.45))
             .flex()
             .justify_center()
-            .pt(px(76.))
+            .pt(px(72.))
             .on_click(cx.listener(|ws, _, window, cx| ws.close_palette(window, cx)))
             .child(
                 v_flex()
                     .id("palette-card")
                     .key_context("CommandPalette")
-                    .w(px(620.))
-                    .max_h(px(460.))
+                    .w(px(640.))
+                    .max_h(px(470.))
                     .rounded_lg()
                     .bg(cx.theme().popover)
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(tokens.modal_border)
                     .shadow_lg()
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(28.))
+                            .px_3()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().tab_bar)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(render_ui_icon(UiIcon::Search, 12., cx.theme().primary))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("Search Everywhere"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("All · Tables · Connections · Scripts · Actions"),
+                            ),
+                    )
+                    .child(
                         div()
                             .w_full()
-                            .p_2p5()
+                            .p_2()
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(Input::new(&self.palette_input)),
@@ -11689,13 +11842,13 @@ impl OpenGripWorkspace {
                             .border_color(cx.theme().border)
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child("↑↓ Navigate · ↵ Select · Esc Close"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("{} matches", self.palette_items.len())),
                             ),

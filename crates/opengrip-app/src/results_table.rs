@@ -1,3 +1,5 @@
+use crate::assets::{UiIcon, render_ui_icon};
+use crate::themes::DataGripTokens;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -428,7 +430,7 @@ impl TableDelegate for QueryTableDelegate {
                 }),
             )
             .when(is_frozen, |row| {
-                row.child(div().text_xs().text_color(cx.theme().primary).child("📌"))
+                row.child(render_ui_icon(UiIcon::PinFilled, 11., cx.theme().primary))
             })
             .child(
                 div()
@@ -444,7 +446,7 @@ impl TableDelegate for QueryTableDelegate {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(10.))
                     .text_color(cx.theme().muted_foreground)
                     .truncate()
                     .child(meta.type_name.to_lowercase()),
@@ -508,6 +510,7 @@ impl TableDelegate for QueryTableDelegate {
                 .into_any_element();
         }
 
+        let tokens = DataGripTokens::for_theme(cx);
         if col_ix == 0 {
             let is_deleted = self.deleted_rows.contains(&row_ix);
             let col_count = self.result.columns.len();
@@ -518,12 +521,14 @@ impl TableDelegate for QueryTableDelegate {
                 .justify_end()
                 .items_center()
                 .pr_1p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .when(is_deleted, |el| el.bg(cx.theme().danger.opacity(0.18)))
-                .when(!is_deleted && row_selected, |el| {
-                    el.bg(cx.theme().primary.opacity(0.18))
+                .bg(if is_deleted {
+                    cx.theme().danger.opacity(0.18)
+                } else if row_selected {
+                    tokens.selection_bg
+                } else {
+                    tokens.gutter_bg
                 })
+                .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
@@ -622,13 +627,16 @@ impl TableDelegate for QueryTableDelegate {
                 .child(text)
         } else {
             match cell {
-                CellValue::Null => div()
-                    .w_full()
-                    .text_xs()
-                    .italic()
-                    .text_color(cx.theme().muted_foreground)
-                    .truncate()
-                    .child("NULL"),
+                CellValue::Null => div().w_full().flex().items_center().child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(tokens.null_badge_bg)
+                        .text_size(px(10.))
+                        .italic()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("<null>"),
+                ),
                 CellValue::Bool(val) => div()
                     .w_full()
                     .text_xs()
@@ -642,6 +650,8 @@ impl TableDelegate for QueryTableDelegate {
                     .child(text),
                 CellValue::Int(_) | CellValue::Float(_) | CellValue::Decimal(_) => div()
                     .w_full()
+                    .flex()
+                    .justify_end()
                     .text_xs()
                     .text_color(cx.theme().info)
                     .truncate()
@@ -666,7 +676,7 @@ impl TableDelegate for QueryTableDelegate {
             .h_full()
             .px_0p5()
             .rounded_sm()
-            .when(is_selected, |el| el.bg(cx.theme().primary.opacity(0.22)))
+            .when(is_selected, |el| el.bg(tokens.selection_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
