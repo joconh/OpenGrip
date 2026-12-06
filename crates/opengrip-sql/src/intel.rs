@@ -149,6 +149,14 @@ struct Tok<'a> {
     end: usize,
 }
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 fn tokenize_sql(sql: &str) -> Vec<Tok<'_>> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
@@ -233,9 +241,10 @@ fn tokenize_sql(sql: &str) -> Vec<Tok<'_>> {
             });
             continue;
         }
-        // Single punctuation char
+        // Single punctuation or non-ASCII UTF-8 character
         let start = i;
-        i += 1;
+        let ch_len = sql[start..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
         out.push(Tok {
             text: &sql[start..i],
             start,
@@ -400,13 +409,15 @@ pub fn complete_sql(
     schemas: &[SchemaInfo],
     engine: EngineKind,
 ) -> CompletionResult {
-    let clamped = cursor_byte.min(sql.len());
+    let clamped = floor_char_boundary(sql, cursor_byte);
     let before = &sql[..clamped];
 
     // Find current word prefix
     let word_start = before
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(|pos| pos + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+        .map(|(pos, c)| pos + c.len_utf8())
         .unwrap_or(0);
     let prefix = &before[word_start..];
     let prefix_lower = prefix.to_ascii_lowercase();
@@ -419,8 +430,10 @@ pub fn complete_sql(
         let dot_pos = word_start - 1;
         let left_before_dot = &before[..dot_pos];
         let qual_start = left_before_dot
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '"'))
-            .map(|p| p + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '"'))
+            .map(|(p, c)| p + c.len_utf8())
             .unwrap_or(0);
         let qualifier = unquote(&left_before_dot[qual_start..]);
 
@@ -1562,7 +1575,7 @@ pub fn hover_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Optio
     if schemas.is_empty() || sql.is_empty() {
         return None;
     }
-    let clamped = cursor_byte.min(sql.len());
+    let clamped = floor_char_boundary(sql, cursor_byte);
     let bytes = sql.as_bytes();
 
     // Find word around cursor
@@ -2105,5 +2118,19 @@ mod tests {
         let bad_sql = "SELECT * FROM ghost_table;";
         let diags = diagnose_sql(bad_sql, EngineKind::Sqlite, &schemas);
         assert!(diags.iter().any(|d| d.message.contains("ghost_table")));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_without_panicking_at_any_byte_offset() {
+        let schemas = sample_schemas();
+        let sql = "SELECT ñ, —, p.org_id, 'café € 🚀' FROM projects p WHERE p.slug = 'españa' · ";
+        let toks = tokenize_sql(sql);
+        assert!(!toks.is_empty());
+
+        for offset in 0..=sql.len() + 2 {
+            let _ = complete_sql(sql, offset, &schemas, EngineKind::Postgres);
+            let _ = hover_sql(sql, offset, &schemas);
+        }
+        let _ = diagnose_sql(sql, EngineKind::Postgres, &schemas);
     }
 }
