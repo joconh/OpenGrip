@@ -307,6 +307,47 @@ pub fn extract_single_select_table(
     }
 }
 
+/// Wrap a read-only `SELECT` / `WITH` query without an outer `LIMIT`/`FETCH` clause so it
+/// fetches one page (`page_size + 1` rows at `page_index * page_size`) for DataGrip-style paging.
+/// Returns `None` if the statement is not a single `SELECT` query or already specifies a limit.
+pub fn wrap_paginated_select(
+    sql: &str,
+    engine: EngineKind,
+    page_size: usize,
+    page_index: usize,
+) -> Option<String> {
+    if page_size == 0 {
+        return None;
+    }
+    let dialect = dialect_for(engine);
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Statement::Query(query) = &statements[0] else {
+        return None;
+    };
+    if query.limit_clause.is_some() || query.fetch.is_some() {
+        return None;
+    }
+
+    let inner = sql.trim().trim_end_matches(';').trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let limit = page_size.saturating_add(1);
+    let offset = page_index.saturating_mul(page_size);
+
+    match engine {
+        EngineKind::Oracle => Some(format!(
+            "SELECT * FROM (\n{inner}\n) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+        )),
+        _ => Some(format!(
+            "SELECT * FROM (\n{inner}\n) AS _og_page LIMIT {limit} OFFSET {offset}"
+        )),
+    }
+}
+
 /// Split a multi-statement SQL script into individual executable SQL statements.
 pub fn split_statements(sql: &str) -> Vec<&str> {
     statement_ranges(sql)
@@ -406,6 +447,40 @@ mod tests {
             extract_single_select_table(
                 "SELECT role, COUNT(*) FROM users GROUP BY role;",
                 EngineKind::Sqlite,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wraps_unbounded_select_for_pagination_and_skips_limited_queries() {
+        let wrapped = wrap_paginated_select(
+            "SELECT * FROM users ORDER BY id;",
+            EngineKind::Postgres,
+            500,
+            2,
+        )
+        .unwrap();
+        assert!(wrapped.contains("LIMIT 501 OFFSET 1000"));
+        assert!(wrapped.contains("SELECT * FROM users ORDER BY id"));
+
+        let oracle =
+            wrap_paginated_select("SELECT * FROM employees", EngineKind::Oracle, 500, 1).unwrap();
+        assert!(oracle.contains("OFFSET 500 ROWS FETCH NEXT 501 ROWS ONLY"));
+
+        // Explicit LIMIT must NOT be overridden
+        assert_eq!(
+            wrap_paginated_select("SELECT * FROM users LIMIT 10;", EngineKind::Sqlite, 500, 0),
+            None
+        );
+
+        // Non-SELECT DML must NOT be wrapped
+        assert_eq!(
+            wrap_paginated_select(
+                "DELETE FROM users WHERE id = 1;",
+                EngineKind::Postgres,
+                500,
+                0
             ),
             None
         );

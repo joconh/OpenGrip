@@ -3,17 +3,68 @@ use crate::sql_lsp::SqlLspProvider;
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
-use opengrip_core::{CancelHandle, CellValue, ChangeSet, QueryResult, TableInfo};
+use opengrip_core::{CancelHandle, CellValue, ChangeSet, EngineKind, QueryResult, TableInfo};
 use opengrip_sql::{QueryPlan, SafetyWarning};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResultPageInfo {
+    pub page_index: usize,
+    pub page_size: usize,
+    pub row_count: usize,
+    pub has_next_page: bool,
+    pub can_paginate: bool,
+}
+
+impl ResultPageInfo {
+    pub fn has_prev(&self) -> bool {
+        self.can_paginate && self.page_index > 0
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.can_paginate && self.has_next_page
+    }
+
+    pub fn row_offset(&self) -> usize {
+        self.page_index.saturating_mul(self.page_size)
+    }
+
+    pub fn range_label(&self) -> String {
+        if self.row_count == 0 {
+            if self.page_index > 0 {
+                format!("Page {} · 0 rows", self.page_index + 1)
+            } else {
+                "0 rows".to_string()
+            }
+        } else {
+            let start = self.row_offset() + 1;
+            let end = self.row_offset() + self.row_count;
+            let suffix = if self.has_next_page { "+" } else { "" };
+            format!("{start}–{end}{suffix}")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunningQueryInfo {
+    pub sql: String,
+    pub connection_name: String,
+    pub engine: EngineKind,
+    pub started_at: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub enum OutputContent {
     Query {
         result: QueryResult,
         resolved_table: Option<TableInfo>,
+        page_index: usize,
+        page_size: usize,
+        has_next_page: bool,
+        can_paginate: bool,
     },
     Explain(QueryPlan),
 }
@@ -28,11 +79,36 @@ pub struct StatementResult {
 }
 
 impl StatementResult {
+    #[cfg(test)]
     pub fn new_query(
         label: impl Into<String>,
         source_sql: impl Into<String>,
         result: QueryResult,
         resolved_table: Option<TableInfo>,
+    ) -> Self {
+        let has_next_page = result.truncated;
+        Self::new_query_paged(
+            label,
+            source_sql,
+            result,
+            resolved_table,
+            0,
+            500,
+            has_next_page,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_query_paged(
+        label: impl Into<String>,
+        source_sql: impl Into<String>,
+        result: QueryResult,
+        resolved_table: Option<TableInfo>,
+        page_index: usize,
+        page_size: usize,
+        has_next_page: bool,
+        can_paginate: bool,
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -42,6 +118,10 @@ impl StatementResult {
             content: OutputContent::Query {
                 result,
                 resolved_table,
+                page_index,
+                page_size,
+                has_next_page,
+                can_paginate,
             },
         }
     }
@@ -81,6 +161,26 @@ impl StatementResult {
         }
     }
 
+    pub fn page_info(&self) -> Option<ResultPageInfo> {
+        match &self.content {
+            OutputContent::Query {
+                result,
+                page_index,
+                page_size,
+                has_next_page,
+                can_paginate,
+                ..
+            } => Some(ResultPageInfo {
+                page_index: *page_index,
+                page_size: *page_size,
+                row_count: result.rows.len(),
+                has_next_page: *has_next_page,
+                can_paginate: *can_paginate,
+            }),
+            OutputContent::Explain(_) => None,
+        }
+    }
+
     pub fn is_explain(&self) -> bool {
         matches!(self.content, OutputContent::Explain(_))
     }
@@ -112,6 +212,7 @@ pub struct QueryTab {
     pub results: Vec<StatementResult>,
     pub active_result_idx: usize,
     pub is_running: bool,
+    pub running_query: Option<RunningQueryInfo>,
     pub active_cancel: Option<CancelHandle>,
     pub last_error: Option<String>,
     pub safety_warnings: Vec<SafetyWarning>,
@@ -165,13 +266,14 @@ impl QueryTab {
             selected_cell: None,
             filter_where_input,
             filter_order_input,
-            page_size: 200,
+            page_size: 500,
             page_index: 0,
             editor_state,
             table_state,
             results: Vec::new(),
             active_result_idx: 0,
             is_running: false,
+            running_query: None,
             active_cancel: None,
             last_error: None,
             safety_warnings: Vec::new(),
@@ -291,12 +393,20 @@ impl QueryTab {
 
     pub fn sync_active_result_to_table(&self, cx: &mut App) {
         if let Some(res) = self.active_result().cloned() {
+            let row_offset = if self.kind == TabKind::TableViewer {
+                self.page_index.saturating_mul(self.page_size)
+            } else {
+                self.active_statement_result()
+                    .and_then(StatementResult::page_info)
+                    .map(|p| p.row_offset())
+                    .unwrap_or(0)
+            };
             let (dirty, deleted) = match &self.changeset {
                 Some(cs) => (cs.dirty_cells_map(), cs.deleted_rows_set()),
                 None => Default::default(),
             };
             self.table_state.update(cx, |table, cx| {
-                table.delegate_mut().set_result(res);
+                table.delegate_mut().set_result_with_offset(res, row_offset);
                 table.delegate_mut().set_overlays(dirty, deleted);
                 table.refresh(cx);
             });
@@ -327,9 +437,47 @@ impl QueryTab {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputContent, StatementResult};
+    use super::{OutputContent, ResultPageInfo, StatementResult};
     use opengrip_core::{EngineKind, QueryResult};
     use opengrip_sql::parse_explain_result;
+
+    #[test]
+    fn computes_result_page_ranges_and_nav_flags() {
+        let p0 = ResultPageInfo {
+            page_index: 0,
+            page_size: 500,
+            row_count: 500,
+            has_next_page: true,
+            can_paginate: true,
+        };
+        assert!(!p0.has_prev());
+        assert!(p0.has_next());
+        assert_eq!(p0.row_offset(), 0);
+        assert_eq!(p0.range_label(), "1–500+");
+
+        let p1 = ResultPageInfo {
+            page_index: 1,
+            page_size: 500,
+            row_count: 142,
+            has_next_page: false,
+            can_paginate: true,
+        };
+        assert!(p1.has_prev());
+        assert!(!p1.has_next());
+        assert_eq!(p1.row_offset(), 500);
+        assert_eq!(p1.range_label(), "501–642");
+
+        let single_small = ResultPageInfo {
+            page_index: 0,
+            page_size: 500,
+            row_count: 6,
+            has_next_page: false,
+            can_paginate: true,
+        };
+        assert!(!single_small.has_prev());
+        assert!(!single_small.has_next());
+        assert_eq!(single_small.range_label(), "1–6");
+    }
 
     #[test]
     fn replacing_unpinned_preserves_pinned_results_and_explains() {

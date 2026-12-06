@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 pub struct QueryTableDelegate {
     result: QueryResult,
+    row_offset: usize,
     columns: Vec<Column>,
     sort_col: Option<usize>,
     sort_dir: ColumnSort,
@@ -22,6 +23,7 @@ impl QueryTableDelegate {
     pub fn empty() -> Self {
         Self {
             result: QueryResult::empty(0),
+            row_offset: 0,
             columns: Vec::new(),
             sort_col: None,
             sort_dir: ColumnSort::Default,
@@ -33,8 +35,9 @@ impl QueryTableDelegate {
         }
     }
 
-    pub fn set_result(&mut self, result: QueryResult) {
-        self.columns = build_columns(&result);
+    pub fn set_result_with_offset(&mut self, result: QueryResult, row_offset: usize) {
+        self.row_offset = row_offset;
+        self.columns = build_columns(&result, row_offset);
         self.result = result;
         self.sort_col = None;
         self.sort_dir = ColumnSort::Default;
@@ -83,13 +86,14 @@ impl QueryTableDelegate {
     }
 }
 
-fn build_columns(result: &QueryResult) -> Vec<Column> {
+fn build_columns(result: &QueryResult, row_offset: usize) -> Vec<Column> {
     if result.columns.is_empty() {
         return Vec::new();
     }
 
-    let row_digits = result.rows.len().max(1).to_string().len();
-    let gutter_width = px(((row_digits.max(2) as f32) * 8.5 + 24.0).clamp(44.0, 76.0));
+    let max_row_num = row_offset.saturating_add(result.rows.len()).max(1);
+    let row_digits = max_row_num.to_string().len();
+    let gutter_width = px(((row_digits.max(2) as f32) * 8.5 + 24.0).clamp(44.0, 88.0));
     let mut cols = Vec::with_capacity(result.columns.len() + 1);
     cols.push(Column::new("row-num", "#").width(gutter_width).text_right());
 
@@ -353,7 +357,7 @@ impl TableDelegate for QueryTableDelegate {
                         } else {
                             cx.theme().muted_foreground
                         })
-                        .child(format!("{}", row_ix + 1)),
+                        .child(format!("{}", self.row_offset + row_ix + 1)),
                 )
                 .into_any_element();
         }

@@ -2,7 +2,9 @@ use crate::assets::render_engine_icon;
 use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
 use crate::sql_lsp::{SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
-use crate::tabs::{QueryTab, StatementResult, TabKind};
+use crate::tabs::{
+    OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
+};
 use crate::themes::ThemePreset;
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -22,7 +24,7 @@ use opengrip_core::{
 use opengrip_sql::{
     ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
     extract_single_select_table, format_sql, generate_add_column_sql, generate_table_ddl,
-    parse_explain_result, split_statements, statement_at_offset,
+    parse_explain_result, split_statements, statement_at_offset, wrap_paginated_select,
 };
 use opengrip_storage::{
     DetectedDataGripDir, NewHistoryEntry, QueryHistoryEntry, SavedConsole, SavedScript,
@@ -32,11 +34,11 @@ use opengrip_storage::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const DEFAULT_MAX_ROWS: usize = 5_000;
-const MAX_ROWS_OPTIONS: &[usize] = &[500, 2_000, 5_000, 10_000, 25_000];
+const DEFAULT_MAX_ROWS: usize = 500;
 const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
 const THEME_SETTING_KEY: &str = "theme_preset";
 const MAX_ROWS_SETTING_KEY: &str = "max_rows";
@@ -240,6 +242,10 @@ pub struct OpenGripWorkspace {
 
     // Settings Dialog & Persisted Preferences
     show_settings_modal: bool,
+    settings_max_rows_input: Entity<InputState>,
+    settings_max_rows_error: Option<String>,
+    results_focus_handle: FocusHandle,
+    pending_focus_results: bool,
     theme_preset: ThemePreset,
     max_rows: usize,
     _subscriptions: Vec<Subscription>,
@@ -402,6 +408,11 @@ impl OpenGripWorkspace {
         });
         let schema_diff_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let export_preview_editor = cx.new(|cx| EditorState::new(window, cx).language("text"));
+        let settings_max_rows_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("500")
+                .default_value(max_rows.to_string())
+        });
 
         let connect_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -531,6 +542,24 @@ impl OpenGripWorkspace {
             },
         );
 
+        let settings_max_rows_sub =
+            cx.subscribe(&settings_max_rows_input, |ws, inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    let raw = inp.read(cx).value().trim().to_string();
+                    match raw.parse::<usize>() {
+                        Ok(val) if val > 0 => {
+                            ws.settings_max_rows_error = None;
+                            ws.set_max_rows(val, cx);
+                        }
+                        _ => {
+                            ws.settings_max_rows_error =
+                                Some("Enter a positive whole number (e.g. 500)".to_string());
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+
         let saved_count = connections.len().saturating_sub(1);
         let init_notice = if saved_count > 0 {
             format!("Ready — Demo SQLite · {saved_count} saved connection(s) · ⌘K Palette")
@@ -624,11 +653,23 @@ impl OpenGripWorkspace {
             export_selected_only: false,
             export_preview_editor,
             show_settings_modal: false,
+            settings_max_rows_input,
+            settings_max_rows_error: None,
+            results_focus_handle: cx.focus_handle(),
+            pending_focus_results: false,
             theme_preset,
             max_rows,
             _subscriptions: vec![
-                hist_sub, pal_sub, insp_sub, host_sub, port_sub, db_sub, user_sub, pass_sub,
+                hist_sub,
+                pal_sub,
+                insp_sub,
+                host_sub,
+                port_sub,
+                db_sub,
+                user_sub,
+                pass_sub,
                 uri_sub,
+                settings_max_rows_sub,
             ],
         };
 
@@ -2269,13 +2310,14 @@ impl OpenGripWorkspace {
         let offset = self.active_tab().page_index * limit;
         let engine = self.active_engine();
 
+        // Fetch `limit + 1` rows so the driver sets `truncated = true` iff a next page exists.
         let sql = build_table_query(
             &info.schema,
             &info.name,
             engine,
             Some(where_clause.as_str()),
             Some(order_by.as_str()),
-            limit,
+            limit.saturating_add(1),
             offset,
         );
         self.active_tab().editor_state.update(cx, |ed, cx| {
@@ -2497,27 +2539,61 @@ impl OpenGripWorkspace {
             combined_warnings.extend(analysis.warnings);
         }
 
+        let is_table_viewer_tab = self.active_tab().kind == TabKind::TableViewer;
+        let table_page_index = self.active_tab().page_index;
+        let page_size = if is_table_viewer_tab {
+            self.active_tab().page_size.max(1)
+        } else {
+            self.max_rows.max(1)
+        };
+
+        let running_preview_sql = statements
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "SQL Query".to_string());
+        let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
+        let abort_slot = Arc::new(Mutex::new(Some(abort_tx)));
+        let driver_cancel = driver.cancel_handle();
+        let combined_cancel = opengrip_core::CancelHandle::new(move || {
+            if let Some(ref c) = driver_cancel {
+                c.cancel();
+            }
+            if let Ok(mut guard) = abort_slot.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
         let stmt_count = statements.len();
         {
             let tab = self.active_tab_mut();
             tab.safety_warnings = combined_warnings;
             tab.is_running = true;
             tab.last_error = None;
-            tab.active_cancel = driver.cancel_handle();
+            tab.active_cancel = Some(combined_cancel);
+            tab.running_query = Some(RunningQueryInfo {
+                sql: running_preview_sql,
+                connection_name: conn_name.clone(),
+                engine,
+                started_at: Instant::now(),
+            });
         }
-        self.bottom_tab = BottomTab::Output;
+        // Open History tab immediately so the user sees the running query & Stop button.
+        self.bottom_tab = BottomTab::History;
         self.status_notice = Some(if stmt_count > 1 {
             format!("Running {stmt_count} statements...")
         } else {
             "Running query...".to_string()
         });
+        self.spawn_running_timer_ticker(tab_id, cx);
         cx.notify();
 
-        let max_rows = self.max_rows;
         let rx = runtime::spawn_db(async move {
             let mut outcomes = Vec::with_capacity(statements.len());
             let mut tx_delta_writes: usize = 0;
             let mut ended_tx = false;
+            let mut was_cancelled = false;
 
             for (idx, (sql, is_write)) in statements
                 .into_iter()
@@ -2539,12 +2615,13 @@ impl OpenGripWorkspace {
                             outcomes.push((
                                 idx + 1,
                                 sql,
+                                false,
                                 Ok(opengrip_core::QueryResult::command_ok(0, 0)),
                             ));
                             continue;
                         }
                         Err(err) => {
-                            outcomes.push((idx + 1, sql, Err(err.to_string())));
+                            outcomes.push((idx + 1, sql, false, Err(err.to_string())));
                             break;
                         }
                     }
@@ -2558,12 +2635,13 @@ impl OpenGripWorkspace {
                             outcomes.push((
                                 idx + 1,
                                 sql,
+                                false,
                                 Ok(opengrip_core::QueryResult::command_ok(0, 0)),
                             ));
                             continue;
                         }
                         Err(err) => {
-                            outcomes.push((idx + 1, sql, Err(err.to_string())));
+                            outcomes.push((idx + 1, sql, false, Err(err.to_string())));
                             break;
                         }
                     }
@@ -2571,32 +2649,66 @@ impl OpenGripWorkspace {
 
                 if manual_mode && is_write && !is_begin_cmd && !in_tx_now {
                     if let Err(err) = driver.begin_transaction().await {
-                        outcomes.push((idx + 1, sql, Err(err.to_string())));
+                        outcomes.push((idx + 1, sql, false, Err(err.to_string())));
                         break;
                     }
                     in_tx_now = true;
                 }
 
-                match driver.execute_query(&sql, max_rows).await {
+                let (exec_sql, can_paginate) = if is_table_viewer_tab {
+                    (sql.clone(), true)
+                } else if let Some(wrapped) = wrap_paginated_select(&sql, engine, page_size, 0) {
+                    (wrapped, true)
+                } else {
+                    (sql.clone(), false)
+                };
+
+                let exec_res = tokio::select! {
+                    biased;
+                    _ = &mut abort_rx => {
+                        was_cancelled = true;
+                        Err(opengrip_core::DbError::Cancelled)
+                    }
+                    res = driver.execute_query(&exec_sql, page_size) => res,
+                };
+
+                match exec_res {
                     Ok(res) => {
                         if is_begin_cmd {
                             in_tx_now = true;
                         } else if in_tx_now && is_write {
                             tx_delta_writes += 1;
                         }
-                        outcomes.push((idx + 1, sql, Ok(res)));
+                        outcomes.push((idx + 1, sql, can_paginate, Ok(res)));
+                    }
+                    Err(opengrip_core::DbError::Cancelled) => {
+                        was_cancelled = true;
+                        outcomes.push((
+                            idx + 1,
+                            sql,
+                            can_paginate,
+                            Err("Query stopped by user".to_string()),
+                        ));
+                        break;
                     }
                     Err(err) => {
-                        outcomes.push((idx + 1, sql, Err(err.to_string())));
+                        outcomes.push((idx + 1, sql, can_paginate, Err(err.to_string())));
                         break;
                     }
                 }
             }
-            (outcomes, in_tx_now, tx_delta_writes, ended_tx)
+            (
+                outcomes,
+                in_tx_now,
+                tx_delta_writes,
+                ended_tx,
+                was_cancelled,
+            )
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((outcomes, final_in_tx, tx_delta_writes, ended_tx)) = rx.await else {
+            let Ok((outcomes, final_in_tx, tx_delta_writes, ended_tx, was_cancelled)) = rx.await
+            else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
@@ -2620,7 +2732,7 @@ impl OpenGripWorkspace {
                 let mut total_ms = 0u64;
                 let mut err_out: Option<String> = None;
 
-                for (num, sql, res) in outcomes {
+                for (num, sql, can_paginate, res) in outcomes {
                     match res {
                         Ok(qres) => {
                             total_ms += qres.elapsed_ms;
@@ -2649,11 +2761,21 @@ impl OpenGripWorkspace {
                                 (None, 1) => "Result".to_string(),
                                 (None, _) => format!("Result {num}"),
                             };
-                            results.push(StatementResult::new_query(
+                            let has_next_page = qres.truncated;
+                            let initial_page = if tab_is_table_viewer {
+                                table_page_index
+                            } else {
+                                0
+                            };
+                            results.push(StatementResult::new_query_paged(
                                 label,
                                 sql,
                                 qres,
                                 resolved_table,
+                                initial_page,
+                                page_size,
+                                has_next_page,
+                                can_paginate,
                             ));
                         }
                         Err(err_str) => {
@@ -2675,44 +2797,53 @@ impl OpenGripWorkspace {
                 if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
                     let tab = &mut ws.tabs[tab_idx];
                     tab.is_running = false;
+                    tab.running_query = None;
                     tab.active_cancel = None;
-                    tab.last_error = err_out.clone();
+                    tab.last_error = if was_cancelled { None } else { err_out.clone() };
                     if !results.is_empty() {
                         tab.push_replacing_unpinned(results);
                         tab.sync_active_result_to_table(cx);
                     }
                 }
 
-                if let Some(err) = err_out {
-                    ws.status_notice = Some(format!("Query failed: {err}"));
-                } else if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
-                    let count = ws.tabs[tab_idx].results.len();
-                    if count > 1 {
-                        ws.status_notice =
-                            Some(format!("Executed {count} statements in {total_ms} ms"));
-                    } else if let Some(res) = ws.tabs[tab_idx].active_result() {
-                        ws.status_notice = Some(if let Some(affected) = res.rows_affected {
-                            format!(
-                                "Executed OK — {affected} row(s) affected in {} ms",
-                                res.elapsed_ms
-                            )
-                        } else if res.truncated {
-                            format!(
-                                "Showing first {} rows (truncated) · {} ms",
-                                res.rows.len(),
-                                res.elapsed_ms
-                            )
-                        } else {
-                            format!(
-                                "{} row(s) · {} col(s) · {} ms",
-                                res.rows.len(),
-                                res.columns.len(),
-                                res.elapsed_ms
-                            )
-                        });
-                    }
-                    if any_write {
-                        ws.refresh_schema(cx);
+                if was_cancelled {
+                    ws.status_notice = Some("Query stopped by user".to_string());
+                } else {
+                    // Open and focus the Results tab when the query finishes!
+                    ws.bottom_tab = BottomTab::Output;
+                    ws.pending_focus_results = true;
+
+                    if let Some(err) = err_out {
+                        ws.status_notice = Some(format!("Query failed: {err}"));
+                    } else if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
+                        let count = ws.tabs[tab_idx].results.len();
+                        if count > 1 {
+                            ws.status_notice =
+                                Some(format!("Executed {count} statements in {total_ms} ms"));
+                        } else if let Some(res) = ws.tabs[tab_idx].active_result() {
+                            ws.status_notice = Some(if let Some(affected) = res.rows_affected {
+                                format!(
+                                    "Executed OK — {affected} row(s) affected in {} ms",
+                                    res.elapsed_ms
+                                )
+                            } else if res.truncated {
+                                format!(
+                                    "Showing {} rows (more pages available) · {} ms",
+                                    res.rows.len(),
+                                    res.elapsed_ms
+                                )
+                            } else {
+                                format!(
+                                    "{} row(s) · {} col(s) · {} ms",
+                                    res.rows.len(),
+                                    res.columns.len(),
+                                    res.elapsed_ms
+                                )
+                            });
+                        }
+                        if any_write {
+                            ws.refresh_schema(cx);
+                        }
                     }
                 }
 
@@ -2723,12 +2854,213 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn cancel_active_query(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.active_tab_mut().active_cancel.take() {
-            cancel.cancel();
-            self.status_notice = Some("Cancelling query...".to_string());
-            cx.notify();
+    fn spawn_running_timer_ticker(&self, tab_id: Uuid, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        let running = ws
+                            .tab_idx_by_id(tab_id)
+                            .is_some_and(|idx| ws.tabs[idx].is_running);
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn paginate_active_result(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab().is_running {
+            return;
         }
+        if self.active_tab().kind == TabKind::TableViewer {
+            if delta < 0 {
+                if self.active_tab().page_index > 0 {
+                    self.active_tab_mut().page_index -= 1;
+                    self.apply_table_filters(false, window, cx);
+                }
+            } else if delta > 0 {
+                let has_next = self
+                    .active_tab()
+                    .active_statement_result()
+                    .and_then(StatementResult::page_info)
+                    .is_some_and(|p| p.has_next());
+                if has_next {
+                    self.active_tab_mut().page_index += 1;
+                    self.apply_table_filters(false, window, cx);
+                }
+            }
+            return;
+        }
+
+        let tab_id = self.active_tab().id;
+        let conn_id = self.active_tab().connection_id;
+        let ridx = self.active_tab().active_result_idx;
+        let Some(stmt_res) = self.active_tab().results.get(ridx).cloned() else {
+            return;
+        };
+        let Some(page) = stmt_res.page_info() else {
+            return;
+        };
+        if !page.can_paginate {
+            return;
+        }
+        let target_page = if delta < 0 {
+            if !page.has_prev() {
+                return;
+            }
+            page.page_index.saturating_sub(1)
+        } else {
+            if !page.has_next() {
+                return;
+            }
+            page.page_index.saturating_add(1)
+        };
+
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        let Some(driver) = entry.driver else {
+            self.status_notice = Some("Connection is disconnected.".to_string());
+            cx.notify();
+            return;
+        };
+        let engine = entry.config.engine();
+        let conn_name = entry.config.name.clone();
+        let page_size = page.page_size.max(1);
+        let Some(wrapped_sql) =
+            wrap_paginated_select(&stmt_res.source_sql, engine, page_size, target_page)
+        else {
+            return;
+        };
+
+        let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
+        let abort_slot = Arc::new(Mutex::new(Some(abort_tx)));
+        let driver_cancel = driver.cancel_handle();
+        let combined_cancel = opengrip_core::CancelHandle::new(move || {
+            if let Some(ref c) = driver_cancel {
+                c.cancel();
+            }
+            if let Ok(mut guard) = abort_slot.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        let result_id = stmt_res.id;
+        {
+            let tab = self.active_tab_mut();
+            tab.is_running = true;
+            tab.last_error = None;
+            tab.active_cancel = Some(combined_cancel);
+            tab.running_query = Some(RunningQueryInfo {
+                sql: format!("(Page {}) {}", target_page + 1, stmt_res.source_sql),
+                connection_name: conn_name,
+                engine,
+                started_at: Instant::now(),
+            });
+        }
+        self.bottom_tab = BottomTab::History;
+        self.status_notice = Some(format!("Loading page {}...", target_page + 1));
+        self.spawn_running_timer_ticker(tab_id, cx);
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move {
+            tokio::select! {
+                biased;
+                _ = &mut abort_rx => Err(opengrip_core::DbError::Cancelled),
+                res = driver.execute_query(&wrapped_sql, page_size) => res,
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let mut was_cancelled = false;
+                if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
+                    let tab = &mut ws.tabs[tab_idx];
+                    tab.is_running = false;
+                    tab.running_query = None;
+                    tab.active_cancel = None;
+                    match outcome {
+                        Ok(qres) => {
+                            let has_next = qres.truncated;
+                            let count = qres.rows.len();
+                            let elapsed = qres.elapsed_ms;
+                            if let Some(slot) = tab.results.iter_mut().find(|r| r.id == result_id) {
+                                if let OutputContent::Query {
+                                    ref mut result,
+                                    ref mut page_index,
+                                    ref mut has_next_page,
+                                    ..
+                                } = slot.content
+                                {
+                                    *result = qres;
+                                    *page_index = target_page;
+                                    *has_next_page = has_next;
+                                }
+                            }
+                            if let Some(cs) = tab.changeset.as_mut() {
+                                cs.clear();
+                            }
+                            tab.selected_cell = None;
+                            tab.sync_active_result_to_table(cx);
+                            ws.status_notice = Some(format!(
+                                "Page {} · {count} rows · {elapsed} ms",
+                                target_page + 1
+                            ));
+                        }
+                        Err(opengrip_core::DbError::Cancelled) => {
+                            was_cancelled = true;
+                            ws.status_notice = Some("Query stopped by user".to_string());
+                        }
+                        Err(err) => {
+                            tab.last_error = Some(err.to_string());
+                            ws.status_notice = Some(format!("Page load failed: {err}"));
+                        }
+                    }
+                }
+                if !was_cancelled {
+                    ws.bottom_tab = BottomTab::Output;
+                    ws.pending_focus_results = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_query_for_tab(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tab_idx_by_id(tab_id) {
+            if let Some(cancel) = self.tabs[idx].active_cancel.take() {
+                cancel.cancel();
+                self.status_notice = Some("Stopping query...".to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_active_query(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.active_tab().id;
+        self.cancel_query_for_tab(active_id, cx);
     }
 
     fn preview_table(&mut self, table: &TableInfo, window: &mut Window, cx: &mut Context<Self>) {
@@ -2753,13 +3085,14 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) {
         let engine = self.active_engine();
+        let page_size = self.max_rows.max(1);
         let sql = build_table_query(
             &table.schema,
             &table.name,
             engine,
             where_filter.as_deref(),
             None,
-            200,
+            page_size.saturating_add(1),
             0,
         );
         let title = table.qualified_name();
@@ -2772,12 +3105,13 @@ impl OpenGripWorkspace {
         }) {
             self.active_tab_idx = existing_idx;
             self.active_tab_mut().table_info = Some(table.clone());
+            self.active_tab_mut().page_size = page_size;
             self.active_tab_mut().page_index = 0;
             self.active_tab().editor_state.update(cx, |ed, cx| {
                 ed.set_value(sql.clone(), window, cx);
             });
         } else {
-            let tab = QueryTab::new(
+            let mut tab = QueryTab::new(
                 title,
                 TabKind::TableViewer,
                 self.active_connection_id,
@@ -2788,6 +3122,7 @@ impl OpenGripWorkspace {
                 window,
                 cx,
             );
+            tab.page_size = page_size;
             let tab_id = tab.id;
             let conn_id = self.active_connection_id;
             self.tabs.push(tab);
@@ -2868,6 +3203,7 @@ impl OpenGripWorkspace {
                     cancel.cancel();
                 }
                 tab.is_running = false;
+                tab.running_query = None;
             }
         }
 
@@ -4884,23 +5220,20 @@ impl OpenGripWorkspace {
             );
         }
 
-        let mut max_rows_pills = h_flex().gap_1p5().items_center();
-        for &opt in MAX_ROWS_OPTIONS {
-            let is_selected = self.max_rows == opt;
-            max_rows_pills = max_rows_pills.child(
-                Button::new(SharedString::from(format!("settings-maxrows-{opt}")))
-                    .xsmall()
-                    .with_variant(if is_selected {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    })
-                    .label(format!("{opt}"))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.set_max_rows(opt, cx);
-                    })),
+        let max_rows_input = h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                div()
+                    .w(px(120.))
+                    .child(Input::new(&self.settings_max_rows_input).small()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("rows / page (default 500)"),
             );
-        }
 
         div()
             .id("settings-backdrop")
@@ -5037,21 +5370,30 @@ impl OpenGripWorkspace {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("QUERY EXECUTION · DEFAULT MAX ROWS"),
+                                            .child("QUERY EXECUTION · PAGE SIZE (RESULTS PER PAGE)"),
                                     )
                                     .child(
                                         h_flex()
                                             .w_full()
                                             .justify_between()
                                             .items_center()
+                                            .gap_2()
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child("Maximum rows fetched per query result"),
+                                                    .child("Rows fetched per page in Results tab"),
                                             )
-                                            .child(max_rows_pills),
-                                    ),
+                                            .child(max_rows_input),
+                                    )
+                                    .when_some(self.settings_max_rows_error.clone(), |v, err| {
+                                        v.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(err),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -6034,8 +6376,10 @@ impl OpenGripWorkspace {
         let page_num = tab.page_index + 1;
         let has_prev = tab.page_index > 0;
         let has_next = tab
-            .active_result()
-            .is_some_and(|r| r.rows.len() >= tab.page_size);
+            .active_statement_result()
+            .and_then(StatementResult::page_info)
+            .map(|p| p.has_next())
+            .unwrap_or_else(|| tab.active_result().is_some_and(|r| r.truncated));
         let editable = self.is_active_tab_editable();
 
         h_flex()
@@ -6086,18 +6430,29 @@ impl OpenGripWorkspace {
                     })),
             )
             .child(
-                Button::new("prev-page")
-                    .ghost()
-                    .xsmall()
-                    .label("◀")
-                    .when(has_prev, |b| {
-                        b.on_click(cx.listener(|ws, _, window, cx| {
-                            if ws.active_tab().page_index > 0 {
-                                ws.active_tab_mut().page_index -= 1;
-                                ws.apply_table_filters(false, window, cx);
-                            }
-                        }))
-                    }),
+                h_flex()
+                    .id("prev-page")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(if has_prev {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .when(!has_prev, |el| el.opacity(0.35))
+                    .when(has_prev, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                if ws.active_tab().page_index > 0 {
+                                    ws.active_tab_mut().page_index -= 1;
+                                    ws.apply_table_filters(false, window, cx);
+                                }
+                            }))
+                    })
+                    .child("◀"),
             )
             .child(
                 div()
@@ -6106,16 +6461,27 @@ impl OpenGripWorkspace {
                     .child(format!("Pg {page_num}")),
             )
             .child(
-                Button::new("next-page")
-                    .ghost()
-                    .xsmall()
-                    .label("▶")
-                    .when(has_next, |b| {
-                        b.on_click(cx.listener(|ws, _, window, cx| {
-                            ws.active_tab_mut().page_index += 1;
-                            ws.apply_table_filters(false, window, cx);
-                        }))
-                    }),
+                h_flex()
+                    .id("next-page")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(if has_next {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .when(!has_next, |el| el.opacity(0.35))
+                    .when(has_next, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.active_tab_mut().page_index += 1;
+                                ws.apply_table_filters(false, window, cx);
+                            }))
+                    })
+                    .child("▶"),
             )
             .when(editable, |row| {
                 row.child(
@@ -6485,8 +6851,96 @@ impl OpenGripWorkspace {
     }
 
     fn render_history_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running_tabs: Vec<(Uuid, RunningQueryInfo)> = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == self.active_connection_id && t.is_running)
+            .filter_map(|t| t.running_query.clone().map(|info| (t.id, info)))
+            .collect();
+
         let mut rows = v_flex().w_full().gap_1p5().p_2();
-        if self.history_entries.is_empty() {
+
+        for (tab_id, running) in &running_tabs {
+            let elapsed_sec = running.started_at.elapsed().as_secs_f32();
+            let elapsed_label = if elapsed_sec < 1.0 {
+                format!("{} ms", running.started_at.elapsed().as_millis())
+            } else {
+                format!("{elapsed_sec:.1}s")
+            };
+            let snippet: String = running
+                .sql
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let stop_tab_id = *tab_id;
+            rows = rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("hist-running-{tab_id}")))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(cx.theme().warning.opacity(0.14))
+                    .border_1()
+                    .border_color(cx.theme().warning.opacity(0.65))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().warning)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().background)
+                                            .child(format!("● RUNNING · {elapsed_label}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(snippet),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · {} · Executing query...",
+                                        running.engine.display_name(),
+                                        running.connection_name
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("hist-stop-{tab_id}")))
+                            .danger()
+                            .small()
+                            .label("■ Stop")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.cancel_query_for_tab(stop_tab_id, cx);
+                            })),
+                    ),
+            );
+        }
+
+        if self.history_entries.is_empty() && running_tabs.is_empty() {
             rows = rows.child(
                 div()
                     .p_4()
@@ -6817,6 +7271,11 @@ impl OpenGripWorkspace {
             }
         }
 
+        let any_running_for_conn = self
+            .tabs
+            .iter()
+            .any(|t| t.connection_id == self.active_connection_id && t.is_running);
+
         bottom_tabs = bottom_tabs
             .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(cx.theme().border))
             .child(
@@ -6827,7 +7286,11 @@ impl OpenGripWorkspace {
                     } else {
                         ButtonVariant::Ghost
                     })
-                    .label(format!("History ({})", self.history_entries.len()))
+                    .label(if any_running_for_conn {
+                        format!("● History ({})", self.history_entries.len())
+                    } else {
+                        format!("History ({})", self.history_entries.len())
+                    })
                     .on_click(cx.listener(|ws, _, _, cx| {
                         ws.bottom_tab = BottomTab::History;
                         ws.reload_history(cx);
@@ -6904,6 +7367,7 @@ impl OpenGripWorkspace {
                             div()
                                 .size_full()
                                 .key_context("ResultsGrid")
+                                .track_focus(&self.results_focus_handle)
                                 .child(
                                     DataTable::new(&tab.table_state)
                                         .stripe(true)
@@ -6940,6 +7404,13 @@ impl OpenGripWorkspace {
         let editable = is_output_query && self.is_active_tab_editable();
         let pending_count = tab.pending_edits_count();
         let has_rows = is_output_query && tab.active_result().is_some_and(|r| !r.rows.is_empty());
+        let active_page: Option<ResultPageInfo> =
+            if is_output_query && tab.active_result().is_some_and(|r| !r.columns.is_empty()) {
+                tab.active_statement_result()
+                    .and_then(StatementResult::page_info)
+            } else {
+                None
+            };
         let (sel_count, sel_summary) = {
             let tbl = tab.table_state.read(cx);
             let sel = tbl.delegate().selection();
@@ -7123,6 +7594,86 @@ impl OpenGripWorkspace {
                                         .on_click(cx.listener(|ws, _, window, cx| {
                                             ws.open_export_modal(window, cx);
                                         })),
+                                )
+                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                            })
+                            .when(tab.is_running, |row| {
+                                row.child(
+                                    Button::new("res-stop-btn")
+                                        .danger()
+                                        .xsmall()
+                                        .label("■ Stop")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.cancel_active_query(cx);
+                                        })),
+                                )
+                                .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
+                            })
+                            .when_some(active_page, |row, page| {
+                                let has_prev = page.has_prev() && !tab.is_running;
+                                let has_next = page.has_next() && !tab.is_running;
+                                row.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .child(
+                                            h_flex()
+                                                .id("res-pager-prev")
+                                                .px_1()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if has_prev {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                })
+                                                .when(!has_prev, |el| el.opacity(0.32))
+                                                .when(has_prev, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                                            ws.paginate_active_result(-1, window, cx);
+                                                        }))
+                                                })
+                                                .child("◀"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .child(page.range_label()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("res-pager-next")
+                                                .px_1()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if has_next {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                })
+                                                .when(!has_next, |el| el.opacity(0.32))
+                                                .when(has_next, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                                            ws.paginate_active_result(1, window, cx);
+                                                        }))
+                                                })
+                                                .child("▶"),
+                                        ),
                                 )
                                 .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
                             })
@@ -9924,7 +10475,12 @@ impl Focusable for OpenGripWorkspace {
 }
 
 impl Render for OpenGripWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus_results {
+            self.pending_focus_results = false;
+            self.results_focus_handle.focus(window, cx);
+        }
+
         v_flex()
             .relative()
             .size_full()
