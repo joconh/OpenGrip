@@ -20,12 +20,13 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
     CancelQuery, CloseTab, CopyGridSelection, DismissOverlay, EditSelectedCell, ExpandSelectStar,
-    ExplainQuery, ExtractCte, FormatSql, NewTab, OpenAiAssistant, OpenDataCompare, OpenDbSearch,
-    OpenDumpRestore, OpenErDiagram, OpenGripWorkspace, OpenImportWizard, OpenSchemaDiff,
-    OpenSessionMonitor, OpenSettings, OpenTableDesigner, OpenTransfer, PaletteConfirm, PaletteDown,
-    PaletteUp, QualifyColumns, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid,
-    ToggleChartView, ToggleConnect, TogglePalette, ToggleResultsLayout, ToggleSidebar,
-    ToggleTranspose,
+    ExplainQuery, ExtractCte, FormatSql, HideApp, HideOtherApps, MinimizeWindow, NewTab, OpenAbout,
+    OpenAiAssistant, OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram,
+    OpenGripWorkspace, OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings,
+    OpenTableDesigner, OpenTransfer, PaletteConfirm, PaletteDown, PaletteUp, QualifyColumns, Quit,
+    RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid, ShowAllApps, ToggleChartView,
+    ToggleConnect, ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar,
+    ToggleTranspose, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
 };
 
 fn build_app_menus() -> Vec<Menu> {
@@ -33,9 +34,15 @@ fn build_app_menus() -> Vec<Menu> {
         Menu {
             name: "OpenGrip".into(),
             items: vec![
+                MenuItem::action("About OpenGrip", OpenAbout),
+                MenuItem::separator(),
                 MenuItem::action("Settings...", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide OpenGrip", HideApp),
+                MenuItem::action("Hide Others", HideOtherApps),
+                MenuItem::action("Show All", ShowAllApps),
                 MenuItem::separator(),
                 MenuItem::action("Quit OpenGrip", Quit),
             ],
@@ -121,7 +128,40 @@ fn build_app_menus() -> Vec<Menu> {
             ],
             disabled: false,
         },
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom", ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+            ],
+            disabled: false,
+        },
     ]
+}
+
+fn load_saved_window_size() -> Size<Pixels> {
+    let default_w = 1360.0_f32;
+    let default_h = 860.0_f32;
+    let Ok(store) = opengrip_storage::WorkspaceStore::open_default() else {
+        return size(px(default_w), px(default_h));
+    };
+    let w = store
+        .get_setting(WINDOW_WIDTH_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|v| v.clamp(960.0, 2560.0))
+        .unwrap_or(default_w);
+    let h = store
+        .get_setting(WINDOW_HEIGHT_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|v| v.clamp(640.0, 1600.0))
+        .unwrap_or(default_h);
+    size(px(w), px(h))
 }
 
 fn configure_sql_editor(cx: &mut App) {
@@ -187,10 +227,17 @@ fn main() {
                 KeyBinding::new("cmd-c", CopyGridSelection, Some("ResultsGrid")),
                 KeyBinding::new("cmd-a", SelectAllGrid, Some("ResultsGrid")),
                 KeyBinding::new("enter", EditSelectedCell, Some("ResultsGrid")),
+                KeyBinding::new("cmd-h", HideApp, None),
+                KeyBinding::new("cmd-alt-h", HideOtherApps, None),
+                KeyBinding::new("cmd-m", MinimizeWindow, None),
+                KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
 
             cx.set_menus(build_app_menus());
+            cx.on_action(|_: &HideApp, cx: &mut App| cx.hide());
+            cx.on_action(|_: &HideOtherApps, cx: &mut App| cx.hide_other_apps());
+            cx.on_action(|_: &ShowAllApps, cx: &mut App| cx.unhide_other_apps());
             cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
             cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
@@ -199,7 +246,8 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
+            let initial_size = load_saved_window_size();
+            let bounds = Bounds::centered(None, initial_size, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -214,8 +262,10 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 let workspace = cx.new(|cx| OpenGripWorkspace::new(startup_paths, window, cx));
                 let ws_for_close = workspace.clone();
-                window.on_window_should_close(cx, move |_window, cx| {
-                    ws_for_close.read(cx).persist_all_consoles(cx);
+                window.on_window_should_close(cx, move |window, cx| {
+                    let ws = ws_for_close.read(cx);
+                    ws.persist_all_consoles(cx);
+                    ws.persist_window_size(window.viewport_size());
                     true
                 });
                 workspace

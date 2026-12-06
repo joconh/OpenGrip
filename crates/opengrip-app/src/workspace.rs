@@ -69,6 +69,8 @@ const AI_MODEL_KEY: &str = "ai_model";
 const CUSTOM_TPL_HEADER_KEY: &str = "custom_tpl_header";
 const CUSTOM_TPL_ROW_KEY: &str = "custom_tpl_row";
 const CUSTOM_TPL_FOOTER_KEY: &str = "custom_tpl_footer";
+pub(crate) const WINDOW_WIDTH_KEY: &str = "window_width";
+pub(crate) const WINDOW_HEIGHT_KEY: &str = "window_height";
 
 const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
 -- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
@@ -122,6 +124,13 @@ actions!(
         OpenAiAssistant,
         OpenDbSearch,
         OpenSettings,
+        OpenAbout,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         NewTab,
         CloseTab,
         SaveScript,
@@ -384,6 +393,7 @@ pub struct OpenGripWorkspace {
     ai_error: Option<String>,
 
     // Settings Dialog & Persisted Preferences
+    show_about_modal: bool,
     show_settings_modal: bool,
     settings_max_rows_input: Entity<InputState>,
     settings_max_rows_error: Option<String>,
@@ -1052,6 +1062,7 @@ impl OpenGripWorkspace {
             ai_response: String::new(),
             ai_loading: false,
             ai_error: None,
+            show_about_modal: false,
             show_settings_modal: false,
             settings_max_rows_input,
             settings_max_rows_error: None,
@@ -1261,6 +1272,17 @@ impl OpenGripWorkspace {
         for entry in &self.connections {
             self.persist_consoles_for_connection(entry.config.id, cx);
         }
+    }
+
+    pub(crate) fn persist_window_size(&self, size: Size<Pixels>) {
+        let width = f32::from(size.width).round().clamp(960.0, 2560.0);
+        let height = f32::from(size.height).round().clamp(640.0, 1600.0);
+        let _ = self
+            .store
+            .set_setting(WINDOW_WIDTH_KEY, &format!("{width:.0}"));
+        let _ = self
+            .store
+            .set_setting(WINDOW_HEIGHT_KEY, &format!("{height:.0}"));
     }
 
     fn explain_active_query(&mut self, cx: &mut Context<Self>) {
@@ -5149,7 +5171,7 @@ impl OpenGripWorkspace {
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_entry();
         let active_name = active
             .map(|e| e.config.name.clone())
@@ -5160,22 +5182,31 @@ impl OpenGripWorkspace {
         let is_read_only = active.is_some_and(|e| e.config.read_only);
         let has_ssh = active.is_some_and(|e| e.config.ssh_tunnel.is_some());
         let (env_bg, env_fg) = self.env_colors(env_tag, cx);
+        let is_fullscreen = window.is_fullscreen();
 
         h_flex()
+            .id("macos-header-bar")
             .w_full()
             .h(px(38.))
-            .pl(px(76.))
+            .pl(if is_fullscreen { px(10.) } else { px(76.) })
             .pr_2p5()
             .gap_2()
             .items_center()
-            .justify_between()
             .bg(cx.theme().title_bar)
             .border_b_1()
             .border_color(cx.theme().border)
+            .window_control_area(WindowControlArea::Drag)
+            .on_click(cx.listener(|_ws, ev: &ClickEvent, window, _cx| {
+                if ev.click_count() >= 2 {
+                    window.toggle_fullscreen();
+                }
+            }))
             .child(
                 h_flex()
+                    .id("header-left-cluster")
                     .gap_1p5()
                     .items_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .id("header-conn-pill")
@@ -5241,10 +5272,13 @@ impl OpenGripWorkspace {
                         )
                     }),
             )
+            .child(div().flex_1().h_full())
             .child(
                 h_flex()
+                    .id("header-right-cluster")
                     .gap_1()
                     .items_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         jb_icon_btn("er-diagram-btn", UiIcon::ErDiagram, 14., false, None, cx)
                             .on_click(cx.listener(|ws, _, _, cx| {
@@ -6038,6 +6072,190 @@ impl OpenGripWorkspace {
                 cx.notify();
             }))
             .child(card)
+    }
+
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let engines = [
+            "PostgreSQL",
+            "MySQL / MariaDB",
+            "SQLite",
+            "DuckDB",
+            "ClickHouse",
+            "Oracle",
+            "LibSQL / Turso",
+        ];
+
+        let prism_badge = div()
+            .w(px(72.))
+            .h(px(72.))
+            .rounded(px(16.))
+            .p(px(9.))
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(rgb(0x21D789), 0.0),
+                linear_color_stop(rgb(0x7B5CFF), 1.0),
+            ))
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.25))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .size_full()
+                    .rounded(px(10.))
+                    .bg(rgb(0x16181F))
+                    .border_1()
+                    .border_color(hsla(0., 0., 1., 0.12))
+                    .px(px(7.))
+                    .py(px(6.))
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("OG"),
+                    )
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .h(px(3.5))
+                            .rounded_full()
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(rgb(0x21D789), 0.0),
+                                linear_color_stop(rgb(0x3574F0), 1.0),
+                            )),
+                    ),
+            );
+
+        div()
+            .id("about-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_about_modal = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("about-card")
+                    .w(px(400.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .px_6()
+                            .pt_6()
+                            .pb_4()
+                            .gap_3()
+                            .items_center()
+                            .child(prism_badge)
+                            .child(
+                                v_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("OpenGrip"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "Version {} · macOS Native SQL IDE",
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(cx.theme().secondary)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("100% Rust · GPUI (Metal) · Zero JVM"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .pt_1()
+                                    .children(engines.into_iter().map(|eng| {
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().sidebar)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(eng)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pt_1()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Double-click the title bar or press ⌃⌘F for Full Screen",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().sidebar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("MIT License · Local-First · Keychain Protected"),
+                            )
+                            .child(
+                                Button::new("about-close-btn")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Close")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_about_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -15923,6 +16141,19 @@ impl Render for OpenGripWorkspace {
                 ws.show_settings_modal = !ws.show_settings_modal;
                 cx.notify();
             }))
+            .on_action(cx.listener(|ws, _: &OpenAbout, _, cx| {
+                ws.show_about_modal = !ws.show_about_modal;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_ws, _: &MinimizeWindow, window, _cx| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_ws, _: &ZoomWindow, window, _cx| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|_ws, _: &ToggleFullScreen, window, _cx| {
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
                 ws.show_sidebar = !ws.show_sidebar;
                 cx.notify();
@@ -16050,6 +16281,9 @@ impl Render for OpenGripWorkspace {
                 } else if ws.show_export_modal {
                     ws.show_export_modal = false;
                     cx.notify();
+                } else if ws.show_about_modal {
+                    ws.show_about_modal = false;
+                    cx.notify();
                 } else if ws.show_settings_modal {
                     ws.show_settings_modal = false;
                     cx.notify();
@@ -16108,13 +16342,14 @@ impl Render for OpenGripWorkspace {
             .on_action(cx.listener(|ws, _: &EditSelectedCell, window, cx| {
                 ws.open_inline_cell_editor(window, cx);
             }))
-            .on_action(cx.listener(|ws, _: &Quit, _, cx| {
+            .on_action(cx.listener(|ws, _: &Quit, window, cx| {
                 ws.persist_all_consoles(cx);
+                ws.persist_window_size(window.viewport_size());
                 cx.quit();
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -16183,6 +16418,9 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_settings_modal, |this| {
                 this.child(self.render_settings_modal(cx))
+            })
+            .when(self.show_about_modal, |this| {
+                this.child(self.render_about_modal(cx))
             })
             .when(self.show_export_modal, |this| {
                 this.child(self.render_export_modal(cx))
