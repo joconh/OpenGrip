@@ -44,32 +44,32 @@ impl ThemePreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::OpenGripDark => "OpenGrip Dark",
-            Self::Darcula => "Darcula",
+            Self::OpenGripDark => "DataGrip Dark (New UI)",
+            Self::Darcula => "Darcula Classic",
             Self::TokyoNight => "Tokyo Night",
             Self::CatppuccinMocha => "Catppuccin Mocha",
-            Self::OpenGripLight => "OpenGrip Light",
+            Self::OpenGripLight => "DataGrip Light (New UI)",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::OpenGripDark => "Default dark theme with crisp contrast",
-            Self::Darcula => "Classic JetBrains-inspired warm charcoal",
+            Self::OpenGripDark => "JetBrains New UI dark palette (#1E1F22 / #2B2D30 / #3574F0)",
+            Self::Darcula => "Classic JetBrains Darcula warm charcoal (#2B2B2B / #3C3F41)",
             Self::TokyoNight => "Deep indigo canvas with neon blue accents",
             Self::CatppuccinMocha => "Soothing pastel palette on dark mocha",
-            Self::OpenGripLight => "Clean macOS light appearance",
+            Self::OpenGripLight => "JetBrains New UI crisp light appearance (#FFFFFF / #F7F8FA)",
         }
     }
 
     /// Preview swatch hex colors: `(background, sidebar, primary, success/accent)`.
     pub fn preview_swatches(self) -> [u32; 4] {
         match self {
-            Self::OpenGripDark => [0x111318, 0x181b22, 0x3b82f6, 0x22c55e],
+            Self::OpenGripDark => [0x1e1f22, 0x2b2d30, 0x3574f0, 0x57965c],
             Self::Darcula => [0x2b2b2b, 0x3c3f41, 0x3574f0, 0x6a8759],
             Self::TokyoNight => [0x1a1b26, 0x16161e, 0x7aa2f7, 0x9ece6a],
             Self::CatppuccinMocha => [0x1e1e2e, 0x181825, 0x89b4fa, 0xa6e3a1],
-            Self::OpenGripLight => [0xffffff, 0xf4f5f7, 0x2563eb, 0x16a34a],
+            Self::OpenGripLight => [0xffffff, 0xf7f8fa, 0x3574f0, 0x208a3c],
         }
     }
 
@@ -91,13 +91,78 @@ impl ThemePreset {
         Theme::change(base_mode, window, cx);
 
         match self {
-            Self::OpenGripDark | Self::OpenGripLight => {}
+            Self::OpenGripDark => {
+                // JetBrains DataGrip New UI (Islands Dark)
+                let theme = Theme::global_mut(cx);
+                theme.colors.background = rgb(0x1e1f22).into();
+                theme.colors.foreground = rgb(0xbcbec4).into();
+                theme.colors.muted_foreground = rgb(0x6f737a).into();
+                theme.colors.sidebar = rgb(0x2b2d30).into();
+                theme.colors.sidebar_accent = rgb(0x2e436e).into();
+                theme.colors.title_bar = rgb(0x2b2d30).into();
+                theme.colors.tab_bar = rgb(0x2b2d30).into();
+                theme.colors.tab = rgb(0x2b2d30).into();
+                theme.colors.tab_active = rgb(0x1e1f22).into();
+                theme.colors.tab_foreground = rgb(0x868a91).into();
+                theme.colors.tab_active_foreground = rgb(0xdfe1e5).into();
+                theme.colors.status_bar = rgb(0x2b2d30).into();
+                theme.colors.status_bar_border = rgb(0x393b40).into();
+                theme.colors.popover = rgb(0x2b2d30).into();
+                theme.colors.secondary = rgb(0x35373b).into();
+                theme.colors.secondary_foreground = rgb(0xbcbec4).into();
+                theme.colors.list_hover = rgb(0x393b40).into();
+                theme.colors.border = rgb(0x393b40).into();
+                theme.colors.sidebar_border = rgb(0x393b40).into();
+                theme.colors.primary = rgb(0x3574f0).into();
+                theme.colors.primary_foreground = rgb(0xffffff).into();
+                theme.colors.info = rgb(0x548af7).into();
+                theme.colors.warning = rgb(0xe0a526).into();
+                theme.colors.success = rgb(0x57965c).into();
+                theme.colors.danger = rgb(0xdb5c5c).into();
+                theme.colors.table = rgb(0x1e1f22).into();
+                theme.colors.table_even = rgb(0x212327).into();
+                theme.colors.table_head = rgb(0x2b2d30).into();
+            }
+            Self::OpenGripLight => {
+                // JetBrains DataGrip New UI (Light)
+                let theme = Theme::global_mut(cx);
+                theme.colors.background = rgb(0xffffff).into();
+                theme.colors.foreground = rgb(0x1e1f22).into();
+                theme.colors.muted_foreground = rgb(0x6c707e).into();
+                theme.colors.sidebar = rgb(0xf7f8fa).into();
+                theme.colors.sidebar_accent = rgb(0xd4e2ff).into();
+                theme.colors.title_bar = rgb(0xf7f8fa).into();
+                theme.colors.tab_bar = rgb(0xf7f8fa).into();
+                theme.colors.tab = rgb(0xf7f8fa).into();
+                theme.colors.tab_active = rgb(0xffffff).into();
+                theme.colors.tab_foreground = rgb(0x6c707e).into();
+                theme.colors.tab_active_foreground = rgb(0x1e1f22).into();
+                theme.colors.status_bar = rgb(0xf7f8fa).into();
+                theme.colors.status_bar_border = rgb(0xebecf0).into();
+                theme.colors.popover = rgb(0xffffff).into();
+                theme.colors.secondary = rgb(0xebecf0).into();
+                theme.colors.secondary_foreground = rgb(0x1e1f22).into();
+                theme.colors.list_hover = rgb(0xebecf0).into();
+                theme.colors.border = rgb(0xdfe1e5).into();
+                theme.colors.sidebar_border = rgb(0xebecf0).into();
+                theme.colors.primary = rgb(0x3574f0).into();
+                theme.colors.primary_foreground = rgb(0xffffff).into();
+                theme.colors.info = rgb(0x3574f0).into();
+                theme.colors.warning = rgb(0xc27d04).into();
+                theme.colors.success = rgb(0x208a3c).into();
+                theme.colors.danger = rgb(0xdb3b4b).into();
+                theme.colors.table = rgb(0xffffff).into();
+                theme.colors.table_even = rgb(0xfafbfd).into();
+                theme.colors.table_head = rgb(0xf7f8fa).into();
+            }
             Self::Darcula => {
                 let theme = Theme::global_mut(cx);
                 theme.colors.background = rgb(0x2b2b2b).into();
                 theme.colors.sidebar = rgb(0x313335).into();
+                theme.colors.sidebar_accent = rgb(0x2f65ca).into();
                 theme.colors.title_bar = rgb(0x3c3f41).into();
-                theme.colors.tab_bar = rgb(0x313335).into();
+                theme.colors.tab_bar = rgb(0x3c3f41).into();
+                theme.colors.tab = rgb(0x3c3f41).into();
                 theme.colors.tab_active = rgb(0x2b2b2b).into();
                 theme.colors.status_bar = rgb(0x3c3f41).into();
                 theme.colors.popover = rgb(0x313335).into();
@@ -107,6 +172,7 @@ impl ThemePreset {
                 theme.colors.info = rgb(0x6897bb).into();
                 theme.colors.warning = rgb(0xcc7832).into();
                 theme.colors.success = rgb(0x6a8759).into();
+                theme.colors.danger = rgb(0xc75450).into();
                 theme.colors.table = rgb(0x2b2b2b).into();
                 theme.colors.table_even = rgb(0x303234).into();
                 theme.colors.table_head = rgb(0x3c3f41).into();
@@ -153,6 +219,66 @@ impl ThemePreset {
             }
         }
         cx.refresh_windows();
+    }
+}
+
+/// Semantic JetBrains DataGrip New UI accent tokens derived from the active theme.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct DataGripTokens {
+    pub rail_bg: Hsla,
+    pub rail_active_bg: Hsla,
+    pub tab_underline: Hsla,
+    pub run_green: Hsla,
+    pub stop_red: Hsla,
+    pub gutter_bg: Hsla,
+    pub tree_guide: Hsla,
+    pub null_badge_bg: Hsla,
+    pub selection_bg: Hsla,
+    pub modal_border: Hsla,
+}
+
+#[allow(dead_code)]
+impl DataGripTokens {
+    pub fn for_theme(cx: &App) -> Self {
+        let theme = Theme::global(cx);
+        let is_light = matches!(theme.mode, ThemeMode::Light);
+        Self {
+            rail_bg: theme.colors.title_bar,
+            rail_active_bg: if is_light {
+                rgb(0xd4e2ff).into()
+            } else {
+                rgb(0x2e436e).into()
+            },
+            tab_underline: theme.colors.primary,
+            run_green: theme.colors.success,
+            stop_red: theme.colors.danger,
+            gutter_bg: if is_light {
+                rgb(0xf7f8fa).into()
+            } else {
+                rgb(0x26282e).into()
+            },
+            tree_guide: if is_light {
+                hsla(0., 0., 0., 0.08)
+            } else {
+                hsla(0., 0., 1., 0.08)
+            },
+            null_badge_bg: if is_light {
+                hsla(0., 0., 0., 0.06)
+            } else {
+                hsla(0., 0., 1., 0.08)
+            },
+            selection_bg: if is_light {
+                rgb(0xd4e2ff).into()
+            } else {
+                rgb(0x2e436e).into()
+            },
+            modal_border: if is_light {
+                rgb(0xd3d5db).into()
+            } else {
+                rgb(0x43454a).into()
+            },
+        }
     }
 }
 
