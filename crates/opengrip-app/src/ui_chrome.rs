@@ -3,6 +3,7 @@ use crate::themes::DataGripTokens;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::time::Duration;
 
 /// Compact JetBrains New UI hover tooltip with optional macOS keyboard shortcut pill.
 pub struct JbTooltip {
@@ -148,4 +149,44 @@ pub fn jb_tab_divider(cx: &App) -> Div {
         .bg(cx.theme().border)
         .opacity(0.65)
         .flex_shrink_0()
+}
+
+/// Compact GPU-animated spinning loader pill for connection and database switches.
+pub fn jb_loader_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> impl IntoElement {
+    let primary = cx.theme().primary;
+    let id = id.into();
+    h_flex()
+        .px_2()
+        .py_0p5()
+        .gap_1p5()
+        .items_center()
+        .rounded_md()
+        .bg(primary.opacity(0.14))
+        .border_1()
+        .border_color(primary.opacity(0.35))
+        .child(
+            svg()
+                .path(UiIcon::Refresh.path())
+                .size(px(11.))
+                .text_color(primary)
+                .flex_shrink_0()
+                .with_animation(
+                    id,
+                    Animation::new(Duration::from_millis(850)).repeat(),
+                    |icon, delta| {
+                        icon.with_transformation(Transformation::rotate(percentage(delta)))
+                    },
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(primary)
+                .child(label.into()),
+        )
 }

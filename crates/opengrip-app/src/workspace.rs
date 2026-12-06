@@ -15,7 +15,9 @@ use crate::themes::{
     CustomThemeDef, DataGripTokens, ThemePreset, custom_themes_dir, export_preset_theme_json,
     load_custom_themes,
 };
-use crate::ui_chrome::{JbTooltip, jb_hairline_v, jb_icon_btn, jb_rail_btn, jb_tab_divider};
+use crate::ui_chrome::{
+    JbTooltip, jb_hairline_v, jb_icon_btn, jb_loader_pill, jb_rail_btn, jb_tab_divider,
+};
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -243,6 +245,7 @@ pub struct OpenGripWorkspace {
     active_database: Option<String>,
     database_dropdown_pos: Option<Point<Pixels>>,
     is_switching_database: bool,
+    connecting_connection_id: Option<Uuid>,
     hidden_schemas_by_conn: HashMap<Uuid, HashSet<String>>,
     sql_lsp: Rc<SqlLspProvider>,
     expanded_tables: HashSet<String>,
@@ -940,6 +943,7 @@ impl OpenGripWorkspace {
             active_database: None,
             database_dropdown_pos: None,
             is_switching_database: false,
+            connecting_connection_id: None,
             hidden_schemas_by_conn: HashMap::new(),
             sql_lsp,
             expanded_tables: HashSet::new(),
@@ -4123,6 +4127,7 @@ impl OpenGripWorkspace {
         let cfg = entry.config.clone();
         let name = cfg.name.clone();
         self.is_connecting = true;
+        self.connecting_connection_id = Some(id);
         self.status_notice = Some(format!("Connecting to {name}..."));
         cx.notify();
 
@@ -4138,6 +4143,7 @@ impl OpenGripWorkspace {
             };
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.is_connecting = false;
+                ws.connecting_connection_id = None;
                 match outcome {
                     Ok(driver) => {
                         if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == id) {
@@ -5663,6 +5669,20 @@ impl OpenGripWorkspace {
                                 .text_color(cx.theme().background)
                                 .child("READ-ONLY"),
                         )
+                    })
+                    .when(self.is_connecting || self.is_switching_database, |this| {
+                        let loader_text = if self.is_switching_database {
+                            "Switching database...".to_string()
+                        } else if let Some(cid) = self.connecting_connection_id {
+                            let cname = self
+                                .connection_by_id(cid)
+                                .map(|c| c.config.name.as_str())
+                                .unwrap_or("server");
+                            format!("Connecting to {cname}...")
+                        } else {
+                            "Connecting...".to_string()
+                        };
+                        this.child(jb_loader_pill("header-conn-loader", loader_text, cx))
                     }),
             )
             .child(div().flex_1().h_full())
@@ -5928,6 +5948,11 @@ impl OpenGripWorkspace {
             ConnectFormEngine::Sqlite => "SQLite File Path",
         };
 
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
         let mut engine_menu = v_flex()
             .id("connect-engine-menu")
             .absolute()
@@ -5936,7 +5961,7 @@ impl OpenGripWorkspace {
             .w(px(230.))
             .py_1()
             .rounded_md()
-            .bg(cx.theme().popover)
+            .bg(menu_solid_bg)
             .border_1()
             .border_color(cx.theme().border)
             .shadow_lg()
@@ -6038,7 +6063,7 @@ impl OpenGripWorkspace {
                     ),
             )
             .when(self.connect_engine_dropdown_open, |el| {
-                el.child(engine_menu)
+                el.child(deferred(engine_menu).with_priority(10))
             });
 
         let mut card = v_flex()
@@ -8591,13 +8616,26 @@ impl OpenGripWorkspace {
                                             .child(label),
                                     ),
                             )
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
-                                if is_connected {
-                                    tokens.run_green
-                                } else {
-                                    cx.theme().muted_foreground.opacity(0.35)
-                                },
-                            )),
+                            .child(if self.connecting_connection_id == Some(id) {
+                                jb_loader_pill(
+                                    SharedString::from(format!("row-conn-loader-{id}")),
+                                    "Connecting",
+                                    cx,
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if is_connected {
+                                        tokens.run_green
+                                    } else {
+                                        cx.theme().muted_foreground.opacity(0.35)
+                                    })
+                                    .into_any_element()
+                            }),
                     ),
             );
 
@@ -8737,6 +8775,18 @@ impl OpenGripWorkspace {
                     .py_1p5()
                     .child(Input::new(&self.schema_filter_input).xsmall()),
             )
+            .when(self.is_connecting || self.is_switching_database, |col| {
+                let msg = if self.is_switching_database {
+                    "Switching database..."
+                } else {
+                    "Connecting to database..."
+                };
+                col.child(div().w_full().px_2().pb_1p5().child(jb_loader_pill(
+                    "sidebar-switch-loader",
+                    msg,
+                    cx,
+                )))
+            })
             .child(
                 v_flex()
                     .id("schema-scroll")
