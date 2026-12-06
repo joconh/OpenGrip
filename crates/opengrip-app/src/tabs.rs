@@ -244,6 +244,7 @@ impl QueryTab {
                 .cell_selectable(true)
                 .row_selectable(true)
                 .col_resizable(true)
+                .col_movable(true)
         });
         let filter_where_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("WHERE filter (e.g. status = 'active')")
