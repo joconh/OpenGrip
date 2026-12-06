@@ -5198,7 +5198,7 @@ impl OpenGripWorkspace {
             .window_control_area(WindowControlArea::Drag)
             .on_click(cx.listener(|_ws, ev: &ClickEvent, window, _cx| {
                 if ev.click_count() >= 2 {
-                    window.toggle_fullscreen();
+                    window.zoom_window();
                 }
             }))
             .child(
@@ -6298,7 +6298,7 @@ impl OpenGripWorkspace {
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
-                                        "Double-click the title bar or press ⌃⌘F for Full Screen",
+                                        "Double-click the title bar to fill screen (Zoom) · ⌃⌘F for Full Screen",
                                     ),
                             ),
                     )
