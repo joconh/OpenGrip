@@ -426,7 +426,7 @@ pub struct OpenGripWorkspace {
     ollama_dropdown_open_settings: bool,
     ai_key_input: Entity<InputState>,
     show_ai_sidebar: bool,
-    ai_prompt_input: Entity<InputState>,
+    ai_prompt_input: Entity<EditorState>,
     ai_response: String,
     ai_loading: bool,
     ai_error: Option<String>,
@@ -749,9 +749,9 @@ impl OpenGripWorkspace {
                 .masked(true)
         });
         let ai_prompt_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                "Describe the SQL query you want (e.g. Top 10 orgs by monthly_requests)",
-            )
+            EditorState::new(window, cx)
+                .placeholder("Ask in natural language... (↵ send · ⇧↵ newline)")
+                .submit_on_enter(true)
         });
 
         let connect_name_input = cx.new(|cx| {
@@ -904,6 +904,14 @@ impl OpenGripWorkspace {
                 }
             },
         );
+
+        let ai_prompt_sub = cx.subscribe(&ai_prompt_input, |ws, _, ev: &InputEvent, cx| {
+            if let InputEvent::PressEnter { shift, .. } = ev {
+                if !shift && !ws.ai_loading {
+                    ws.run_ai_sql_request(cx);
+                }
+            }
+        });
 
         let settings_max_rows_sub =
             cx.subscribe(&settings_max_rows_input, |ws, inp, ev: &InputEvent, cx| {
@@ -1131,6 +1139,7 @@ impl OpenGripWorkspace {
                 hist_sub,
                 pal_sub,
                 insp_sub,
+                ai_prompt_sub,
                 host_sub,
                 port_sub,
                 db_sub,
@@ -17388,7 +17397,7 @@ impl OpenGripWorkspace {
                         )
                     }),
             )
-            // Bottom Prompt Composer
+            // Bottom Prompt Composer (Enter submits, Shift+Enter inserts newline)
             .child(
                 v_flex()
                     .w_full()
@@ -17397,7 +17406,21 @@ impl OpenGripWorkspace {
                     .bg(cx.theme().background)
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(Input::new(&self.ai_prompt_input).small())
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(76.))
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&self.ai_prompt_input)
+                                    .bordered(false)
+                                    .h(relative(1.)),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -17408,9 +17431,8 @@ impl OpenGripWorkspace {
                                     .text_size(px(10.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
-                                        "{} · {} schema(s)",
-                                        self.active_engine().display_name(),
-                                        self.schemas.len()
+                                        "{} · ↵ send · ⇧↵ newline",
+                                        self.active_engine().display_name()
                                     )),
                             )
                             .child(
