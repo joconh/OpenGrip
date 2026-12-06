@@ -1,15 +1,24 @@
 pub mod dump;
+pub mod git;
 pub mod history;
 pub mod keychain;
+pub mod plugins;
 pub mod scripts;
 pub mod store;
 pub mod transfer;
+pub mod updater;
 pub mod xlsx;
 
 pub use dump::{
     NativeDumpTools, ParsedImportData, build_import_inserts, build_sql_dump,
     detect_native_dump_tools, infer_create_table_sql, parse_import_file,
 };
+pub use git::{GitFileStatus, GitRepoStatus, git_diff_file, git_stage_and_commit, git_status};
+pub use plugins::{
+    CustomExportTemplate, DialectExtension, OpenGripPlugin, default_plugins_dir,
+    install_sample_plugin, load_plugins, render_plugin_template,
+};
+pub use updater::{SemVer, UpdateCheckResult, is_newer_version, parse_github_release_json};
 pub use xlsx::{parse_xlsx_bytes, parse_xlsx_file, write_xlsx_bytes, write_xlsx_file};
 
 pub use history::{AiHistoryEntry, NewAiHistoryEntry, NewHistoryEntry, QueryHistoryEntry};

@@ -2,6 +2,41 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.16.0] - Milestone 4 (Cross-Platform GA, Git Panel, Plugin API & Auto-Updater)
+
+### Added
+- **In-App Git Panel for SQL Scripts**: View active branch, modified/untracked `.sql` files, refresh status, and stage + commit directly from the Files sidebar.
+- **Custom Export Templates & Dialect Plugin API**: Load user JSON plugin manifests from `~/.config/opengrip/plugins/*.json` with one-click sample plugin installation in Settings → *Plugins & Updates*.
+- **Opt-In Release Update Checker**: Manual SemVer check against GitHub Releases in Settings with zero background telemetry.
+- **Cross-Platform CI & Packaging**: Multi-platform GitHub Actions workflow (`.github/workflows/release.yml`) for macOS Universal (`arm64` + `x86_64`) signed & notarized `.dmg`, Linux `.tar.gz` + `.desktop`, Windows `.zip` + WiX `.wxs`, and Homebrew Cask formula (`packaging/homebrew/opengrip.rb`).
+
+## [0.15.0] - Milestone 3 (Interactive Graph ER, DB-to-DB Copy & Server Monitor)
+
+### Added
+- **Layered Sugiyama ER Layout & Orthogonal Routed SVG**: Automatic topological layering and Manhattan polyline FK connectors with one-click *Copy Routed SVG*.
+- **Direct Database-to-Database Table Copy**: Right-click any table → *Copy Table to Connection...* to stream schema DDL + rows directly between live connections.
+- **Selective Schema Diff Cherry-Pick**: Checkboxes on every Schema Diff item to include/exclude individual changes.
+- **Deep CTE Column Extraction & SQL Fold Regions**: Resolves projected columns from `WITH cte AS (SELECT ...)` and detects foldable multi-line SQL blocks.
+- **Explain Plan Comparison**: Automatic Before vs. After cost/time delta summary when 2+ Explain plans exist in a console.
+- **Blocking Locks & Role Manager**: Upgraded Server Monitor with *Sessions | Locks | Roles & Grants* tabs (PostgreSQL `pg_locks` & `pg_roles`).
+
+## [0.14.0] - Milestone 2 (Enterprise Engines & Cloud Auth)
+
+### Added
+- **5 New Pure-Rust Database Drivers** (12 engines total): Microsoft SQL Server (MSSQL TDS 7.4), Snowflake (SQL REST API v2), Google BigQuery (REST API v2), Redis (RESP2/RESP3), and MongoDB (OP_MSG + BSON).
+- **Enterprise Auth & SSH Config**: Pure-Rust AWS SigV4 RDS IAM auth token generator, `~/.ssh/config` parser (`Host`, `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump`), mTLS client certificate config, and server-side cursor streaming helpers.
+- **Vector SVG Engine Icons & Dialect Autocomplete**: Brand SVG icons and engine-specific SQL completions for all 5 new engines.
+
+## [0.13.0] - Milestone 1 (Everyday Navigation & Data Power)
+
+### Added
+- **Foreign Key Cell Navigation (`⌘↓`) & Reverse FK Lookup**: Jump from FK cells to parent rows or show referencing child rows directly from the Cell Inspector / Results Grid.
+- **Full `ALTER TABLE` Visual Designer**: Right-click any table → *Modify Table (ALTER)...* to add, drop, or modify columns with dialect-accurate `ALTER TABLE` DDL preview.
+- **Go to Definition (`F12`) & Find Usages**: Jump from any SQL identifier to its DDL or search usages across all open consoles and saved scripts.
+- **Structured Cell Viewers**: Raw, Pretty/Minify JSON, Pretty XML, and 16-byte Hex/ASCII dump tabs in the Cell Inspector.
+- **Pure-Rust Native Excel (`.xlsx`) Export & Import**: Self-contained OOXML `.xlsx` writer and RFC 1951 Deflate/Store reader integrated into Export Data and the Import Wizard.
+- **Wire-Level SQL Audit Log**: Chronological `SQL Log` tab in the bottom drawer recording queries, DDL, commits, and FK jumps with timing and one-click copy.
+
 ## [0.12.0] - Milestone P3 (Beyond DataGrip)
 
 ### Added

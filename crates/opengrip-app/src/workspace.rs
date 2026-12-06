@@ -51,12 +51,14 @@ use opengrip_sql::{
     wrap_paginated_select,
 };
 use opengrip_storage::{
-    AiHistoryEntry, DetectedDataGripDir, NativeDumpTools, NewAiHistoryEntry, NewHistoryEntry,
-    ParsedImportData, PasswordStorageBackend, QueryHistoryEntry, SavedConsole, SavedScript,
-    WorkspaceStore, build_import_inserts, build_sql_dump, default_scripts_dir,
-    detect_datagrip_dirs, detect_native_dump_tools, export_connections_json,
-    import_connections_json, import_from_datagrip_path, infer_create_table_sql, list_scripts,
-    parse_import_file, read_script, write_script, write_xlsx_file,
+    AiHistoryEntry, DetectedDataGripDir, GitRepoStatus, NativeDumpTools, NewAiHistoryEntry,
+    NewHistoryEntry, OpenGripPlugin, ParsedImportData, PasswordStorageBackend, QueryHistoryEntry,
+    SavedConsole, SavedScript, WorkspaceStore, build_import_inserts, build_sql_dump,
+    default_plugins_dir, default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools,
+    export_connections_json, git_stage_and_commit, git_status, import_connections_json,
+    import_from_datagrip_path, infer_create_table_sql, install_sample_plugin, list_scripts,
+    load_plugins, parse_github_release_json, parse_import_file, read_script, write_script,
+    write_xlsx_file,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -303,6 +305,7 @@ enum SettingsCategory {
     EditorData,
     Security,
     AiAssistant,
+    PluginsUpdates,
 }
 
 impl SettingsCategory {
@@ -311,6 +314,7 @@ impl SettingsCategory {
         Self::EditorData,
         Self::Security,
         Self::AiAssistant,
+        Self::PluginsUpdates,
     ];
 
     fn label(self) -> &'static str {
@@ -319,6 +323,7 @@ impl SettingsCategory {
             Self::EditorData => "Editor & Data",
             Self::Security => "Database & Security",
             Self::AiAssistant => "AI Assistant",
+            Self::PluginsUpdates => "Plugins & Updates",
         }
     }
 
@@ -328,6 +333,9 @@ impl SettingsCategory {
             Self::EditorData => "Query page size, default copy format, keymaps, and Vim mode",
             Self::Security => "Credential vault backend and saved SQL scripts directory",
             Self::AiAssistant => "Opt-in SQL assistant · schema metadata only · zero telemetry",
+            Self::PluginsUpdates => {
+                "Custom export templates, dialect packs & opt-in release updates"
+            }
         }
     }
 
@@ -337,6 +345,7 @@ impl SettingsCategory {
             Self::EditorData => UiIcon::SqlFile,
             Self::Security => UiIcon::DatabaseExplorer,
             Self::AiAssistant => UiIcon::AiSpark,
+            Self::PluginsUpdates => UiIcon::Transfer,
         }
     }
 }
@@ -501,6 +510,11 @@ pub struct OpenGripWorkspace {
     copy_table_source: Option<TableInfo>,
     copy_table_target_conn_idx: usize,
     copy_table_status: Option<String>,
+    // v0.16.0: Git panel, Plugins & Opt-in Auto-Updater
+    git_repo_status: GitRepoStatus,
+    git_commit_input: Entity<InputState>,
+    loaded_plugins: Vec<OpenGripPlugin>,
+    update_check_status: Option<String>,
     inline_edit_active: bool,
     inline_edit_input: Entity<InputState>,
     cell_edit_error: Option<String>,
@@ -935,6 +949,10 @@ impl OpenGripWorkspace {
         let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let history_detail_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let tab_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("console.sql"));
+        let git_commit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
+        let git_repo_status = git_status(&scripts_dir);
+        let loaded_plugins = load_plugins(&default_plugins_dir());
         let ddl_add_col_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
         let ddl_add_col_type = cx.new(|cx| {
@@ -1258,6 +1276,10 @@ impl OpenGripWorkspace {
             copy_table_source: None,
             copy_table_target_conn_idx: 0,
             copy_table_status: None,
+            git_repo_status,
+            git_commit_input,
+            loaded_plugins,
+            update_check_status: None,
             inline_edit_active: false,
             inline_edit_input,
             cell_edit_error: None,
@@ -2349,6 +2371,62 @@ impl OpenGripWorkspace {
                             })),
                     ),
             )
+    }
+
+    fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
+        self.update_check_status = Some("Checking GitHub Releases...".to_string());
+        cx.notify();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let task = runtime::runtime().spawn(async move {
+            use http_body_util::{BodyExt, Empty};
+            use hyper::body::Bytes;
+            use hyper::{Method, Request};
+            use hyper_rustls::HttpsConnectorBuilder;
+            use hyper_util::client::legacy::Client;
+            use hyper_util::rt::TokioExecutor;
+
+            let https = HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .map_err(|e| format!("TLS error: {e}"))?
+                .https_or_http()
+                .enable_http1()
+                .build();
+            let client: Client<_, Empty<Bytes>> =
+                Client::builder(TokioExecutor::new()).build(https);
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://api.github.com/repos/joaquinocon/OpenGrip/releases/latest")
+                .header("User-Agent", format!("OpenGrip/{current}"))
+                .header("Accept", "application/vnd.github+json")
+                .body(Empty::new())
+                .map_err(|e| format!("Request error: {e}"))?;
+            let resp = client
+                .request(req)
+                .await
+                .map_err(|e| format!("Network unavailable: {e}"))?;
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format!("Read error: {e}"))?
+                .to_bytes();
+            let body = String::from_utf8_lossy(&bytes);
+            parse_github_release_json(&current, &body)
+                .map(|r| r.summary)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_check_status = Some(match res {
+                    Ok(Ok(summary)) => summary,
+                    Ok(Err(e)) => format!("Update check: {e}"),
+                    Err(e) => format!("Update check failed: {e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn record_audit_log(
@@ -9497,6 +9575,162 @@ impl OpenGripWorkspace {
                         });
                 }
             }
+            SettingsCategory::PluginsUpdates => {
+                let plugins_dir = default_plugins_dir();
+                let mut plugin_cards = v_flex().w_full().gap_1p5();
+                if self.loaded_plugins.is_empty() {
+                    plugin_cards = plugin_cards.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No custom plugins loaded yet. Click 'Create Sample Plugin' to generate a starter JSON pack."),
+                    );
+                } else {
+                    for p in &self.loaded_plugins {
+                        plugin_cards = plugin_cards.child(
+                            v_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_0p5()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!("{} v{}", p.name, p.version)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().primary)
+                                                .child(format!(
+                                                    "{} template(s) · {} dialect(s)",
+                                                    p.export_templates.len(),
+                                                    p.dialect_extensions.len()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(p.description.clone()),
+                                ),
+                        );
+                    }
+                }
+
+                detail_body = detail_body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Export Templates & Dialect Plugins"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Folder: {}", plugins_dir.display())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("plugins-create-sample")
+                                            .secondary()
+                                            .small()
+                                            .label("Create Sample Plugin")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                let dir = default_plugins_dir();
+                                                match install_sample_plugin(&dir) {
+                                                    Ok(path) => {
+                                                        ws.loaded_plugins = load_plugins(&dir);
+                                                        ws.status_notice = Some(format!(
+                                                            "Installed sample plugin: {}",
+                                                            path.display()
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        ws.status_notice =
+                                                            Some(format!("Plugin install failed: {e}"));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("plugins-reload")
+                                            .ghost()
+                                            .small()
+                                            .label("Reload Plugins")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.loaded_plugins =
+                                                    load_plugins(&default_plugins_dir());
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(plugin_cards),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "Software Updates (Current: v{})",
+                                        env!("CARGO_PKG_VERSION")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Opt-in manual check against GitHub Releases (zero background telemetry)."),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("check-updates-btn")
+                                            .primary()
+                                            .small()
+                                            .label("Check for Updates")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.check_for_updates_now(cx);
+                                            })),
+                                    )
+                                    .when_some(self.update_check_status.clone(), |row, msg| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .child(msg),
+                                        )
+                                    }),
+                            ),
+                    );
+            }
         }
 
         v_flex()
@@ -9974,6 +10208,102 @@ impl OpenGripWorkspace {
                         .pb_2()
                         .overflow_y_scroll()
                         .child(scripts_list),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .p_2()
+                        .gap_1p5()
+                        .border_t_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(if self.git_repo_status.is_repo {
+                                            format!(
+                                                "Git · {} ({})",
+                                                self.git_repo_status.branch,
+                                                self.git_repo_status.files.len()
+                                            )
+                                        } else {
+                                            "Git (not a repo)".to_string()
+                                        }),
+                                )
+                                .child(
+                                    Button::new("git-refresh-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("↻")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.git_repo_status = git_status(&ws.scripts_dir);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(self.git_repo_status.is_repo, |col| {
+                            let mut changed = v_flex().w_full().gap_0p5();
+                            for f in self.git_repo_status.files.iter().take(6) {
+                                changed = changed.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .text_size(px(10.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().warning)
+                                                .child(f.status.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(f.path.clone()),
+                                        ),
+                                );
+                            }
+                            col.child(changed)
+                                .child(Input::new(&self.git_commit_input).small())
+                                .child(
+                                    Button::new("git-commit-all-btn")
+                                        .secondary()
+                                        .xsmall()
+                                        .w_full()
+                                        .label("Stage All & Commit")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            let msg = ws
+                                                .git_commit_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            match git_stage_and_commit(&ws.scripts_dir, &msg) {
+                                                Ok(_) => {
+                                                    ws.git_commit_input.update(cx, |i, cx| {
+                                                        i.set_value("", window, cx);
+                                                    });
+                                                    ws.git_repo_status =
+                                                        git_status(&ws.scripts_dir);
+                                                    ws.status_notice =
+                                                        Some("Committed SQL scripts".to_string());
+                                                }
+                                                Err(e) => {
+                                                    ws.status_notice =
+                                                        Some(format!("Git commit failed: {e}"));
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                        }),
                 );
         }
 

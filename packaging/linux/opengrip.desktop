@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OpenGrip
+GenericName=SQL IDE & Database Workbench
+Comment=Fast, open-source 100% Rust SQL IDE for PostgreSQL, MySQL, Oracle, SQL Server, Snowflake, BigQuery, SQLite, DuckDB, ClickHouse, LibSQL, Redis & MongoDB
+Exec=opengrip %F
+Icon=opengrip
+Terminal=false
+Categories=Development;Database;IDE;
+StartupNotify=true
+MimeType=application/sql;text/csv;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;

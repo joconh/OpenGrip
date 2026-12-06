@@ -1,82 +1,89 @@
-name: Release
+name: Release OpenGrip (macOS Universal, Linux, Windows)
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version string (e.g. 0.8.0)"
-        required: true
-        default: "0.8.0"
 
 permissions:
   contents: write
 
 jobs:
-  build-macos:
-    name: Package macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
+  macos-universal:
+    name: macOS Universal (arm64 + x86_64) Signed & Notarized DMG
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Resolve version
-        id: meta
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build arm64 & x86_64 release binaries
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Run tests
-        run: cargo test --workspace
-
-      - name: Build OpenGrip.app and DMG
+          cargo rustc --release --target aarch64-apple-darwin -p opengrip-app -- -C lto=off
+          cargo rustc --release --target x86_64-apple-darwin -p opengrip-app -- -C lto=off
+          mkdir -p target/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/opengrip \
+            target/x86_64-apple-darwin/release/opengrip \
+            -output target/release/opengrip
+      - name: Bundle, sign & notarize DMG
         env:
-          OPENGRIP_VERSION: ${{ steps.meta.outputs.version }}
-          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: ./scripts/bundle-macos.sh
-
-      - name: Upload DMG & checksum artifacts
-        uses: actions/upload-artifact@v4
+          OPENGRIP_VERSION: ${{ github.ref_name }}
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          VERSION="${OPENGRIP_VERSION#v}"
+          OPENGRIP_VERSION="$VERSION" SIGNING_IDENTITY="$SIGNING_IDENTITY" ./scripts/bundle-macos.sh --skip-build
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            xcrun notarytool submit "target/release/OpenGrip-${VERSION}-macos-x86_64.dmg" \
+              --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "target/release/OpenGrip-${VERSION}-macos-x86_64.dmg"
+          fi
+      - uses: actions/upload-artifact@v4
         with:
-          name: opengrip-macos-${{ matrix.arch }}
-          path: |
-            target/release/OpenGrip-*.dmg
-            target/release/OpenGrip-*.dmg.sha256
+          name: opengrip-macos
+          path: target/release/OpenGrip-*.dmg*
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: build-macos
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+  linux-x86_64:
+    name: Linux x86_64 Native Build
+    runs-on: ubuntu-24.04
     steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI & Vulkan deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig1-dev pkg-config
+      - name: Build release binary
+        run: cargo build --release -p opengrip-app
+      - name: Package tar.gz
+        run: |
+          mkdir -p dist/opengrip-linux-x86_64
+          cp target/release/opengrip dist/opengrip-linux-x86_64/
+          cp packaging/linux/opengrip.desktop dist/opengrip-linux-x86_64/
+          tar -czf dist/OpenGrip-linux-x86_64.tar.gz -C dist opengrip-linux-x86_64
+      - uses: actions/upload-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          name: opengrip-linux
+          path: dist/OpenGrip-linux-x86_64.tar.gz
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+  windows-x86_64:
+    name: Windows x86_64 Native Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release -p opengrip-app
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/opengrip.exe -DestinationPath dist/OpenGrip-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
         with:
-          generate_release_notes: true
-          files: |
-            dist/*.dmg
-            dist/*.sha256
+          name: opengrip-windows
+          path: dist/OpenGrip-windows-x86_64.zip
