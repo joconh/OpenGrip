@@ -138,6 +138,7 @@ impl DatabaseDriver for DuckDbDriver {
                         nullable: is_nullable.eq_ignore_ascii_case("YES"),
                         is_primary_key: false,
                         default_value,
+                        comment: None,
                     });
             }
 
@@ -210,6 +211,7 @@ impl DatabaseDriver for DuckDbDriver {
                     indexes,
                     triggers: Vec::new(),
                     row_estimate: None,
+                    comment: None,
                 });
             }
 

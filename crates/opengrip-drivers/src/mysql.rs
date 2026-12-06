@@ -126,9 +126,9 @@ impl DatabaseDriver for MySqlDriver {
             format!("TABLE_SCHEMA = '{}'", self.database.replace('\'', "''"))
         };
 
-        let table_rows: Vec<(String, String, String, Option<i64>)> = conn
+        let table_rows: Vec<(String, String, String, Option<i64>, Option<String>)> = conn
             .query(format!(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS, TABLE_COMMENT
                  FROM information_schema.tables
                  WHERE {db_filter}
                  ORDER BY TABLE_SCHEMA, TABLE_TYPE, TABLE_NAME"
@@ -136,9 +136,18 @@ impl DatabaseDriver for MySqlDriver {
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let col_rows: Vec<(String, String, String, String, String, String, Option<String>)> = conn
+        let col_rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = conn
             .query(format!(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT
+                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT
                  FROM information_schema.columns
                  WHERE {db_filter}
                  ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
@@ -156,7 +165,9 @@ impl DatabaseDriver for MySqlDriver {
             .unwrap_or_default();
 
         let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
-        for (schema, table, name, data_type, is_nullable, col_key, default_value) in col_rows {
+        for (schema, table, name, data_type, is_nullable, col_key, default_value, col_comment) in
+            col_rows
+        {
             cols_by_table
                 .entry((schema, table))
                 .or_default()
@@ -166,6 +177,7 @@ impl DatabaseDriver for MySqlDriver {
                     nullable: is_nullable.eq_ignore_ascii_case("YES"),
                     is_primary_key: col_key.eq_ignore_ascii_case("PRI"),
                     default_value,
+                    comment: col_comment.filter(|c| !c.trim().is_empty()),
                 });
         }
 
@@ -265,7 +277,7 @@ impl DatabaseDriver for MySqlDriver {
         }
 
         let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
-        for (schema, name, table_type, row_estimate) in table_rows {
+        for (schema, name, table_type, row_estimate, table_comment) in table_rows {
             let kind = if table_type.to_uppercase().contains("VIEW") {
                 TableKind::View
             } else {
@@ -293,6 +305,7 @@ impl DatabaseDriver for MySqlDriver {
                 indexes,
                 triggers,
                 row_estimate,
+                comment: table_comment.filter(|c| !c.trim().is_empty() && c != "VIEW"),
             });
         }
 

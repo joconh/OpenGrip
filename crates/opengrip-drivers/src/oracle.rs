@@ -195,6 +195,36 @@ impl DatabaseDriver for OracleDriver {
                 }
             }
 
+            // Comments
+            let mut col_comments: std::collections::HashMap<(String, String), String> =
+                std::collections::HashMap::new();
+            if let Ok(cc_cursor) = guard.query(
+                "SELECT table_name, column_name, comments FROM user_col_comments WHERE comments IS NOT NULL",
+                &[],
+            ) {
+                for row_res in cc_cursor.flatten() {
+                    if let (Ok(t), Ok(c), Ok(d)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                    ) {
+                        col_comments.insert((t, c), d);
+                    }
+                }
+            }
+            let mut tbl_comments: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            if let Ok(tc_cursor) = guard.query(
+                "SELECT table_name, comments FROM user_tab_comments WHERE comments IS NOT NULL",
+                &[],
+            ) {
+                for row_res in tc_cursor.flatten() {
+                    if let (Ok(t), Ok(d)) = (row_res.get::<String>(0), row_res.get::<String>(1)) {
+                        tbl_comments.insert(t, d);
+                    }
+                }
+            }
+
             // Columns
             let mut cols_by_table: BTreeMap<String, Vec<ColumnInfo>> = BTreeMap::new();
             let col_cursor = guard
@@ -218,12 +248,14 @@ impl DatabaseDriver for OracleDriver {
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
                 let nullable_str: String = row.get(3).unwrap_or_else(|_| "Y".to_string());
                 let is_pk = pk_cols.contains(&(tbl.clone(), col.clone()));
+                let comment = col_comments.get(&(tbl.clone(), col.clone())).cloned();
                 cols_by_table.entry(tbl).or_default().push(ColumnInfo {
                     name: col,
                     data_type: dtype,
                     nullable: nullable_str.eq_ignore_ascii_case("Y"),
                     is_primary_key: is_pk,
                     default_value: None,
+                    comment,
                 });
             }
 
@@ -332,6 +364,7 @@ impl DatabaseDriver for OracleDriver {
                     let foreign_keys = fks_by_table.remove(&name).unwrap_or_default();
                     let indexes = idxs_by_table.remove(&name).unwrap_or_default();
                     let triggers = trgs_by_table.remove(&name).unwrap_or_default();
+                    let comment = tbl_comments.get(&name).cloned();
                     TableInfo {
                         schema: owner.clone(),
                         name,
@@ -341,6 +374,7 @@ impl DatabaseDriver for OracleDriver {
                         indexes,
                         triggers,
                         row_estimate,
+                        comment,
                     }
                 })
                 .collect();

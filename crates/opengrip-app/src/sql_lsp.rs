@@ -13,15 +13,17 @@ use opengrip_sql::{CompletionKind, DiagSeverity, complete_sql, diagnose_sql, hov
 use std::sync::{Arc, RwLock};
 
 pub type SharedSchemas = Arc<RwLock<Vec<SchemaInfo>>>;
+pub type SharedEngine = Arc<RwLock<EngineKind>>;
 
 #[derive(Clone)]
 pub struct SqlLspProvider {
     schemas: SharedSchemas,
+    engine: SharedEngine,
 }
 
 impl SqlLspProvider {
-    pub fn new(schemas: SharedSchemas) -> Self {
-        Self { schemas }
+    pub fn new(schemas: SharedSchemas, engine: SharedEngine) -> Self {
+        Self { schemas, engine }
     }
 }
 
@@ -39,8 +41,13 @@ impl CompletionProvider for SqlLspProvider {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let engine = self
+            .engine
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(EngineKind::Postgres);
         let sql = text.to_string();
-        let result = complete_sql(&sql, offset, &schemas);
+        let result = complete_sql(&sql, offset, &schemas, engine);
 
         let start_pos = text.offset_to_position(result.replace_start);
         let end_pos = text.offset_to_position(offset.min(sql.len()));

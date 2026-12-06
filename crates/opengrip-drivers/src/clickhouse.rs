@@ -163,7 +163,7 @@ impl DatabaseDriver for ClickHouseDriver {
         let db = self.current_database().replace('\'', "''");
         let tbl_res = self
             .query_json_compact(&format!(
-                "SELECT database, name, engine, total_rows
+                "SELECT database, name, engine, total_rows, comment
                  FROM system.tables
                  WHERE database = '{db}'
                  ORDER BY database, name"
@@ -172,7 +172,7 @@ impl DatabaseDriver for ClickHouseDriver {
 
         let col_res = self
             .query_json_compact(&format!(
-                "SELECT database, table, name, type, is_in_primary_key, default_expression
+                "SELECT database, table, name, type, is_in_primary_key, default_expression, comment
                  FROM system.columns
                  WHERE database = '{db}'
                  ORDER BY database, table, position"
@@ -190,6 +190,7 @@ impl DatabaseDriver for ClickHouseDriver {
             let data_type = json_as_string(&row[3]);
             let is_pk = row[4].as_u64().unwrap_or(0) > 0;
             let def_str = json_as_string(&row[5]);
+            let col_comment = row.get(6).map(json_as_string).unwrap_or_default();
             let nullable = data_type.starts_with("Nullable(");
             cols_by_table
                 .entry((schema, table))
@@ -200,6 +201,7 @@ impl DatabaseDriver for ClickHouseDriver {
                     nullable,
                     is_primary_key: is_pk,
                     default_value: (!def_str.is_empty()).then_some(def_str),
+                    comment: (!col_comment.trim().is_empty()).then_some(col_comment),
                 });
         }
 
@@ -211,6 +213,7 @@ impl DatabaseDriver for ClickHouseDriver {
             let schema = json_as_string(&row[0]);
             let name = json_as_string(&row[1]);
             let engine = json_as_string(&row[2]);
+            let tbl_comment = row.get(4).map(json_as_string).unwrap_or_default();
             let row_estimate = row[3]
                 .as_i64()
                 .or_else(|| row[3].as_str().and_then(|s| s.parse().ok()));
@@ -233,6 +236,7 @@ impl DatabaseDriver for ClickHouseDriver {
                 indexes: Vec::new(),
                 triggers: Vec::new(),
                 row_estimate,
+                comment: (!tbl_comment.trim().is_empty()).then_some(tbl_comment),
             });
         }
 

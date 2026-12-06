@@ -289,6 +289,7 @@ mod tests {
             nullable: !pk,
             is_primary_key: pk,
             default_value: None,
+            comment: None,
         }
     }
 
@@ -310,6 +311,7 @@ mod tests {
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: None,
+                    comment: None,
                 },
                 TableInfo {
                     schema: "public".to_string(),
@@ -320,6 +322,7 @@ mod tests {
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: None,
+                    comment: None,
                 },
             ],
             routines: vec![],
@@ -340,6 +343,7 @@ mod tests {
                 indexes: vec![],
                 triggers: vec![],
                 row_estimate: None,
+                comment: None,
             }],
             routines: vec![],
             sequences: vec![],

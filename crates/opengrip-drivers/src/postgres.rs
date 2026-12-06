@@ -8,7 +8,7 @@ use opengrip_core::{
 };
 use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -416,6 +416,39 @@ impl DatabaseDriver for PostgresDriver {
                 });
         }
 
+        let comment_rows = client
+            .query(
+                "SELECT n.nspname, c.relname, d.objsubid, a.attname, d.description
+                 FROM pg_description d
+                 JOIN pg_class c ON c.oid = d.objoid AND d.classoid = 'pg_class'::regclass
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid AND d.objsubid > 0
+                 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                   AND c.relkind IN ('r', 'v', 'm', 'p', 'f')",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+        let mut col_comments: HashMap<(String, String, String), String> = HashMap::new();
+        let mut table_comments: HashMap<(String, String), String> = HashMap::new();
+        for row in comment_rows {
+            let schema: String = row.get(0);
+            let table: String = row.get(1);
+            let objsubid: i32 = row.get(2);
+            let col: Option<String> = row.get(3);
+            let desc: Option<String> = row.get(4);
+            let Some(desc) = desc.filter(|d| !d.trim().is_empty()) else {
+                continue;
+            };
+            if objsubid > 0 {
+                if let Some(col) = col {
+                    col_comments.insert((schema, table, col), desc);
+                }
+            } else {
+                table_comments.insert((schema, table), desc);
+            }
+        }
+
         let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
         for row in col_rows {
             let schema: String = row.get(0);
@@ -425,6 +458,9 @@ impl DatabaseDriver for PostgresDriver {
             let is_nullable: String = row.get(4);
             let default_value: Option<String> = row.get(5);
             let is_primary_key = pk_set.contains(&(schema.clone(), table.clone(), name.clone()));
+            let comment = col_comments
+                .get(&(schema.clone(), table.clone(), name.clone()))
+                .cloned();
 
             cols_by_table
                 .entry((schema, table))
@@ -435,6 +471,7 @@ impl DatabaseDriver for PostgresDriver {
                     nullable: is_nullable.eq_ignore_ascii_case("YES"),
                     is_primary_key,
                     default_value,
+                    comment,
                 });
         }
 
@@ -577,6 +614,7 @@ impl DatabaseDriver for PostgresDriver {
                 .remove(&(schema.clone(), name.clone()))
                 .unwrap_or_default();
 
+            let comment = table_comments.get(&(schema.clone(), name.clone())).cloned();
             schemas.entry(schema.clone()).or_default().push(TableInfo {
                 schema,
                 name,
@@ -586,6 +624,7 @@ impl DatabaseDriver for PostgresDriver {
                 indexes,
                 triggers,
                 row_estimate: None,
+                comment,
             });
         }
 

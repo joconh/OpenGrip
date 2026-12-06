@@ -277,6 +277,7 @@ impl DatabaseDriver for LibSqlDriver {
                         .get(4)
                         .filter(|v| !matches!(v, CellValue::Null))
                         .map(CellValue::display_text),
+                    comment: None,
                 })
                 .collect();
 
@@ -319,6 +320,7 @@ impl DatabaseDriver for LibSqlDriver {
                 indexes,
                 triggers: Vec::new(),
                 row_estimate: None,
+                comment: None,
             });
         }
 

@@ -66,50 +66,6 @@ struct QueryScope<'a> {
     raw_table_refs: Vec<(String, usize, usize)>,
 }
 
-const SQL_KEYWORDS: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "JOIN",
-    "LEFT JOIN",
-    "INNER JOIN",
-    "RIGHT JOIN",
-    "FULL OUTER JOIN",
-    "ON",
-    "AND",
-    "OR",
-    "NOT",
-    "IN",
-    "IS NULL",
-    "IS NOT NULL",
-    "GROUP BY",
-    "ORDER BY",
-    "HAVING",
-    "LIMIT",
-    "OFFSET",
-    "DISTINCT",
-    "AS",
-    "CASE",
-    "WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "WITH",
-    "INSERT INTO",
-    "VALUES",
-    "UPDATE",
-    "SET",
-    "DELETE FROM",
-    "RETURNING",
-    "UNION",
-    "UNION ALL",
-    "EXPLAIN ANALYZE",
-    "CREATE TABLE",
-    "ALTER TABLE",
-    "ASC",
-    "DESC",
-];
-
 const SQL_LIVE_TEMPLATES: &[(&str, &str, &str)] = &[
     ("sel", "SELECT * FROM ", "Live template: SELECT * FROM ..."),
     (
@@ -152,22 +108,6 @@ const SQL_LIVE_TEMPLATES: &[(&str, &str, &str)] = &[
         "CREATE INDEX idx_ ON  ();",
         "Live template: CREATE INDEX",
     ),
-];
-
-const SQL_FUNCTIONS: &[(&str, &str)] = &[
-    ("COUNT(*)", "Aggregate row count"),
-    ("SUM()", "Sum of numeric values"),
-    ("AVG()", "Average of numeric values"),
-    ("MIN()", "Minimum value"),
-    ("MAX()", "Maximum value"),
-    ("COALESCE()", "First non-NULL expression"),
-    ("NULLIF()", "Returns NULL if two arguments are equal"),
-    ("LOWER()", "Lowercase string"),
-    ("UPPER()", "Uppercase string"),
-    ("LENGTH()", "String length"),
-    ("NOW()", "Current timestamp"),
-    ("DATE_TRUNC()", "Truncate timestamp to precision"),
-    ("JSONB_AGG()", "Aggregate values into a JSONB array"),
 ];
 
 const RESERVED_NON_ALIAS: &[&str] = &[
@@ -454,7 +394,12 @@ fn format_column_detail(table: &TableInfo, col: &opengrip_core::ColumnInfo) -> S
 }
 
 /// Generate context-aware SQL completions at `cursor_byte`.
-pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> CompletionResult {
+pub fn complete_sql(
+    sql: &str,
+    cursor_byte: usize,
+    schemas: &[SchemaInfo],
+    engine: EngineKind,
+) -> CompletionResult {
     let clamped = cursor_byte.min(sql.len());
     let before = &sql[..clamped];
 
@@ -551,12 +496,6 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
         .last()
         .map(|t| t.text.to_ascii_uppercase())
         .unwrap_or_default();
-    let prev2_kw = toks_before
-        .iter()
-        .rev()
-        .nth(1)
-        .map(|t| t.text.to_ascii_uppercase())
-        .unwrap_or_default();
 
     let mut items = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -648,155 +587,634 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
         }
     }
 
-    // 1. Automatic Foreign-Key JOIN ON suggestions
-    if prev_kw == "ON"
-        || prev2_kw == "JOIN"
-        || (prev_kw == "JOIN" && !scope.bound_tables.is_empty())
-    {
-        if scope.bound_tables.len() >= 2 {
-            let newest = &scope.bound_tables[scope.bound_tables.len() - 1];
-            for other in &scope.bound_tables[..scope.bound_tables.len() - 1] {
-                for (expr, desc) in fk_join_expressions(newest, other) {
-                    let insert = if prev_kw == "ON" {
-                        expr.clone()
-                    } else {
-                        format!("ON {expr}")
-                    };
-                    if matches_prefix(&insert, &prefix_lower) && seen.insert(insert.clone()) {
+    // ---- Context-aware clause detection (engine & grammar aware) ----
+    let clause = detect_clause(&toks_before);
+    let prev_text: &str = toks_before.last().map(|t| t.text).unwrap_or("");
+    let operand = is_operand(prev_text, clause);
+    let first_kw = statement_first_keyword(&toks_before);
+    let pl = prefix_lower.as_str();
+
+    match clause {
+        Clause::Start => {
+            push_keywords(
+                &mut items,
+                &mut seen,
+                pl,
+                &statement_starters(engine),
+                "Statement",
+                2,
+            );
+            if !pl.is_empty() {
+                for &(abbrev, body, desc) in SQL_LIVE_TEMPLATES {
+                    if abbrev.starts_with(pl) && seen.insert(format!("tpl:{abbrev}")) {
                         items.push(SqlCompletion {
-                            label: insert.clone(),
-                            insert_text: insert,
-                            kind: CompletionKind::JoinSnippet,
-                            detail: desc,
-                            documentation: None,
-                            sort_priority: 0,
+                            label: format!("{abbrev}  →  {}", body.lines().next().unwrap_or(body)),
+                            insert_text: body.to_string(),
+                            kind: CompletionKind::InsertSnippet,
+                            detail: desc.to_string(),
+                            documentation: Some(format!("```sql\n{body}\n```")),
+                            sort_priority: 1,
                         });
                     }
                 }
             }
         }
-    }
-
-    // 2. FROM / JOIN table context
-    let expecting_table = matches!(prev_kw.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE");
-    if expecting_table {
-        for cte in &scope.ctes {
-            if matches_prefix(cte, &prefix_lower) && seen.insert(cte.to_lowercase()) {
-                items.push(SqlCompletion {
-                    label: cte.clone(),
-                    insert_text: cte.clone(),
-                    kind: CompletionKind::Cte,
-                    detail: "CTE".to_string(),
-                    documentation: None,
-                    sort_priority: 1,
-                });
-            }
-        }
-        for schema in schemas {
-            for tbl in &schema.tables {
-                if matches_prefix(&tbl.name, &prefix_lower)
-                    && seen.insert(tbl.qualified_name().to_lowercase())
-                {
-                    let rows_hint = tbl
-                        .row_estimate
-                        .map(|n| format!(" · ~{n} rows"))
-                        .unwrap_or_default();
-                    items.push(SqlCompletion {
-                        label: tbl.name.clone(),
-                        insert_text: tbl.name.clone(),
-                        kind: if tbl.kind == opengrip_core::TableKind::Table {
-                            CompletionKind::Table
-                        } else {
-                            CompletionKind::View
-                        },
-                        detail: format!("{}{rows_hint}", tbl.kind.badge()),
-                        documentation: Some(table_hover_markdown(tbl)),
-                        sort_priority: 1,
-                    });
+        Clause::Select | Clause::Returning => {
+            if prev_kw == "AS" {
+                // Alias name position: nothing to suggest.
+            } else if operand {
+                if clause == Clause::Select {
+                    push_keywords(&mut items, &mut seen, pl, &["FROM", "AS"], "Next clause", 0);
+                }
+            } else {
+                if prev_kw == "SELECT" {
+                    push_keywords(
+                        &mut items,
+                        &mut seen,
+                        pl,
+                        &["DISTINCT", "ALL"],
+                        "Modifier",
+                        0,
+                    );
+                }
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
+                if !pl.is_empty() {
+                    push_keywords(&mut items, &mut seen, pl, &["CASE"], "Expression", 4);
                 }
             }
         }
-    }
-
-    // 3. In-scope columns
-    if !expecting_table {
-        let multi = scope.bound_tables.len() > 1;
-        for bound in &scope.bound_tables {
-            for col in &bound.table.columns {
-                let label = if multi {
-                    format!("{}.{}", bound.alias, col.name)
-                } else {
-                    col.name.clone()
+        Clause::From | Clause::Join | Clause::Update | Clause::Into | Clause::Delete => {
+            let after_comma = prev_text == "," && clause == Clause::From;
+            let expecting_table =
+                matches!(prev_kw.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") || after_comma;
+            if clause == Clause::Delete {
+                if prev_kw == "DELETE" {
+                    push_keywords(&mut items, &mut seen, pl, &["FROM"], "Next keyword", 0);
+                }
+            } else if expecting_table {
+                push_tables(&mut items, &mut seen, &scope, schemas, pl);
+            } else if operand {
+                // FK-driven join condition right after `JOIN other_table alias`
+                if clause == Clause::Join && scope.bound_tables.len() >= 2 {
+                    push_fk_join_conditions(&mut items, &mut seen, &scope, pl, false);
+                }
+                let words: Vec<&str> = match clause {
+                    Clause::Join => {
+                        let mut v = vec!["ON", "USING"];
+                        v.extend(join_keywords(engine));
+                        v.extend(["WHERE", "GROUP BY", "ORDER BY"]);
+                        v.extend(limit_keywords(engine));
+                        v
+                    }
+                    Clause::From => {
+                        let mut v = vec!["AS"];
+                        v.extend(join_keywords(engine));
+                        v.extend(["WHERE", "GROUP BY", "ORDER BY"]);
+                        v.extend(limit_keywords(engine));
+                        v.push("UNION");
+                        v
+                    }
+                    Clause::Update => vec!["SET", "AS"],
+                    _ => Vec::new(),
                 };
-                if (matches_prefix(&col.name, &prefix_lower)
-                    || matches_prefix(&label, &prefix_lower))
-                    && seen.insert(label.to_lowercase())
-                {
-                    items.push(SqlCompletion {
-                        label: label.clone(),
-                        insert_text: label,
-                        kind: CompletionKind::Column,
-                        detail: format_column_detail(bound.table, col),
-                        documentation: Some(column_hover_markdown(bound.table, col)),
-                        sort_priority: 1,
-                    });
+                push_keywords(&mut items, &mut seen, pl, &words, "Next clause", 3);
+            }
+        }
+        Clause::On | Clause::Where | Clause::Having => {
+            if clause == Clause::On && prev_kw == "ON" && scope.bound_tables.len() >= 2 {
+                push_fk_join_conditions(&mut items, &mut seen, &scope, pl, true);
+            }
+            if prev_kw == "IS" {
+                push_keywords(
+                    &mut items,
+                    &mut seen,
+                    pl,
+                    &["NULL", "NOT NULL"],
+                    "Predicate",
+                    0,
+                );
+            } else if operand {
+                let mut words = predicate_operators(engine);
+                match clause {
+                    Clause::On => {
+                        words.extend(join_keywords(engine));
+                        words.extend(["WHERE", "GROUP BY", "ORDER BY"]);
+                        words.extend(limit_keywords(engine));
+                    }
+                    Clause::Where => {
+                        words.extend(["GROUP BY", "ORDER BY"]);
+                        words.extend(limit_keywords(engine));
+                        words.push("UNION");
+                    }
+                    _ => {
+                        words.push("ORDER BY");
+                        words.extend(limit_keywords(engine));
+                    }
+                }
+                push_keywords(
+                    &mut items,
+                    &mut seen,
+                    pl,
+                    &words,
+                    "Operator / next clause",
+                    3,
+                );
+            } else {
+                if prev_kw == "NOT" {
+                    push_keywords(
+                        &mut items,
+                        &mut seen,
+                        pl,
+                        &["IN", "LIKE", "BETWEEN", "EXISTS"],
+                        "Predicate",
+                        0,
+                    );
+                }
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
+                if !pl.is_empty() {
+                    push_keywords(
+                        &mut items,
+                        &mut seen,
+                        pl,
+                        &["NOT", "EXISTS", "CASE"],
+                        "Expression",
+                        4,
+                    );
                 }
             }
         }
-
-        // Also offer tables & CTEs
-        for cte in &scope.ctes {
-            if matches_prefix(cte, &prefix_lower) && seen.insert(cte.to_lowercase()) {
-                items.push(SqlCompletion {
-                    label: cte.clone(),
-                    insert_text: cte.clone(),
-                    kind: CompletionKind::Cte,
-                    detail: "CTE".to_string(),
-                    documentation: None,
-                    sort_priority: 2,
-                });
+        Clause::GroupBy => {
+            if prev_kw == "GROUP" {
+                push_keywords(&mut items, &mut seen, pl, &["BY"], "Next keyword", 0);
+            } else if operand {
+                let mut words = vec!["HAVING", "ORDER BY"];
+                words.extend(limit_keywords(engine));
+                push_keywords(&mut items, &mut seen, pl, &words, "Next clause", 3);
+            } else {
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
             }
         }
-        for schema in schemas {
-            for tbl in &schema.tables {
-                if matches_prefix(&tbl.name, &prefix_lower) && seen.insert(tbl.name.to_lowercase())
-                {
-                    items.push(SqlCompletion {
-                        label: tbl.name.clone(),
-                        insert_text: tbl.name.clone(),
-                        kind: if tbl.kind == opengrip_core::TableKind::Table {
-                            CompletionKind::Table
-                        } else {
-                            CompletionKind::View
-                        },
-                        detail: format!("{} ({} cols)", tbl.kind.badge(), tbl.columns.len()),
-                        documentation: Some(table_hover_markdown(tbl)),
-                        sort_priority: 2,
-                    });
+        Clause::OrderBy => {
+            if prev_kw == "ORDER" {
+                push_keywords(&mut items, &mut seen, pl, &["BY"], "Next keyword", 0);
+            } else if operand {
+                let mut words: Vec<&str> = Vec::new();
+                if !matches!(prev_kw.as_str(), "ASC" | "DESC") {
+                    words.extend(["ASC", "DESC"]);
                 }
+                if engine != EngineKind::MySql {
+                    words.extend(["NULLS FIRST", "NULLS LAST"]);
+                }
+                words.extend(limit_keywords(engine));
+                push_keywords(&mut items, &mut seen, pl, &words, "Sort / next clause", 3);
+            } else {
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
+            }
+        }
+        Clause::Limit => {
+            if operand
+                && engine != EngineKind::Oracle
+                && prev_text.bytes().all(|b| b.is_ascii_digit())
+            {
+                push_keywords(&mut items, &mut seen, pl, &["OFFSET"], "Next clause", 3);
+            }
+        }
+        Clause::Set => {
+            if operand {
+                push_keywords(&mut items, &mut seen, pl, &["WHERE"], "Next clause", 3);
+            } else {
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
+            }
+        }
+        Clause::Values => {
+            push_functions(&mut items, &mut seen, pl, engine);
+        }
+        Clause::Paren => {
+            if operand {
+                let mut words = predicate_operators(engine);
+                words.push("AS");
+                push_keywords(&mut items, &mut seen, pl, &words, "Operator", 3);
+            } else {
+                if prev_text == "(" && !pl.is_empty() {
+                    push_keywords(&mut items, &mut seen, pl, &["DISTINCT"], "Modifier", 0);
+                }
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
+                if !pl.is_empty() {
+                    push_keywords(
+                        &mut items,
+                        &mut seen,
+                        pl,
+                        &["SELECT", "CASE", "NOT"],
+                        "Expression",
+                        4,
+                    );
+                }
+            }
+        }
+        Clause::With => {
+            if prev_kw == "WITH" {
+                push_keywords(&mut items, &mut seen, pl, &["RECURSIVE"], "Modifier", 0);
+            } else if prev_text == ")" {
+                push_keywords(&mut items, &mut seen, pl, &["SELECT"], "Main query", 0);
+            }
+        }
+        Clause::Other => {
+            if prev_kw == "TABLE" && matches!(first_kw.as_str(), "ALTER" | "DROP" | "TRUNCATE") {
+                push_tables(&mut items, &mut seen, &scope, schemas, pl);
             }
         }
     }
 
-    // 3b. SQL Live Templates (DataGrip-style abbreviations like `sel`, `cte`, `upd`, `crt`)
-    if !prefix_lower.is_empty() && !expecting_table {
-        for &(abbrev, body, desc) in SQL_LIVE_TEMPLATES {
-            if matches_prefix(abbrev, &prefix_lower) && seen.insert(format!("tpl:{abbrev}")) {
-                items.push(SqlCompletion {
-                    label: format!("{abbrev}  →  {}", body.lines().next().unwrap_or(body)),
-                    insert_text: body.to_string(),
-                    kind: CompletionKind::InsertSnippet,
-                    detail: desc.to_string(),
-                    documentation: Some(format!("```sql\n{body}\n```")),
-                    sort_priority: 2,
-                });
+    items.sort_by(|a, b| {
+        a.sort_priority
+            .cmp(&b.sort_priority)
+            .then_with(|| {
+                let a_starts = a.label.to_ascii_lowercase().starts_with(pl);
+                let b_starts = b.label.to_ascii_lowercase().starts_with(pl);
+                b_starts.cmp(&a_starts)
+            })
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    items.truncate(40);
+
+    CompletionResult {
+        replace_start: word_start,
+        items,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clause detection & engine-aware suggestion helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clause {
+    Start,
+    Select,
+    Returning,
+    From,
+    Join,
+    On,
+    Where,
+    GroupBy,
+    Having,
+    OrderBy,
+    Limit,
+    Set,
+    Update,
+    Into,
+    Values,
+    Delete,
+    Paren,
+    With,
+    Other,
+}
+
+fn statement_first_keyword(toks_before: &[Tok<'_>]) -> String {
+    let stmt_start = toks_before
+        .iter()
+        .rposition(|t| t.text == ";")
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    toks_before
+        .get(stmt_start)
+        .map(|t| t.text.to_ascii_uppercase())
+        .unwrap_or_default()
+}
+
+/// Determine which SQL clause the cursor sits in (innermost parenthesis level).
+fn detect_clause(toks_before: &[Tok<'_>]) -> Clause {
+    let stmt_start = toks_before
+        .iter()
+        .rposition(|t| t.text == ";")
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let toks = &toks_before[stmt_start..];
+    let mut stack: Vec<Clause> = vec![Clause::Start];
+
+    for (i, tok) in toks.iter().enumerate() {
+        let up = tok.text.to_ascii_uppercase();
+        let top = *stack.last().unwrap_or(&Clause::Start);
+        match up.as_str() {
+            "(" => {
+                let next = match top {
+                    Clause::Values | Clause::Into => top,
+                    _ => Clause::Paren,
+                };
+                stack.push(next);
+                continue;
+            }
+            ")" => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let new_clause = if top == Clause::Paren && up != "SELECT" {
+            None
+        } else {
+            match up.as_str() {
+                "SELECT" => Some(Clause::Select),
+                "FROM" if top != Clause::Paren => Some(Clause::From),
+                "JOIN" => Some(Clause::Join),
+                "ON" if top != Clause::Other => Some(Clause::On),
+                "WHERE" => Some(Clause::Where),
+                "GROUP" => Some(Clause::GroupBy),
+                "HAVING" => Some(Clause::Having),
+                "ORDER" => Some(Clause::OrderBy),
+                "LIMIT" | "OFFSET" | "FETCH" => Some(Clause::Limit),
+                "SET" => Some(Clause::Set),
+                "UPDATE" if i == 0 || top == Clause::Start => Some(Clause::Update),
+                "INTO" => Some(Clause::Into),
+                "VALUES" => Some(Clause::Values),
+                "DELETE" => Some(Clause::Delete),
+                "RETURNING" => Some(Clause::Returning),
+                "WITH" if top == Clause::Start => Some(Clause::With),
+                "UNION" | "INTERSECT" | "EXCEPT" => Some(Clause::Start),
+                "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE"
+                    if top == Clause::Start =>
+                {
+                    Some(Clause::Other)
+                }
+                "EXPLAIN" if top == Clause::Start => Some(Clause::Start),
+                _ => None,
+            }
+        };
+        if let Some(c) = new_clause {
+            if let Some(slot) = stack.last_mut() {
+                *slot = c;
             }
         }
     }
+    *stack.last().unwrap_or(&Clause::Start)
+}
 
-    // 4. SQL functions & keywords
-    for &(func, desc) in SQL_FUNCTIONS {
-        if matches_prefix(func, &prefix_lower) && seen.insert(func.to_lowercase()) {
+/// True when the previous token completes an operand (identifier, literal, `)`),
+/// meaning the next token is an operator or the start of the next clause.
+fn is_operand(tok: &str, clause: Clause) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let first = tok.as_bytes()[0];
+    if first == b'\'' || first == b'"' || first.is_ascii_digit() {
+        return true;
+    }
+    if tok == ")" {
+        return true;
+    }
+    if tok == "*" {
+        return matches!(clause, Clause::Select | Clause::Returning);
+    }
+    if !is_ident_like(tok) {
+        return false;
+    }
+    const NON_OPERAND: &[&str] = &[
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "JOIN",
+        "ON",
+        "AND",
+        "OR",
+        "NOT",
+        "IN",
+        "IS",
+        "LIKE",
+        "ILIKE",
+        "BETWEEN",
+        "EXISTS",
+        "ANY",
+        "ALL",
+        "SOME",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "BY",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "DISTINCT",
+        "AS",
+        "SET",
+        "VALUES",
+        "INTO",
+        "UPDATE",
+        "DELETE",
+        "INSERT",
+        "WITH",
+        "RECURSIVE",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "OUTER",
+        "CROSS",
+        "NATURAL",
+        "USING",
+        "RETURNING",
+        "TABLE",
+        "FETCH",
+        "FIRST",
+        "NEXT",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "TRUNCATE",
+        "EXPLAIN",
+        "ANALYZE",
+        "NULLS",
+    ];
+    !NON_OPERAND.contains(&tok.to_ascii_uppercase().as_str())
+}
+
+fn statement_starters(engine: EngineKind) -> Vec<&'static str> {
+    let mut v = vec![
+        "SELECT",
+        "INSERT INTO",
+        "UPDATE",
+        "DELETE FROM",
+        "WITH",
+        "CREATE TABLE",
+        "ALTER TABLE",
+        "DROP TABLE",
+        "TRUNCATE TABLE",
+    ];
+    match engine {
+        EngineKind::Postgres | EngineKind::MySql | EngineKind::DuckDb => {
+            v.push("EXPLAIN ANALYZE");
+            v.push("EXPLAIN");
+        }
+        EngineKind::Sqlite | EngineKind::LibSql => v.push("EXPLAIN QUERY PLAN"),
+        EngineKind::Oracle => v.push("EXPLAIN PLAN FOR"),
+        EngineKind::ClickHouse => v.push("EXPLAIN"),
+    }
+    v
+}
+
+fn join_keywords(engine: EngineKind) -> Vec<&'static str> {
+    let mut v = vec![
+        "JOIN",
+        "INNER JOIN",
+        "LEFT JOIN",
+        "RIGHT JOIN",
+        "CROSS JOIN",
+    ];
+    if engine != EngineKind::MySql {
+        v.push("FULL OUTER JOIN");
+    }
+    v
+}
+
+fn limit_keywords(engine: EngineKind) -> Vec<&'static str> {
+    match engine {
+        EngineKind::Oracle => vec!["FETCH FIRST 10 ROWS ONLY"],
+        _ => vec!["LIMIT"],
+    }
+}
+
+fn predicate_operators(engine: EngineKind) -> Vec<&'static str> {
+    let mut v = vec![
+        "AND",
+        "OR",
+        "IN",
+        "NOT",
+        "LIKE",
+        "BETWEEN",
+        "IS NULL",
+        "IS NOT NULL",
+    ];
+    if matches!(
+        engine,
+        EngineKind::Postgres | EngineKind::DuckDb | EngineKind::ClickHouse
+    ) {
+        v.push("ILIKE");
+    }
+    v
+}
+
+fn engine_functions(engine: EngineKind) -> Vec<(&'static str, &'static str)> {
+    let mut v: Vec<(&'static str, &'static str)> = vec![
+        ("COUNT(*)", "Aggregate row count"),
+        ("COUNT()", "Count non-NULL values"),
+        ("SUM()", "Sum of numeric values"),
+        ("AVG()", "Average of numeric values"),
+        ("MIN()", "Minimum value"),
+        ("MAX()", "Maximum value"),
+        ("COALESCE()", "First non-NULL expression"),
+        ("NULLIF()", "Returns NULL if two arguments are equal"),
+        ("LOWER()", "Lowercase string"),
+        ("UPPER()", "Uppercase string"),
+        ("LENGTH()", "String length"),
+        ("ABS()", "Absolute value"),
+        ("ROUND()", "Round a number"),
+        ("CAST()", "Convert a value to another type"),
+        ("TRIM()", "Trim whitespace"),
+        ("SUBSTR()", "Substring"),
+    ];
+    let extra: &[(&'static str, &'static str)] = match engine {
+        EngineKind::Postgres => &[
+            ("NOW()", "Current timestamp"),
+            ("DATE_TRUNC()", "Truncate timestamp to precision"),
+            ("JSONB_AGG()", "Aggregate values into a JSONB array"),
+            ("STRING_AGG()", "Concatenate values with a separator"),
+            ("ARRAY_AGG()", "Aggregate values into an array"),
+            ("TO_CHAR()", "Format a value as text"),
+            ("EXTRACT()", "Extract a date/time field"),
+            ("GENERATE_SERIES()", "Generate a series of values"),
+        ],
+        EngineKind::MySql => &[
+            ("NOW()", "Current timestamp"),
+            ("IFNULL()", "Replace NULL with a value"),
+            ("CONCAT()", "Concatenate strings"),
+            ("DATE_FORMAT()", "Format a date"),
+            ("CURDATE()", "Current date"),
+            ("GROUP_CONCAT()", "Concatenate group values"),
+            ("JSON_EXTRACT()", "Extract data from JSON"),
+        ],
+        EngineKind::Oracle => &[
+            ("NVL()", "Replace NULL with a value"),
+            ("SYSDATE", "Current date and time"),
+            ("TO_CHAR()", "Convert to text"),
+            ("TO_DATE()", "Convert text to date"),
+            ("LISTAGG()", "Concatenate group values"),
+            ("ROWNUM", "Row number pseudo-column"),
+        ],
+        EngineKind::Sqlite | EngineKind::LibSql => &[
+            ("IFNULL()", "Replace NULL with a value"),
+            ("DATETIME()", "Date and time value"),
+            ("STRFTIME()", "Format a date/time"),
+            ("GROUP_CONCAT()", "Concatenate group values"),
+            ("JSON_EXTRACT()", "Extract data from JSON"),
+        ],
+        EngineKind::DuckDb => &[
+            ("NOW()", "Current timestamp"),
+            ("DATE_TRUNC()", "Truncate timestamp to precision"),
+            ("STRING_AGG()", "Concatenate values with a separator"),
+            ("LIST()", "Aggregate values into a list"),
+            ("STRFTIME()", "Format a date/time"),
+        ],
+        EngineKind::ClickHouse => &[
+            ("now()", "Current timestamp"),
+            ("toDate()", "Convert to Date"),
+            ("toStartOfDay()", "Round down to day start"),
+            ("uniq()", "Approximate distinct count"),
+            ("groupArray()", "Aggregate values into an array"),
+            ("arrayJoin()", "Unfold an array into rows"),
+        ],
+    };
+    v.extend_from_slice(extra);
+    v
+}
+
+fn push_keywords(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    prefix_lower: &str,
+    words: &[&str],
+    detail: &str,
+    priority: u8,
+) {
+    for &kw in words {
+        if kw.to_ascii_lowercase().starts_with(prefix_lower)
+            && seen.insert(format!("kw:{}", kw.to_ascii_lowercase()))
+        {
+            items.push(SqlCompletion {
+                label: kw.to_string(),
+                insert_text: kw.to_string(),
+                kind: CompletionKind::Keyword,
+                detail: detail.to_string(),
+                documentation: None,
+                sort_priority: priority,
+            });
+        }
+    }
+}
+
+fn push_functions(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    prefix_lower: &str,
+    engine: EngineKind,
+) {
+    for (func, desc) in engine_functions(engine) {
+        if func.to_ascii_lowercase().starts_with(prefix_lower)
+            && seen.insert(format!("fn:{}", func.to_ascii_lowercase()))
+        {
             items.push(SqlCompletion {
                 label: func.to_string(),
                 insert_text: func.to_string(),
@@ -807,29 +1225,155 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
             });
         }
     }
-    for &kw in SQL_KEYWORDS {
-        if matches_prefix(kw, &prefix_lower) && seen.insert(kw.to_lowercase()) {
+}
+
+fn push_scope_columns(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    scope: &QueryScope<'_>,
+    schemas: &[SchemaInfo],
+    prefix_lower: &str,
+    priority: u8,
+) {
+    if scope.bound_tables.is_empty() {
+        // No FROM yet: only offer columns from any table once the user typed a prefix.
+        if prefix_lower.is_empty() {
+            return;
+        }
+        for schema in schemas {
+            for tbl in &schema.tables {
+                for col in &tbl.columns {
+                    if col.name.to_ascii_lowercase().starts_with(prefix_lower)
+                        && seen.insert(format!("col:{}", col.name.to_ascii_lowercase()))
+                    {
+                        items.push(SqlCompletion {
+                            label: col.name.clone(),
+                            insert_text: col.name.clone(),
+                            kind: CompletionKind::Column,
+                            detail: format!("{} · {}", tbl.name, format_column_detail(tbl, col)),
+                            documentation: Some(column_hover_markdown(tbl, col)),
+                            sort_priority: priority + 1,
+                        });
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let multi = scope.bound_tables.len() > 1;
+    for bound in &scope.bound_tables {
+        for col in &bound.table.columns {
+            let label = if multi {
+                format!("{}.{}", bound.alias, col.name)
+            } else {
+                col.name.clone()
+            };
+            if (matches_prefix(&col.name, prefix_lower) || matches_prefix(&label, prefix_lower))
+                && seen.insert(format!("col:{}", label.to_ascii_lowercase()))
+            {
+                items.push(SqlCompletion {
+                    label: label.clone(),
+                    insert_text: label,
+                    kind: CompletionKind::Column,
+                    detail: format_column_detail(bound.table, col),
+                    documentation: Some(column_hover_markdown(bound.table, col)),
+                    sort_priority: priority,
+                });
+            }
+        }
+    }
+}
+
+fn push_tables(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    scope: &QueryScope<'_>,
+    schemas: &[SchemaInfo],
+    prefix_lower: &str,
+) {
+    for cte in &scope.ctes {
+        if matches_prefix(cte, prefix_lower) && seen.insert(cte.to_lowercase()) {
             items.push(SqlCompletion {
-                label: kw.to_string(),
-                insert_text: kw.to_string(),
-                kind: CompletionKind::Keyword,
-                detail: "SQL keyword".to_string(),
+                label: cte.clone(),
+                insert_text: cte.clone(),
+                kind: CompletionKind::Cte,
+                detail: "CTE".to_string(),
                 documentation: None,
-                sort_priority: 4,
+                sort_priority: 1,
             });
         }
     }
+    for schema in schemas {
+        for tbl in &schema.tables {
+            if matches_prefix(&tbl.name, prefix_lower)
+                && seen.insert(tbl.qualified_name().to_lowercase())
+            {
+                let rows_hint = tbl
+                    .row_estimate
+                    .map(|n| format!(" · ~{n} rows"))
+                    .unwrap_or_default();
+                items.push(SqlCompletion {
+                    label: tbl.name.clone(),
+                    insert_text: tbl.name.clone(),
+                    kind: if tbl.kind == opengrip_core::TableKind::Table {
+                        CompletionKind::Table
+                    } else {
+                        CompletionKind::View
+                    },
+                    detail: format!("{}{rows_hint}", tbl.kind.badge()),
+                    documentation: Some(table_hover_markdown(tbl)),
+                    sort_priority: 1,
+                });
+            }
+        }
+    }
+    if schemas.len() > 1 {
+        for schema in schemas {
+            if matches_prefix(&schema.name, prefix_lower)
+                && seen.insert(format!("schema:{}", schema.name.to_lowercase()))
+            {
+                items.push(SqlCompletion {
+                    label: schema.name.clone(),
+                    insert_text: schema.name.clone(),
+                    kind: CompletionKind::Schema,
+                    detail: format!("schema · {} objects", schema.tables.len()),
+                    documentation: None,
+                    sort_priority: 2,
+                });
+            }
+        }
+    }
+}
 
-    items.sort_by(|a, b| {
-        a.sort_priority
-            .cmp(&b.sort_priority)
-            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
-    });
-    items.truncate(40);
-
-    CompletionResult {
-        replace_start: word_start,
-        items,
+fn push_fk_join_conditions(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    scope: &QueryScope<'_>,
+    prefix_lower: &str,
+    after_on: bool,
+) {
+    let Some(newest) = scope.bound_tables.last() else {
+        return;
+    };
+    for other in &scope.bound_tables[..scope.bound_tables.len() - 1] {
+        for (expr, desc) in fk_join_expressions(newest, other) {
+            let insert = if after_on {
+                expr.clone()
+            } else {
+                format!("ON {expr}")
+            };
+            if matches_prefix(&insert, prefix_lower) && seen.insert(insert.clone()) {
+                items.push(SqlCompletion {
+                    label: insert.clone(),
+                    insert_text: insert,
+                    kind: CompletionKind::JoinSnippet,
+                    detail: desc,
+                    documentation: None,
+                    sort_priority: 0,
+                });
+            }
+        }
     }
 }
 
@@ -1111,6 +1655,9 @@ fn table_hover_markdown(tbl: &TableInfo) -> String {
         out.push_str(&format!(" · ~{n} rows"));
     }
     out.push_str("\n\n");
+    if let Some(c) = tbl.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+        out.push_str(&format!("_{c}_\n\n"));
+    }
     for col in tbl.columns.iter().take(12) {
         let mut tags = Vec::new();
         if col.is_primary_key {
@@ -1160,11 +1707,28 @@ fn column_hover_markdown(tbl: &TableInfo, col: &opengrip_core::ColumnInfo) -> St
     }
     out.push_str(&attrs.join(" · "));
 
+    if let Some(c) = col.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+        out.push_str(&format!("\n\n_{c}_"));
+    }
     if let Some(fk) = tbl.foreign_key_for_column(&col.name) {
         out.push_str(&format!(
             "\n\nForeign Key: `{}.{}` → `{}.{}`",
             tbl.name, fk.column, fk.target_table, fk.target_column
         ));
+    }
+    let idxs = tbl.indexes_for_column(&col.name);
+    if !idxs.is_empty() {
+        let names: Vec<String> = idxs
+            .iter()
+            .map(|ix| {
+                if ix.is_unique {
+                    format!("`{}` (unique)", ix.name)
+                } else {
+                    format!("`{}`", ix.name)
+                }
+            })
+            .collect();
+        out.push_str(&format!("\n\nIndexes: {}", names.join(", ")));
     }
     out
 }
@@ -1321,6 +1885,7 @@ mod tests {
                             nullable: false,
                             is_primary_key: true,
                             default_value: None,
+                            comment: None,
                         },
                         ColumnInfo {
                             name: "name".to_string(),
@@ -1328,12 +1893,14 @@ mod tests {
                             nullable: false,
                             is_primary_key: false,
                             default_value: None,
+                            comment: None,
                         },
                     ],
                     foreign_keys: vec![],
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: Some(3),
+                    comment: None,
                 },
                 TableInfo {
                     schema: "main".to_string(),
@@ -1346,6 +1913,7 @@ mod tests {
                             nullable: false,
                             is_primary_key: true,
                             default_value: None,
+                            comment: None,
                         },
                         ColumnInfo {
                             name: "org_id".to_string(),
@@ -1353,6 +1921,7 @@ mod tests {
                             nullable: false,
                             is_primary_key: false,
                             default_value: None,
+                            comment: None,
                         },
                         ColumnInfo {
                             name: "slug".to_string(),
@@ -1360,6 +1929,7 @@ mod tests {
                             nullable: false,
                             is_primary_key: false,
                             default_value: None,
+                            comment: None,
                         },
                     ],
                     foreign_keys: vec![ForeignKeyInfo {
@@ -1371,6 +1941,7 @@ mod tests {
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: Some(6),
+                    comment: None,
                 },
             ],
             routines: vec![],
@@ -1382,7 +1953,7 @@ mod tests {
     fn resolves_alias_dot_completions_even_mid_query() {
         let schemas = sample_schemas();
         let sql = "SELECT p. FROM projects p";
-        let res = complete_sql(sql, 9, &schemas);
+        let res = complete_sql(sql, 9, &schemas, EngineKind::Postgres);
         let labels: Vec<&str> = res.items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"slug"));
         assert!(labels.contains(&"org_id"));
@@ -1393,7 +1964,7 @@ mod tests {
     fn suggests_fk_join_on_expression() {
         let schemas = sample_schemas();
         let sql = "SELECT * FROM projects p JOIN organizations o ON ";
-        let res = complete_sql(sql, sql.len(), &schemas);
+        let res = complete_sql(sql, sql.len(), &schemas, EngineKind::Postgres);
         assert!(
             res.items
                 .iter()
@@ -1408,7 +1979,7 @@ mod tests {
 
         // 1. After `INSERT INTO `
         let sql1 = "INSERT INTO pro";
-        let res1 = complete_sql(sql1, sql1.len(), &schemas);
+        let res1 = complete_sql(sql1, sql1.len(), &schemas, EngineKind::Postgres);
         assert!(res1.items.iter().any(|i| {
             i.kind == CompletionKind::InsertSnippet
                 && i.insert_text == "projects (id, org_id, slug) VALUES (0, 0, '')"
@@ -1416,7 +1987,7 @@ mod tests {
 
         // 2. Right after `INSERT INTO projects `
         let sql2 = "INSERT INTO projects ";
-        let res2 = complete_sql(sql2, sql2.len(), &schemas);
+        let res2 = complete_sql(sql2, sql2.len(), &schemas, EngineKind::Postgres);
         assert_eq!(res2.items[0].kind, CompletionKind::InsertSnippet);
         assert_eq!(
             res2.items[0].insert_text,
@@ -1425,7 +1996,7 @@ mod tests {
 
         // 3. Inside column list `INSERT INTO projects (id, `
         let sql3 = "INSERT INTO projects (id, ";
-        let res3 = complete_sql(sql3, sql3.len(), &schemas);
+        let res3 = complete_sql(sql3, sql3.len(), &schemas, EngineKind::Postgres);
         assert!(res3.items.iter().any(|i| {
             i.kind == CompletionKind::InsertSnippet
                 && i.insert_text == "org_id, slug) VALUES (0, 0, '')"
@@ -1439,6 +2010,89 @@ mod tests {
         assert!(col_labels.contains(&"org_id"));
         assert!(col_labels.contains(&"slug"));
         assert!(!col_labels.contains(&"id"));
+    }
+
+    fn labels_of(sql: &str, engine: EngineKind) -> Vec<(String, CompletionKind)> {
+        let schemas = sample_schemas();
+        complete_sql(sql, sql.len(), &schemas, engine)
+            .items
+            .into_iter()
+            .map(|i| (i.label, i.kind))
+            .collect()
+    }
+
+    #[test]
+    fn select_list_suggests_only_fields_and_functions() {
+        let got = labels_of("SELECT  FROM projects", EngineKind::Postgres);
+        // Cursor placed right after `SELECT ` (before FROM)
+        let sql = "SELECT  FROM projects";
+        let schemas = sample_schemas();
+        let res = complete_sql(sql, 7, &schemas, EngineKind::Postgres);
+        let kinds: Vec<CompletionKind> = res.items.iter().map(|i| i.kind).collect();
+        assert!(kinds.contains(&CompletionKind::Column));
+        assert!(
+            !res.items
+                .iter()
+                .any(|i| i.label == "WHERE" || i.label == "JOIN")
+        );
+        assert!(!res.items.iter().any(|i| i.kind == CompletionKind::Table));
+        drop(got);
+    }
+
+    #[test]
+    fn keywords_only_appear_where_valid() {
+        // After a completed select item only FROM / AS are valid keywords.
+        let after_item = labels_of("SELECT id ", EngineKind::Postgres);
+        assert!(after_item.iter().any(|(l, _)| l == "FROM"));
+        assert!(
+            !after_item
+                .iter()
+                .any(|(l, k)| *k == CompletionKind::Column && l == "id")
+        );
+
+        // After FROM only tables.
+        let after_from = labels_of("SELECT * FROM ", EngineKind::Postgres);
+        assert!(after_from.iter().any(|(l, _)| l == "projects"));
+        assert!(
+            !after_from
+                .iter()
+                .any(|(_, k)| *k == CompletionKind::Keyword)
+        );
+
+        // After a table: next-clause keywords, no tables.
+        let after_table = labels_of("SELECT * FROM projects ", EngineKind::Postgres);
+        assert!(after_table.iter().any(|(l, _)| l == "WHERE"));
+        assert!(!after_table.iter().any(|(_, k)| *k == CompletionKind::Table));
+
+        // WHERE expects columns, not tables/statement keywords.
+        let in_where = labels_of("SELECT * FROM projects WHERE ", EngineKind::Postgres);
+        assert!(in_where.iter().any(|(l, _)| l == "slug"));
+        assert!(!in_where.iter().any(|(l, _)| l == "SELECT" || l == "FROM"));
+    }
+
+    #[test]
+    fn suggestions_are_engine_specific() {
+        let pg = labels_of("SELECT * FROM projects WHERE slug ", EngineKind::Postgres);
+        assert!(pg.iter().any(|(l, _)| l == "ILIKE"));
+        let my = labels_of("SELECT * FROM projects WHERE slug ", EngineKind::MySql);
+        assert!(!my.iter().any(|(l, _)| l == "ILIKE"));
+
+        let ora = labels_of("SELECT * FROM projects ", EngineKind::Oracle);
+        assert!(!ora.iter().any(|(l, _)| l == "LIMIT"));
+        assert!(ora.iter().any(|(l, _)| l.starts_with("FETCH FIRST")));
+
+        let ora_fn = labels_of("SELECT n", EngineKind::Oracle);
+        assert!(ora_fn.iter().any(|(l, _)| l == "NVL()"));
+        let pg_fn = labels_of("SELECT n", EngineKind::Postgres);
+        assert!(!pg_fn.iter().any(|(l, _)| l == "NVL()"));
+    }
+
+    #[test]
+    fn statement_start_suggests_statement_keywords() {
+        let start = labels_of("", EngineKind::Sqlite);
+        assert!(start.iter().any(|(l, _)| l == "SELECT"));
+        assert!(start.iter().any(|(l, _)| l == "EXPLAIN QUERY PLAN"));
+        assert!(!start.iter().any(|(_, k)| *k == CompletionKind::Column));
     }
 
     #[test]

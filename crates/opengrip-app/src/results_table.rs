@@ -1,15 +1,224 @@
-use crate::assets::{UiIcon, render_ui_icon};
+use crate::assets::{SchemaObjectIcon, UiIcon, render_object_icon, render_ui_icon};
 use crate::themes::DataGripTokens;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use opengrip_core::{CellSelection, CellValue, QueryResult};
+use opengrip_core::{CellSelection, CellValue, QueryResult, TableInfo};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone)]
+struct ColumnTooltipData {
+    table_name: Option<String>,
+    col_name: String,
+    data_type: String,
+    is_pk: bool,
+    fk_target: Option<String>,
+    nullable: Option<bool>,
+    default_value: Option<String>,
+    indexes: Vec<(String, bool)>,
+    comment: Option<String>,
+}
+
+struct ColumnHeaderTooltip {
+    data: ColumnTooltipData,
+}
+
+impl ColumnHeaderTooltip {
+    fn build(data: ColumnTooltipData, cx: &mut App) -> AnyView {
+        cx.new(|_| Self { data }).into()
+    }
+}
+
+impl Render for ColumnHeaderTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = &self.data;
+        let header_title = match &d.table_name {
+            Some(tbl) => format!("{tbl}.{}", d.col_name),
+            None => d.col_name.clone(),
+        };
+
+        v_flex()
+            .max_w(px(340.))
+            .p_2p5()
+            .gap_1p5()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            // Column name + type
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().popover_foreground)
+                            .child(header_title),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(cx.theme().secondary)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(d.data_type.clone()),
+                    ),
+            )
+            // Key & constraint pills
+            .when(
+                d.is_pk
+                    || d.fk_target.is_some()
+                    || d.nullable.is_some()
+                    || d.default_value.is_some(),
+                |col| {
+                    let mut badges = h_flex().flex_wrap().gap_1().items_center();
+                    if d.is_pk {
+                        badges = badges.child(
+                            h_flex()
+                                .px_1p5()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded_sm()
+                                .bg(rgb(0xe0a526).opacity(0.18))
+                                .border_1()
+                                .border_color(rgb(0xe0a526).opacity(0.5))
+                                .child(render_object_icon(
+                                    SchemaObjectIcon::Key,
+                                    10.,
+                                    rgb(0xe0a526).into(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe0a526))
+                                        .child("PRIMARY KEY"),
+                                ),
+                        );
+                    }
+                    if let Some(fk) = &d.fk_target {
+                        badges = badges.child(
+                            h_flex()
+                                .px_1p5()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded_sm()
+                                .bg(cx.theme().info.opacity(0.16))
+                                .border_1()
+                                .border_color(cx.theme().info.opacity(0.45))
+                                .child(render_ui_icon(UiIcon::ForeignKey, 10., cx.theme().info))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().info)
+                                        .child(format!("FK → {fk}")),
+                                ),
+                        );
+                    }
+                    if let Some(nullable) = d.nullable {
+                        badges = badges.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if nullable { "NULLABLE" } else { "NOT NULL" }),
+                        );
+                    }
+                    if let Some(def) = &d.default_value {
+                        badges = badges.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("DEFAULT {def}")),
+                        );
+                    }
+                    col.child(badges)
+                },
+            )
+            // Indexes
+            .when(!d.indexes.is_empty(), |col| {
+                let idx_text = d
+                    .indexes
+                    .iter()
+                    .map(|(name, uniq)| {
+                        if *uniq {
+                            format!("{name} (UNIQUE)")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                col.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(render_object_icon(
+                            SchemaObjectIcon::Index,
+                            10.,
+                            cx.theme().muted_foreground,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Index: {idx_text}")),
+                        ),
+                )
+            })
+            // Column comment
+            .when_some(d.comment.clone(), |col, comment| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_size(px(11.))
+                        .text_color(cx.theme().foreground)
+                        .child(comment),
+                )
+            })
+            // Hint
+            .child(
+                div()
+                    .pt_0p5()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_size(px(10.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Click to sort · Right-click to pin · ⇧+Right-click to hide"),
+            )
+    }
+}
+
 pub struct QueryTableDelegate {
     result: QueryResult,
+    table_info: Option<TableInfo>,
     row_offset: usize,
     columns: Vec<Column>,
     visible_data_cols: Vec<usize>,
@@ -30,6 +239,7 @@ impl QueryTableDelegate {
     pub fn empty() -> Self {
         Self {
             result: QueryResult::empty(0),
+            table_info: None,
             row_offset: 0,
             columns: Vec::new(),
             visible_data_cols: Vec::new(),
@@ -45,6 +255,10 @@ impl QueryTableDelegate {
             is_dragging_rows: false,
             font_size: 12.0,
         }
+    }
+
+    pub fn set_table_info(&mut self, table_info: Option<TableInfo>) {
+        self.table_info = table_info;
     }
 
     pub fn set_font_size(&mut self, size: f32) {
@@ -408,11 +622,57 @@ impl TableDelegate for QueryTableDelegate {
             && (0..row_count.min(3)).all(|r| self.selection.contains(r, data_col))
             && self.selection.contains(row_count - 1, data_col);
 
+        let col_info = self.table_info.as_ref().and_then(|t| t.column(&meta.name));
+        let fk_info = self
+            .table_info
+            .as_ref()
+            .and_then(|t| t.foreign_key_for_column(&meta.name));
+        let idx_infos = self
+            .table_info
+            .as_ref()
+            .map(|t| t.indexes_for_column(&meta.name))
+            .unwrap_or_default();
+        let is_pk = col_info.is_some_and(|c| c.is_primary_key);
+        let is_fk = fk_info.is_some();
+        let is_indexed = !idx_infos.is_empty();
+
+        let tooltip_data = ColumnTooltipData {
+            table_name: self.table_info.as_ref().map(|t| t.qualified_name()),
+            col_name: meta.name.clone(),
+            data_type: col_info
+                .map(|c| c.data_type.to_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| meta.type_name.to_lowercase()),
+            is_pk,
+            fk_target: fk_info.map(|fk| {
+                if fk.target_schema.is_empty() || fk.target_schema == "main" {
+                    format!("{}.{}", fk.target_table, fk.target_column)
+                } else {
+                    format!(
+                        "{}.{}.{}",
+                        fk.target_schema, fk.target_table, fk.target_column
+                    )
+                }
+            }),
+            nullable: col_info.map(|c| c.nullable),
+            default_value: col_info.and_then(|c| c.default_value.clone()),
+            indexes: idx_infos
+                .iter()
+                .map(|ix| (ix.name.clone(), ix.is_unique))
+                .collect(),
+            comment: col_info.and_then(|c| c.comment.clone()),
+        };
+
         h_flex()
+            .id(SharedString::from(format!(
+                "res-th-{data_col}-{}",
+                meta.name
+            )))
             .w_full()
-            .gap_1p5()
+            .gap_1()
             .items_center()
             .overflow_hidden()
+            .tooltip(move |_, cx| ColumnHeaderTooltip::build(tooltip_data.clone(), cx))
             .when(col_fully_selected, |el| {
                 el.px_1().rounded_sm().bg(cx.theme().primary.opacity(0.18))
             })
@@ -447,6 +707,23 @@ impl TableDelegate for QueryTableDelegate {
             )
             .when(is_frozen, |row| {
                 row.child(render_ui_icon(UiIcon::PinFilled, 11., cx.theme().primary))
+            })
+            .when(is_pk, |row| {
+                row.child(render_object_icon(
+                    SchemaObjectIcon::Key,
+                    11.,
+                    rgb(0xe0a526).into(),
+                ))
+            })
+            .when(is_fk, |row| {
+                row.child(render_ui_icon(UiIcon::ForeignKey, 11., cx.theme().info))
+            })
+            .when(!is_pk && !is_fk && is_indexed, |row| {
+                row.child(render_object_icon(
+                    SchemaObjectIcon::Index,
+                    10.,
+                    cx.theme().muted_foreground,
+                ))
             })
             .child(
                 div()

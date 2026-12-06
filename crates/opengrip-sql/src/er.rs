@@ -327,11 +327,13 @@ mod tests {
                         nullable: false,
                         is_primary_key: true,
                         default_value: None,
+                        comment: None,
                     }],
                     foreign_keys: vec![],
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: Some(3),
+                    comment: None,
                 },
                 TableInfo {
                     schema: "main".to_string(),
@@ -344,6 +346,7 @@ mod tests {
                             nullable: false,
                             is_primary_key: true,
                             default_value: None,
+                            comment: None,
                         },
                         ColumnInfo {
                             name: "org_id".to_string(),
@@ -351,6 +354,7 @@ mod tests {
                             nullable: false,
                             is_primary_key: false,
                             default_value: None,
+                            comment: None,
                         },
                     ],
                     foreign_keys: vec![ForeignKeyInfo {
@@ -362,6 +366,7 @@ mod tests {
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: Some(6),
+                    comment: None,
                 },
             ],
             routines: vec![],

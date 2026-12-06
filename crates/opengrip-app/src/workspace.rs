@@ -8,7 +8,7 @@ use crate::assets::{
 use crate::charts::{ChartKind, build_chart_svg, extract_chart_series, render_chart_canvas};
 use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
-use crate::sql_lsp::{SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
+use crate::sql_lsp::{SharedEngine, SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
 use crate::tabs::{
     OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
 };
@@ -287,6 +287,7 @@ pub struct OpenGripWorkspace {
     active_connection_id: Uuid,
     schemas: Vec<SchemaInfo>,
     shared_schemas: SharedSchemas,
+    shared_engine: SharedEngine,
     active_schema: Option<String>,
     schema_dropdown_pos: Option<Point<Pixels>>,
     databases: Vec<String>,
@@ -405,8 +406,10 @@ pub struct OpenGripWorkspace {
     transfer_status: Option<Result<String, String>>,
     detected_datagrip_dirs: Vec<DetectedDataGripDir>,
 
-    // Right-click Context Menu & Delete Confirmation for Sidebar Connections
+    // Right-click Context Menu & Delete Confirmation for Sidebar Connections & Tables
     conn_context_menu: Option<(Uuid, Point<Pixels>)>,
+    table_context_menu: Option<(TableInfo, Point<Pixels>)>,
+    pending_open_export_tab: Option<Uuid>,
     confirm_delete_connection: Option<Uuid>,
 
     // Results Copy Format Dropdown & DataGrip-style Export / Download Dialog
@@ -664,7 +667,11 @@ impl OpenGripWorkspace {
             .unwrap_or_default();
 
         let shared_schemas: SharedSchemas = Arc::new(RwLock::new(Vec::new()));
-        let sql_lsp = Rc::new(SqlLspProvider::new(Arc::clone(&shared_schemas)));
+        let shared_engine: SharedEngine = Arc::new(RwLock::new(EngineKind::Sqlite));
+        let sql_lsp = Rc::new(SqlLspProvider::new(
+            Arc::clone(&shared_schemas),
+            Arc::clone(&shared_engine),
+        ));
 
         let valid_conn_ids: HashSet<Uuid> = connections.iter().map(|c| c.config.id).collect();
         let saved_consoles = store.list_consoles(None).unwrap_or_default();
@@ -1024,6 +1031,7 @@ impl OpenGripWorkspace {
             active_connection_id: demo_id,
             schemas: Vec::new(),
             shared_schemas,
+            shared_engine,
             active_schema: None,
             schema_dropdown_pos: None,
             databases: Vec::new(),
@@ -1122,6 +1130,8 @@ impl OpenGripWorkspace {
             transfer_status: None,
             detected_datagrip_dirs: Vec::new(),
             conn_context_menu: None,
+            table_context_menu: None,
+            pending_open_export_tab: None,
             confirm_delete_connection: None,
             copy_format,
             copy_include_headers: true,
@@ -1558,6 +1568,7 @@ impl OpenGripWorkspace {
             || self.tab_context_menu.is_some()
             || self.history_context_menu.is_some()
             || self.conn_context_menu.is_some()
+            || self.table_context_menu.is_some()
             || self.copy_format_menu_pos.is_some()
             || self.database_dropdown_pos.is_some()
             || self.schema_dropdown_pos.is_some()
@@ -1591,6 +1602,7 @@ impl OpenGripWorkspace {
         self.ollama_dropdown_open_settings = false;
         self.ollama_dropdown_open_sidebar = false;
         self.conn_context_menu = None;
+        self.table_context_menu = None;
         self.editor_context_menu = None;
         self.tab_context_menu = None;
         self.history_context_menu = None;
@@ -3599,6 +3611,9 @@ impl OpenGripWorkspace {
         if let Ok(mut guard) = self.shared_schemas.write() {
             *guard = ordered;
         }
+        if let Ok(mut guard) = self.shared_engine.write() {
+            *guard = self.active_engine();
+        }
     }
 
     fn toggle_schema_visibility(&mut self, schema_name: String, cx: &mut Context<Self>) {
@@ -4402,6 +4417,9 @@ impl OpenGripWorkspace {
 
         if entry.driver.is_some() {
             self.active_connection_id = id;
+            if let Ok(mut guard) = self.shared_engine.write() {
+                *guard = entry.config.engine();
+            }
             self.ensure_active_tab_for_connection(id, window, cx);
             self.schemas.clear();
             self.active_schema = None;
@@ -5606,6 +5624,41 @@ impl OpenGripWorkspace {
         self.export_is_fetching_all = false;
         self.show_export_modal = true;
         self.refresh_export_preview(window, cx);
+        cx.notify();
+    }
+
+    fn open_export_modal_all_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.export_format = self.copy_format;
+        self.export_include_headers = self.copy_include_headers;
+        self.export_selected_only = false;
+        self.export_all_no_limit = true;
+        self.export_is_fetching_all = false;
+        self.show_export_modal = true;
+        self.refresh_export_preview(window, cx);
+        cx.notify();
+    }
+
+    fn export_table_from_explorer(
+        &mut self,
+        table: TableInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_loaded = self.active_tab().kind == TabKind::TableViewer
+            && self
+                .active_tab()
+                .table_info
+                .as_ref()
+                .is_some_and(|t| t.schema == table.schema && t.name == table.name)
+            && !self.active_tab().is_running
+            && self.active_tab().active_result().is_some();
+        if already_loaded {
+            self.open_export_modal_all_rows(window, cx);
+            return;
+        }
+        self.preview_table(&table, window, cx);
+        self.pending_open_export_tab = Some(self.active_tab().id);
         cx.notify();
     }
 
@@ -15455,6 +15508,335 @@ impl OpenGripWorkspace {
                     ),
             )
     }
+    fn render_table_context_menu(
+        &self,
+        table: &TableInfo,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let engine = self.active_engine();
+        let qname = table.qualified_name();
+        let quoted_tbl = qualified_table(&table.schema, &table.name, engine);
+        let is_table = table.kind == TableKind::Table;
+
+        let tbl_open = table.clone();
+        let tbl_export = table.clone();
+        let tbl_ddl = table.clone();
+        let tbl_copy_ddl = table.clone();
+        let tbl_import = table.clone();
+        let qname_copy = qname.clone();
+
+        let cols_select = if table.columns.is_empty() {
+            "*".to_string()
+        } else {
+            table
+                .columns
+                .iter()
+                .map(|c| quote_ident_for(&c.name, engine))
+                .collect::<Vec<_>>()
+                .join(",\n    ")
+        };
+        let select_sql = format!("SELECT\n    {cols_select}\nFROM {quoted_tbl}\nLIMIT 500;\n");
+        let select_title = format!("select_{}.sql", table.name);
+
+        let insert_cols = table
+            .columns
+            .iter()
+            .map(|c| quote_ident_for(&c.name, engine))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert_vals = table
+            .columns
+            .iter()
+            .map(|c| {
+                let dt = c.data_type.to_ascii_uppercase();
+                if dt.contains("BOOL") {
+                    "false"
+                } else if dt.contains("INT")
+                    || dt.contains("SERIAL")
+                    || dt.contains("NUM")
+                    || dt.contains("DEC")
+                    || dt.contains("FLOAT")
+                    || dt.contains("DOUBLE")
+                {
+                    "0"
+                } else if c.nullable {
+                    "NULL"
+                } else {
+                    "''"
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert_sql =
+            format!("INSERT INTO {quoted_tbl} ({insert_cols})\nVALUES ({insert_vals});\n");
+        let insert_title = format!("insert_{}.sql", table.name);
+
+        let mut menu = v_flex()
+            .id("table-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(230.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(qname.clone()),
+            )
+            .child(div().my_0p5().w_full().h(px(1.)).bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("tbl-ctx-open")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.table_context_menu = None;
+                        ws.preview_table(&tbl_open, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("▶ Open Data"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tbl-ctx-export")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.table_context_menu = None;
+                        ws.export_table_from_explorer(tbl_export.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⬇ Export Data…"),
+                    ),
+            )
+            .child(div().my_0p5().w_full().h(px(1.)).bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("tbl-ctx-gen-select")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.table_context_menu = None;
+                        ws.open_sql_in_new_tab(
+                            select_title.clone(),
+                            select_sql.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("Generate SELECT in Console"),
+                    ),
+            );
+
+        if is_table && !table.columns.is_empty() {
+            menu = menu.child(
+                h_flex()
+                    .id("tbl-ctx-gen-insert")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.table_context_menu = None;
+                        ws.open_sql_in_new_tab(
+                            insert_title.clone(),
+                            insert_sql.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("Generate INSERT in Console"),
+                    ),
+            );
+        }
+
+        menu = menu
+            .child(div().my_0p5().w_full().h(px(1.)).bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("tbl-ctx-copy-name")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.table_context_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(qname_copy.clone()));
+                        ws.status_notice = Some(format!("Copied `{qname_copy}`"));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("Copy Name"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tbl-ctx-view-ddl")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.table_context_menu = None;
+                        ws.open_ddl_modal(tbl_ddl.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("View DDL…"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tbl-ctx-copy-ddl")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.table_context_menu = None;
+                        let ddl = generate_table_ddl(&tbl_copy_ddl, engine);
+                        cx.write_to_clipboard(ClipboardItem::new_string(ddl));
+                        ws.status_notice =
+                            Some(format!("Copied DDL for {}", tbl_copy_ddl.qualified_name()));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("Copy DDL"),
+                    ),
+            );
+
+        if is_table {
+            menu = menu
+                .child(div().my_0p5().w_full().h(px(1.)).bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .id("tbl-ctx-import-csv")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.table_context_menu = None;
+                            ws.preview_table(&tbl_import, window, cx);
+                            ws.import_csv_into_active_table(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⬆ Import CSV…"),
+                        ),
+                );
+        }
+
+        menu = menu
+            .child(div().my_0p5().w_full().h(px(1.)).bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("tbl-ctx-refresh")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.table_context_menu = None;
+                        ws.refresh_schema(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("↻ Refresh Schema"),
+                    ),
+            );
+
+        div()
+            .id("table-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.table_context_menu = None;
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.table_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
     fn render_sidebar_table_node(
         &self,
         table: &TableInfo,
@@ -15472,6 +15854,7 @@ impl OpenGripWorkspace {
         let table_for_preview = table.clone();
         let table_for_dblclick = table.clone();
         let table_for_ddl = table.clone();
+        let table_for_ctx = table.clone();
         let node_key_toggle = node_key.clone();
         let cols_key_auto = cols_key.clone();
 
@@ -15504,6 +15887,16 @@ impl OpenGripWorkspace {
                         cx.notify();
                     }
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                        ws.selected_table = Some(table_for_ctx.qualified_name());
+                        ws.conn_context_menu = None;
+                        ws.table_context_menu = Some((table_for_ctx.clone(), ev.position));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(
                     h_flex()
                         .gap_1()
@@ -20061,6 +20454,18 @@ impl Render for OpenGripWorkspace {
             self.pending_focus_results = false;
             self.results_focus_handle.focus(window, cx);
         }
+        if let Some(target_tab_id) = self.pending_open_export_tab {
+            if let Some(tab) = self.tabs.iter().find(|t| t.id == target_tab_id) {
+                if !tab.is_running && tab.active_result().is_some() {
+                    self.pending_open_export_tab = None;
+                    self.open_export_modal_all_rows(window, cx);
+                } else if !tab.is_running && tab.last_error.is_some() {
+                    self.pending_open_export_tab = None;
+                }
+            } else {
+                self.pending_open_export_tab = None;
+            }
+        }
         // Lazily hydrate Query Parameters modal inputs when opened without a Window reference
         if self.show_params_modal
             && self.param_inputs.is_empty()
@@ -20362,6 +20767,9 @@ impl Render for OpenGripWorkspace {
                 } else if ws.conn_context_menu.is_some() {
                     ws.conn_context_menu = None;
                     cx.notify();
+                } else if ws.table_context_menu.is_some() {
+                    ws.table_context_menu = None;
+                    cx.notify();
                 } else if ws.confirm_delete_connection.is_some() {
                     ws.confirm_delete_connection = None;
                     cx.notify();
@@ -20560,6 +20968,9 @@ impl Render for OpenGripWorkspace {
                                 })
                                 .when_some(self.conn_context_menu, |d, (conn_id, pos)| {
                                     d.child(self.render_connection_context_menu(conn_id, pos, cx))
+                                })
+                                .when_some(self.table_context_menu.as_ref(), |d, (tbl, pos)| {
+                                    d.child(self.render_table_context_menu(tbl, *pos, cx))
                                 })
                                 .when_some(self.copy_format_menu_pos, |d, pos| {
                                     d.child(self.render_copy_format_menu(pos, cx))

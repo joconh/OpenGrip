@@ -246,6 +246,12 @@ const UI_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" v
   <path d="M4.25 6L8 9.75L11.75 6"/>
 </svg>"#;
 
+const UI_FOREIGN_KEY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6.8 9.2l2.4-2.4"/>
+  <path d="M5.5 6.8L3.7 8.6a2.3 2.3 0 0 0 3.3 3.3l1.8-1.8"/>
+  <path d="M10.5 9.2l1.8-1.8a2.3 2.3 0 0 0-3.3-3.3L7.2 5.9"/>
+</svg>"#;
+
 pub struct OpenGripAssets;
 
 impl AssetSource for OpenGripAssets {
@@ -306,6 +312,7 @@ impl AssetSource for OpenGripAssets {
             "icons/ui/save.svg" => Ok(Some(Cow::Borrowed(UI_SAVE_SVG))),
             "icons/ui/chevron_right.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_RIGHT_SVG))),
             "icons/ui/chevron_down.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_DOWN_SVG))),
+            "icons/ui/foreign_key.svg" => Ok(Some(Cow::Borrowed(UI_FOREIGN_KEY_SVG))),
             _ => gpui_kit::assets::Assets.load(path),
         }
     }
@@ -394,6 +401,7 @@ pub enum UiIcon {
     Save,
     ChevronRight,
     ChevronDown,
+    ForeignKey,
 }
 
 impl UiIcon {
@@ -436,6 +444,7 @@ impl UiIcon {
         Self::Save,
         Self::ChevronRight,
         Self::ChevronDown,
+        Self::ForeignKey,
     ];
 
     pub fn path(self) -> &'static str {
@@ -477,6 +486,7 @@ impl UiIcon {
             Self::Save => "icons/ui/save.svg",
             Self::ChevronRight => "icons/ui/chevron_right.svg",
             Self::ChevronDown => "icons/ui/chevron_down.svg",
+            Self::ForeignKey => "icons/ui/foreign_key.svg",
         }
     }
 }

@@ -24,6 +24,8 @@ pub struct ColumnInfo {
     pub nullable: bool,
     pub is_primary_key: bool,
     pub default_value: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +78,8 @@ pub struct TableInfo {
     #[serde(default)]
     pub triggers: Vec<TriggerInfo>,
     pub row_estimate: Option<i64>,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 impl TableInfo {
@@ -91,6 +95,22 @@ impl TableInfo {
         self.foreign_keys
             .iter()
             .find(|fk| fk.column.eq_ignore_ascii_case(column))
+    }
+
+    /// Indexes (excluding the primary-key index) that include `column`.
+    pub fn indexes_for_column(&self, column: &str) -> Vec<&IndexInfo> {
+        self.indexes
+            .iter()
+            .filter(|ix| {
+                !ix.is_primary && ix.columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+            })
+            .collect()
+    }
+
+    pub fn column(&self, name: &str) -> Option<&ColumnInfo> {
+        self.columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 }
 

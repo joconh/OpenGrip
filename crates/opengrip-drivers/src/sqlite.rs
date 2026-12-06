@@ -158,6 +158,7 @@ impl DatabaseDriver for SqliteDriver {
                             nullable: not_null == 0,
                             is_primary_key: pk > 0,
                             default_value,
+                            comment: None,
                         })
                     })
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?
@@ -269,6 +270,7 @@ impl DatabaseDriver for SqliteDriver {
                     indexes,
                     triggers,
                     row_estimate,
+                    comment: None,
                 });
             }
 

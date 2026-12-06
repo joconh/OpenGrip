@@ -412,7 +412,9 @@ impl QueryTab {
                 Some(cs) => (cs.dirty_cells_map(), cs.deleted_rows_set()),
                 None => Default::default(),
             };
+            let table_info = self.table_info.clone();
             self.table_state.update(cx, |table, cx| {
+                table.delegate_mut().set_table_info(table_info);
                 table.delegate_mut().set_result_with_offset(res, row_offset);
                 table.delegate_mut().set_overlays(dirty, deleted);
                 table.refresh(cx);
