@@ -267,6 +267,10 @@ pub struct OpenGripWorkspace {
     history_context_menu: Option<(i64, Point<Pixels>)>,
     history_detail_entry: Option<QueryHistoryEntry>,
     history_detail_editor: Entity<EditorState>,
+    editor_context_menu: Option<Point<Pixels>>,
+    tab_context_menu: Option<(Uuid, Point<Pixels>)>,
+    renaming_tab_id: Option<Uuid>,
+    tab_rename_input: Entity<InputState>,
 
     // Cell Inspector & Inline Editor
     show_inspector: bool,
@@ -683,6 +687,7 @@ impl OpenGripWorkspace {
         let insert_row_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let history_detail_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let tab_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("console.sql"));
         let ddl_add_col_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
         let ddl_add_col_type = cx.new(|cx| {
@@ -916,6 +921,13 @@ impl OpenGripWorkspace {
                 }
             }
         });
+        let tab_rename_sub = cx.subscribe(&tab_rename_input, |ws, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                && ws.renaming_tab_id.is_some()
+            {
+                ws.commit_rename_tab(cx);
+            }
+        });
 
         let settings_max_rows_sub =
             cx.subscribe(&settings_max_rows_input, |ws, inp, ev: &InputEvent, cx| {
@@ -974,6 +986,10 @@ impl OpenGripWorkspace {
             history_context_menu: None,
             history_detail_entry: None,
             history_detail_editor,
+            editor_context_menu: None,
+            tab_context_menu: None,
+            renaming_tab_id: None,
+            tab_rename_input,
             show_inspector: false,
             inspector_editor,
             inline_edit_active: false,
@@ -1147,6 +1163,7 @@ impl OpenGripWorkspace {
                 pal_sub,
                 insp_sub,
                 ai_prompt_sub,
+                tab_rename_sub,
                 host_sub,
                 port_sub,
                 db_sub,
@@ -8853,7 +8870,9 @@ impl OpenGripWorkspace {
 
         let mut tab_strip = h_flex().h_full().items_center().overflow_hidden();
         for (idx, tab) in conn_tabs {
+            let tab_id = tab.id;
             let is_active = idx == self.active_tab_idx;
+            let is_renaming = self.renaming_tab_id == Some(tab_id);
             let env_tag = self
                 .connection_by_id(tab.connection_id)
                 .map(|c| c.config.environment)
@@ -8888,9 +8907,21 @@ impl OpenGripWorkspace {
                                 s.bg(cx.theme().list_hover)
                             }
                         })
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.select_tab(idx, window, cx);
+                        .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                ws.start_rename_tab(tab_id, window, cx);
+                            } else {
+                                ws.select_tab(idx, window, cx);
+                            }
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                ws.tab_context_menu = Some((tab_id, ev.position));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
                         .child(if tab.kind == TabKind::TableViewer {
                             render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
@@ -8898,7 +8929,15 @@ impl OpenGripWorkspace {
                         } else {
                             render_ui_icon(UiIcon::SqlFile, 12., cx.theme().info).into_any_element()
                         })
-                        .child(
+                        .child(if is_renaming {
+                            div()
+                                .id(SharedString::from(format!("rename-tab-box-{}", tab.id)))
+                                .w(px(130.))
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(Input::new(&self.tab_rename_input).xsmall())
+                                .into_any_element()
+                        } else {
                             div()
                                 .text_xs()
                                 .font_weight(if is_active {
@@ -8911,8 +8950,9 @@ impl OpenGripWorkspace {
                                 } else {
                                     cx.theme().tab_foreground
                                 })
-                                .child(tab.title.clone()),
-                        )
+                                .child(tab.title.clone())
+                                .into_any_element()
+                        })
                         .when(pending_n > 0, |el| {
                             el.child(
                                 div()
@@ -9409,11 +9449,25 @@ impl OpenGripWorkspace {
                     .w_full()
                     .overflow_hidden()
                     .child(
-                        div().flex_1().h_full().p_1().overflow_hidden().child(
-                            Editor::new(&active_tab.editor_state)
-                                .bordered(false)
-                                .h(relative(1.)),
-                        ),
+                        div()
+                            .id("sql-editor-surface")
+                            .flex_1()
+                            .h_full()
+                            .p_1()
+                            .overflow_hidden()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                    ws.editor_context_menu = Some(ev.position);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                Editor::new(&active_tab.editor_state)
+                                    .bordered(false)
+                                    .h(relative(1.)),
+                            ),
                     )
                     .when_some(split_tab_editor, |row, (split_title, split_ed)| {
                         row.child(div().w(px(1.)).h_full().bg(cx.theme().border))
@@ -10285,6 +10339,531 @@ impl OpenGripWorkspace {
                     .child(rows),
             )
             .into_any_element()
+    }
+
+    fn start_rename_tab(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.title.clone())
+        else {
+            return;
+        };
+        self.renaming_tab_id = Some(tab_id);
+        self.tab_rename_input.update(cx, |inp, cx| {
+            inp.set_value(title, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.renaming_tab_id.take() else {
+            return;
+        };
+        let new_title = self.tab_rename_input.read(cx).value().trim().to_string();
+        if !new_title.is_empty() {
+            let mut renamed_conn = None;
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.title = new_title.clone();
+                renamed_conn = Some(tab.connection_id);
+            }
+            if let Some(conn_id) = renamed_conn {
+                self.persist_consoles_for_connection(conn_id, cx);
+                self.status_notice = Some(format!("Renamed console tab to '{new_title}'"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn duplicate_tab(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((title, sql)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| (t.title.clone(), t.editor_state.read(cx).value().to_string()))
+        else {
+            return;
+        };
+        let copy_title = if let Some(stem) = title.strip_suffix(".sql") {
+            format!("{stem}-copy.sql")
+        } else {
+            format!("{title} (Copy)")
+        };
+        self.open_sql_in_new_tab(&copy_title, sql, window, cx);
+    }
+
+    fn close_other_tabs(&mut self, keep_tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(conn_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == keep_tab_id)
+            .map(|t| t.connection_id)
+        else {
+            return;
+        };
+        self.tabs
+            .retain(|t| t.connection_id != conn_id || t.id == keep_tab_id);
+        if let Some(new_idx) = self.tabs.iter().position(|t| t.id == keep_tab_id) {
+            self.active_tab_idx = new_idx;
+            self.active_tab_by_conn.insert(conn_id, keep_tab_id);
+        }
+        if self
+            .split_editor_tab_id
+            .is_some_and(|sid| !self.tabs.iter().any(|t| t.id == sid))
+        {
+            self.split_editor_tab_id = None;
+        }
+        self.persist_consoles_for_connection(conn_id, cx);
+        cx.notify();
+    }
+
+    fn close_tabs_to_right(&mut self, pivot_tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(pivot_pos) = self.tabs.iter().position(|t| t.id == pivot_tab_id) else {
+            return;
+        };
+        let conn_id = self.tabs[pivot_pos].connection_id;
+        let to_remove: HashSet<Uuid> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i > pivot_pos && t.connection_id == conn_id)
+            .map(|(_, t)| t.id)
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        let prev_active_id = self.tabs.get(self.active_tab_idx).map(|t| t.id);
+        self.tabs.retain(|t| !to_remove.contains(&t.id));
+        if let Some(idx) = prev_active_id
+            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid))
+            .or_else(|| self.tabs.iter().position(|t| t.id == pivot_tab_id))
+        {
+            self.active_tab_idx = idx;
+            let active_id = self.tabs[idx].id;
+            self.active_tab_by_conn.insert(conn_id, active_id);
+        }
+        if self
+            .split_editor_tab_id
+            .is_some_and(|sid| !self.tabs.iter().any(|t| t.id == sid))
+        {
+            self.split_editor_tab_id = None;
+        }
+        self.persist_consoles_for_connection(conn_id, cx);
+        cx.notify();
+    }
+
+    fn render_editor_context_menu(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        let item_row = |id: &'static str, label: &'static str, shortcut: &'static str, cx: &App| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().list_hover))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(label),
+                )
+                .when(!shortcut.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(shortcut),
+                    )
+                })
+        };
+
+        let menu = v_flex()
+            .id("editor-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(235.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                item_row("ed-ctx-run", "▶ Run Statement", "⌘↵", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.run_active_tab_smart(cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-run-all", "▶▶ Run Full Script", "⌘⇧↵", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.run_active_tab_full_script(cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-explain", "Explain Query Plan", "⌘E", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.explain_active_query(cx);
+                    },
+                )),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                item_row("ed-ctx-cut", "Cut", "⌘X", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        window.dispatch_action(Box::new(gpui_kit::component::input::Cut), cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-copy", "Copy", "⌘C", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        let sel = ws
+                            .active_tab()
+                            .editor_state
+                            .read(cx)
+                            .selected_text()
+                            .to_string();
+                        if !sel.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        } else {
+                            let full = ws.active_tab().editor_state.read(cx).value().to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(full));
+                        }
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        ws.status_notice = Some("Copied SQL to clipboard".to_string());
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-paste", "Paste", "⌘V", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-select-all", "Select All", "⌘A", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                item_row("ed-ctx-format", "Format SQL", "⌘⌥L", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.format_active_sql(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-expand", "Expand SELECT *", "", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.refactor_expand_select_star(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-qualify", "Qualify Columns", "", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.refactor_qualify_columns(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-cte", "Extract Subquery to CTE", "", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.refactor_extract_cte(window, cx);
+                    },
+                )),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                item_row("ed-ctx-save", "Save SQL Script", "⌘S", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.save_active_tab_script(window, cx);
+                    },
+                )),
+            );
+
+        div()
+            .id("editor-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    fn render_tab_context_menu(
+        &self,
+        tab_id: Uuid,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((tab_idx, tab)) = self.tabs.iter().enumerate().find(|(_, t)| t.id == tab_id)
+        else {
+            return div().id("tab-ctx-empty");
+        };
+        let conn_id = tab.connection_id;
+        let conn_tabs: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.connection_id == conn_id)
+            .map(|(i, _)| i)
+            .collect();
+        let can_close = conn_tabs.len() > 1;
+        let has_right = conn_tabs.iter().any(|&i| i > tab_idx);
+
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        let mut menu = v_flex()
+            .id("tab-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(210.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("tab-ctx-rename")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.tab_context_menu = None;
+                        ws.start_rename_tab(tab_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("✎ Rename Tab"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("2× Click"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tab-ctx-duplicate")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.tab_context_menu = None;
+                        ws.duplicate_tab(tab_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⧉ Duplicate Tab"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tab-ctx-new")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.tab_context_menu = None;
+                        ws.new_console_tab(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("+ New SQL Console"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("⌘T"),
+                    ),
+            );
+
+        if can_close {
+            menu = menu
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .id("tab-ctx-close")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.tab_context_menu = None;
+                            ws.close_tab(tab_idx, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("✕ Close Tab"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘W"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("tab-ctx-close-others")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.tab_context_menu = None;
+                            ws.close_other_tabs(tab_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Close Other Tabs"),
+                        ),
+                );
+            if has_right {
+                menu = menu.child(
+                    h_flex()
+                        .id("tab-ctx-close-right")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.tab_context_menu = None;
+                            ws.close_tabs_to_right(tab_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Close Tabs to the Right"),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("tab-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
     }
 
     fn delete_history_entry(&mut self, entry_id: i64, cx: &mut Context<Self>) {
@@ -18090,6 +18669,15 @@ impl Render for OpenGripWorkspace {
                 } else if ws.copy_format_menu_pos.is_some() {
                     ws.copy_format_menu_pos = None;
                     cx.notify();
+                } else if ws.renaming_tab_id.is_some() {
+                    ws.renaming_tab_id = None;
+                    cx.notify();
+                } else if ws.editor_context_menu.is_some() {
+                    ws.editor_context_menu = None;
+                    cx.notify();
+                } else if ws.tab_context_menu.is_some() {
+                    ws.tab_context_menu = None;
+                    cx.notify();
                 } else if ws.history_context_menu.is_some() {
                     ws.history_context_menu = None;
                     cx.notify();
@@ -18321,6 +18909,12 @@ impl Render for OpenGripWorkspace {
             })
             .when_some(self.confirm_delete_connection, |this, conn_id| {
                 this.child(self.render_delete_connection_confirm_modal(conn_id, cx))
+            })
+            .when_some(self.editor_context_menu, |this, pos| {
+                this.child(self.render_editor_context_menu(pos, cx))
+            })
+            .when_some(self.tab_context_menu, |this, (tab_id, pos)| {
+                this.child(self.render_tab_context_menu(tab_id, pos, cx))
             })
             .when_some(self.history_detail_entry.as_ref(), |this, entry| {
                 this.child(self.render_history_detail_modal(entry, cx))
