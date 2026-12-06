@@ -4,8 +4,9 @@ use crate::keychain::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
-use opengrip_core::{ConnectionConfig, ConnectionTarget, EngineKind, SshAuth};
-use rusqlite::{Connection, params};
+use opengrip_core::{ConnectionConfig, ConnectionTarget, EngineKind, SchemaInfo, SshAuth};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -70,7 +71,24 @@ CREATE TABLE IF NOT EXISTS ai_history (
 
 CREATE INDEX IF NOT EXISTS idx_ai_history_created_at
     ON ai_history (created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS connection_metadata_cache (
+    connection_id TEXT PRIMARY KEY,
+    databases_json TEXT NOT NULL,
+    active_database TEXT,
+    schemas_by_db_json TEXT NOT NULL,
+    active_schema TEXT,
+    updated_at TEXT NOT NULL
+);
 "#;
+
+#[derive(Debug, Clone, Default)]
+pub struct CachedConnectionMetadata {
+    pub databases: Vec<String>,
+    pub active_database: Option<String>,
+    pub schemas_by_db: HashMap<String, Vec<SchemaInfo>>,
+    pub active_schema: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedConsole {
@@ -679,6 +697,83 @@ impl WorkspaceStore {
 
         Ok(())
     }
+
+    pub fn save_connection_metadata_cache(
+        &self,
+        connection_id: Uuid,
+        cache: &CachedConnectionMetadata,
+    ) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("WorkspaceStore mutex poisoned"))?;
+        let dbs_json = serde_json::to_string(&cache.databases)?;
+        let schemas_json = serde_json::to_string(&cache.schemas_by_db)?;
+        let now = Utc::now().to_rfc3339();
+        guard.execute(
+            "INSERT INTO connection_metadata_cache
+                (connection_id, databases_json, active_database, schemas_by_db_json, active_schema, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(connection_id) DO UPDATE SET
+                databases_json = excluded.databases_json,
+                active_database = excluded.active_database,
+                schemas_by_db_json = excluded.schemas_by_db_json,
+                active_schema = excluded.active_schema,
+                updated_at = excluded.updated_at",
+            params![
+                connection_id.to_string(),
+                dbs_json,
+                cache.active_database,
+                schemas_json,
+                cache.active_schema,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_connection_metadata_cache(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<Option<CachedConnectionMetadata>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("WorkspaceStore mutex poisoned"))?;
+        let row: Option<(String, Option<String>, String, Option<String>)> = guard
+            .query_row(
+                "SELECT databases_json, active_database, schemas_by_db_json, active_schema
+                 FROM connection_metadata_cache
+                 WHERE connection_id = ?1",
+                params![connection_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((dbs_json, active_database, schemas_json, active_schema)) = row else {
+            return Ok(None);
+        };
+        let databases: Vec<String> = serde_json::from_str(&dbs_json).unwrap_or_default();
+        let schemas_by_db: HashMap<String, Vec<SchemaInfo>> =
+            serde_json::from_str(&schemas_json).unwrap_or_default();
+        Ok(Some(CachedConnectionMetadata {
+            databases,
+            active_database,
+            schemas_by_db,
+            active_schema,
+        }))
+    }
+
+    pub fn clear_connection_metadata_cache(&self, connection_id: Uuid) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("WorkspaceStore mutex poisoned"))?;
+        guard.execute(
+            "DELETE FROM connection_metadata_cache WHERE connection_id = ?1",
+            params![connection_id.to_string()],
+        )?;
+        Ok(())
+    }
 }
 
 fn db_secret_account(id: Uuid) -> String {
@@ -959,5 +1054,47 @@ mod tests {
 
         store.clear_ai_history().unwrap();
         assert!(store.list_ai_history(50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn persists_loads_and_clears_connection_metadata_cache() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let conn_id = Uuid::new_v4();
+        let mut schemas_by_db = HashMap::new();
+        schemas_by_db.insert(
+            "analytics".to_string(),
+            vec![SchemaInfo {
+                name: "public".to_string(),
+                tables: vec![],
+                routines: vec![],
+                sequences: vec![],
+            }],
+        );
+        let cache = CachedConnectionMetadata {
+            databases: vec!["analytics".to_string(), "postgres".to_string()],
+            active_database: Some("analytics".to_string()),
+            schemas_by_db,
+            active_schema: Some("public".to_string()),
+        };
+        store
+            .save_connection_metadata_cache(conn_id, &cache)
+            .unwrap();
+
+        let loaded = store
+            .load_connection_metadata_cache(conn_id)
+            .unwrap()
+            .expect("cache present");
+        assert_eq!(loaded.databases, vec!["analytics", "postgres"]);
+        assert_eq!(loaded.active_database.as_deref(), Some("analytics"));
+        assert_eq!(loaded.active_schema.as_deref(), Some("public"));
+        assert_eq!(loaded.schemas_by_db["analytics"][0].name, "public");
+
+        store.clear_connection_metadata_cache(conn_id).unwrap();
+        assert!(
+            store
+                .load_connection_metadata_cache(conn_id)
+                .unwrap()
+                .is_none()
+        );
     }
 }

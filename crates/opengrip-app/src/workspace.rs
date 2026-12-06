@@ -51,14 +51,14 @@ use opengrip_sql::{
     wrap_paginated_select,
 };
 use opengrip_storage::{
-    AiHistoryEntry, DetectedDataGripDir, GitRepoStatus, NativeDumpTools, NewAiHistoryEntry,
-    NewHistoryEntry, OpenGripPlugin, ParsedImportData, PasswordStorageBackend, QueryHistoryEntry,
-    SavedConsole, SavedScript, WorkspaceStore, build_import_inserts, build_sql_dump,
-    default_plugins_dir, default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools,
-    export_connections_json, git_stage_and_commit, git_status, import_connections_json,
-    import_from_datagrip_path, infer_create_table_sql, install_sample_plugin, list_scripts,
-    load_plugins, parse_github_release_json, parse_import_file, read_script, write_script,
-    write_xlsx_file,
+    AiHistoryEntry, CachedConnectionMetadata, DetectedDataGripDir, GitRepoStatus, NativeDumpTools,
+    NewAiHistoryEntry, NewHistoryEntry, OpenGripPlugin, ParsedImportData, PasswordStorageBackend,
+    QueryHistoryEntry, SavedConsole, SavedScript, WorkspaceStore, build_import_inserts,
+    build_sql_dump, default_plugins_dir, default_scripts_dir, detect_datagrip_dirs,
+    detect_native_dump_tools, export_connections_json, git_stage_and_commit, git_status,
+    import_connections_json, import_from_datagrip_path, infer_create_table_sql,
+    install_sample_plugin, list_scripts, load_plugins, parse_github_release_json,
+    parse_import_file, read_script, write_script, write_xlsx_file,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -859,6 +859,11 @@ impl OpenGripWorkspace {
 
         if let Ok(saved) = store.list_connections_lazy() {
             for cfg in saved {
+                let cached = store
+                    .load_connection_metadata_cache(cfg.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 connections.push(ConnectionEntry {
                     config: cfg,
                     driver: None,
@@ -866,10 +871,10 @@ impl OpenGripWorkspace {
                     auto_commit: true,
                     in_transaction: false,
                     uncommitted_changes: 0,
-                    cached_databases: Vec::new(),
-                    cached_active_database: None,
-                    cached_schemas_by_db: HashMap::new(),
-                    cached_active_schema: None,
+                    cached_databases: cached.databases,
+                    cached_active_database: cached.active_database,
+                    cached_schemas_by_db: cached.schemas_by_db,
+                    cached_active_schema: cached.active_schema,
                 });
             }
         }
@@ -5000,7 +5005,7 @@ impl OpenGripWorkspace {
                                 .or_else(|| ws.schemas.first())
                                 .map(|s| s.name.clone());
                         }
-                        // Persist databases & schemas in the per-connection cache until Refresh or Reconnect.
+                        // Persist databases & schemas in memory + SQLite disk cache until Refresh or Reconnect.
                         if let Some(entry) =
                             ws.connections.iter_mut().find(|c| c.config.id == target_id)
                         {
@@ -5010,6 +5015,7 @@ impl OpenGripWorkspace {
                             entry.cached_schemas_by_db.insert(db_key, schemas);
                             entry.cached_active_schema = ws.active_schema.clone();
                         }
+                        ws.persist_connection_metadata_cache(target_id);
                         // Auto-expand the active (or first) schema and its Tables folder so tables show immediately.
                         if let Some(focus_schema) = ws
                             .active_schema
@@ -5120,6 +5126,7 @@ impl OpenGripWorkspace {
                             entry.cached_schemas_by_db.insert(db_key, schemas);
                             entry.cached_active_schema = ws.active_schema.clone();
                         }
+                        ws.persist_connection_metadata_cache(target_id);
                         if let Some(ref focus_schema) = ws.active_schema {
                             ws.expanded_tables.insert(format!("schema:{focus_schema}"));
                             ws.expanded_tables
@@ -6122,6 +6129,22 @@ impl OpenGripWorkspace {
         self.connect_existing_entry(id, window, cx);
     }
 
+    fn persist_connection_metadata_cache(&self, conn_id: Uuid) {
+        let Some(entry) = self.connection_by_id(conn_id) else {
+            return;
+        };
+        if entry.is_demo {
+            return;
+        }
+        let cache = CachedConnectionMetadata {
+            databases: entry.cached_databases.clone(),
+            active_database: entry.cached_active_database.clone(),
+            schemas_by_db: entry.cached_schemas_by_db.clone(),
+            active_schema: entry.cached_active_schema.clone(),
+        };
+        let _ = self.store.save_connection_metadata_cache(conn_id, &cache);
+    }
+
     fn refresh_connection_metadata(
         &mut self,
         id: Uuid,
@@ -6131,6 +6154,7 @@ impl OpenGripWorkspace {
         if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
             entry.clear_schema_cache();
         }
+        let _ = self.store.clear_connection_metadata_cache(id);
         let is_connected = self
             .connection_by_id(id)
             .is_some_and(|e| e.driver.is_some());
@@ -6151,6 +6175,7 @@ impl OpenGripWorkspace {
     }
 
     fn reconnect_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.store.clear_connection_metadata_cache(id);
         if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
             entry.in_transaction = false;
             entry.uncommitted_changes = 0;
@@ -6180,7 +6205,6 @@ impl OpenGripWorkspace {
         entry.driver = None;
         entry.in_transaction = false;
         entry.uncommitted_changes = 0;
-        entry.clear_schema_cache();
 
         for tab in &mut self.tabs {
             if tab.connection_id == id {
@@ -6250,19 +6274,85 @@ impl OpenGripWorkspace {
                 ws.connecting_connection_id = None;
                 match outcome {
                     Ok(driver) => {
+                        let driver_db = driver.current_database();
+                        let engine = driver.engine();
+                        let mut restored_cache: Option<(
+                            Vec<String>,
+                            Option<String>,
+                            Vec<SchemaInfo>,
+                            Option<String>,
+                        )> = None;
                         if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == id) {
                             slot.driver = Some(driver);
                             slot.in_transaction = false;
                             slot.uncommitted_changes = 0;
+                            let candidate_key = driver_db
+                                .clone()
+                                .or_else(|| slot.cached_active_database.clone())
+                                .unwrap_or_default();
+                            if let Some(schemas) = slot
+                                .cached_schemas_by_db
+                                .get(&candidate_key)
+                                .or_else(|| {
+                                    slot.cached_active_database
+                                        .as_deref()
+                                        .and_then(|k| slot.cached_schemas_by_db.get(k))
+                                })
+                                .or_else(|| slot.cached_schemas_by_db.get(""))
+                                .cloned()
+                            {
+                                restored_cache = Some((
+                                    slot.cached_databases.clone(),
+                                    driver_db.or_else(|| slot.cached_active_database.clone()),
+                                    schemas,
+                                    slot.cached_active_schema.clone(),
+                                ));
+                            }
                         }
                         ws.active_connection_id = id;
+                        if let Ok(mut guard) = ws.shared_engine.write() {
+                            *guard = engine;
+                        }
                         ws.ensure_active_tab_for_connection(id, window, cx);
-                        ws.schemas.clear();
                         ws.expanded_tables.clear();
                         ws.selected_table = None;
                         ws.active_tab_mut().last_error = None;
-                        ws.status_notice = Some(format!("Connected to {name}"));
-                        ws.refresh_schema(cx);
+                        if let Some((dbs, active_db, schemas, active_schema)) = restored_cache {
+                            ws.databases = dbs;
+                            ws.active_database = active_db.clone();
+                            ws.schemas = schemas;
+                            ws.active_schema = active_schema.or_else(|| {
+                                ws.schemas
+                                    .iter()
+                                    .find(|s| s.name.eq_ignore_ascii_case("public"))
+                                    .or_else(|| ws.schemas.first())
+                                    .map(|s| s.name.clone())
+                            });
+                            if let Some(ref db_name) = active_db {
+                                ws.expanded_tables.insert(format!("db:{db_name}"));
+                            }
+                            if let Some(focus_schema) = ws
+                                .active_schema
+                                .clone()
+                                .or_else(|| ws.schemas.first().map(|s| s.name.clone()))
+                            {
+                                ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                                ws.expanded_tables
+                                    .insert(format!("folder:{focus_schema}:tables"));
+                            }
+                            ws.sync_shared_schemas();
+                            let active_id = ws.active_tab().id;
+                            ws.refresh_tab_diagnostics(active_id, cx);
+                            ws.status_notice =
+                                Some(format!("Connected to {name} (loaded from cache)"));
+                        } else {
+                            ws.schemas.clear();
+                            ws.databases.clear();
+                            ws.active_database = None;
+                            ws.active_schema = None;
+                            ws.status_notice = Some(format!("Connected to {name}"));
+                            ws.refresh_schema(cx);
+                        }
                         ws.reload_history(cx);
                     }
                     Err(err) => {
@@ -6290,6 +6380,7 @@ impl OpenGripWorkspace {
             return;
         }
         let _ = self.store.delete_connection(id);
+        let _ = self.store.clear_connection_metadata_cache(id);
         self.connections.retain(|c| c.config.id != id);
         for tab in &mut self.tabs {
             if tab.connection_id == id {

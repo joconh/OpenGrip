@@ -27,7 +27,7 @@ pub use keychain::{
     SwitchableSecretStore,
 };
 pub use scripts::{SavedScript, default_scripts_dir, list_scripts, read_script, write_script};
-pub use store::{SavedConsole, WorkspaceStore};
+pub use store::{CachedConnectionMetadata, SavedConsole, WorkspaceStore};
 pub use transfer::{
     ConnectionExportBundle, DataGripImportResult, DetectedDataGripDir, detect_datagrip_dirs,
     export_connections_json, import_connections_json, import_from_datagrip_path,
