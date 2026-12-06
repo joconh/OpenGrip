@@ -53,6 +53,9 @@ pub enum PaletteAction {
     ToggleResultsLayout,
     ToggleTranspose,
     InspectTableDdl,
+    OpenTableDesigner,
+    OpenDumpRestore,
+    OpenImportWizard,
     SaveScript,
     ToggleConnect,
     RefreshSchema,
@@ -123,6 +126,28 @@ pub fn build_palette_items(
         subtitle: "Diff two databases and preview ALTER/CREATE migration script".to_string(),
         shortcut: None,
         action: PaletteAction::OpenSchemaDiff,
+    });
+    candidates.push(PaletteItem {
+        category: "SCHEMA",
+        title: "Visual Table Designer (CREATE TABLE)".to_string(),
+        subtitle: "Design a new table with columns, PK, NOT NULL & live DDL preview".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenTableDesigner,
+    });
+    candidates.push(PaletteItem {
+        category: "BACKUP",
+        title: "Database Dump & SQL Restore".to_string(),
+        subtitle: "Export full schema + data SQL dump or restore from a .sql file".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenDumpRestore,
+    });
+    candidates.push(PaletteItem {
+        category: "IMPORT",
+        title: "Multi-Format Data Import Wizard (CSV / TSV / JSON / JSONL)".to_string(),
+        subtitle: "Preview columns, infer CREATE TABLE, and bulk-insert transactionally"
+            .to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenImportWizard,
     });
     candidates.push(PaletteItem {
         category: "SCHEMA",

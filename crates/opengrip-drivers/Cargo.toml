@@ -5,11 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["mysql", "duckdb", "clickhouse", "oracle"]
+default = ["mysql", "duckdb", "clickhouse", "oracle", "libsql"]
 mysql = ["dep:mysql_async"]
 duckdb = ["dep:duckdb"]
 clickhouse = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:base64"]
 oracle = ["dep:oracledb"]
+libsql = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util"]
 
 [dependencies]
 async-trait.workspace = true

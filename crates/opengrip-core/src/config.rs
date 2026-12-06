@@ -10,6 +10,7 @@ pub enum EngineKind {
     DuckDb,
     ClickHouse,
     Oracle,
+    LibSql,
 }
 
 impl EngineKind {
@@ -21,6 +22,7 @@ impl EngineKind {
             Self::DuckDb => "DuckDB",
             Self::ClickHouse => "ClickHouse",
             Self::Oracle => "Oracle",
+            Self::LibSql => "LibSQL / Turso",
         }
     }
 
@@ -32,6 +34,7 @@ impl EngineKind {
             Self::DuckDb => "DuckDB",
             Self::ClickHouse => "CH",
             Self::Oracle => "Oracle",
+            Self::LibSql => "LibSQL",
         }
     }
 
@@ -45,6 +48,7 @@ impl EngineKind {
             Self::MySql => Some(3306),
             Self::ClickHouse => Some(8123),
             Self::Oracle => Some(1521),
+            Self::LibSql => Some(443),
             Self::Sqlite | Self::DuckDb => None,
         }
     }
@@ -52,6 +56,7 @@ impl EngineKind {
     pub fn database_field_label(&self) -> &'static str {
         match self {
             Self::Oracle => "Service / SID",
+            Self::LibSql => "Auth Token / DB",
             _ => "Database",
         }
     }
@@ -103,6 +108,14 @@ impl StructuredConnectionFields {
                 user: "system".to_string(),
                 password: String::new(),
                 use_https: false,
+            },
+            EngineKind::LibSql => Self {
+                host: "mydb-org.turso.io".to_string(),
+                port: "443".to_string(),
+                database: String::new(),
+                user: "turso".to_string(),
+                password: String::new(),
+                use_https: true,
             },
             EngineKind::Sqlite | EngineKind::DuckDb => Self {
                 host: String::new(),
@@ -184,6 +197,33 @@ impl StructuredConnectionFields {
                     use_https,
                 }
             }
+            ConnectionTarget::LibSql { url, auth_token } => {
+                let (use_https, rest) = if let Some(r) = url.strip_prefix("libsql://") {
+                    (true, r)
+                } else if let Some(r) = url.strip_prefix("https://") {
+                    (true, r)
+                } else if let Some(r) = url.strip_prefix("http://") {
+                    (false, r)
+                } else {
+                    (true, url.as_str())
+                };
+                let rest = rest.trim_end_matches('/');
+                let (host, port) = match rest.rsplit_once(':') {
+                    Some((h, p)) => (h.to_string(), p.to_string()),
+                    None => (
+                        rest.to_string(),
+                        if use_https { "443" } else { "8080" }.to_string(),
+                    ),
+                };
+                Self {
+                    host,
+                    port,
+                    database: String::new(),
+                    user: "turso".to_string(),
+                    password: auth_token.clone(),
+                    use_https,
+                }
+            }
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {
                 Self::defaults_for(cfg.engine())
             }
@@ -196,6 +236,7 @@ impl StructuredConnectionFields {
             EngineKind::MySql => ConnectionConfig::from_mysql_uri("_", url).ok()?,
             EngineKind::ClickHouse => ConnectionConfig::from_clickhouse_url("_", url).ok()?,
             EngineKind::Oracle => ConnectionConfig::from_oracle_uri("_", url).ok()?,
+            EngineKind::LibSql => ConnectionConfig::from_libsql_url("_", url).ok()?,
             EngineKind::Sqlite | EngineKind::DuckDb => return None,
         };
         Some(Self::from_config(&cfg))
@@ -233,6 +274,18 @@ impl StructuredConnectionFields {
                 } else {
                     "http"
                 }
+            }
+            EngineKind::LibSql => {
+                let proto = if self.use_https { "libsql" } else { "http" };
+                let host_port = if port == "443" && proto == "libsql" {
+                    host.to_string()
+                } else {
+                    format!("{host}:{port}")
+                };
+                if password.is_empty() {
+                    return format!("{proto}://{host_port}");
+                }
+                return format!("{proto}://{host_port}?authToken={password}");
             }
             EngineKind::Sqlite | EngineKind::DuckDb => return String::new(),
         };
@@ -400,6 +453,11 @@ pub enum ConnectionTarget {
         user: String,
         #[serde(default)]
         password: String,
+    },
+    LibSql {
+        url: String,
+        #[serde(default)]
+        auth_token: String,
     },
 }
 
@@ -665,6 +723,43 @@ impl ConnectionConfig {
         })
     }
 
+    /// Parse a LibSQL / Turso URL such as `libsql://mydb-org.turso.io?authToken=...` or `http://127.0.0.1:8080`.
+    pub fn from_libsql_url(name: impl Into<String>, raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let (base_part, query_part) = match trimmed.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (trimmed, None),
+        };
+        if !(base_part.starts_with("libsql://")
+            || base_part.starts_with("https://")
+            || base_part.starts_with("http://"))
+        {
+            return Err("LibSQL URL must start with libsql://, https://, or http://".into());
+        }
+        let mut auth_token = String::new();
+        if let Some(q) = query_part {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("authtoken") || k.eq_ignore_ascii_case("token") {
+                        auth_token = v.to_string();
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::LibSql {
+                url: base_part.trim_end_matches('/').to_string(),
+                auth_token,
+            },
+            ssh_tunnel: None,
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
     pub fn engine(&self) -> EngineKind {
         match self.target {
             ConnectionTarget::Sqlite { .. } => EngineKind::Sqlite,
@@ -673,6 +768,7 @@ impl ConnectionConfig {
             ConnectionTarget::DuckDb { .. } => EngineKind::DuckDb,
             ConnectionTarget::ClickHouse { .. } => EngineKind::ClickHouse,
             ConnectionTarget::Oracle { .. } => EngineKind::Oracle,
+            ConnectionTarget::LibSql { .. } => EngineKind::LibSql,
         }
     }
 
@@ -684,6 +780,7 @@ impl ConnectionConfig {
             | ConnectionTarget::MySql { password, .. }
             | ConnectionTarget::ClickHouse { password, .. }
             | ConnectionTarget::Oracle { password, .. } => password.clear(),
+            ConnectionTarget::LibSql { auth_token, .. } => auth_token.clear(),
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
         if let Some(ref mut ssh) = copy.ssh_tunnel {
@@ -705,6 +802,9 @@ impl ConnectionConfig {
                 if !password.is_empty() =>
             {
                 Some(password.as_str())
+            }
+            ConnectionTarget::LibSql { auth_token, .. } if !auth_token.is_empty() => {
+                Some(auth_token.as_str())
             }
             _ => None,
         }
@@ -792,6 +892,13 @@ impl ConnectionConfig {
                     format!("oracle://{user}:{password}@{host}:{port}/{service}")
                 }
             }
+            ConnectionTarget::LibSql { url, auth_token } => {
+                if auth_token.is_empty() {
+                    url.clone()
+                } else {
+                    format!("{url}?authToken={auth_token}")
+                }
+            }
         }
     }
 
@@ -846,6 +953,7 @@ impl ConnectionConfig {
                 user,
                 ..
             } => format!("oracle://{user}@{host}:{port}/{service}"),
+            ConnectionTarget::LibSql { url, .. } => url.clone(),
         };
 
         if let Some(ssh) = &self.ssh_tunnel {

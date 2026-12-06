@@ -2,6 +2,8 @@
 pub mod clickhouse;
 #[cfg(feature = "duckdb")]
 pub mod duckdb_driver;
+#[cfg(feature = "libsql")]
+pub mod libsql;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "oracle")]
@@ -14,6 +16,8 @@ pub mod ssh;
 pub use clickhouse::ClickHouseDriver;
 #[cfg(feature = "duckdb")]
 pub use duckdb_driver::DuckDbDriver;
+#[cfg(feature = "libsql")]
+pub use libsql::LibSqlDriver;
 #[cfg(feature = "mysql")]
 pub use mysql::MySqlDriver;
 #[cfg(feature = "oracle")]
@@ -71,6 +75,15 @@ pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver
         #[cfg(not(feature = "oracle"))]
         ConnectionTarget::Oracle { .. } => Err(DbError::InvalidConfig(
             "Oracle driver feature is disabled in this build".to_string(),
+        )),
+        #[cfg(feature = "libsql")]
+        ConnectionTarget::LibSql { .. } => {
+            let driver = LibSqlDriver::connect(config)?;
+            Ok(Arc::new(driver))
+        }
+        #[cfg(not(feature = "libsql"))]
+        ConnectionTarget::LibSql { .. } => Err(DbError::InvalidConfig(
+            "LibSQL driver feature is disabled in this build".to_string(),
         )),
     }
 }

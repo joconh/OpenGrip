@@ -1,8 +1,14 @@
+pub mod dump;
 pub mod history;
 pub mod keychain;
 pub mod scripts;
 pub mod store;
 pub mod transfer;
+
+pub use dump::{
+    NativeDumpTools, ParsedImportData, build_import_inserts, build_sql_dump,
+    detect_native_dump_tools, infer_create_table_sql, parse_import_file,
+};
 
 pub use history::{NewHistoryEntry, QueryHistoryEntry};
 pub use keychain::{MemorySecretStore, SecretStore};

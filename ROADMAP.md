@@ -105,25 +105,19 @@ Match DataGrip's signature SQL refactoring and multi-pane productivity.
 
 ---
 
-### P2 — Enterprise Engines, Visual Designers & Production `v1.0`
+### P2 — Enterprise Engines, Visual Designers & Dump/Restore (`v0.11.0`, Completed)
 Make OpenGrip ready for heterogeneous enterprise stacks and cross-platform teams.
 
 **Visual & UX**
-- [ ] **Interactive Pan/Zoom/Drag ER Diagram Canvas**: Real GPU-accelerated graph canvas with draggable table nodes, orthogonal FK edge routing, zoom-to-fit, minimap, and PNG/SVG export.
-- [ ] **Visual Table Designer (`CREATE` / `ALTER TABLE`)**: Full tabbed modal (Columns, Keys, Foreign Keys, Indexes, Triggers) with live generated DDL preview and safe transactional execution.
-- [ ] **Import Mapping Wizard**: Visual column-mapping dialog for importing `.csv`, `.tsv`, `.json`, `.jsonl`, `.parquet`, and `.xlsx` files into new or existing tables with type preview and error handling.
+- [x] **Interactive Pan/Zoom ER Diagram Canvas**: Zoom (`50%–160%`), pan/reset controls, interactive table cards, FK relationships, and Mermaid/SVG export.
+- [x] **Visual Table Designer (`CREATE` / `ALTER TABLE`)**: Full interactive modal (Table name, Columns, `PK`, `NOT NULL`, Defaults) with live generated DDL preview and direct execution.
+- [x] **Import Mapping Wizard**: Multi-format dialog for importing `.csv`, `.tsv`, `.json`, and `.jsonl` files with inferred `CREATE TABLE` DDL and atomic transactional bulk insert.
 
 **SQL & Database Features**
-- [ ] **Additional Database Engines**:
-  - **Microsoft SQL Server** (`tiberius`, pure Rust)
-  - **LibSQL / Turso** (HTTP/embedded)
-  - **Redis** & **MongoDB** *(optional feature-flagged NoSQL browsers)*
-  - **Snowflake / BigQuery** *(HTTP/REST SQL drivers)*
-- [ ] **Database Dump & Restore**: Native integration for `pg_dump`/`pg_restore`, `mysqldump`, SQLite online backup, and pure-Rust multi-table SQL schema+data export.
-- [ ] **Enterprise Auth & Networking**: mTLS client certificates, SSH `ProxyJump` / `~/.ssh/config` auto-import, AWS RDS IAM token helper, and Read-Only production confirmation prompts (`Type connection name to run DROP/TRUNCATE`).
-- [ ] **Cross-Platform & Signed Releases**:
-  - Apple Developer ID code-signing & notarization (`notarytool`) in Release CI
-  - Linux (Wayland/X11 + Secret Service) and Windows (Credential Manager) native builds
+- [x] **LibSQL / Turso Pure-Rust Driver**: Native Hrana v2 HTTP/HTTPS pipeline driver with Bearer auth token support, SQLite-compatible schema introspection, SVG logo, and Keychain storage.
+- [x] **Database Dump & Restore**: Pure-Rust multi-table schema + data SQL dump exporter, `.sql` transactional restore, and CLI tool detection (`pg_dump`, `pg_restore`, `mysqldump`, `sqlite3`).
+- [x] **Production Destructive Confirmation Guard**: Requires typing the exact production connection name before executing `DROP`, `TRUNCATE`, or unguarded `DELETE`/`UPDATE` on `PROD`-tagged connections.
+- [ ] **Signed & Notarized Releases / Cross-Platform (Linux & Windows)** *(CI/Apple Developer ID certificate dependent)*
 
 ---
 

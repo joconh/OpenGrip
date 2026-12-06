@@ -11,15 +11,17 @@ pub fn quote_ident_for(ident: &str, engine: EngineKind) -> String {
         EngineKind::MySql | EngineKind::ClickHouse => {
             format!("`{}`", ident.replace('`', "``"))
         }
-        EngineKind::Sqlite | EngineKind::Postgres | EngineKind::DuckDb | EngineKind::Oracle => {
-            quote_ident(ident)
-        }
+        EngineKind::Sqlite
+        | EngineKind::Postgres
+        | EngineKind::DuckDb
+        | EngineKind::Oracle
+        | EngineKind::LibSql => quote_ident(ident),
     }
 }
 
 pub fn qualified_table(schema: &str, table: &str, engine: EngineKind) -> String {
     match engine {
-        EngineKind::Sqlite => quote_ident(table),
+        EngineKind::Sqlite | EngineKind::LibSql => quote_ident(table),
         EngineKind::DuckDb => {
             if schema.is_empty() || schema == "main" {
                 quote_ident(table)
@@ -62,7 +64,7 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
                     "FALSE".to_string()
                 }
             }
-            EngineKind::Sqlite | EngineKind::Oracle => {
+            EngineKind::Sqlite | EngineKind::Oracle | EngineKind::LibSql => {
                 if *b {
                     "1".to_string()
                 } else {
@@ -85,7 +87,7 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
         CellValue::Bytes(bytes) => {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             match engine {
-                EngineKind::Sqlite | EngineKind::MySql => format!("X'{hex}'"),
+                EngineKind::Sqlite | EngineKind::MySql | EngineKind::LibSql => format!("X'{hex}'"),
                 EngineKind::Postgres | EngineKind::DuckDb => format!("'\\x{hex}'::bytea"),
                 EngineKind::ClickHouse => format!("unhex('{hex}')"),
                 EngineKind::Oracle => format!("HEXTORAW('{hex}')"),

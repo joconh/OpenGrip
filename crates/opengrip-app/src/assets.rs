@@ -33,6 +33,10 @@ const ORACLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
   <path d="M7.5 6.5h9a5.5 5.5 0 0 1 0 11h-9a5.5 5.5 0 0 1 0-11zm0 2.7a2.8 2.8 0 0 0 0 5.6h9a2.8 2.8 0 0 0 0-5.6h-9z"/>
 </svg>"#;
 
+const LIBSQL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <path d="M12 2.5L4 6.5v6c0 4.6 3.4 8.2 8 9 4.6-.8 8-4.4 8-9v-6l-8-4zm0 3l5 2.5v4.4c0 3-2.1 5.4-5 6.1-2.9-.7-5-3.1-5-6.1V8l5-2.5z"/>
+</svg>"#;
+
 // Crisp monochrome Schema Explorer object icons (DataGrip-style)
 const OBJ_SCHEMA_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
   <path d="M8 2C4.7 2 2 3.1 2 4.5v7C2 12.9 4.7 14 8 14s6-1.1 6-2.5v-7C14 3.1 11.3 2 8 2zm0 1.4c2.6 0 4.6.7 4.6 1.1S10.6 5.6 8 5.6 3.4 4.9 3.4 4.5 5.4 3.4 8 3.4zM3.4 6.4c1.2.6 2.8.9 4.6.9s3.4-.3 4.6-.9v2c0 .4-2 1.1-4.6 1.1S3.4 8.8 3.4 8.4v-2zm0 3.3c1.2.6 2.8.9 4.6.9s3.4-.3 4.6-.9v1.8c0 .4-2 1.1-4.6 1.1s-4.6-.7-4.6-1.1V9.7z"/>
@@ -90,6 +94,7 @@ impl AssetSource for OpenGripAssets {
             "icons/db/duckdb.svg" => Ok(Some(Cow::Borrowed(DUCKDB_SVG))),
             "icons/db/sqlite.svg" => Ok(Some(Cow::Borrowed(SQLITE_SVG))),
             "icons/db/oracle.svg" => Ok(Some(Cow::Borrowed(ORACLE_SVG))),
+            "icons/db/libsql.svg" => Ok(Some(Cow::Borrowed(LIBSQL_SVG))),
             "icons/obj/schema.svg" => Ok(Some(Cow::Borrowed(OBJ_SCHEMA_SVG))),
             "icons/obj/folder.svg" => Ok(Some(Cow::Borrowed(OBJ_FOLDER_SVG))),
             "icons/obj/table.svg" => Ok(Some(Cow::Borrowed(OBJ_TABLE_SVG))),
@@ -156,6 +161,7 @@ pub fn engine_icon_path(engine: EngineKind) -> &'static str {
         EngineKind::DuckDb => "icons/db/duckdb.svg",
         EngineKind::Sqlite => "icons/db/sqlite.svg",
         EngineKind::Oracle => "icons/db/oracle.svg",
+        EngineKind::LibSql => "icons/db/libsql.svg",
     }
 }
 
@@ -167,6 +173,7 @@ pub fn engine_brand_color(engine: EngineKind) -> Rgba {
         EngineKind::DuckDb => rgb(0xf5c518),
         EngineKind::Sqlite => rgb(0x52b0e8),
         EngineKind::Oracle => rgb(0xf8333c),
+        EngineKind::LibSql => rgb(0x4ff8d2),
     }
 }
 

@@ -30,9 +30,11 @@ use opengrip_sql::{
     statement_at_offset, unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
-    DetectedDataGripDir, NewHistoryEntry, QueryHistoryEntry, SavedConsole, SavedScript,
-    WorkspaceStore, default_scripts_dir, detect_datagrip_dirs, export_connections_json,
-    import_connections_json, import_from_datagrip_path, list_scripts, read_script, write_script,
+    DetectedDataGripDir, NativeDumpTools, NewHistoryEntry, ParsedImportData, QueryHistoryEntry,
+    SavedConsole, SavedScript, WorkspaceStore, build_import_inserts, build_sql_dump,
+    default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools, export_connections_json,
+    import_connections_json, import_from_datagrip_path, infer_create_table_sql, list_scripts,
+    parse_import_file, read_script, write_script,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -120,6 +122,7 @@ enum ConnectFormEngine {
     MySql,
     Oracle,
     ClickHouse,
+    LibSql,
     DuckDb,
     Sqlite,
 }
@@ -131,10 +134,20 @@ impl ConnectFormEngine {
             Self::MySql => EngineKind::MySql,
             Self::Oracle => EngineKind::Oracle,
             Self::ClickHouse => EngineKind::ClickHouse,
+            Self::LibSql => EngineKind::LibSql,
             Self::DuckDb => EngineKind::DuckDb,
             Self::Sqlite => EngineKind::Sqlite,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct DesignerColumn {
+    name: String,
+    data_type: String,
+    is_pk: bool,
+    nullable: bool,
+    default_val: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +208,8 @@ pub struct OpenGripWorkspace {
 
     // Phase 6: ER Diagram, DDL Inspector, and Schema Diff Modals
     show_er_modal: bool,
+    er_zoom: f32,
+    er_pan: (f32, f32),
     show_ddl_modal: bool,
     ddl_table: Option<TableInfo>,
     ddl_object_title: Option<String>,
@@ -274,6 +289,29 @@ pub struct OpenGripWorkspace {
     show_db_search_modal: bool,
     db_search_input: Entity<InputState>,
     keymap_preset: String,
+
+    // P2: Visual Table Designer, Dump/Restore, Import Wizard, Production Guard
+    show_table_designer_modal: bool,
+    designer_table_name: Entity<InputState>,
+    designer_col_name: Entity<InputState>,
+    designer_col_type: Entity<InputState>,
+    designer_col_default: Entity<InputState>,
+    designer_col_pk: bool,
+    designer_col_nullable: bool,
+    designer_columns: Vec<DesignerColumn>,
+    show_dump_modal: bool,
+    dump_tools: NativeDumpTools,
+    dump_status: Option<Result<String, String>>,
+    is_dumping: bool,
+    show_import_wizard_modal: bool,
+    import_wizard_data: Option<ParsedImportData>,
+    import_wizard_table_input: Entity<InputState>,
+    import_wizard_create_table: bool,
+    import_wizard_status: Option<Result<String, String>>,
+    show_prod_confirm_modal: bool,
+    prod_confirm_statements: Vec<String>,
+    prod_confirm_warnings: Vec<String>,
+    prod_confirm_input: Entity<InputState>,
 
     // Settings Dialog & Persisted Preferences
     show_settings_modal: bool,
@@ -493,6 +531,27 @@ impl OpenGripWorkspace {
             InputState::new(window, cx)
                 .placeholder("Search tables, views, columns, indexes, triggers, routines...")
         });
+        let designer_table_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("new_table_name")
+                .default_value("audit_events")
+        });
+        let designer_col_name = cx.new(|cx| InputState::new(window, cx).placeholder("column_name"));
+        let designer_col_type = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("TEXT / INTEGER / TIMESTAMP")
+                .default_value("TEXT")
+        });
+        let designer_col_default =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Default (optional)"));
+        let import_wizard_table_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Target table name")
+                .default_value("imported_data")
+        });
+        let prod_confirm_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type exact connection name to confirm")
+        });
 
         let connect_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -706,6 +765,8 @@ impl OpenGripWorkspace {
             insert_row_editor,
             insert_error: None,
             show_er_modal: false,
+            er_zoom: 1.0,
+            er_pan: (0.0, 0.0),
             show_ddl_modal: false,
             ddl_table: None,
             ddl_object_title: None,
@@ -772,6 +833,42 @@ impl OpenGripWorkspace {
             show_db_search_modal: false,
             db_search_input,
             keymap_preset,
+            show_table_designer_modal: false,
+            designer_table_name,
+            designer_col_name,
+            designer_col_type,
+            designer_col_default,
+            designer_col_pk: false,
+            designer_col_nullable: true,
+            designer_columns: vec![
+                DesignerColumn {
+                    name: "id".to_string(),
+                    data_type: "INTEGER".to_string(),
+                    is_pk: true,
+                    nullable: false,
+                    default_val: String::new(),
+                },
+                DesignerColumn {
+                    name: "created_at".to_string(),
+                    data_type: "TIMESTAMP".to_string(),
+                    is_pk: false,
+                    nullable: false,
+                    default_val: "CURRENT_TIMESTAMP".to_string(),
+                },
+            ],
+            show_dump_modal: false,
+            dump_tools: detect_native_dump_tools(),
+            dump_status: None,
+            is_dumping: false,
+            show_import_wizard_modal: false,
+            import_wizard_data: None,
+            import_wizard_table_input,
+            import_wizard_create_table: true,
+            import_wizard_status: None,
+            show_prod_confirm_modal: false,
+            prod_confirm_statements: Vec::new(),
+            prod_confirm_warnings: Vec::new(),
+            prod_confirm_input,
             show_settings_modal: false,
             settings_max_rows_input,
             settings_max_rows_error: None,
@@ -1663,6 +1760,21 @@ impl OpenGripWorkspace {
                 {
                     self.open_ddl_modal(tbl, window, cx);
                 }
+            }
+            PaletteAction::OpenTableDesigner => {
+                self.show_table_designer_modal = true;
+                cx.notify();
+            }
+            PaletteAction::OpenDumpRestore => {
+                self.dump_tools = detect_native_dump_tools();
+                self.dump_status = None;
+                self.show_dump_modal = true;
+                cx.notify();
+            }
+            PaletteAction::OpenImportWizard => {
+                self.import_wizard_status = None;
+                self.show_import_wizard_modal = true;
+                cx.notify();
             }
             PaletteAction::SaveScript => self.save_active_tab_script(window, cx),
             PaletteAction::ToggleConnect => {
@@ -2857,6 +2969,33 @@ impl OpenGripWorkspace {
         statements: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        // Production safety guard: require typing connection name for destructive statements on PROD
+        if let Some(entry) = self.active_entry() {
+            if entry.config.environment == EnvironmentTag::Production {
+                let engine = entry.config.engine();
+                let mut warnings = Vec::new();
+                for s in &statements {
+                    for w in analyze_sql(s, engine).warnings {
+                        warnings.push(w.message());
+                    }
+                }
+                if !warnings.is_empty() {
+                    self.prod_confirm_statements = statements;
+                    self.prod_confirm_warnings = warnings;
+                    self.show_prod_confirm_modal = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.execute_statements_checked_params(statements, cx);
+    }
+
+    fn execute_statements_checked_params(
+        &mut self,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         // Detect DataGrip-style query parameters (`:name`, `$1`, `?`) and prompt user before executing.
         let joined = statements.join("\n;\n");
         let params = unique_param_names(&joined);
@@ -3791,6 +3930,16 @@ impl OpenGripWorkspace {
                     inp.set_value(url, window, cx);
                 });
             }
+            ConnectFormEngine::LibSql => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Turso LibSQL", window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
             ConnectFormEngine::DuckDb => {
                 self.connect_use_ssh = false;
                 self.connect_name_input.update(cx, |inp, cx| {
@@ -4053,6 +4202,7 @@ impl OpenGripWorkspace {
             EngineKind::MySql => ConnectFormEngine::MySql,
             EngineKind::Oracle => ConnectFormEngine::Oracle,
             EngineKind::ClickHouse => ConnectFormEngine::ClickHouse,
+            EngineKind::LibSql => ConnectFormEngine::LibSql,
             EngineKind::DuckDb => ConnectFormEngine::DuckDb,
             EngineKind::Sqlite => ConnectFormEngine::Sqlite,
         };
@@ -4143,6 +4293,7 @@ impl OpenGripWorkspace {
                 ConnectFormEngine::MySql => "MySQL".to_string(),
                 ConnectFormEngine::Oracle => "Oracle".to_string(),
                 ConnectFormEngine::ClickHouse => "ClickHouse".to_string(),
+                ConnectFormEngine::LibSql => "LibSQL / Turso".to_string(),
                 ConnectFormEngine::DuckDb => "DuckDB".to_string(),
                 ConnectFormEngine::Sqlite => "SQLite".to_string(),
             }
@@ -4176,6 +4327,9 @@ impl OpenGripWorkspace {
             }
             ConnectFormEngine::ClickHouse => {
                 ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::LibSql => {
+                ConnectionConfig::from_libsql_url(display_name, &target_str)?
             }
             ConnectFormEngine::DuckDb => {
                 if target_str.is_empty() || target_str == ":memory:" {
@@ -4964,6 +5118,9 @@ impl OpenGripWorkspace {
             ConnectFormEngine::MySql => "URL (live-synced — mysql://user:pass@host:3306/db)",
             ConnectFormEngine::Oracle => "URL (live-synced — oracle://user:pass@host:1521/service)",
             ConnectFormEngine::ClickHouse => "URL (live-synced — http(s)://user:pass@host:8123/db)",
+            ConnectFormEngine::LibSql => {
+                "URL (live-synced — libsql://mydb-org.turso.io?authToken=...)"
+            }
             ConnectFormEngine::DuckDb => {
                 "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)"
             }
@@ -5104,6 +5261,12 @@ impl OpenGripWorkspace {
                                         "pick-ch",
                                         "ClickHouse",
                                         ConnectFormEngine::ClickHouse,
+                                        cx,
+                                    ))
+                                    .child(engine_btn(
+                                        "pick-libsql",
+                                        "LibSQL",
+                                        ConnectFormEngine::LibSql,
                                         cx,
                                     ))
                                     .child(engine_btn(
@@ -9196,7 +9359,17 @@ impl OpenGripWorkspace {
         let node_count = diagram.nodes.len();
         let edge_count = diagram.edges.len();
 
-        let mut cards = h_flex().flex_wrap().gap_3().p_3().items_start();
+        let zoom = self.er_zoom.clamp(0.5, 1.6);
+        let (pan_x, pan_y) = self.er_pan;
+        let card_w = (230.0 * zoom).clamp(150.0, 340.0);
+
+        let mut cards = h_flex()
+            .flex_wrap()
+            .gap_3()
+            .p_3()
+            .pl(px((12.0 + pan_x).max(0.0)))
+            .pt(px((12.0 + pan_y).max(0.0)))
+            .items_start();
         for node in &diagram.nodes {
             let tbl = node.table.clone();
             let mut cols = v_flex().w_full().gap_0p5().p_2();
@@ -9251,7 +9424,7 @@ impl OpenGripWorkspace {
                         "er-card-{}",
                         tbl.qualified_name()
                     )))
-                    .w(px(230.))
+                    .w(px(card_w))
                     .rounded_md()
                     .bg(cx.theme().sidebar)
                     .border_1()
@@ -9365,6 +9538,43 @@ impl OpenGripWorkspace {
                             .child(
                                 h_flex()
                                     .gap_1p5()
+                                    .child(
+                                        Button::new("er-zoom-out")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("−")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.er_zoom = (ws.er_zoom - 0.15).max(0.5);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("{:.0}%", zoom * 100.0)),
+                                    )
+                                    .child(
+                                        Button::new("er-zoom-in")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("+")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.er_zoom = (ws.er_zoom + 0.15).min(1.6);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("er-pan-reset")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.er_zoom = 1.0;
+                                                ws.er_pan = (0.0, 0.0);
+                                                cx.notify();
+                                            })),
+                                    )
                                     .child(
                                         Button::new("er-copy-mermaid")
                                             .secondary()
@@ -12424,6 +12634,937 @@ impl OpenGripWorkspace {
             }))
             .child(card)
     }
+    fn build_designer_ddl(&self, cx: &App) -> String {
+        let engine = self.active_engine();
+        let schema = self
+            .active_schema
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let name = self.designer_table_name.read(cx).value().trim().to_string();
+        let tbl_name = if name.is_empty() { "new_table" } else { &name };
+        let qtable = qualified_table(&schema, tbl_name, engine);
+
+        let mut lines = Vec::new();
+        let mut pks = Vec::new();
+        for col in &self.designer_columns {
+            let mut def = format!(
+                "    {} {}",
+                quote_ident_for(&col.name, engine),
+                col.data_type
+            );
+            if !col.nullable || col.is_pk {
+                def.push_str(" NOT NULL");
+            }
+            if !col.default_val.trim().is_empty() {
+                def.push_str(&format!(" DEFAULT {}", col.default_val.trim()));
+            }
+            lines.push(def);
+            if col.is_pk {
+                pks.push(quote_ident_for(&col.name, engine));
+            }
+        }
+        if !pks.is_empty() {
+            lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
+        }
+        format!("CREATE TABLE {qtable} (\n{}\n);", lines.join(",\n"))
+    }
+
+    fn render_table_designer_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ddl_preview = self.build_designer_ddl(cx);
+        let mut col_rows = v_flex().w_full().gap_1();
+        for (idx, col) in self.designer_columns.iter().enumerate() {
+            let pk_tag = if col.is_pk { "PK" } else { "" };
+            let nn_tag = if !col.nullable { "NOT NULL" } else { "NULL" };
+            col_rows = col_rows.child(
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(cx.theme().sidebar)
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(col.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().info)
+                                    .child(col.data_type.clone()),
+                            )
+                            .when(!pk_tag.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().warning)
+                                        .child(pk_tag),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(nn_tag),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("des-del-col-{idx}")))
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if idx < ws.designer_columns.len() {
+                                    ws.designer_columns.remove(idx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        let ddl_for_run = ddl_preview.clone();
+        let ddl_for_tab = ddl_preview.clone();
+
+        let card = v_flex()
+            .id("table-designer-card")
+            .w(px(720.))
+            .max_h(px(620.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Visual Table Designer (CREATE TABLE)"),
+                    )
+                    .child(
+                        Button::new("close-table-designer")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_table_designer_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Table Name"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_table_name).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_col_name).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(140.))
+                                    .child(Input::new(&self.designer_col_type).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(120.))
+                                    .child(Input::new(&self.designer_col_default).small()),
+                            )
+                            .child(
+                                Button::new("des-toggle-pk")
+                                    .xsmall()
+                                    .with_variant(if self.designer_col_pk {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("PK")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.designer_col_pk = !ws.designer_col_pk;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("des-toggle-nn")
+                                    .xsmall()
+                                    .with_variant(if !self.designer_col_nullable {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("NN")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.designer_col_nullable = !ws.designer_col_nullable;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("des-add-col")
+                                    .primary()
+                                    .small()
+                                    .label("+ Add")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        let name = ws
+                                            .designer_col_name
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let dtype = ws
+                                            .designer_col_type
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let def = ws
+                                            .designer_col_default
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if !name.is_empty() && !dtype.is_empty() {
+                                            ws.designer_columns.push(DesignerColumn {
+                                                name,
+                                                data_type: dtype,
+                                                is_pk: ws.designer_col_pk,
+                                                nullable: ws.designer_col_nullable,
+                                                default_val: def,
+                                            });
+                                            ws.designer_col_pk = false;
+                                            ws.designer_col_name
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            ws.designer_col_default
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("designer-cols-scroll")
+                            .w_full()
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(col_rows),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(ddl_preview),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("des-open-console")
+                            .secondary()
+                            .small()
+                            .label("Open in Console")
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_table_designer_modal = false;
+                                ws.open_sql_in_new_tab(
+                                    "create_table.sql",
+                                    ddl_for_tab.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("des-execute")
+                            .primary()
+                            .small()
+                            .label("▶ Create Table")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.show_table_designer_modal = false;
+                                ws.execute_statements_in_active_tab(vec![ddl_for_run.clone()], cx);
+                            })),
+                    ),
+            );
+
+        div()
+            .id("table-designer-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_table_designer_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
+
+    fn export_full_sql_dump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(driver) = self.active_driver() else {
+            self.dump_status = Some(Err("Connect to a database first.".into()));
+            cx.notify();
+            return;
+        };
+        let engine = self.active_engine();
+        let tables: Vec<TableInfo> = self
+            .schemas
+            .iter()
+            .flat_map(|s| s.tables.iter())
+            .filter(|t| t.kind == TableKind::Table)
+            .cloned()
+            .collect();
+        if tables.is_empty() {
+            self.dump_status = Some(Err("No tables available to dump.".into()));
+            cx.notify();
+            return;
+        }
+        let default_dir = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Desktop"))
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.scripts_dir.clone());
+        let save_rx = cx.prompt_for_new_path(&default_dir, Some("opengrip-dump.sql"));
+        self.is_dumping = true;
+        self.dump_status = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = save_rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_dumping = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let rx = runtime::spawn_db(async move {
+                let mut bundle = Vec::new();
+                for tbl in tables {
+                    let ddl = generate_table_ddl(&tbl, engine);
+                    let qres = driver
+                        .preview_table(&tbl.schema, &tbl.name, 50_000)
+                        .await
+                        .unwrap_or_else(|_| opengrip_core::QueryResult::empty(0));
+                    bundle.push((tbl, ddl, qres));
+                }
+                build_sql_dump(&bundle, engine)
+            });
+            let Ok(sql_dump) = rx.await else {
+                return;
+            };
+            let write_res = std::fs::write(&path, &sql_dump);
+            let _ = this.update(cx, |ws, cx| {
+                ws.is_dumping = false;
+                match write_res {
+                    Ok(()) => {
+                        let msg = format!(
+                            "Exported SQL dump ({} bytes) to {}",
+                            sql_dump.len(),
+                            path.display()
+                        );
+                        ws.dump_status = Some(Ok(msg.clone()));
+                        ws.status_notice = Some(msg);
+                    }
+                    Err(e) => {
+                        ws.dump_status = Some(Err(format!("Failed writing dump: {e}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_sql_dump_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select .sql Dump File to Restore".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let Ok(sql) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let stmts: Vec<String> = split_statements(&sql)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let _ = this.update(cx, |ws, cx| {
+                ws.show_dump_modal = false;
+                ws.execute_statements_in_active_tab(stmts, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn render_dump_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tools_summary = format!(
+            "Detected CLI tools: pg_dump={} · pg_restore={} · mysqldump={} · sqlite3={}",
+            if self.dump_tools.pg_dump {
+                "✓"
+            } else {
+                "—"
+            },
+            if self.dump_tools.pg_restore {
+                "✓"
+            } else {
+                "—"
+            },
+            if self.dump_tools.mysqldump {
+                "✓"
+            } else {
+                "—"
+            },
+            if self.dump_tools.sqlite3 {
+                "✓"
+            } else {
+                "—"
+            },
+        );
+        let card = v_flex()
+            .id("dump-modal-card")
+            .w(px(560.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Database Dump & SQL Restore"),
+                    )
+                    .child(
+                        Button::new("close-dump-modal")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_dump_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Export a full transactional schema + data SQL dump using OpenGrip's pure-Rust exporter, or restore an existing .sql file."),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tools_summary),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("run-sql-dump")
+                                    .primary()
+                                    .small()
+                                    .label(if self.is_dumping {
+                                        "Exporting..."
+                                    } else {
+                                        "Export Full SQL Dump..."
+                                    })
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.export_full_sql_dump(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("run-sql-restore")
+                                    .secondary()
+                                    .small()
+                                    .label("Restore from .sql File...")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.restore_sql_dump_file(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.dump_status.clone(), |v, st| {
+                        let (bg, fg, msg) = match st {
+                            Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
+                            Err(e) => (cx.theme().danger.opacity(0.15), cx.theme().danger, e),
+                        };
+                        v.child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(bg)
+                                .text_xs()
+                                .text_color(fg)
+                                .child(msg),
+                        )
+                    }),
+            );
+
+        div()
+            .id("dump-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_dump_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
+
+    fn choose_import_wizard_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select CSV, TSV, JSON, or JSONL Data File".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let parsed = parse_import_file(&path);
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "imported_data".to_string());
+            let _ = this.update_in(cx, |ws, window, cx| match parsed {
+                Ok(data) => {
+                    ws.import_wizard_table_input.update(cx, |inp, cx| {
+                        inp.set_value(stem, window, cx);
+                    });
+                    ws.import_wizard_status = Some(Ok(format!(
+                        "Loaded {} ({} cols × {} rows)",
+                        data.source_format,
+                        data.headers.len(),
+                        data.rows.len()
+                    )));
+                    ws.import_wizard_data = Some(data);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.import_wizard_status = Some(Err(format!("Parse error: {e}")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn execute_import_wizard(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.import_wizard_data.clone() else {
+            return;
+        };
+        let Some(driver) = self.active_driver() else {
+            self.import_wizard_status = Some(Err("Connect to a database first.".into()));
+            cx.notify();
+            return;
+        };
+        let table = self
+            .import_wizard_table_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if table.is_empty() {
+            return;
+        }
+        let schema = self
+            .active_schema
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let engine = self.active_engine();
+        let mut stmts = Vec::new();
+        if self.import_wizard_create_table {
+            stmts.push(infer_create_table_sql(&schema, &table, &data, engine));
+        }
+        stmts.extend(build_import_inserts(&schema, &table, &data, engine));
+        let row_total = data.rows.len();
+
+        let rx = runtime::spawn_db(async move { driver.execute_transaction(&stmts).await });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(_) => {
+                    let msg = format!("Imported {row_total} row(s) into {table}");
+                    ws.import_wizard_status = Some(Ok(msg.clone()));
+                    ws.status_notice = Some(msg);
+                    ws.show_import_wizard_modal = false;
+                    ws.refresh_schema(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.import_wizard_status = Some(Err(format!("Import failed: {e}")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_import_wizard_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview_summary = self.import_wizard_data.as_ref().map(|d| {
+            format!(
+                "Format: {} · Columns: {} · Rows: {}",
+                d.source_format,
+                d.headers.join(", "),
+                d.rows.len()
+            )
+        });
+        let can_run = self.import_wizard_data.is_some();
+
+        let card = v_flex()
+            .id("import-wizard-card")
+            .w(px(620.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Data Import Wizard (CSV / TSV / JSON / JSONL)"),
+                    )
+                    .child(
+                        Button::new("close-imp-wiz")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_import_wizard_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("pick-imp-wiz-file")
+                                    .secondary()
+                                    .small()
+                                    .label("Choose Data File...")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.choose_import_wizard_file(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.import_wizard_table_input).small()),
+                            )
+                            .child(
+                                Button::new("toggle-imp-create")
+                                    .xsmall()
+                                    .with_variant(if self.import_wizard_create_table {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(if self.import_wizard_create_table {
+                                        "☑ Auto CREATE TABLE"
+                                    } else {
+                                        "☐ Existing Table"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.import_wizard_create_table =
+                                            !ws.import_wizard_create_table;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when_some(preview_summary, |v, text| {
+                        v.child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(text),
+                        )
+                    })
+                    .when_some(self.import_wizard_status.clone(), |v, st| {
+                        let (bg, fg, msg) = match st {
+                            Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
+                            Err(e) => (cx.theme().danger.opacity(0.15), cx.theme().danger, e),
+                        };
+                        v.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(bg)
+                                .text_xs()
+                                .text_color(fg)
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .when(can_run, |row| {
+                        row.child(
+                            Button::new("exec-imp-wiz")
+                                .primary()
+                                .small()
+                                .label("▶ Import Atomically")
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.execute_import_wizard(cx);
+                                })),
+                        )
+                    }),
+            );
+
+        div()
+            .id("import-wizard-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_import_wizard_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
+
+    fn render_prod_confirm_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let conn_name = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "PRODUCTION".to_string());
+        let typed = self.prod_confirm_input.read(cx).value().trim().to_string();
+        let matches_name = typed == conn_name;
+        let warnings_text = self.prod_confirm_warnings.join(" · ");
+
+        let card = v_flex()
+            .id("prod-confirm-card")
+            .w(px(500.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().danger)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .bg(cx.theme().danger.opacity(0.15))
+                    .border_b_1()
+                    .border_color(cx.theme().danger)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(cx.theme().danger)
+                            .child("⚠ Production Destructive Query Guard"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(format!("Detected: {warnings_text}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Type the exact production connection name \"{conn_name}\" to proceed:"
+                            )),
+                    )
+                    .child(Input::new(&self.prod_confirm_input).small()),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("cancel-prod-guard")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.show_prod_confirm_modal = false;
+                                ws.prod_confirm_statements.clear();
+                                ws.prod_confirm_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .when(matches_name, |row| {
+                        row.child(
+                            Button::new("confirm-prod-guard")
+                                .danger()
+                                .small()
+                                .label("Execute on PROD")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    let stmts = std::mem::take(&mut ws.prod_confirm_statements);
+                                    ws.show_prod_confirm_modal = false;
+                                    ws.prod_confirm_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    ws.execute_statements_checked_params(stmts, cx);
+                                })),
+                        )
+                    }),
+            );
+
+        div()
+            .id("prod-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_prod_confirm_modal = false;
+                ws.prod_confirm_statements.clear();
+                cx.notify();
+            }))
+            .child(card)
+    }
 }
 
 impl Focusable for OpenGripWorkspace {
@@ -12544,6 +13685,19 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.confirm_delete_connection.is_some() {
                     ws.confirm_delete_connection = None;
+                    cx.notify();
+                } else if ws.show_prod_confirm_modal {
+                    ws.show_prod_confirm_modal = false;
+                    ws.prod_confirm_statements.clear();
+                    cx.notify();
+                } else if ws.show_table_designer_modal {
+                    ws.show_table_designer_modal = false;
+                    cx.notify();
+                } else if ws.show_dump_modal {
+                    ws.show_dump_modal = false;
+                    cx.notify();
+                } else if ws.show_import_wizard_modal {
+                    ws.show_import_wizard_modal = false;
                     cx.notify();
                 } else if ws.show_db_search_modal {
                     ws.show_db_search_modal = false;
@@ -12698,6 +13852,18 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_db_search_modal, |this| {
                 this.child(self.render_db_search_modal(cx))
+            })
+            .when(self.show_table_designer_modal, |this| {
+                this.child(self.render_table_designer_modal(cx))
+            })
+            .when(self.show_dump_modal, |this| {
+                this.child(self.render_dump_modal(cx))
+            })
+            .when(self.show_import_wizard_modal, |this| {
+                this.child(self.render_import_wizard_modal(cx))
+            })
+            .when(self.show_prod_confirm_modal, |this| {
+                this.child(self.render_prod_confirm_modal(cx))
             })
             .when_some(self.confirm_delete_connection, |this, conn_id| {
                 this.child(self.render_delete_connection_confirm_modal(conn_id, cx))

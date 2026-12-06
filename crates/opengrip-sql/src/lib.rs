@@ -58,7 +58,7 @@ pub struct SqlAnalysis {
 
 pub(crate) fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
     match engine {
-        EngineKind::Sqlite => Box::new(SQLiteDialect {}),
+        EngineKind::Sqlite | EngineKind::LibSql => Box::new(SQLiteDialect {}),
         EngineKind::Postgres => Box::new(PostgreSqlDialect {}),
         EngineKind::MySql => Box::new(MySqlDialect {}),
         EngineKind::DuckDb => Box::new(DuckDbDialect {}),

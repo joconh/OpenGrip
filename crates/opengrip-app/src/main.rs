@@ -94,7 +94,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("OpenGrip 0.10")),
+                    title: Some(SharedString::from("OpenGrip 0.11")),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),

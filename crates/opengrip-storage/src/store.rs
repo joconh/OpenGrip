@@ -509,6 +509,11 @@ impl WorkspaceStore {
                     *password = secret;
                 }
             }
+            ConnectionTarget::LibSql { auth_token, .. } => {
+                if let Some(secret) = self.secrets.get_secret(&db_secret_account(cfg.id))? {
+                    *auth_token = secret;
+                }
+            }
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
 
@@ -542,6 +547,7 @@ fn engine_to_str(engine: EngineKind) -> &'static str {
         EngineKind::DuckDb => "duckdb",
         EngineKind::ClickHouse => "clickhouse",
         EngineKind::Oracle => "oracle",
+        EngineKind::LibSql => "libsql",
     }
 }
 
@@ -552,6 +558,7 @@ fn engine_from_str(s: &str) -> EngineKind {
         "duckdb" => EngineKind::DuckDb,
         "clickhouse" => EngineKind::ClickHouse,
         "oracle" => EngineKind::Oracle,
+        "libsql" => EngineKind::LibSql,
         _ => EngineKind::Sqlite,
     }
 }

@@ -85,7 +85,7 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
     }
     match engine {
         EngineKind::Postgres => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed};"),
-        EngineKind::Sqlite => format!("EXPLAIN QUERY PLAN {trimmed};"),
+        EngineKind::Sqlite | EngineKind::LibSql => format!("EXPLAIN QUERY PLAN {trimmed};"),
         EngineKind::MySql => format!("EXPLAIN {trimmed};"),
         EngineKind::DuckDb => format!("EXPLAIN {trimmed};"),
         EngineKind::ClickHouse => format!("EXPLAIN {trimmed}"),
@@ -97,7 +97,7 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
 pub fn parse_explain_result(sql: &str, engine: EngineKind, result: &QueryResult) -> QueryPlan {
     match engine {
         EngineKind::Postgres => parse_postgres_json_plan(sql, result),
-        EngineKind::Sqlite => parse_sqlite_query_plan(sql, result),
+        EngineKind::Sqlite | EngineKind::LibSql => parse_sqlite_query_plan(sql, result),
         _ => parse_generic_explain_plan(sql, engine, result),
     }
 }
