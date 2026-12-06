@@ -370,6 +370,15 @@ impl WorkspaceStore {
         Ok(results)
     }
 
+    pub fn delete_history_entry(&self, id: i64) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute("DELETE FROM query_history WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn clear_history_for_connection(&self, connection_id: Uuid) -> Result<()> {
         let guard = self
             .conn
@@ -715,6 +724,12 @@ mod tests {
         let filtered_a = store.list_history(Some(conn_a), Some("users"), 20).unwrap();
         assert_eq!(filtered_a.len(), 1);
         assert_eq!(filtered_a[0].sql, "SELECT * FROM users;");
+
+        // Deleting a single history entry removes only that record.
+        store.delete_history_entry(filtered_a[0].id).unwrap();
+        let remaining_a = store.list_history(Some(conn_a), None, 20).unwrap();
+        assert_eq!(remaining_a.len(), 1);
+        assert_eq!(remaining_a[0].sql, "SELECT * FROM projects;");
 
         // Clearing Conn A leaves Conn B history untouched
         store.clear_history_for_connection(conn_a).unwrap();

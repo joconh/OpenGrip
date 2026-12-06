@@ -264,6 +264,9 @@ pub struct OpenGripWorkspace {
     bottom_tab: BottomTab,
     history_entries: Vec<QueryHistoryEntry>,
     history_search_input: Entity<InputState>,
+    history_context_menu: Option<(i64, Point<Pixels>)>,
+    history_detail_entry: Option<QueryHistoryEntry>,
+    history_detail_editor: Entity<EditorState>,
 
     // Cell Inspector & Inline Editor
     show_inspector: bool,
@@ -679,6 +682,7 @@ impl OpenGripWorkspace {
         let diff_preview_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let insert_row_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let history_detail_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let ddl_add_col_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
         let ddl_add_col_type = cx.new(|cx| {
@@ -967,6 +971,9 @@ impl OpenGripWorkspace {
             bottom_tab: BottomTab::Output,
             history_entries,
             history_search_input,
+            history_context_menu: None,
+            history_detail_entry: None,
+            history_detail_editor,
             show_inspector: false,
             inspector_editor,
             inline_edit_active: false,
@@ -10100,7 +10107,8 @@ impl OpenGripWorkspace {
             );
         } else {
             for item in &self.history_entries {
-                let sql_load = item.sql.clone();
+                let entry_id = item.id;
+                let entry_for_dblclick = item.clone();
                 let sql_run = item.sql.clone();
                 let snippet: String = item
                     .sql
@@ -10139,6 +10147,25 @@ impl OpenGripWorkspace {
                         .items_center()
                         .justify_between()
                         .gap_3()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                ws.open_history_detail_modal(
+                                    entry_for_dblclick.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                ws.history_context_menu = Some((entry_id, ev.position));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -10166,25 +10193,11 @@ impl OpenGripWorkspace {
                         )
                         .child(
                             h_flex()
+                                .id(SharedString::from(format!("hist-actions-{}", item.id)))
                                 .gap_1()
                                 .flex_shrink_0()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "hist-load-{}",
-                                        item.id
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Load")
-                                    .on_click(cx.listener(move |ws, _, window, cx| {
-                                        ws.active_tab().editor_state.update(cx, |ed, cx| {
-                                            ed.set_value(sql_load.clone(), window, cx);
-                                        });
-                                        ws.status_notice =
-                                            Some("Loaded query from history".to_string());
-                                        cx.notify();
-                                    })),
-                                )
+                                .items_center()
+                                .on_click(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "hist-run-{}",
@@ -10194,14 +10207,34 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("▶ Run")
                                     .on_click(cx.listener(move |ws, _, window, cx| {
-                                        ws.active_tab().editor_state.update(cx, |ed, cx| {
-                                            ed.set_value(sql_run.clone(), window, cx);
-                                        });
+                                        ws.open_sql_in_new_tab(
+                                            "history_query.sql",
+                                            sql_run.clone(),
+                                            window,
+                                            cx,
+                                        );
                                         ws.execute_statements_in_active_tab(
                                             vec![sql_run.clone()],
                                             cx,
                                         );
                                     })),
+                                )
+                                .child(
+                                    jb_icon_btn(
+                                        SharedString::from(format!("hist-del-{}", item.id)),
+                                        UiIcon::Minus,
+                                        12.,
+                                        false,
+                                        Some(cx.theme().danger),
+                                        "Delete History Entry",
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |ws, _, _, cx| {
+                                            ws.delete_history_entry(entry_id, cx);
+                                        },
+                                    )),
                                 ),
                         ),
                 );
@@ -10252,6 +10285,415 @@ impl OpenGripWorkspace {
                     .child(rows),
             )
             .into_any_element()
+    }
+
+    fn delete_history_entry(&mut self, entry_id: i64, cx: &mut Context<Self>) {
+        let _ = self.store.delete_history_entry(entry_id);
+        self.history_entries.retain(|e| e.id != entry_id);
+        if self
+            .history_detail_entry
+            .as_ref()
+            .is_some_and(|e| e.id == entry_id)
+        {
+            self.history_detail_entry = None;
+        }
+        self.status_notice = Some("Deleted query history entry".to_string());
+        cx.notify();
+    }
+
+    fn open_history_detail_modal(
+        &mut self,
+        entry: QueryHistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = entry.sql.clone();
+        self.history_detail_editor.update(cx, |ed, cx| {
+            ed.set_value(sql, window, cx);
+        });
+        self.history_detail_entry = Some(entry);
+        cx.notify();
+    }
+
+    fn render_history_context_menu(
+        &self,
+        entry_id: i64,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(entry) = self
+            .history_entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned()
+        else {
+            return div().id("hist-ctx-empty");
+        };
+        let sql_open = entry.sql.clone();
+        let sql_copy = entry.sql.clone();
+        let entry_for_details = entry.clone();
+
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        let menu = v_flex()
+            .id("hist-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(210.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("hist-ctx-open-console")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.history_context_menu = None;
+                        ws.open_sql_in_new_tab("history_query.sql", sql_open.clone(), window, cx);
+                        ws.bottom_tab = BottomTab::Output;
+                        ws.status_notice =
+                            Some("Opened history query in a new SQL console".to_string());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("↗ Open in New Console"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("hist-ctx-details")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.history_context_menu = None;
+                        ws.open_history_detail_modal(entry_for_details.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("ⓘ Show Details / Console Log..."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("hist-ctx-copy")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.history_context_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(sql_copy.clone()));
+                        ws.status_notice = Some("Copied query SQL to clipboard".to_string());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⎘ Copy SQL"),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("hist-ctx-delete")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.history_context_menu = None;
+                        ws.delete_history_entry(entry_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child("✕ Delete Entry"),
+                    ),
+            );
+
+        div()
+            .id("hist-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.history_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.history_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    fn render_history_detail_modal(
+        &self,
+        entry: &QueryHistoryEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entry_id = entry.id;
+        let sql_open = entry.sql.clone();
+        let sql_copy = entry.sql.clone();
+        let console_log = if entry.succeeded {
+            format!(
+                "[OK] Executed on {} ({})\nTimestamp: {}\nDuration:  {} ms\nRows:      {}",
+                entry.connection_name,
+                entry.engine.display_name(),
+                entry.executed_at,
+                entry.elapsed_ms,
+                entry.row_count.unwrap_or(0)
+            )
+        } else {
+            format!(
+                "[ERROR] Execution failed on {} ({})\nTimestamp: {}\nDuration:  {} ms\n\nError Log:\n{}",
+                entry.connection_name,
+                entry.engine.display_name(),
+                entry.executed_at,
+                entry.elapsed_ms,
+                entry
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("Unknown execution error")
+            )
+        };
+
+        div()
+            .id("hist-detail-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.history_detail_entry = None;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("hist-detail-card")
+                    .w(px(700.))
+                    .h(px(540.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(render_engine_icon(entry.engine, 16.))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!(
+                                                        "Query Execution Details · {}",
+                                                        entry.connection_name
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if entry.succeeded {
+                                                        cx.theme().muted_foreground
+                                                    } else {
+                                                        cx.theme().danger
+                                                    })
+                                                    .child(format!(
+                                                        "{} · {} · {} ms · {}",
+                                                        entry.engine.display_name(),
+                                                        entry.executed_at,
+                                                        entry.elapsed_ms,
+                                                        if entry.succeeded {
+                                                            format!(
+                                                                "{} rows",
+                                                                entry.row_count.unwrap_or(0)
+                                                            )
+                                                        } else {
+                                                            "FAILED".to_string()
+                                                        }
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new("close-hist-detail")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.history_detail_entry = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .p_4()
+                            .gap_2p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("SQL QUERY"),
+                            )
+                            .child(
+                                div().flex_1().w_full().overflow_hidden().child(
+                                    Editor::new(&self.history_detail_editor)
+                                        .readonly(true)
+                                        .bordered(true)
+                                        .h(relative(1.)),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("CONSOLE LOG"),
+                            )
+                            .child(
+                                div()
+                                    .id("hist-detail-log-box")
+                                    .w_full()
+                                    .h(px(120.))
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(if entry.succeeded {
+                                        cx.theme().border
+                                    } else {
+                                        cx.theme().danger
+                                    })
+                                    .overflow_y_scroll()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(if entry.succeeded {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().danger
+                                    })
+                                    .child(console_log),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_3()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("hist-detail-delete")
+                                    .danger()
+                                    .small()
+                                    .label("Delete Entry")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.delete_history_entry(entry_id, cx);
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("hist-detail-copy")
+                                            .secondary()
+                                            .small()
+                                            .label("Copy SQL")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    sql_copy.clone(),
+                                                ));
+                                                ws.status_notice =
+                                                    Some("Copied query SQL to clipboard".into());
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hist-detail-open-console")
+                                            .primary()
+                                            .small()
+                                            .label("Open in New Console")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.history_detail_entry = None;
+                                                ws.open_sql_in_new_tab(
+                                                    "history_query.sql",
+                                                    sql_open.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                ws.bottom_tab = BottomTab::Output;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     fn render_results_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -17648,6 +18090,12 @@ impl Render for OpenGripWorkspace {
                 } else if ws.copy_format_menu_pos.is_some() {
                     ws.copy_format_menu_pos = None;
                     cx.notify();
+                } else if ws.history_context_menu.is_some() {
+                    ws.history_context_menu = None;
+                    cx.notify();
+                } else if ws.history_detail_entry.is_some() {
+                    ws.history_detail_entry = None;
+                    cx.notify();
                 } else if ws.conn_context_menu.is_some() {
                     ws.conn_context_menu = None;
                     cx.notify();
@@ -17873,6 +18321,12 @@ impl Render for OpenGripWorkspace {
             })
             .when_some(self.confirm_delete_connection, |this, conn_id| {
                 this.child(self.render_delete_connection_confirm_modal(conn_id, cx))
+            })
+            .when_some(self.history_detail_entry.as_ref(), |this, entry| {
+                this.child(self.render_history_detail_modal(entry, cx))
+            })
+            .when_some(self.history_context_menu, |this, (entry_id, pos)| {
+                this.child(self.render_history_context_menu(entry_id, pos, cx))
             })
             .when_some(self.conn_context_menu, |this, (conn_id, pos)| {
                 this.child(self.render_connection_context_menu(conn_id, pos, cx))
