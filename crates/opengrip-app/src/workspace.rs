@@ -5762,22 +5762,6 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Search ⌘K"),
                             ),
-                    )
-                    .child(
-                        jb_icon_btn(
-                            "settings-btn",
-                            UiIcon::Settings,
-                            14.,
-                            false,
-                            None,
-                            "Settings",
-                            Some("⌘,"),
-                            cx,
-                        )
-                        .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.show_settings_modal = true;
-                            cx.notify();
-                        })),
                     ),
             )
     }
@@ -5874,25 +5858,6 @@ impl OpenGripWorkspace {
                             ws.open_sessions_modal(cx);
                         })),
                     ),
-            )
-            .child(
-                v_flex().gap_1p5().items_center().child(
-                    jb_rail_btn(
-                        "rail-settings",
-                        UiIcon::Settings,
-                        self.show_settings_modal,
-                        "Settings",
-                        Some("⌘,"),
-                        cx,
-                    )
-                    .on_click(cx.listener(|ws, _, _, cx| {
-                        ws.show_settings_modal = !ws.show_settings_modal;
-                        if ws.show_settings_modal && ws.ai_provider == AiProvider::Ollama {
-                            ws.refresh_ollama_models(cx);
-                        }
-                        cx.notify();
-                    })),
-                ),
             )
     }
 
