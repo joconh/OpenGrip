@@ -496,6 +496,7 @@ enum NativeDialogKind {
     Sessions,
     FindUsages,
     CopyTable,
+    NewFolder,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -701,7 +702,8 @@ pub struct OpenGripWorkspace {
     connect_use_ssh: bool,
     connect_ssh_use_agent: bool,
     connect_name_input: Entity<InputState>,
-    connect_folder_input: Entity<InputState>,
+    connect_folder_selected: Option<String>,
+    connect_folder_dropdown_open: bool,
     connect_host_input: Entity<InputState>,
     connect_port_input: Entity<InputState>,
     connect_db_input: Entity<InputState>,
@@ -725,6 +727,15 @@ pub struct OpenGripWorkspace {
 
     // Right-click Context Menu & Delete Confirmation for Sidebar Connections & Tables
     conn_context_menu: Option<(Uuid, Point<Pixels>)>,
+    folder_context_menu: Option<(String, Point<Pixels>)>,
+    sidebar_empty_context_menu: Option<Point<Pixels>>,
+    new_explorer_menu_pos: Option<Point<Pixels>>,
+    connection_folders: Vec<String>,
+    copied_folder_path: Option<String>,
+    show_new_folder_modal: bool,
+    new_folder_parent: Option<String>,
+    new_folder_name_input: Entity<InputState>,
+    new_folder_error: Option<String>,
     table_context_menu: Option<(TableInfo, Point<Pixels>)>,
     pending_open_export_tab: Option<Uuid>,
     confirm_delete_connection: Option<Uuid>,
@@ -1172,8 +1183,14 @@ impl OpenGripWorkspace {
                 .placeholder("Connection name (e.g. Prod Postgres)")
                 .default_value("Local Postgres")
         });
-        let connect_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Folder (optional)"));
+        let new_folder_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Production or Analytics"));
+        let connection_folders: Vec<String> = store
+            .get_setting("connection_folders")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default();
         let connect_host_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("localhost")
@@ -1471,7 +1488,8 @@ impl OpenGripWorkspace {
             connect_use_ssh: false,
             connect_ssh_use_agent: false,
             connect_name_input,
-            connect_folder_input,
+            connect_folder_selected: None,
+            connect_folder_dropdown_open: false,
             connect_host_input,
             connect_port_input,
             connect_db_input,
@@ -1491,6 +1509,15 @@ impl OpenGripWorkspace {
             transfer_status: None,
             detected_datagrip_dirs: Vec::new(),
             conn_context_menu: None,
+            folder_context_menu: None,
+            sidebar_empty_context_menu: None,
+            new_explorer_menu_pos: None,
+            connection_folders,
+            copied_folder_path: None,
+            show_new_folder_modal: false,
+            new_folder_parent: None,
+            new_folder_name_input,
+            new_folder_error: None,
             table_context_menu: None,
             pending_open_export_tab: None,
             confirm_delete_connection: None,
@@ -1949,6 +1976,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::FindUsages)
         } else if self.show_copy_table_modal {
             Some(NativeDialogKind::CopyTable)
+        } else if self.show_new_folder_modal {
+            Some(NativeDialogKind::NewFolder)
         } else {
             None
         }
@@ -2090,6 +2119,14 @@ impl OpenGripWorkspace {
                 size(px(560.), px(360.)),
                 false,
             ),
+            NativeDialogKind::NewFolder => {
+                let title = if self.new_folder_parent.is_some() {
+                    "New Subfolder"
+                } else {
+                    "New Folder"
+                };
+                (title.to_string(), size(px(420.), px(230.)), false)
+            }
         }
     }
 
@@ -2103,6 +2140,7 @@ impl OpenGripWorkspace {
             NativeDialogKind::Connect => {
                 self.show_connect_modal = false;
                 self.connect_engine_dropdown_open = false;
+                self.connect_folder_dropdown_open = false;
                 self.editing_connection_id = None;
                 self.connect_error = None;
                 self.connect_test_result = None;
@@ -2149,6 +2187,11 @@ impl OpenGripWorkspace {
                 self.show_copy_table_modal = false;
                 self.copy_table_source = None;
                 self.copy_table_status = None;
+            }
+            NativeDialogKind::NewFolder => {
+                self.show_new_folder_modal = false;
+                self.new_folder_parent = None;
+                self.new_folder_error = None;
             }
         }
         if matches!(
@@ -2308,6 +2351,7 @@ impl OpenGripWorkspace {
             NativeDialogKind::Sessions => self.render_sessions_modal(cx).into_any_element(),
             NativeDialogKind::FindUsages => self.render_usages_modal(cx).into_any_element(),
             NativeDialogKind::CopyTable => self.render_copy_table_modal(cx).into_any_element(),
+            NativeDialogKind::NewFolder => self.render_new_folder_modal(cx).into_any_element(),
         }
     }
 
@@ -3201,6 +3245,9 @@ impl OpenGripWorkspace {
             || self.tab_context_menu.is_some()
             || self.history_context_menu.is_some()
             || self.conn_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.sidebar_empty_context_menu.is_some()
+            || self.new_explorer_menu_pos.is_some()
             || self.table_context_menu.is_some()
             || self.copy_format_menu_pos.is_some()
             || self.database_dropdown_pos.is_some()
@@ -3215,6 +3262,7 @@ impl OpenGripWorkspace {
         self.show_ddl_modal = false;
         self.show_schema_diff_modal = false;
         self.show_connect_modal = false;
+        self.connect_folder_dropdown_open = false;
         self.editing_connection_id = None;
         self.show_settings_modal = false;
         self.show_about_modal = false;
@@ -3230,6 +3278,12 @@ impl OpenGripWorkspace {
         self.show_sessions_modal = false;
         self.show_usages_modal = false;
         self.show_copy_table_modal = false;
+        self.show_new_folder_modal = false;
+        self.new_folder_parent = None;
+        self.new_folder_error = None;
+        self.folder_context_menu = None;
+        self.sidebar_empty_context_menu = None;
+        self.new_explorer_menu_pos = None;
         self.designer_alter_target = None;
         self.designer_alter_ops.clear();
         self.confirm_delete_connection = None;
@@ -6920,9 +6974,8 @@ impl OpenGripWorkspace {
         self.connect_password_input.update(cx, |inp, cx| {
             inp.set_masked(true, window, cx);
         });
-        self.connect_folder_input.update(cx, |inp, cx| {
-            inp.set_value("", window, cx);
-        });
+        self.connect_folder_selected = None;
+        self.connect_folder_dropdown_open = false;
         self.connect_ssh_host_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
@@ -7014,9 +7067,8 @@ impl OpenGripWorkspace {
         self.connect_name_input.update(cx, |inp, cx| {
             inp.set_value(cfg.name.clone(), window, cx);
         });
-        self.connect_folder_input.update(cx, |inp, cx| {
-            inp.set_value(folder_str, window, cx);
-        });
+        self.connect_folder_selected = normalize_folder_path(Some(folder_str.as_str()));
+        self.connect_folder_dropdown_open = false;
         self.apply_structured_fields_to_inputs(&structured, window, cx);
         self.connect_uri_input.update(cx, |inp, cx| {
             inp.set_value(uri_str, window, cx);
@@ -7109,9 +7161,8 @@ impl OpenGripWorkspace {
         self.connect_name_input.update(cx, |inp, cx| {
             inp.set_value(cfg.name.clone(), window, cx);
         });
-        self.connect_folder_input.update(cx, |inp, cx| {
-            inp.set_value(folder_str, window, cx);
-        });
+        self.connect_folder_selected = normalize_folder_path(Some(folder_str.as_str()));
+        self.connect_folder_dropdown_open = false;
         self.apply_structured_fields_to_inputs(&structured, window, cx);
         self.connect_uri_input.update(cx, |inp, cx| {
             inp.set_value(uri_str, window, cx);
@@ -7156,12 +7207,7 @@ impl OpenGripWorkspace {
 
     fn build_connection_config_from_form(&self, cx: &App) -> Result<ConnectionConfig, String> {
         let name = self.connect_name_input.read(cx).value().trim().to_string();
-        let folder = self
-            .connect_folder_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let folder = self.connect_folder_selected.clone().unwrap_or_default();
         let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
 
         if target_str.is_empty() && self.connect_engine != ConnectFormEngine::DuckDb {
@@ -8529,18 +8575,165 @@ impl OpenGripWorkspace {
                                     )
                                     .child(Input::new(&self.connect_name_input).small()),
                             )
-                            .child(
+                            .child({
+                                let all_folders = self.all_connection_folders();
+                                let selected_label = self
+                                    .connect_folder_selected
+                                    .clone()
+                                    .unwrap_or_else(|| "(Root — No Folder)".to_string());
+                                let dd_open = self.connect_folder_dropdown_open;
                                 v_flex()
-                                    .w(px(190.))
+                                    .w(px(210.))
                                     .gap_1()
+                                    .relative()
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("Folder (Optional)"),
+                                            .child("Folder"),
                                     )
-                                    .child(Input::new(&self.connect_folder_input).small()),
-                            ),
+                                    .child(
+                                        h_flex()
+                                            .id("connect-folder-picker-btn")
+                                            .w_full()
+                                            .h(px(28.))
+                                            .px_2()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_1()
+                                            .rounded_md()
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(if dd_open {
+                                                cx.theme().primary
+                                            } else {
+                                                cx.theme().input
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(cx.theme().primary))
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.connect_folder_dropdown_open =
+                                                    !ws.connect_folder_dropdown_open;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .overflow_hidden()
+                                                    .child(render_object_icon(
+                                                        SchemaObjectIcon::Folder,
+                                                        12.,
+                                                        cx.theme().warning_foreground,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(
+                                                                if self
+                                                                    .connect_folder_selected
+                                                                    .is_some()
+                                                                {
+                                                                    cx.theme().foreground
+                                                                } else {
+                                                                    cx.theme().muted_foreground
+                                                                },
+                                                            )
+                                                            .truncate()
+                                                            .child(selected_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("▾"),
+                                            ),
+                                    )
+                                    .when(dd_open, |box_el| {
+                                        let mut list = v_flex()
+                                            .id("connect-folder-dropdown-list")
+                                            .absolute()
+                                            .top(px(50.))
+                                            .left_0()
+                                            .w_full()
+                                            .max_h(px(180.))
+                                            .overflow_y_scroll()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(cx.theme().popover)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .shadow_md()
+                                            .child(
+                                                h_flex()
+                                                    .id("connect-folder-opt-root")
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(
+                                                        self.connect_folder_selected.is_none(),
+                                                        |r| r.bg(cx.theme().sidebar_accent),
+                                                    )
+                                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.connect_folder_selected = None;
+                                                        ws.connect_folder_dropdown_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("(Root — No Folder)"),
+                                                    ),
+                                            );
+                                        for (ix, fpath) in all_folders.into_iter().enumerate() {
+                                            let is_sel = self
+                                                .connect_folder_selected
+                                                .as_deref()
+                                                == Some(fpath.as_str());
+                                            let f_choose = fpath.clone();
+                                            list = list.child(
+                                                h_flex()
+                                                    .id(SharedString::from(format!(
+                                                        "connect-folder-opt-{ix}"
+                                                    )))
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(is_sel, |r| {
+                                                        r.bg(cx.theme().sidebar_accent)
+                                                    })
+                                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                                        ws.connect_folder_selected =
+                                                            Some(f_choose.clone());
+                                                        ws.connect_folder_dropdown_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(render_object_icon(
+                                                        SchemaObjectIcon::Folder,
+                                                        11.,
+                                                        cx.theme().warning_foreground,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().foreground)
+                                                            .truncate()
+                                                            .child(fpath),
+                                                    ),
+                                            );
+                                        }
+                                        box_el.child(deferred(list).with_priority(60))
+                                    })
+                            }),
                     )
                     .when(!is_file_engine, |this| {
                         this.child(
@@ -11472,8 +11665,16 @@ impl OpenGripWorkspace {
         }
 
         // Single unified DataGrip Database Explorer tree:
-        // Nested Folders -> Connections -> Databases -> Schemas -> Objects
+        // Nested Folders (including persisted empty folders) -> Connections -> Databases -> Schemas -> Objects
         let mut root_folder = ConnFolderNode::default();
+        for fpath in &self.connection_folders {
+            if let Some(norm) = normalize_folder_path(Some(fpath.as_str())) {
+                let mut cursor = &mut root_folder;
+                for seg in norm.split('/') {
+                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
+                }
+            }
+        }
         for (idx, entry) in self.connections.iter().enumerate() {
             if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
                 let mut cursor = &mut root_folder;
@@ -11499,12 +11700,12 @@ impl OpenGripWorkspace {
             cx,
         );
 
-        // Root drop zone: drag any connection or subfolder here to move it to the Root level
+        // Root drop zone + empty-space right-click menu ("New Folder", "New Connection")
         unified_tree = unified_tree.child(
             div()
                 .id("conn-root-drop-zone")
                 .w_full()
-                .min_h(px(40.))
+                .min_h(px(64.))
                 .mt_1()
                 .px_2()
                 .py_1p5()
@@ -11518,7 +11719,18 @@ impl OpenGripWorkspace {
                 })
                 .on_drop(cx.listener(|ws, item: &ExplorerDragItem, _, cx| {
                     ws.handle_explorer_drop(item, None, cx);
-                })),
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                        ws.conn_context_menu = None;
+                        ws.folder_context_menu = None;
+                        ws.new_explorer_menu_pos = None;
+                        ws.sidebar_empty_context_menu = Some(ev.position);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
         );
 
         v_flex()
@@ -11568,15 +11780,23 @@ impl OpenGripWorkspace {
                                     "new-connection-btn",
                                     UiIcon::Plus,
                                     13.,
-                                    false,
+                                    self.new_explorer_menu_pos.is_some(),
                                     None,
-                                    "New Connection",
+                                    "New Connection or Folder",
                                     Some("⌘⇧N"),
                                     cx,
                                 )
                                 .on_click(cx.listener(
-                                    |ws, _, window, cx| {
-                                        ws.open_new_connection_modal(window, cx);
+                                    |ws, ev: &ClickEvent, _, cx| {
+                                        if ws.new_explorer_menu_pos.is_some() {
+                                            ws.new_explorer_menu_pos = None;
+                                        } else {
+                                            ws.conn_context_menu = None;
+                                            ws.folder_context_menu = None;
+                                            ws.sidebar_empty_context_menu = None;
+                                            ws.new_explorer_menu_pos = Some(ev.position());
+                                        }
+                                        cx.notify();
                                     },
                                 )),
                             )
@@ -18212,6 +18432,26 @@ impl OpenGripWorkspace {
                 cx.notify();
             }
             ExplorerDragItem::Folder { path: src_path, .. } => {
+                // Rewrite persisted empty/explicit folders first
+                let mut folder_moved = false;
+                let mut updated_folders = Vec::with_capacity(self.connection_folders.len());
+                for f in &self.connection_folders {
+                    if let Some(new_f) =
+                        rewrite_folder_path_on_move(Some(f.as_str()), src_path, dest.as_deref())
+                    {
+                        updated_folders.push(new_f);
+                        folder_moved = true;
+                    } else {
+                        updated_folders.push(f.clone());
+                    }
+                }
+                if folder_moved {
+                    updated_folders.sort();
+                    updated_folders.dedup();
+                    self.connection_folders = updated_folders;
+                    self.persist_connection_folders();
+                }
+
                 let mut ids_to_update: Vec<(Uuid, String)> = Vec::new();
                 for entry in &self.connections {
                     if entry.is_demo {
@@ -18225,7 +18465,7 @@ impl OpenGripWorkspace {
                         ids_to_update.push((entry.config.id, new_folder));
                     }
                 }
-                if ids_to_update.is_empty() {
+                if ids_to_update.is_empty() && !folder_moved {
                     return;
                 }
                 let moved_count = ids_to_update.len();
@@ -18248,6 +18488,769 @@ impl OpenGripWorkspace {
                 cx.notify();
             }
         }
+    }
+
+    fn all_connection_folders(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for f in &self.connection_folders {
+            if let Some(norm) = normalize_folder_path(Some(f.as_str())) {
+                let mut acc = String::new();
+                for seg in norm.split('/') {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    set.insert(acc.clone());
+                }
+            }
+        }
+        for entry in &self.connections {
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                let mut acc = String::new();
+                for seg in norm.split('/') {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    set.insert(acc.clone());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn persist_connection_folders(&self) {
+        if let Ok(json) = serde_json::to_string(&self.connection_folders) {
+            let _ = self.store.set_setting("connection_folders", &json);
+        }
+    }
+
+    fn open_new_connection_modal_in_folder(
+        &mut self,
+        folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_connection_modal(window, cx);
+        self.connect_folder_selected = normalize_folder_path(folder.as_deref());
+        cx.notify();
+    }
+
+    fn open_new_folder_modal(
+        &mut self,
+        parent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        self.new_folder_parent = normalize_folder_path(parent.as_deref());
+        self.new_folder_error = None;
+        self.new_folder_name_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.show_new_folder_modal = true;
+        cx.notify();
+    }
+
+    fn submit_new_folder_modal(&mut self, cx: &mut Context<Self>) {
+        let raw_name = self
+            .new_folder_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw_name.is_empty() {
+            self.new_folder_error = Some("Please enter a folder name.".to_string());
+            cx.notify();
+            return;
+        }
+        if raw_name.contains('/') || raw_name.contains('\\') {
+            self.new_folder_error =
+                Some("Folder name cannot contain '/' or '\\' characters.".to_string());
+            cx.notify();
+            return;
+        }
+        let full_path = match &self.new_folder_parent {
+            Some(parent) => format!("{parent}/{raw_name}"),
+            None => raw_name,
+        };
+        if !self.connection_folders.iter().any(|f| f == &full_path) {
+            self.connection_folders.push(full_path.clone());
+            self.connection_folders.sort();
+            self.connection_folders.dedup();
+            self.persist_connection_folders();
+        }
+        if let Some(ref parent) = self.new_folder_parent {
+            self.expanded_tables
+                .remove(&format!("conn-folder-collapsed:{parent}"));
+        }
+        self.expanded_tables
+            .remove(&format!("conn-folder-collapsed:{full_path}"));
+        self.show_new_folder_modal = false;
+        self.new_folder_parent = None;
+        self.new_folder_error = None;
+        self.status_notice = Some(format!("Created folder '{full_path}'"));
+        cx.notify();
+    }
+
+    fn delete_connection_folder(&mut self, folder_path: &str, cx: &mut Context<Self>) {
+        let Some(target) = normalize_folder_path(Some(folder_path)) else {
+            return;
+        };
+        let prefix = format!("{target}/");
+        let parent_folder = target.rsplit_once('/').map(|(p, _)| p.to_string());
+
+        self.connection_folders
+            .retain(|f| f != &target && !f.starts_with(&prefix));
+        self.persist_connection_folders();
+
+        let mut affected_ids = Vec::new();
+        for entry in &self.connections {
+            if entry.is_demo {
+                continue;
+            }
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                if norm == target || norm.starts_with(&prefix) {
+                    affected_ids.push(entry.config.id);
+                }
+            }
+        }
+        let moved_count = affected_ids.len();
+        for cid in affected_ids {
+            self.ensure_connection_hydrated(cid);
+            if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == cid) {
+                entry.config.folder = parent_folder.clone();
+                let cfg_clone = entry.config.clone();
+                let _ = self.store.save_connection(&cfg_clone);
+            }
+        }
+
+        self.status_notice = Some(if moved_count > 0 {
+            format!(
+                "Deleted folder '{target}' ({moved_count} connection(s) moved to {})",
+                parent_folder.as_deref().unwrap_or("Root")
+            )
+        } else {
+            format!("Deleted folder '{target}'")
+        });
+        cx.notify();
+    }
+
+    fn copy_folder_template(&mut self, folder_path: &str, cx: &mut Context<Self>) {
+        let Some(norm) = normalize_folder_path(Some(folder_path)) else {
+            return;
+        };
+        self.copied_folder_path = Some(norm.clone());
+        self.status_notice = Some(format!(
+            "Copied folder '{norm}' — right-click a folder or empty space to paste"
+        ));
+        cx.notify();
+    }
+
+    fn duplicate_connection_folder(
+        &mut self,
+        src_path: &str,
+        target_parent: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src) = normalize_folder_path(Some(src_path)) else {
+            return;
+        };
+        let dest_parent = normalize_folder_path(target_parent);
+        let leaf = src.rsplit('/').next().unwrap_or(&src);
+        let existing = self.all_connection_folders();
+        let make_candidate = |name: &str| match &dest_parent {
+            Some(p) => format!("{p}/{name}"),
+            None => name.to_string(),
+        };
+        let mut new_root = make_candidate(&format!("{leaf} (Copy)"));
+        if existing.iter().any(|f| f == &new_root) {
+            let mut n = 2usize;
+            loop {
+                let cand = make_candidate(&format!("{leaf} (Copy {n})"));
+                if !existing.iter().any(|f| f == &cand) {
+                    new_root = cand;
+                    break;
+                }
+                n += 1;
+            }
+        }
+
+        let src_prefix = format!("{src}/");
+        let mut new_folders = vec![new_root.clone()];
+        for f in &existing {
+            if let Some(suffix) = f.strip_prefix(&src_prefix) {
+                new_folders.push(format!("{new_root}/{suffix}"));
+            }
+        }
+        for nf in new_folders {
+            if !self.connection_folders.iter().any(|f| f == &nf) {
+                self.connection_folders.push(nf);
+            }
+        }
+        self.connection_folders.sort();
+        self.connection_folders.dedup();
+        self.persist_connection_folders();
+
+        let mut cloned_configs = Vec::new();
+        for entry in &self.connections {
+            if entry.is_demo {
+                continue;
+            }
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                let new_folder = if norm == src {
+                    Some(new_root.clone())
+                } else if let Some(suffix) = norm.strip_prefix(&src_prefix) {
+                    Some(format!("{new_root}/{suffix}"))
+                } else {
+                    None
+                };
+                if let Some(nf) = new_folder {
+                    let mut cfg = entry.config.redacted_for_storage();
+                    cfg.id = Uuid::new_v4();
+                    cfg.folder = Some(nf);
+                    cloned_configs.push(cfg);
+                }
+            }
+        }
+        let cloned_count = cloned_configs.len();
+        for cfg in cloned_configs {
+            let _ = self.store.save_connection(&cfg);
+            self.connections.push(ConnectionEntry {
+                config: cfg,
+                driver: None,
+                is_demo: false,
+                auto_commit: true,
+                in_transaction: false,
+                uncommitted_changes: 0,
+                cached_databases: Vec::new(),
+                cached_active_database: None,
+                cached_schemas_by_db: HashMap::new(),
+                cached_active_schema: None,
+            });
+        }
+        self.status_notice = Some(format!(
+            "Created folder '{new_root}' ({cloned_count} connection(s) copied)"
+        ));
+        cx.notify();
+    }
+
+    fn render_new_folder_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let parent_label = self
+            .new_folder_parent
+            .clone()
+            .unwrap_or_else(|| "Root".to_string());
+        v_flex()
+            .size_full()
+            .bg(cx.theme().popover)
+            .p_4()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(render_object_icon(
+                                SchemaObjectIcon::Folder,
+                                15.,
+                                cx.theme().warning_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Location: {parent_label}")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Folder Name"),
+                            )
+                            .child(Input::new(&self.new_folder_name_input).small()),
+                    )
+                    .when_some(self.new_folder_error.as_ref(), |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err.clone()),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("new-folder-cancel")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_new_folder_modal = false;
+                                ws.new_folder_parent = None;
+                                ws.new_folder_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("new-folder-create")
+                            .primary()
+                            .small()
+                            .label("Create Folder")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.submit_new_folder_modal(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_folder_context_menu(
+        &self,
+        folder_path: String,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let f_new_conn = folder_path.clone();
+        let f_sub = folder_path.clone();
+        let f_copy = folder_path.clone();
+        let f_dup = folder_path.clone();
+        let f_paste_folder = folder_path.clone();
+        let f_paste_conn = folder_path.clone();
+        let f_del = folder_path.clone();
+        let dup_parent = folder_path.rsplit_once('/').map(|(p, _)| p.to_string());
+        let copied_folder = self.copied_folder_path.clone();
+        let has_copied_conn = self.copied_connection_template.is_some();
+
+        let mut menu = v_flex()
+            .id("folder-context-menu")
+            .w(px(210.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(folder_path),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("ctx-folder-new-conn")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.folder_context_menu = None;
+                        ws.open_new_connection_modal_in_folder(
+                            Some(f_new_conn.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⚡ New Connection Here…"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("ctx-folder-new-sub")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.folder_context_menu = None;
+                        ws.open_new_folder_modal(Some(f_sub.clone()), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📁 New Subfolder…"),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("ctx-folder-copy")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.folder_context_menu = None;
+                        ws.copy_folder_template(&f_copy, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⎘ Copy Folder"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("ctx-folder-dup")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.folder_context_menu = None;
+                        ws.duplicate_connection_folder(&f_dup, dup_parent.as_deref(), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⧉ Duplicate Folder"),
+                    ),
+            );
+
+        if let Some(src_copied) = copied_folder {
+            menu = menu.child(
+                h_flex()
+                    .id("ctx-folder-paste-folder")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.folder_context_menu = None;
+                        ws.duplicate_connection_folder(
+                            &src_copied,
+                            Some(f_paste_folder.as_str()),
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📋 Paste Folder Here"),
+                    ),
+            );
+        }
+        if has_copied_conn {
+            menu = menu.child(
+                h_flex()
+                    .id("ctx-folder-paste-conn")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.folder_context_menu = None;
+                        if let Some(mut tmpl) = ws.copied_connection_template.clone() {
+                            tmpl.folder = Some(f_paste_conn.clone());
+                            ws.open_new_connection_from_template(tmpl, true, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📋 Paste Connection Here…"),
+                    ),
+            );
+        }
+
+        menu = menu
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("ctx-folder-delete")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.folder_context_menu = None;
+                        ws.delete_connection_folder(&f_del, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child("✕ Delete Folder"),
+                    ),
+            );
+
+        div()
+            .id("folder-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.folder_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.folder_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+    }
+
+    fn render_sidebar_empty_context_menu(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let copied_folder = self.copied_folder_path.clone();
+        let has_copied_conn = self.copied_connection_template.is_some();
+
+        let mut menu = v_flex()
+            .id("sidebar-empty-ctx-menu")
+            .w(px(200.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("ctx-empty-new-conn")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.sidebar_empty_context_menu = None;
+                        ws.open_new_connection_modal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⚡ New Connection…"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("⌘⇧N"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("ctx-empty-new-folder")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.sidebar_empty_context_menu = None;
+                        ws.open_new_folder_modal(None, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📁 New Folder…"),
+                    ),
+            );
+
+        if has_copied_conn || copied_folder.is_some() {
+            menu = menu.child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+        }
+        if has_copied_conn {
+            menu = menu.child(
+                h_flex()
+                    .id("ctx-empty-paste-conn")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.sidebar_empty_context_menu = None;
+                        ws.paste_connection_template(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📋 Paste Connection…"),
+                    ),
+            );
+        }
+        if let Some(src_copied) = copied_folder {
+            menu = menu.child(
+                h_flex()
+                    .id("ctx-empty-paste-folder")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.sidebar_empty_context_menu = None;
+                        ws.duplicate_connection_folder(&src_copied, None, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📋 Paste Folder to Root"),
+                    ),
+            );
+        }
+
+        div()
+            .id("sidebar-empty-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.sidebar_empty_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.sidebar_empty_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+    }
+
+    fn render_new_explorer_menu(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu = v_flex()
+            .id("new-explorer-dropdown")
+            .w(px(195.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("new-menu-conn")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.new_explorer_menu_pos = None;
+                        ws.open_new_connection_modal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⚡ New Connection…"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("⌘⇧N"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("new-menu-folder")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.new_explorer_menu_pos = None;
+                        ws.open_new_folder_modal(None, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📁 New Folder…"),
+                    ),
+            );
+
+        div()
+            .id("new-explorer-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.new_explorer_menu_pos = None;
+                    cx.notify();
+                }),
+            )
+            .child(div().absolute().left(pos.x).top(pos.y + px(8.)).child(menu))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18274,6 +19277,7 @@ impl OpenGripWorkspace {
             let drag_path = full_path.clone();
             let drag_name = folder_name.clone();
             let drop_target = full_path.clone();
+            let ctx_folder_path = full_path.clone();
             let total_count = child_node.total_connections();
 
             let mut folder_block = v_flex().w_full().gap_0p5().child(
@@ -18289,6 +19293,17 @@ impl OpenGripWorkspace {
                     .flex()
                     .items_center()
                     .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.sidebar_empty_context_menu = None;
+                            ws.new_explorer_menu_pos = None;
+                            ws.folder_context_menu = Some((ctx_folder_path.clone(), ev.position));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .on_drag(
                         ExplorerDragItem::Folder {
                             path: drag_path,
@@ -23426,6 +24441,20 @@ impl Render for OpenGripWorkspace {
                 } else if ws.conn_context_menu.is_some() {
                     ws.conn_context_menu = None;
                     cx.notify();
+                } else if ws.folder_context_menu.is_some() {
+                    ws.folder_context_menu = None;
+                    cx.notify();
+                } else if ws.sidebar_empty_context_menu.is_some() {
+                    ws.sidebar_empty_context_menu = None;
+                    cx.notify();
+                } else if ws.new_explorer_menu_pos.is_some() {
+                    ws.new_explorer_menu_pos = None;
+                    cx.notify();
+                } else if ws.show_new_folder_modal {
+                    ws.show_new_folder_modal = false;
+                    ws.new_folder_parent = None;
+                    ws.new_folder_error = None;
+                    cx.notify();
                 } else if ws.table_context_menu.is_some() {
                     ws.table_context_menu = None;
                     cx.notify();
@@ -23639,6 +24668,22 @@ impl Render for OpenGripWorkspace {
                                 })
                                 .when_some(self.conn_context_menu, |d, (conn_id, pos)| {
                                     d.child(self.render_connection_context_menu(conn_id, pos, cx))
+                                })
+                                .when_some(
+                                    self.folder_context_menu.as_ref(),
+                                    |d, (folder_path, pos)| {
+                                        d.child(self.render_folder_context_menu(
+                                            folder_path.clone(),
+                                            *pos,
+                                            cx,
+                                        ))
+                                    },
+                                )
+                                .when_some(self.sidebar_empty_context_menu, |d, pos| {
+                                    d.child(self.render_sidebar_empty_context_menu(pos, cx))
+                                })
+                                .when_some(self.new_explorer_menu_pos, |d, pos| {
+                                    d.child(self.render_new_explorer_menu(pos, cx))
                                 })
                                 .when_some(self.table_context_menu.as_ref(), |d, (tbl, pos)| {
                                     d.child(self.render_table_context_menu(tbl, *pos, cx))
