@@ -618,6 +618,10 @@ pub struct OpenGripWorkspace {
     inspector_mode: CellInspectorMode,
     inspector_editor: Entity<EditorState>,
     audit_log: Vec<SqlAuditEntry>,
+    audit_log_scroll_handle: ScrollHandle,
+    pending_scroll_audit_log_bottom: bool,
+    live_output_scroll_handle: ScrollHandle,
+    pending_scroll_live_output_bottom: bool,
     next_audit_id: u64,
     show_usages_modal: bool,
     usages_symbol: String,
@@ -1397,6 +1401,10 @@ impl OpenGripWorkspace {
             inspector_mode: CellInspectorMode::Raw,
             inspector_editor,
             audit_log: Vec::new(),
+            audit_log_scroll_handle: ScrollHandle::new(),
+            pending_scroll_audit_log_bottom: false,
+            live_output_scroll_handle: ScrollHandle::new(),
+            pending_scroll_live_output_bottom: false,
             next_audit_id: 1,
             show_usages_modal: false,
             usages_symbol: String::new(),
@@ -2604,6 +2612,9 @@ impl OpenGripWorkspace {
         if self.audit_log.len() > 500 {
             self.audit_log.truncate(500);
         }
+        if self.bottom_tab == BottomTab::AuditLog {
+            self.pending_scroll_audit_log_bottom = true;
+        }
     }
 
     /// Render a single DataGrip-style monospace terminal log line with colored `[TAG]` prefix.
@@ -2861,6 +2872,7 @@ impl OpenGripWorkspace {
                     .flex_1()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.audit_log_scroll_handle)
                     .child(terminal_lines),
             )
             .into_any_element()
@@ -5880,6 +5892,7 @@ impl OpenGripWorkspace {
                             if was_empty && ws.active_tab().id == tab_id {
                                 ws.bottom_tab = BottomTab::Output;
                             }
+                            ws.pending_scroll_live_output_bottom = true;
                             if running {
                                 ws.status_notice = Some(format!(
                                     "Running… ({count} server {})",
@@ -14751,6 +14764,8 @@ impl OpenGripWorkspace {
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, _, cx| {
                         ws.bottom_tab = BottomTab::AuditLog;
+                        ws.pending_scroll_audit_log_bottom = true;
+                        ws.audit_log_scroll_handle.scroll_to_bottom();
                         cx.notify();
                     }))
                     .child(
@@ -14890,6 +14905,7 @@ impl OpenGripWorkspace {
                                 .flex_1()
                                 .w_full()
                                 .overflow_y_scroll()
+                                .track_scroll(&self.live_output_scroll_handle)
                                 .child(lines),
                         )
                         .into_any_element()
@@ -23078,6 +23094,22 @@ impl Render for OpenGripWorkspace {
         if self.pending_focus_results {
             self.pending_focus_results = false;
             self.results_focus_handle.focus(window, cx);
+        }
+        if self.pending_scroll_audit_log_bottom && self.bottom_tab == BottomTab::AuditLog {
+            self.pending_scroll_audit_log_bottom = false;
+            let handle = self.audit_log_scroll_handle.clone();
+            handle.scroll_to_bottom();
+            window.on_next_frame(move |_, _| {
+                handle.scroll_to_bottom();
+            });
+        }
+        if self.pending_scroll_live_output_bottom && self.bottom_tab == BottomTab::Output {
+            self.pending_scroll_live_output_bottom = false;
+            let handle = self.live_output_scroll_handle.clone();
+            handle.scroll_to_bottom();
+            window.on_next_frame(move |_, _| {
+                handle.scroll_to_bottom();
+            });
         }
         if let Some(target_tab_id) = self.pending_open_export_tab {
             if let Some(tab) = self.tabs.iter().find(|t| t.id == target_tab_id) {
