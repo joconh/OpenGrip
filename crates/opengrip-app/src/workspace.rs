@@ -261,6 +261,7 @@ pub struct OpenGripWorkspace {
     connect_user_input: Entity<InputState>,
     connect_password_input: Entity<InputState>,
     connect_uri_input: Entity<InputState>,
+    connect_url_show_secret: bool,
     connect_syncing_fields: bool,
     connect_ssh_host_input: Entity<InputState>,
     connect_ssh_user_input: Entity<InputState>,
@@ -663,6 +664,7 @@ impl OpenGripWorkspace {
         let ai_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Optional API key (leave empty for local Ollama)")
+                .masked(true)
         });
         let ai_prompt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
@@ -697,8 +699,11 @@ impl OpenGripWorkspace {
                 .placeholder("postgres")
                 .default_value("postgres")
         });
-        let connect_password_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Password (saved in Keychain)"));
+        let connect_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Password (saved in Keychain)")
+                .masked(true)
+        });
         let connect_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("postgres://user:pass@localhost:5432/postgres?sslmode=prefer")
@@ -918,6 +923,7 @@ impl OpenGripWorkspace {
             connect_user_input,
             connect_password_input,
             connect_uri_input,
+            connect_url_show_secret: false,
             connect_syncing_fields: false,
             connect_ssh_host_input,
             connect_ssh_user_input,
@@ -4013,7 +4019,11 @@ impl OpenGripWorkspace {
             password: self.connect_password_input.read(cx).value().to_string(),
             use_https,
         };
-        let new_url = fields.to_url(eng);
+        let new_url = if self.connect_url_show_secret {
+            fields.to_url(eng)
+        } else {
+            fields.to_redacted_url(eng)
+        };
         self.connect_syncing_fields = true;
         self.connect_uri_input.update(cx, |inp, cx| {
             inp.set_value(new_url, window, cx);
@@ -4030,9 +4040,20 @@ impl OpenGripWorkspace {
             return;
         }
         let url = self.connect_uri_input.read(cx).value().to_string();
-        if let Some(fields) = StructuredConnectionFields::from_url(eng, &url) {
+        if let Some(mut fields) = StructuredConnectionFields::from_url(eng, &url) {
+            let extracted_secret = !fields.password.is_empty();
+            if !extracted_secret {
+                // Keep the password from the masked Password input when editing a redacted URL.
+                fields.password = self.connect_password_input.read(cx).value().to_string();
+            }
             self.connect_syncing_fields = true;
             self.apply_structured_fields_to_inputs(&fields, window, cx);
+            if extracted_secret && !self.connect_url_show_secret {
+                let redacted = fields.to_redacted_url(eng);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(redacted, window, cx);
+                });
+            }
             self.connect_syncing_fields = false;
         }
     }
@@ -4327,6 +4348,10 @@ impl OpenGripWorkspace {
         self.connect_ssl = SslMode::Prefer;
         self.connect_use_ssh = false;
         self.connect_ssh_use_agent = false;
+        self.connect_url_show_secret = false;
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+        });
         self.connect_folder_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
@@ -4368,7 +4393,7 @@ impl OpenGripWorkspace {
             | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
             _ => SslMode::Prefer,
         };
-        let uri_str = cfg.connection_string();
+        let uri_str = cfg.redacted_connection_string();
         let folder_str = cfg.folder.clone().unwrap_or_default();
 
         self.editing_connection_id = Some(id);
@@ -4380,9 +4405,13 @@ impl OpenGripWorkspace {
         self.connect_error = None;
         self.connect_test_result = None;
         self.is_testing_connection = false;
+        self.connect_url_show_secret = false;
 
         let structured = StructuredConnectionFields::from_config(&cfg);
         self.connect_syncing_fields = true;
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+        });
         self.connect_name_input.update(cx, |inp, cx| {
             inp.set_value(cfg.name.clone(), window, cx);
         });
@@ -4497,6 +4526,11 @@ impl OpenGripWorkspace {
             }
             ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
         };
+
+        if !self.connect_engine.to_engine_kind().is_file_based() {
+            let form_password = self.connect_password_input.read(cx).value().to_string();
+            cfg.set_db_password(form_password);
+        }
 
         if let Some(existing_id) = self.editing_connection_id {
             cfg.id = existing_id;
@@ -5577,7 +5611,11 @@ impl OpenGripWorkspace {
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child("Password"),
                                         )
-                                        .child(Input::new(&self.connect_password_input).small()),
+                                        .child(
+                                            Input::new(&self.connect_password_input)
+                                                .small()
+                                                .mask_toggle(),
+                                        ),
                                 ),
                         )
                     })
@@ -5591,10 +5629,38 @@ impl OpenGripWorkspace {
                                     .flex_1()
                                     .gap_1()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(uri_label),
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(uri_label),
+                                            )
+                                            .when(!is_file_engine, |row| {
+                                                row.child(
+                                                    Button::new("toggle-url-secret")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if self.connect_url_show_secret {
+                                                            "Hide secret in URL"
+                                                        } else {
+                                                            "Show secret in URL"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.connect_url_show_secret =
+                                                                    !ws.connect_url_show_secret;
+                                                                ws.sync_url_from_structured_fields(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                     .child(Input::new(&self.connect_uri_input).small()),
                             )
@@ -6488,7 +6554,7 @@ impl OpenGripWorkspace {
                                                         .child(Input::new(&self.ai_model_input).small()),
                                                 ),
                                         )
-                                        .child(Input::new(&self.ai_key_input).small())
+                                        .child(Input::new(&self.ai_key_input).small().mask_toggle())
                                     }),
                             ),
                     )

@@ -295,6 +295,13 @@ impl StructuredConnectionFields {
             format!("{scheme}://{auth}{host}:{port}/{db}")
         }
     }
+
+    /// Build a connection URL with any password / auth token stripped for safe display in UI settings.
+    pub fn to_redacted_url(&self, engine: EngineKind) -> String {
+        let mut copy = self.clone();
+        copy.password.clear();
+        copy.to_url(engine)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -810,6 +817,23 @@ impl ConnectionConfig {
         }
     }
 
+    pub fn set_db_password(&mut self, secret: impl Into<String>) {
+        let secret = secret.into();
+        match &mut self.target {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. }
+            | ConnectionTarget::Oracle { password, .. } => *password = secret,
+            ConnectionTarget::LibSql { auth_token, .. } => *auth_token = secret,
+            ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
+        }
+    }
+
+    /// Reconstruct an editable URI or file path with plaintext passwords / tokens stripped.
+    pub fn redacted_connection_string(&self) -> String {
+        self.redacted_for_storage().connection_string()
+    }
+
     pub fn ssh_secret(&self) -> Option<&str> {
         self.ssh_tunnel.as_ref().and_then(|ssh| match &ssh.auth {
             SshAuth::KeyFile { passphrase, .. } if !passphrase.is_empty() => {
@@ -1092,5 +1116,22 @@ mod tests {
             ora.connection_string(),
             "oracle://hr:welcome1@ora.example.com:1521/ORCLPDB1"
         );
+        assert_eq!(
+            pg.redacted_connection_string(),
+            "postgres://alice@db.example.com:5433/app_db"
+        );
+        assert_eq!(
+            ora.redacted_connection_string(),
+            "oracle://hr@ora.example.com:1521/ORCLPDB1"
+        );
+        let pg_fields = StructuredConnectionFields::from_config(&pg);
+        assert_eq!(
+            pg_fields.to_redacted_url(EngineKind::Postgres),
+            "postgres://alice@db.example.com:5433/app_db"
+        );
+        let mut pg_clone = pg.redacted_for_storage();
+        assert_eq!(pg_clone.db_password(), None);
+        pg_clone.set_db_password("restored-pw");
+        assert_eq!(pg_clone.db_password(), Some("restored-pw"));
     }
 }
