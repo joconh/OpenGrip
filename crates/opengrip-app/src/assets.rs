@@ -12,13 +12,11 @@ const CLICKHOUSE_PNG: &[u8] = include_bytes!("../assets/engines/clickhouse.png")
 const DUCKDB_PNG: &[u8] = include_bytes!("../assets/engines/duckdb.png");
 const SQLITE_PNG: &[u8] = include_bytes!("../assets/engines/sqlite.png");
 const LIBSQL_PNG: &[u8] = include_bytes!("../assets/engines/libsql.png");
-
-// Crisp vector SVG icons for enterprise & cloud engines (v0.14.0)
-const MSSQL_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4" fill="#CC2927"/><path d="M6 8.5C6 7.1 8.7 6 12 6s6 1.1 6 2.5v7c0 1.4-2.7 2.5-6 2.5s-6-1.1-6-2.5v-7z" fill="#fff" opacity="0.92"/></svg>"##;
-const SNOWFLAKE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4" fill="#29B5E8"/><path d="M12 5v14M5 12h14M7.2 7.2l9.6 9.6M16.8 7.2l-9.6 9.6" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>"##;
-const BIGQUERY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4" fill="#4285F4"/><circle cx="11" cy="11" r="5" fill="none" stroke="#fff" stroke-width="2"/><path d="M15 15l3.5 3.5" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></svg>"##;
-const REDIS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4" fill="#DC382D"/><polygon points="12,5 19,9 12,13 5,9" fill="#fff"/><polygon points="12,11 19,15 12,19 5,15" fill="#fff" opacity="0.72"/></svg>"##;
-const MONGODB_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4" fill="#00ED64"/><path d="M12 4.5C9.5 8 8.5 11.2 9.2 14.5c.4 1.8 1.6 3.2 2.8 4.2 1.2-1 2.4-2.4 2.8-4.2.7-3.3-.3-6.5-2.8-10z" fill="#001E2B"/></svg>"##;
+const MSSQL_PNG: &[u8] = include_bytes!("../assets/engines/mssql.png");
+const SNOWFLAKE_PNG: &[u8] = include_bytes!("../assets/engines/snowflake.png");
+const BIGQUERY_PNG: &[u8] = include_bytes!("../assets/engines/bigquery.png");
+const REDIS_PNG: &[u8] = include_bytes!("../assets/engines/redis.png");
+const MONGODB_PNG: &[u8] = include_bytes!("../assets/engines/mongodb.png");
 
 // Crisp monochrome Schema Explorer object icons (DataGrip-style)
 const OBJ_SCHEMA_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
@@ -272,11 +270,11 @@ impl AssetSource for OpenGripAssets {
             "icons/db/sqlite.png" => Ok(Some(Cow::Borrowed(SQLITE_PNG))),
             "icons/db/oracle.png" => Ok(Some(Cow::Borrowed(ORACLE_PNG))),
             "icons/db/libsql.png" => Ok(Some(Cow::Borrowed(LIBSQL_PNG))),
-            "icons/db/mssql.svg" => Ok(Some(Cow::Borrowed(MSSQL_SVG))),
-            "icons/db/snowflake.svg" => Ok(Some(Cow::Borrowed(SNOWFLAKE_SVG))),
-            "icons/db/bigquery.svg" => Ok(Some(Cow::Borrowed(BIGQUERY_SVG))),
-            "icons/db/redis.svg" => Ok(Some(Cow::Borrowed(REDIS_SVG))),
-            "icons/db/mongodb.svg" => Ok(Some(Cow::Borrowed(MONGODB_SVG))),
+            "icons/db/mssql.png" => Ok(Some(Cow::Borrowed(MSSQL_PNG))),
+            "icons/db/snowflake.png" => Ok(Some(Cow::Borrowed(SNOWFLAKE_PNG))),
+            "icons/db/bigquery.png" => Ok(Some(Cow::Borrowed(BIGQUERY_PNG))),
+            "icons/db/redis.png" => Ok(Some(Cow::Borrowed(REDIS_PNG))),
+            "icons/db/mongodb.png" => Ok(Some(Cow::Borrowed(MONGODB_PNG))),
             "icons/obj/schema.svg" => Ok(Some(Cow::Borrowed(OBJ_SCHEMA_SVG))),
             "icons/obj/folder.svg" => Ok(Some(Cow::Borrowed(OBJ_FOLDER_SVG))),
             "icons/obj/table.svg" => Ok(Some(Cow::Borrowed(OBJ_TABLE_SVG))),
@@ -538,29 +536,21 @@ pub fn engine_icon_path(engine: EngineKind) -> &'static str {
         EngineKind::Sqlite => "icons/db/sqlite.png",
         EngineKind::Oracle => "icons/db/oracle.png",
         EngineKind::LibSql => "icons/db/libsql.png",
-        EngineKind::MsSql => "icons/db/mssql.svg",
-        EngineKind::Snowflake => "icons/db/snowflake.svg",
-        EngineKind::BigQuery => "icons/db/bigquery.svg",
-        EngineKind::Redis => "icons/db/redis.svg",
-        EngineKind::MongoDb => "icons/db/mongodb.svg",
+        EngineKind::MsSql => "icons/db/mssql.png",
+        EngineKind::Snowflake => "icons/db/snowflake.png",
+        EngineKind::BigQuery => "icons/db/bigquery.png",
+        EngineKind::Redis => "icons/db/redis.png",
+        EngineKind::MongoDb => "icons/db/mongodb.png",
     }
 }
 
 pub fn render_engine_icon(engine: EngineKind, size_px: f32) -> AnyElement {
     let path = engine_icon_path(engine);
-    if path.ends_with(".svg") {
-        svg()
-            .path(path)
-            .size(px(size_px))
-            .flex_shrink_0()
-            .into_any_element()
-    } else {
-        img(path)
-            .size(px(size_px))
-            .object_fit(ObjectFit::Contain)
-            .flex_shrink_0()
-            .into_any_element()
-    }
+    img(path)
+        .size(px(size_px))
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+        .into_any_element()
 }
 
 #[allow(dead_code)]
@@ -594,6 +584,11 @@ mod tests {
             EngineKind::Sqlite,
             EngineKind::Oracle,
             EngineKind::LibSql,
+            EngineKind::MsSql,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Redis,
+            EngineKind::MongoDb,
         ] {
             let path = engine_icon_path(engine);
             let bytes = assets
