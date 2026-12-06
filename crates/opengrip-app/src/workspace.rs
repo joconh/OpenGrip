@@ -1,4 +1,6 @@
-use crate::ai::{AiProvider, AiRequestConfig, extract_sql_from_reply, generate_sql_with_ai};
+use crate::ai::{
+    AiProvider, AiRequestConfig, extract_sql_from_reply, fetch_ollama_models, generate_sql_with_ai,
+};
 use crate::assets::{
     SchemaObjectIcon, UiIcon, render_engine_icon, render_object_icon, render_ui_icon,
 };
@@ -413,6 +415,12 @@ pub struct OpenGripWorkspace {
     ai_provider: AiProvider,
     ai_endpoint_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
+    ai_ollama_model: String,
+    ollama_models: Vec<String>,
+    ollama_models_loading: bool,
+    ollama_models_error: Option<String>,
+    ollama_dropdown_open_sidebar: bool,
+    ollama_dropdown_open_settings: bool,
     ai_key_input: Entity<InputState>,
     show_ai_sidebar: bool,
     ai_prompt_input: Entity<InputState>,
@@ -730,7 +738,7 @@ impl OpenGripWorkspace {
         let ai_model_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("qwen2.5-coder:7b")
-                .default_value(ai_model_val)
+                .default_value(ai_model_val.clone())
         });
         let ai_key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1089,6 +1097,12 @@ impl OpenGripWorkspace {
             ai_provider,
             ai_endpoint_input,
             ai_model_input,
+            ai_ollama_model: ai_model_val,
+            ollama_models: Vec::new(),
+            ollama_models_loading: false,
+            ollama_models_error: None,
+            ollama_dropdown_open_sidebar: false,
+            ollama_dropdown_open_settings: false,
             ai_key_input,
             show_ai_sidebar: false,
             ai_prompt_input,
@@ -2005,6 +2019,9 @@ impl OpenGripWorkspace {
             PaletteAction::OpenAiAssistant => {
                 self.show_ai_sidebar = true;
                 self.ai_error = None;
+                if self.ai_provider == AiProvider::Ollama {
+                    self.refresh_ollama_models(cx);
+                }
                 cx.notify();
             }
             PaletteAction::InspectTableDdl => {
@@ -5859,41 +5876,61 @@ impl OpenGripWorkspace {
                     ),
             )
             .child(
-                v_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        jb_rail_btn(
-                            "rail-ai",
-                            UiIcon::AiSpark,
-                            self.show_ai_sidebar,
-                            "AI SQL Assistant",
-                            None,
-                            cx,
-                        )
-                        .on_click(cx.listener(|ws, _, window, cx| {
-                            ws.show_ai_sidebar = !ws.show_ai_sidebar;
-                            ws.ai_error = None;
-                            if ws.show_ai_sidebar {
-                                ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
-                            }
-                            cx.notify();
-                        })),
+                v_flex().gap_1p5().items_center().child(
+                    jb_rail_btn(
+                        "rail-settings",
+                        UiIcon::Settings,
+                        self.show_settings_modal,
+                        "Settings",
+                        Some("⌘,"),
+                        cx,
                     )
-                    .child(
-                        jb_rail_btn(
-                            "rail-settings",
-                            UiIcon::Settings,
-                            self.show_settings_modal,
-                            "Settings",
-                            Some("⌘,"),
-                            cx,
-                        )
-                        .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.show_settings_modal = !ws.show_settings_modal;
-                            cx.notify();
-                        })),
-                    ),
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.show_settings_modal = !ws.show_settings_modal;
+                        if ws.show_settings_modal && ws.ai_provider == AiProvider::Ollama {
+                            ws.refresh_ollama_models(cx);
+                        }
+                        cx.notify();
+                    })),
+                ),
+            )
+    }
+
+    /// 40px JetBrains New UI vertical Tool Window Rail on the far-right edge (AI Assistant).
+    fn render_right_tool_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        v_flex()
+            .w(px(40.))
+            .h_full()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .bg(tokens.rail_bg)
+            .border_l_1()
+            .border_color(cx.theme().sidebar_border)
+            .flex_shrink_0()
+            .child(
+                v_flex().gap_1p5().items_center().child(
+                    jb_rail_btn(
+                        "rail-ai-right",
+                        UiIcon::AiSpark,
+                        self.show_ai_sidebar,
+                        "AI SQL Assistant",
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.show_ai_sidebar = !ws.show_ai_sidebar;
+                        ws.ai_error = None;
+                        if ws.show_ai_sidebar {
+                            if ws.ai_provider == AiProvider::Ollama {
+                                ws.refresh_ollama_models(cx);
+                            }
+                            ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+                ),
             )
     }
 
@@ -7296,6 +7333,11 @@ impl OpenGripWorkspace {
                                                             AI_ENABLED_KEY,
                                                             if ws.ai_enabled { "true" } else { "false" },
                                                         );
+                                                        if ws.ai_enabled
+                                                            && ws.ai_provider == AiProvider::Ollama
+                                                        {
+                                                            ws.refresh_ollama_models(cx);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             ),
@@ -7339,6 +7381,9 @@ impl OpenGripWorkspace {
                                                         .on_click(cx.listener(|ws, _, window, cx| {
                                                             ws.show_settings_modal = false;
                                                             ws.show_ai_sidebar = true;
+                                                            if ws.ai_provider == AiProvider::Ollama {
+                                                                ws.refresh_ollama_models(cx);
+                                                            }
                                                             ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
                                                             cx.notify();
                                                         })),
@@ -7348,18 +7393,35 @@ impl OpenGripWorkspace {
                                             h_flex()
                                                 .w_full()
                                                 .gap_2()
+                                                .items_start()
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .child(Input::new(&self.ai_endpoint_input).small()),
                                                 )
-                                                .child(
+                                                .child(if self.ai_provider == AiProvider::Ollama {
                                                     div()
-                                                        .w(px(160.))
-                                                        .child(Input::new(&self.ai_model_input).small()),
-                                                ),
+                                                        .w(px(220.))
+                                                        .child(self.render_ollama_model_picker(
+                                                            "settings-ollama",
+                                                            true,
+                                                            cx,
+                                                        ))
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .w(px(180.))
+                                                        .child(Input::new(&self.ai_model_input).small())
+                                                        .into_any_element()
+                                                }),
                                         )
-                                        .child(Input::new(&self.ai_key_input).small().mask_toggle())
+                                        .when(self.ai_provider == AiProvider::OpenAiCompatible, |c| {
+                                            c.child(
+                                                Input::new(&self.ai_key_input)
+                                                    .small()
+                                                    .mask_toggle(),
+                                            )
+                                        })
                                     }),
                             )
                             .child(
@@ -16367,15 +16429,265 @@ impl OpenGripWorkspace {
     ) {
         self.ai_provider = provider;
         let ep = provider.default_endpoint().to_string();
-        let model = provider.default_model().to_string();
+        let model = if provider == AiProvider::Ollama && !self.ollama_models.is_empty() {
+            if self.ollama_models.contains(&self.ai_ollama_model) {
+                self.ai_ollama_model.clone()
+            } else {
+                self.ollama_models[0].clone()
+            }
+        } else {
+            provider.default_model().to_string()
+        };
         let _ = self.store.set_setting(AI_PROVIDER_KEY, provider.id());
         let _ = self.store.set_setting(AI_ENDPOINT_KEY, &ep);
         let _ = self.store.set_setting(AI_MODEL_KEY, &model);
+        if provider == AiProvider::Ollama {
+            self.ai_ollama_model = model.clone();
+            self.refresh_ollama_models(cx);
+        }
         self.ai_endpoint_input
             .update(cx, |i, cx| i.set_value(ep, window, cx));
         self.ai_model_input
             .update(cx, |i, cx| i.set_value(model, window, cx));
         cx.notify();
+    }
+
+    fn refresh_ollama_models(&mut self, cx: &mut Context<Self>) {
+        if self.ollama_models_loading {
+            return;
+        }
+        let endpoint = self.ai_endpoint_input.read(cx).value().trim().to_string();
+        let target_endpoint = if endpoint.is_empty() {
+            AiProvider::Ollama.default_endpoint().to_string()
+        } else {
+            endpoint
+        };
+        self.ollama_models_loading = true;
+        self.ollama_models_error = None;
+        cx.notify();
+
+        let task =
+            runtime::runtime().spawn(async move { fetch_ollama_models(&target_endpoint).await });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.ollama_models_loading = false;
+                match res {
+                    Ok(Ok(models)) => {
+                        ws.ollama_models_error = if models.is_empty() {
+                            Some("No models pulled in Ollama (run `ollama pull <model>`)".into())
+                        } else {
+                            None
+                        };
+                        if !models.is_empty()
+                            && (ws.ai_ollama_model.is_empty()
+                                || !models.contains(&ws.ai_ollama_model))
+                        {
+                            ws.ai_ollama_model = models[0].clone();
+                            let _ = ws.store.set_setting(AI_MODEL_KEY, &ws.ai_ollama_model);
+                        }
+                        ws.ollama_models = models;
+                    }
+                    Ok(Err(err)) => {
+                        ws.ollama_models.clear();
+                        ws.ollama_models_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        ws.ollama_models_error = Some(format!("Ollama fetch failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_ollama_model_picker(
+        &self,
+        id_prefix: &'static str,
+        is_settings: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_open = if is_settings {
+            self.ollama_dropdown_open_settings
+        } else {
+            self.ollama_dropdown_open_sidebar
+        };
+        let display_label = if self.ollama_models_loading {
+            "Loading Ollama models...".to_string()
+        } else if !self.ollama_models.is_empty() {
+            if self.ollama_models.contains(&self.ai_ollama_model) {
+                self.ai_ollama_model.clone()
+            } else {
+                self.ollama_models[0].clone()
+            }
+        } else if !self.ai_ollama_model.is_empty() {
+            format!("{} (offline)", self.ai_ollama_model)
+        } else {
+            "No Ollama models".to_string()
+        };
+
+        let mut list = v_flex()
+            .id(SharedString::from(format!("{id_prefix}-menu")))
+            .w_full()
+            .max_h(px(160.))
+            .mt_1()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .overflow_y_scroll();
+
+        if self.ollama_models.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.ollama_models_loading {
+                        "Querying Ollama /api/tags..."
+                    } else {
+                        "No local models found. Start Ollama and click ↻."
+                    }),
+            );
+        } else {
+            for model in &self.ollama_models {
+                let m = model.clone();
+                let is_sel = self.ai_ollama_model == *model;
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("{id_prefix}-opt-{model}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .when(is_sel, |el| el.bg(cx.theme().sidebar_accent))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.ai_ollama_model = m.clone();
+                            let _ = ws.store.set_setting(AI_MODEL_KEY, &m);
+                            ws.ai_model_input
+                                .update(cx, |i, cx| i.set_value(m.clone(), window, cx));
+                            if is_settings {
+                                ws.ollama_dropdown_open_settings = false;
+                            } else {
+                                ws.ollama_dropdown_open_sidebar = false;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(model.clone()),
+                        )
+                        .when(is_sel, |row| {
+                            row.child(div().text_xs().text_color(cx.theme().primary).child("✓"))
+                        }),
+                );
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("{id_prefix}-trigger")))
+                            .flex_1()
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(if is_open {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border
+                            })
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if is_settings {
+                                    ws.ollama_dropdown_open_settings =
+                                        !ws.ollama_dropdown_open_settings;
+                                    if ws.ollama_dropdown_open_settings
+                                        && ws.ollama_models.is_empty()
+                                    {
+                                        ws.refresh_ollama_models(cx);
+                                    }
+                                } else {
+                                    ws.ollama_dropdown_open_sidebar =
+                                        !ws.ollama_dropdown_open_sidebar;
+                                    if ws.ollama_dropdown_open_sidebar
+                                        && ws.ollama_models.is_empty()
+                                    {
+                                        ws.refresh_ollama_models(cx);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(display_label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if is_open { "▴" } else { "▾" }),
+                            ),
+                    )
+                    .child(
+                        jb_icon_btn(
+                            SharedString::from(format!("{id_prefix}-refresh")),
+                            UiIcon::Refresh,
+                            12.,
+                            false,
+                            None,
+                            "Refresh Ollama Models",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.refresh_ollama_models(cx);
+                        })),
+                    ),
+            )
+            .when(is_open, |col| col.child(list))
+            .when_some(self.ollama_models_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().warning)
+                        .truncate()
+                        .child(err),
+                )
+            })
     }
 
     fn export_active_chart_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16680,7 +16992,16 @@ impl OpenGripWorkspace {
         }
 
         let endpoint = self.ai_endpoint_input.read(cx).value().trim().to_string();
-        let model = self.ai_model_input.read(cx).value().trim().to_string();
+        let model = if self.ai_provider == AiProvider::Ollama {
+            self.ai_ollama_model.trim().to_string()
+        } else {
+            self.ai_model_input.read(cx).value().trim().to_string()
+        };
+        if model.is_empty() {
+            self.ai_error = Some("Select an AI model first.".to_string());
+            cx.notify();
+            return;
+        }
         let api_key = self.ai_key_input.read(cx).value().trim().to_string();
         let _ = self.store.set_setting(AI_ENDPOINT_KEY, &endpoint);
         let _ = self.store.set_setting(AI_MODEL_KEY, &model);
@@ -16883,7 +17204,14 @@ impl OpenGripWorkspace {
                                     })),
                             ),
                     )
-                    .child(Input::new(&self.ai_model_input).xsmall()),
+                    .child(if self.ai_provider == AiProvider::Ollama {
+                        self.render_ollama_model_picker("sidebar-ollama", false, cx)
+                            .into_any_element()
+                    } else {
+                        Input::new(&self.ai_model_input)
+                            .xsmall()
+                            .into_any_element()
+                    }),
             )
             // Scrollable Response Area
             .child(
@@ -17169,6 +17497,9 @@ impl Render for OpenGripWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &OpenSettings, _, cx| {
                 ws.show_settings_modal = !ws.show_settings_modal;
+                if ws.show_settings_modal && ws.ai_provider == AiProvider::Ollama {
+                    ws.refresh_ollama_models(cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|ws, _: &OpenAbout, _, cx| {
@@ -17233,6 +17564,9 @@ impl Render for OpenGripWorkspace {
                 ws.show_ai_sidebar = !ws.show_ai_sidebar;
                 ws.ai_error = None;
                 if ws.show_ai_sidebar {
+                    if ws.ai_provider == AiProvider::Ollama {
+                        ws.refresh_ollama_models(cx);
+                    }
                     ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
                 }
                 cx.notify();
@@ -17439,7 +17773,8 @@ impl Render for OpenGripWorkspace {
                         } else {
                             center_with_left
                         }
-                    })),
+                    }))
+                    .child(self.render_right_tool_rail(cx)),
             )
             .child(self.render_status_bar(cx))
             .when(self.show_palette, |this| {

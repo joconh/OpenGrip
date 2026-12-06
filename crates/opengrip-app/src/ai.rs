@@ -209,10 +209,102 @@ pub async fn generate_sql_with_ai(
     Ok(reply)
 }
 
+/// Derive Ollama's model listing endpoint (`<base>/api/tags`) from any Ollama URL.
+pub fn ollama_tags_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "http://localhost:11434/api/tags".to_string();
+    }
+    if let Some(idx) = trimmed.find("/api/") {
+        format!("{}/api/tags", &trimmed[..idx])
+    } else if trimmed.ends_with("/api") {
+        format!("{trimmed}/tags")
+    } else {
+        format!("{trimmed}/api/tags")
+    }
+}
+
+/// Parse Ollama's `/api/tags` JSON payload into a sorted, deduplicated list of model names.
+pub fn parse_ollama_models_json(text: &str) -> Result<Vec<String>> {
+    let val: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| anyhow!("Invalid JSON from Ollama /api/tags: {e}"))?;
+    let mut names: Vec<String> = val
+        .get("models")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.get("name")
+                .or_else(|| item.get("model"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Query local/remote Ollama (`GET /api/tags`) for all installed models.
+pub async fn fetch_ollama_models(endpoint: &str) -> Result<Vec<String>> {
+    let tags_url = ollama_tags_url(endpoint);
+    let https = HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(|e| anyhow!("TLS root error: {e}"))?
+        .https_or_http()
+        .enable_http1()
+        .build();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(&tags_url)
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| anyhow!("Failed to build Ollama tags request: {e}"))?;
+
+    let resp = client
+        .request(req)
+        .await
+        .map_err(|e| anyhow!("Ollama unreachable at {tags_url}: {e}"))?;
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| anyhow!("Failed reading Ollama tags response: {e}"))?
+        .to_bytes();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    if !status.is_success() {
+        return Err(anyhow!("Ollama /api/tags HTTP {}", status.as_u16()));
+    }
+    parse_ollama_models_json(&text)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build_schema_only_context, extract_sql_from_reply};
+    use super::{
+        build_schema_only_context, extract_sql_from_reply, ollama_tags_url,
+        parse_ollama_models_json,
+    };
     use opengrip_core::{ColumnInfo, EngineKind, SchemaInfo, TableInfo, TableKind};
+
+    #[test]
+    fn derives_ollama_tags_url_and_parses_models_json() {
+        assert_eq!(
+            ollama_tags_url("http://localhost:11434/api/generate"),
+            "http://localhost:11434/api/tags"
+        );
+        assert_eq!(
+            ollama_tags_url("http://127.0.0.1:11434/"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        let parsed = parse_ollama_models_json(
+            r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5-coder:7b"},{"name":"llama3.2:latest"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, vec!["llama3.2:latest", "qwen2.5-coder:7b"]);
+    }
 
     #[test]
     fn builds_schema_context_and_unwraps_sql_fence() {
