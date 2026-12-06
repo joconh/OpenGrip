@@ -2492,146 +2492,253 @@ impl OpenGripWorkspace {
         }
     }
 
-    fn render_audit_log_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = v_flex().w_full().gap_1().p_2();
-        if self.audit_log.is_empty() {
-            rows = rows.child(
+    /// Render a single DataGrip-style monospace terminal log line with colored `[TAG]` prefix.
+    fn render_terminal_log_line(
+        id: SharedString,
+        timestamp: Option<String>,
+        msg: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let (tag_opt, body) = if msg.starts_with('[') {
+            if let Some(close) = msg.find(']') {
+                (Some(&msg[..=close]), msg[close + 1..].trim_start())
+            } else {
+                (None, msg)
+            }
+        } else {
+            (None, msg)
+        };
+
+        let tag_color = match tag_opt {
+            Some(t) if t.contains("ERR") => cx.theme().danger,
+            Some(t) if t.contains("WARN") => cx.theme().warning_foreground,
+            Some(t)
+                if t.contains("NOTICE")
+                    || t.contains("INFO")
+                    || t.contains("PRINT")
+                    || t.contains("DBMS_OUTPUT")
+                    || t.contains("NOTIFY") =>
+            {
+                cx.theme().info
+            }
+            _ => cx.theme().primary,
+        };
+        let body_color = match tag_opt {
+            Some(t) if t.contains("ERR") => cx.theme().danger,
+            Some(t) if t.contains("WARN") => cx.theme().warning_foreground,
+            _ => cx.theme().foreground,
+        };
+
+        h_flex()
+            .id(id)
+            .w_full()
+            .gap_2()
+            .items_start()
+            .font_family(mono)
+            .text_size(px(12.))
+            .when_some(timestamp, |row, ts| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(ts),
+                )
+            })
+            .when_some(tag_opt, |row, tag| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tag_color)
+                        .child(tag.to_string()),
+                )
+            })
+            .child(
                 div()
-                    .p_4()
-                    .text_xs()
+                    .flex_1()
+                    .text_color(body_color)
+                    .child(body.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn render_audit_log_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let conn_label = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "OpenGrip".to_string());
+
+        // Render oldest -> newest like a real DataGrip Output terminal
+        let chronological: Vec<&SqlAuditEntry> = self.audit_log.iter().take(300).rev().collect();
+        let full_transcript = chronological
+            .iter()
+            .map(|e| {
+                if e.category == SqlAuditCategory::ServerLog {
+                    format!("{}  {}", e.timestamp, e.sql)
+                } else {
+                    let single_line = e.sql.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                    let suffix = if let Some(ref err) = e.error {
+                        format!(" -- ERROR: {err}")
+                    } else if let Some(rc) = e.row_count {
+                        format!(" -- {rc} rows in {} ms", e.elapsed_ms)
+                    } else {
+                        format!(" -- OK in {} ms", e.elapsed_ms)
+                    };
+                    format!(
+                        "{}  {}> {single_line}{suffix}",
+                        e.timestamp, e.connection_name
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut terminal_lines = v_flex().w_full().px_3().py_2().gap_0p5();
+        if chronological.is_empty() {
+            terminal_lines = terminal_lines.child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child("No SQL statements logged yet. Queries, DDL, commits, and FK jumps will appear here in chronological order."),
+                    .child(format!(
+                        "{conn_label}> Waiting for SQL statements and server logs..."
+                    )),
             );
         } else {
-            for entry in self.audit_log.iter().take(200) {
-                let sql_copy = entry.sql.clone();
-                let is_err = entry.error.is_some();
-                let status_txt = if let Some(err) = &entry.error {
-                    format!("ERR · {}", err.chars().take(80).collect::<String>())
-                } else if let Some(rc) = entry.row_count {
-                    format!("{rc} rows · {} ms", entry.elapsed_ms)
+            for entry in chronological {
+                if entry.category == SqlAuditCategory::ServerLog {
+                    terminal_lines = terminal_lines.child(Self::render_terminal_log_line(
+                        SharedString::from(format!("term-log-{}", entry.id)),
+                        Some(entry.timestamp.clone()),
+                        &entry.sql,
+                        cx,
+                    ));
                 } else {
-                    format!("OK · {} ms", entry.elapsed_ms)
-                };
-                rows = rows.child(
-                    h_flex()
-                        .id(SharedString::from(format!("audit-row-{}", entry.id)))
-                        .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded_sm()
-                        .bg(cx.theme().sidebar)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .gap_2()
-                                .items_center()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(entry.timestamp.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(cx.theme().primary)
-                                        .child(entry.category.label()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .text_color(cx.theme().foreground)
-                                        .truncate()
-                                        .child(
-                                            entry
-                                                .sql
-                                                .lines()
-                                                .map(str::trim)
-                                                .collect::<Vec<_>>()
-                                                .join(" "),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(if is_err {
-                                            cx.theme().danger
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .child(status_txt),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "audit-copy-{}",
-                                        entry.id
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Copy")
-                                    .on_click(cx.listener(move |ws, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            sql_copy.clone(),
-                                        ));
-                                        ws.status_notice =
-                                            Some("Copied SQL from Audit Log".to_string());
-                                        cx.notify();
-                                    })),
-                                ),
-                        ),
-                );
+                    let single_line = entry
+                        .sql
+                        .lines()
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let is_err = entry.error.is_some();
+                    let status_txt = if let Some(err) = &entry.error {
+                        format!("ERROR: {}", err.chars().take(120).collect::<String>())
+                    } else if let Some(rc) = entry.row_count {
+                        format!("{rc} rows in {} ms", entry.elapsed_ms)
+                    } else {
+                        format!("completed in {} ms", entry.elapsed_ms)
+                    };
+                    terminal_lines = terminal_lines.child(
+                        v_flex()
+                            .id(SharedString::from(format!("term-stmt-{}", entry.id)))
+                            .w_full()
+                            .pt_1()
+                            .gap_0p5()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(entry.timestamp.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().primary)
+                                            .child(format!("{}>", entry.connection_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(cx.theme().foreground)
+                                            .child(single_line),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(68.))
+                                    .text_size(px(11.))
+                                    .text_color(if is_err {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(format!("  └ {status_txt}")),
+                            ),
+                    );
+                }
             }
         }
 
         v_flex()
             .size_full()
+            .bg(cx.theme().background)
             .child(
                 h_flex()
                     .w_full()
                     .px_3()
-                    .py_1p5()
+                    .py_1()
                     .justify_between()
                     .items_center()
                     .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Wire-level SQL Audit Log · {} statement(s)",
-                                self.audit_log.len()
-                            )),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("{conn_label} · Console Output")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} line(s)", self.audit_log.len())),
+                            ),
                     )
                     .child(
-                        Button::new("clear-audit-log")
-                            .ghost()
-                            .xsmall()
-                            .label("Clear Log")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.audit_log.clear();
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("copy-audit-terminal")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy All")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            full_transcript.clone(),
+                                        ));
+                                        ws.status_notice =
+                                            Some("Copied console output to clipboard".to_string());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("clear-audit-log")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.audit_log.clear();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -2640,7 +2747,7 @@ impl OpenGripWorkspace {
                     .flex_1()
                     .w_full()
                     .overflow_y_scroll()
-                    .child(rows),
+                    .child(terminal_lines),
             )
             .into_any_element()
     }
@@ -14554,115 +14661,116 @@ impl OpenGripWorkspace {
                     let all_logs = tab.live_messages.join("\n");
                     let msg_count = tab.live_messages.len();
                     let is_live = tab.is_running;
+                    let mono = cx.theme().mono_font_family.clone();
+                    let conn_prompt = self
+                        .active_entry()
+                        .map(|e| e.config.name.clone())
+                        .unwrap_or_else(|| "db".to_string());
                     let elapsed_suffix = tab
                         .running_query
                         .as_ref()
-                        .map(|rq| format!(" · {:.1}s", rq.started_at.elapsed().as_secs_f32()))
+                        .map(|rq| format!("{:.1}s", rq.started_at.elapsed().as_secs_f32()))
                         .unwrap_or_default();
-                    let title = if is_live {
+                    let header_title = if is_live {
                         format!(
-                            "● Live Server Output ({msg_count} {}{elapsed_suffix})",
-                            if msg_count == 1 {
-                                "message"
-                            } else {
-                                "messages"
-                            }
+                            "● {conn_prompt} · Live Console ({msg_count} {} · {elapsed_suffix})",
+                            if msg_count == 1 { "line" } else { "lines" }
                         )
                     } else {
                         format!(
-                            "Server Output (Stopped · {msg_count} {})",
-                            if msg_count == 1 {
-                                "message"
-                            } else {
-                                "messages"
-                            }
+                            "■ {conn_prompt} · Console Stopped ({msg_count} {})",
+                            if msg_count == 1 { "line" } else { "lines" }
                         )
                     };
-                    let mut lines = v_flex().w_full().gap_1();
+                    let mut lines = v_flex().w_full().px_3().py_2().gap_0p5();
                     for (idx, msg) in tab.live_messages.iter().enumerate() {
-                        let is_warn = msg.starts_with("[WARNING]");
-                        let line_color = if is_warn {
-                            cx.theme().warning_foreground
-                        } else {
-                            cx.theme().foreground
-                        };
-                        lines = lines.child(
-                            div()
-                                .id(SharedString::from(format!("live-srv-msg-{idx}")))
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(line_color)
-                                .child(msg.clone()),
-                        );
+                        lines = lines.child(Self::render_terminal_log_line(
+                            SharedString::from(format!("live-srv-msg-{idx}")),
+                            None,
+                            msg,
+                            cx,
+                        ));
                     }
-                    div()
-                        .id("live-server-output-scroll")
+                    lines = lines.child(
+                        div()
+                            .pt_1()
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .text_color(if is_live {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().warning_foreground
+                            })
+                            .child(if is_live {
+                                format!("▍ Running… ({elapsed_suffix})")
+                            } else {
+                                "■ Execution stopped by user.".to_string()
+                            }),
+                    );
+                    v_flex()
                         .size_full()
-                        .p_3()
-                        .overflow_y_scroll()
+                        .bg(cx.theme().background)
                         .child(
-                            v_flex()
+                            h_flex()
                                 .w_full()
-                                .gap_2()
-                                .p_3()
-                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .justify_between()
+                                .items_center()
                                 .bg(cx.theme().sidebar)
-                                .border_1()
+                                .border_b_1()
                                 .border_color(cx.theme().border)
                                 .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(if is_live {
-                                                    cx.theme().primary
-                                                } else {
-                                                    cx.theme().foreground
-                                                })
-                                                .child(title),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .when(is_live, |bar| {
-                                                    bar.child(
-                                                        Button::new("live-stop-query")
-                                                            .danger()
-                                                            .xsmall()
-                                                            .label("■ Stop")
-                                                            .on_click(cx.listener(
-                                                                |ws, _, _, cx| {
-                                                                    ws.cancel_active_query(cx);
-                                                                },
-                                                            )),
-                                                    )
-                                                })
-                                                .child(
-                                                    Button::new("copy-live-server-output")
-                                                        .secondary()
-                                                        .xsmall()
-                                                        .label("Copy Log")
-                                                        .on_click(cx.listener(
-                                                            move |ws, _, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(
-                                                                        all_logs.clone(),
-                                                                    ),
-                                                                );
-                                                                ws.status_notice = Some(
-                                                                    "Copied server output to clipboard"
-                                                                        .to_string(),
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
+                                    div()
+                                        .font_family(mono)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_live {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().foreground
+                                        })
+                                        .child(header_title),
                                 )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .when(is_live, |bar| {
+                                            bar.child(
+                                                Button::new("live-stop-query")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("■ Stop")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.cancel_active_query(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("copy-live-server-output")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Copy Log")
+                                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(all_logs.clone()),
+                                                    );
+                                                    ws.status_notice = Some(
+                                                        "Copied server output to clipboard"
+                                                            .to_string(),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("live-server-output-scroll")
+                                .flex_1()
+                                .w_full()
+                                .overflow_y_scroll()
                                 .child(lines),
                         )
                         .into_any_element()
@@ -14740,86 +14848,82 @@ impl OpenGripWorkspace {
                             } else {
                                 let all_logs = res.messages.join("\n");
                                 let msg_count = res.messages.len();
-                                let mut lines = v_flex().w_full().gap_1();
+                                let mono = cx.theme().mono_font_family.clone();
+                                let conn_prompt = self
+                                    .active_entry()
+                                    .map(|e| e.config.name.clone())
+                                    .unwrap_or_else(|| "db".to_string());
+                                let mut lines = v_flex().w_full().px_3().py_2().gap_0p5();
                                 for (idx, msg) in res.messages.iter().enumerate() {
-                                    let is_warn = msg.starts_with("[WARNING]");
-                                    let line_color = if is_warn {
-                                        cx.theme().warning_foreground
-                                    } else {
-                                        cx.theme().foreground
-                                    };
-                                    lines = lines.child(
-                                        div()
-                                            .id(SharedString::from(format!("srv-msg-{idx}")))
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(line_color)
-                                            .child(msg.clone()),
-                                    );
+                                    lines = lines.child(Self::render_terminal_log_line(
+                                        SharedString::from(format!("srv-msg-{idx}")),
+                                        None,
+                                        msg,
+                                        cx,
+                                    ));
                                 }
-                                div()
-                                    .id("server-output-scroll")
+                                lines = lines.child(
+                                    div()
+                                        .pt_1()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("✓ {summary}")),
+                                );
+                                v_flex()
                                     .size_full()
-                                    .p_3()
-                                    .overflow_y_scroll()
+                                    .bg(cx.theme().background)
                                     .child(
-                                        v_flex()
+                                        h_flex()
                                             .w_full()
-                                            .gap_2()
-                                            .p_3()
-                                            .rounded_md()
+                                            .px_3()
+                                            .py_1()
+                                            .justify_between()
+                                            .items_center()
                                             .bg(cx.theme().sidebar)
-                                            .border_1()
+                                            .border_b_1()
                                             .border_color(cx.theme().border)
                                             .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(cx.theme().foreground)
-                                                            .child(format!(
-                                                                "Server Output ({msg_count} {})",
-                                                                if msg_count == 1 {
-                                                                    "message"
-                                                                } else {
-                                                                    "messages"
-                                                                }
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("copy-server-output")
-                                                            .secondary()
-                                                            .xsmall()
-                                                            .label("Copy Log")
-                                                            .on_click(cx.listener(
-                                                                move |ws, _, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        ClipboardItem::new_string(
-                                                                            all_logs.clone(),
-                                                                        ),
-                                                                    );
-                                                                    ws.status_notice = Some(
-                                                                        "Copied server output to clipboard"
-                                                                            .to_string(),
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(lines)
-                                            .child(
                                                 div()
-                                                    .pt_1()
-                                                    .border_t_1()
-                                                    .border_color(cx.theme().border)
-                                                    .text_size(px(11.))
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(summary),
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!(
+                                                        "{conn_prompt} · Output ({msg_count} {})",
+                                                        if msg_count == 1 {
+                                                            "line"
+                                                        } else {
+                                                            "lines"
+                                                        }
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("copy-server-output")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Copy Log")
+                                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                all_logs.clone(),
+                                                            ),
+                                                        );
+                                                        ws.status_notice = Some(
+                                                            "Copied server output to clipboard"
+                                                                .to_string(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
                                             ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("server-output-scroll")
+                                            .flex_1()
+                                            .w_full()
+                                            .overflow_y_scroll()
+                                            .child(lines),
                                     )
                                     .into_any_element()
                             }
