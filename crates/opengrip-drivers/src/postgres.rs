@@ -35,18 +35,22 @@ struct PgActiveClient {
     notices: Arc<Mutex<Vec<String>>>,
 }
 
+type LiveMessageSubscribers = Arc<Mutex<Vec<std::sync::mpsc::Sender<String>>>>;
+
 pub struct PostgresDriver {
     label: String,
     read_only: bool,
     conn_params: PgConnectParams,
     state: Arc<RwLock<PgActiveClient>>,
     in_manual_tx: Arc<AtomicBool>,
+    live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<SshTunnel>,
 }
 
 async fn open_pg_client(
     params: &PgConnectParams,
     database: &str,
+    live_subscribers: LiveMessageSubscribers,
 ) -> Result<PgActiveClient, DbError> {
     let mut pg_cfg = tokio_postgres::Config::new();
     pg_cfg
@@ -64,23 +68,39 @@ async fn open_pg_client(
     let notices = Arc::new(Mutex::new(Vec::new()));
     let (client, tls_connector) = match params.ssl_mode {
         SslMode::Disable => {
-            let client = connect_plain(&pg_cfg, Arc::clone(&notices)).await?;
+            let client =
+                connect_plain(&pg_cfg, Arc::clone(&notices), Arc::clone(&live_subscribers)).await?;
             (client, None)
         }
         SslMode::Require => {
             let tls = build_rustls_connector()?;
-            let client = connect_tls(&pg_cfg, tls.clone(), Arc::clone(&notices)).await?;
+            let client = connect_tls(
+                &pg_cfg,
+                tls.clone(),
+                Arc::clone(&notices),
+                Arc::clone(&live_subscribers),
+            )
+            .await?;
             (client, Some(tls))
         }
         SslMode::Prefer => {
             let tls = build_rustls_connector()?;
-            match connect_tls(&pg_cfg, tls.clone(), Arc::clone(&notices)).await {
+            match connect_tls(
+                &pg_cfg,
+                tls.clone(),
+                Arc::clone(&notices),
+                Arc::clone(&live_subscribers),
+            )
+            .await
+            {
                 Ok(client) => (client, Some(tls)),
                 Err(tls_err) => {
                     tracing::info!(
                         "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
                     );
-                    let client = connect_plain(&pg_cfg, Arc::clone(&notices)).await?;
+                    let client =
+                        connect_plain(&pg_cfg, Arc::clone(&notices), Arc::clone(&live_subscribers))
+                            .await?;
                     (client, None)
                 }
             }
@@ -149,13 +169,14 @@ impl PostgresDriver {
             read_only: config.read_only,
         };
 
+        let live_subscribers: LiveMessageSubscribers = Arc::new(Mutex::new(Vec::new()));
         let active = if database.trim().is_empty() {
             // Connect to the standard 'postgres' maintenance DB first; fall back to user DB.
-            match open_pg_client(&conn_params, "postgres").await {
+            match open_pg_client(&conn_params, "postgres", Arc::clone(&live_subscribers)).await {
                 Ok(c) => c,
                 Err(first_err) => {
                     if !user.is_empty() && user != "postgres" {
-                        open_pg_client(&conn_params, user)
+                        open_pg_client(&conn_params, user, Arc::clone(&live_subscribers))
                             .await
                             .map_err(|_| first_err)?
                     } else {
@@ -164,7 +185,7 @@ impl PostgresDriver {
                 }
             }
         } else {
-            open_pg_client(&conn_params, database.trim()).await?
+            open_pg_client(&conn_params, database.trim(), Arc::clone(&live_subscribers)).await?
         };
 
         Ok(Self {
@@ -173,6 +194,7 @@ impl PostgresDriver {
             conn_params,
             state: Arc::new(RwLock::new(active)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers,
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -203,9 +225,23 @@ fn format_pg_notice(n: &tokio_postgres::error::DbError) -> String {
     line
 }
 
+fn dispatch_pg_message(
+    formatted: String,
+    notices: &Arc<Mutex<Vec<String>>>,
+    live_subscribers: &LiveMessageSubscribers,
+) {
+    if let Ok(mut buf) = notices.lock() {
+        buf.push(formatted.clone());
+    }
+    if let Ok(mut subs) = live_subscribers.lock() {
+        subs.retain(|tx| tx.send(formatted.clone()).is_ok());
+    }
+}
+
 async fn connect_plain(
     pg_cfg: &tokio_postgres::Config,
     notices: Arc<Mutex<Vec<String>>>,
+    live_subscribers: LiveMessageSubscribers,
 ) -> Result<Client, DbError> {
     let (client, mut connection) = pg_cfg
         .connect(NoTls)
@@ -215,14 +251,14 @@ async fn connect_plain(
         while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             match msg {
                 Ok(AsyncMessage::Notice(n)) => {
-                    if let Ok(mut buf) = notices.lock() {
-                        buf.push(format_pg_notice(&n));
-                    }
+                    dispatch_pg_message(format_pg_notice(&n), &notices, &live_subscribers);
                 }
                 Ok(AsyncMessage::Notification(n)) => {
-                    if let Ok(mut buf) = notices.lock() {
-                        buf.push(format!("[NOTIFY {}] {}", n.channel(), n.payload()));
-                    }
+                    dispatch_pg_message(
+                        format!("[NOTIFY {}] {}", n.channel(), n.payload()),
+                        &notices,
+                        &live_subscribers,
+                    );
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -239,6 +275,7 @@ async fn connect_tls(
     pg_cfg: &tokio_postgres::Config,
     tls: MakeRustlsConnect,
     notices: Arc<Mutex<Vec<String>>>,
+    live_subscribers: LiveMessageSubscribers,
 ) -> Result<Client, DbError> {
     let (client, mut connection) = pg_cfg.connect(tls).await.map_err(|e| {
         DbError::ConnectionFailed(format!("TLS connection failed: {}", format_pg_error(&e)))
@@ -247,14 +284,14 @@ async fn connect_tls(
         while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             match msg {
                 Ok(AsyncMessage::Notice(n)) => {
-                    if let Ok(mut buf) = notices.lock() {
-                        buf.push(format_pg_notice(&n));
-                    }
+                    dispatch_pg_message(format_pg_notice(&n), &notices, &live_subscribers);
                 }
                 Ok(AsyncMessage::Notification(n)) => {
-                    if let Ok(mut buf) = notices.lock() {
-                        buf.push(format!("[NOTIFY {}] {}", n.channel(), n.payload()));
-                    }
+                    dispatch_pg_message(
+                        format!("[NOTIFY {}] {}", n.channel(), n.payload()),
+                        &notices,
+                        &live_subscribers,
+                    );
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -299,6 +336,14 @@ impl DatabaseDriver for PostgresDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Ok(mut subs) = self.live_subscribers.lock() {
+            subs.push(tx);
+        }
+        Some(rx)
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
@@ -361,7 +406,12 @@ impl DatabaseDriver for PostgresDriver {
                 "Database name cannot be empty".into(),
             ));
         }
-        let next = open_pg_client(&self.conn_params, target).await?;
+        let next = open_pg_client(
+            &self.conn_params,
+            target,
+            Arc::clone(&self.live_subscribers),
+        )
+        .await?;
         self.in_manual_tx.store(false, Ordering::SeqCst);
         let mut guard = self
             .state
@@ -1230,5 +1280,35 @@ fn decode_pg_cell(row: &Row, idx: usize) -> CellValue {
             },
             _ => CellValue::Null,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatches_live_pg_messages_and_prunes_closed_subscribers() {
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let subs: LiveMessageSubscribers = Arc::new(Mutex::new(Vec::new()));
+
+        let (tx_live, rx_live) = std::sync::mpsc::channel();
+        let (tx_dead, rx_dead) = std::sync::mpsc::channel();
+        drop(rx_dead);
+
+        {
+            let mut guard = subs.lock().unwrap();
+            guard.push(tx_live);
+            guard.push(tx_dead);
+        }
+
+        dispatch_pg_message("[NOTICE] Iteration 1".to_string(), &notices, &subs);
+        dispatch_pg_message("[NOTICE] Iteration 2".to_string(), &notices, &subs);
+
+        assert_eq!(rx_live.try_recv().unwrap(), "[NOTICE] Iteration 1");
+        assert_eq!(rx_live.try_recv().unwrap(), "[NOTICE] Iteration 2");
+        assert_eq!(notices.lock().unwrap().len(), 2);
+        // Closed subscriber was pruned automatically
+        assert_eq!(subs.lock().unwrap().len(), 1);
     }
 }

@@ -214,6 +214,7 @@ pub struct QueryTab {
     pub is_running: bool,
     pub running_query: Option<RunningQueryInfo>,
     pub active_cancel: Option<CancelHandle>,
+    pub live_messages: Vec<String>,
     pub last_error: Option<String>,
     pub safety_warnings: Vec<SafetyWarning>,
 }
@@ -276,6 +277,7 @@ impl QueryTab {
             is_running: false,
             running_query: None,
             active_cancel: None,
+            live_messages: Vec::new(),
             last_error: None,
             safety_warnings: Vec::new(),
         }

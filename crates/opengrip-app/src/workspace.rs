@@ -5235,11 +5235,13 @@ impl OpenGripWorkspace {
         });
 
         let stmt_count = statements.len();
+        let live_msg_rx = driver.subscribe_server_messages();
         {
             let tab = self.active_tab_mut();
             tab.safety_warnings = combined_warnings;
             tab.is_running = true;
             tab.last_error = None;
+            tab.live_messages.clear();
             tab.active_cancel = Some(combined_cancel);
             tab.running_query = Some(RunningQueryInfo {
                 sql: running_preview_sql,
@@ -5255,7 +5257,7 @@ impl OpenGripWorkspace {
         } else {
             "Running query...".to_string()
         });
-        self.spawn_running_timer_ticker(tab_id, cx);
+        self.spawn_running_timer_ticker(tab_id, live_msg_rx, cx);
         cx.notify();
 
         let rx = runtime::spawn_db(async move {
@@ -5397,6 +5399,10 @@ impl OpenGripWorkspace {
                     .tab_idx_by_id(tab_id)
                     .and_then(|i| ws.tabs[i].table_info.clone());
 
+                let had_streamed_msgs = ws
+                    .tab_idx_by_id(tab_id)
+                    .is_some_and(|i| !ws.tabs[i].live_messages.is_empty());
+
                 let mut results = Vec::new();
                 let mut total_ms = 0u64;
                 let mut err_out: Option<String> = None;
@@ -5433,14 +5439,16 @@ impl OpenGripWorkspace {
                                 Some(qres.rows.len()),
                                 None,
                             );
-                            for msg in &qres.messages {
-                                ws.record_audit_log(
-                                    SqlAuditCategory::ServerLog,
-                                    msg.clone(),
-                                    qres.elapsed_ms,
-                                    None,
-                                    None,
-                                );
+                            if !had_streamed_msgs {
+                                for msg in &qres.messages {
+                                    ws.record_audit_log(
+                                        SqlAuditCategory::ServerLog,
+                                        msg.clone(),
+                                        qres.elapsed_ms,
+                                        None,
+                                        None,
+                                    );
+                                }
                             }
                             let resolved_table = if tab_is_table_viewer {
                                 existing_table_info.clone()
@@ -5494,6 +5502,9 @@ impl OpenGripWorkspace {
                     tab.running_query = None;
                     tab.active_cancel = None;
                     tab.last_error = if was_cancelled { None } else { err_out.clone() };
+                    if !was_cancelled {
+                        tab.live_messages.clear();
+                    }
                     if !results.is_empty() {
                         tab.push_replacing_unpinned(results);
                         tab.sync_active_result_to_table(cx);
@@ -5555,18 +5566,54 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn spawn_running_timer_ticker(&self, tab_id: Uuid, cx: &mut Context<Self>) {
+    fn spawn_running_timer_ticker(
+        &self,
+        tab_id: Uuid,
+        live_rx: Option<std::sync::mpsc::Receiver<String>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
+            let mut live_rx = live_rx;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(200))
+                    .timer(Duration::from_millis(100))
                     .await;
+                let mut batch = Vec::new();
+                if let Some(rx) = live_rx.as_mut() {
+                    while let Ok(msg) = rx.try_recv() {
+                        batch.push(msg);
+                    }
+                }
                 let keep_going = this
                     .update(cx, |ws, cx| {
-                        let running = ws
-                            .tab_idx_by_id(tab_id)
-                            .is_some_and(|idx| ws.tabs[idx].is_running);
-                        if running {
+                        let Some(idx) = ws.tab_idx_by_id(tab_id) else {
+                            return false;
+                        };
+                        let running = ws.tabs[idx].is_running;
+                        if !batch.is_empty() {
+                            let was_empty = ws.tabs[idx].live_messages.is_empty();
+                            for msg in batch {
+                                ws.tabs[idx].live_messages.push(msg.clone());
+                                ws.record_audit_log(
+                                    SqlAuditCategory::ServerLog,
+                                    msg,
+                                    0,
+                                    None,
+                                    None,
+                                );
+                            }
+                            let count = ws.tabs[idx].live_messages.len();
+                            if was_empty && ws.active_tab().id == tab_id {
+                                ws.bottom_tab = BottomTab::Output;
+                            }
+                            if running {
+                                ws.status_notice = Some(format!(
+                                    "Running… ({count} server {})",
+                                    if count == 1 { "message" } else { "messages" }
+                                ));
+                            }
+                            cx.notify();
+                        } else if running {
                             cx.notify();
                         }
                         running
@@ -5679,7 +5726,7 @@ impl OpenGripWorkspace {
         }
         self.bottom_tab = BottomTab::History;
         self.status_notice = Some(format!("Loading page {}...", target_page + 1));
-        self.spawn_running_timer_ticker(tab_id, cx);
+        self.spawn_running_timer_ticker(tab_id, None, cx);
         cx.notify();
 
         let rx = runtime::spawn_db(async move {
@@ -14335,7 +14382,125 @@ impl OpenGripWorkspace {
             BottomTab::History => self.render_history_view(cx),
             BottomTab::AuditLog => self.render_audit_log_view(cx),
             BottomTab::Output => {
-                if let Some(err) = &tab.last_error {
+                if !tab.live_messages.is_empty()
+                    && (tab.is_running || (tab.last_error.is_none() && tab.results.is_empty()))
+                {
+                    let all_logs = tab.live_messages.join("\n");
+                    let msg_count = tab.live_messages.len();
+                    let is_live = tab.is_running;
+                    let elapsed_suffix = tab
+                        .running_query
+                        .as_ref()
+                        .map(|rq| format!(" · {:.1}s", rq.started_at.elapsed().as_secs_f32()))
+                        .unwrap_or_default();
+                    let title = if is_live {
+                        format!(
+                            "● Live Server Output ({msg_count} {}{elapsed_suffix})",
+                            if msg_count == 1 {
+                                "message"
+                            } else {
+                                "messages"
+                            }
+                        )
+                    } else {
+                        format!(
+                            "Server Output (Stopped · {msg_count} {})",
+                            if msg_count == 1 {
+                                "message"
+                            } else {
+                                "messages"
+                            }
+                        )
+                    };
+                    let mut lines = v_flex().w_full().gap_1();
+                    for (idx, msg) in tab.live_messages.iter().enumerate() {
+                        let is_warn = msg.starts_with("[WARNING]");
+                        let line_color = if is_warn {
+                            cx.theme().warning_foreground
+                        } else {
+                            cx.theme().foreground
+                        };
+                        lines = lines.child(
+                            div()
+                                .id(SharedString::from(format!("live-srv-msg-{idx}")))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(line_color)
+                                .child(msg.clone()),
+                        );
+                    }
+                    div()
+                        .id("live-server-output-scroll")
+                        .size_full()
+                        .p_3()
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .p_3()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if is_live {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().foreground
+                                                })
+                                                .child(title),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when(is_live, |bar| {
+                                                    bar.child(
+                                                        Button::new("live-stop-query")
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("■ Stop")
+                                                            .on_click(cx.listener(
+                                                                |ws, _, _, cx| {
+                                                                    ws.cancel_active_query(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("copy-live-server-output")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .label("Copy Log")
+                                                        .on_click(cx.listener(
+                                                            move |ws, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        all_logs.clone(),
+                                                                    ),
+                                                                );
+                                                                ws.status_notice = Some(
+                                                                    "Copied server output to clipboard"
+                                                                        .to_string(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(lines),
+                        )
+                        .into_any_element()
+                } else if let Some(err) = &tab.last_error {
                     let tokens = DataGripTokens::for_theme(cx);
                     div()
                         .id("results-error-scroll")

@@ -149,4 +149,10 @@ pub trait DatabaseDriver: Send + Sync {
     fn cancel_handle(&self) -> Option<CancelHandle> {
         None
     }
+
+    /// Subscribe to live server log messages (e.g. PostgreSQL `RAISE NOTICE` / `INFO` / `WARNING`)
+    /// emitted while a query is executing, so the UI can stream them in real time.
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        None
+    }
 }
