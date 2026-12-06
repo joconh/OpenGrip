@@ -91,6 +91,25 @@ pub trait DatabaseDriver: Send + Sync {
         Ok(())
     }
 
+    /// List all accessible databases on this server (e.g. PostgreSQL `pg_database`).
+    async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// Return the currently connected database name on multi-database servers.
+    fn current_database(&self) -> Option<String> {
+        None
+    }
+
+    /// Switch the active database on this connection (e.g. reconnects a PostgreSQL session
+    /// to another database while reusing the existing SSH tunnel, TLS, and credentials).
+    async fn switch_database(&self, _database: &str) -> Result<(), DbError> {
+        Err(DbError::QueryFailed(format!(
+            "Switching databases is not supported on {}",
+            self.engine().display_name()
+        )))
+    }
+
     /// Retrieve DDL / source definition for any database object (`VIEW`, `INDEX`, `TRIGGER`, `FUNCTION`, `PROCEDURE`, `SEQUENCE`).
     async fn load_object_ddl(
         &self,

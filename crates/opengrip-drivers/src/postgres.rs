@@ -9,22 +9,105 @@ use opengrip_core::{
 use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
-pub struct PostgresDriver {
-    label: String,
+#[derive(Clone)]
+struct PgConnectParams {
+    connect_host: String,
+    connect_port: u16,
+    user: String,
+    password: String,
+    ssl_mode: SslMode,
     read_only: bool,
+}
+
+struct PgActiveClient {
+    database: String,
     client: Arc<Client>,
     cancel_token: CancelToken,
     tls_connector: Option<MakeRustlsConnect>,
+}
+
+pub struct PostgresDriver {
+    label: String,
+    read_only: bool,
+    conn_params: PgConnectParams,
+    state: Arc<RwLock<PgActiveClient>>,
     in_manual_tx: Arc<AtomicBool>,
     _ssh_tunnel: Option<SshTunnel>,
+}
+
+async fn open_pg_client(
+    params: &PgConnectParams,
+    database: &str,
+) -> Result<PgActiveClient, DbError> {
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg
+        .host(&params.connect_host)
+        .port(params.connect_port)
+        .user(&params.user)
+        .application_name("OpenGrip");
+    if !database.is_empty() {
+        pg_cfg.dbname(database);
+    }
+    if !params.password.is_empty() {
+        pg_cfg.password(&params.password);
+    }
+
+    let (client, tls_connector) = match params.ssl_mode {
+        SslMode::Disable => {
+            let client = connect_plain(&pg_cfg).await?;
+            (client, None)
+        }
+        SslMode::Require => {
+            let tls = build_rustls_connector()?;
+            let client = connect_tls(&pg_cfg, tls.clone()).await?;
+            (client, Some(tls))
+        }
+        SslMode::Prefer => {
+            let tls = build_rustls_connector()?;
+            match connect_tls(&pg_cfg, tls.clone()).await {
+                Ok(client) => (client, Some(tls)),
+                Err(tls_err) => {
+                    tracing::info!(
+                        "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
+                    );
+                    let client = connect_plain(&pg_cfg).await?;
+                    (client, None)
+                }
+            }
+        }
+    };
+
+    let cancel_token = client.cancel_token();
+
+    if params.read_only {
+        client
+            .batch_execute("SET default_transaction_read_only = on;")
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+    }
+
+    let resolved_db = client
+        .query_opt("SELECT current_database()", &[])
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.get::<_, String>(0))
+        .unwrap_or_else(|| database.to_string());
+
+    Ok(PgActiveClient {
+        database: resolved_db,
+        client: Arc::new(client),
+        cancel_token,
+        tls_connector,
+    })
 }
 
 impl PostgresDriver {
@@ -54,61 +137,46 @@ impl PostgresDriver {
             None => (host.clone(), port, None),
         };
 
-        let mut pg_cfg = tokio_postgres::Config::new();
-        pg_cfg
-            .host(&connect_host)
-            .port(connect_port)
-            .dbname(database)
-            .user(user)
-            .application_name("OpenGrip");
+        let conn_params = PgConnectParams {
+            connect_host,
+            connect_port,
+            user: user.clone(),
+            password: password.clone(),
+            ssl_mode,
+            read_only: config.read_only,
+        };
 
-        if !password.is_empty() {
-            pg_cfg.password(password);
-        }
-
-        let (client, tls_connector) = match ssl_mode {
-            SslMode::Disable => {
-                let client = connect_plain(&pg_cfg).await?;
-                (client, None)
-            }
-            SslMode::Require => {
-                let tls = build_rustls_connector()?;
-                let client = connect_tls(&pg_cfg, tls.clone()).await?;
-                (client, Some(tls))
-            }
-            SslMode::Prefer => {
-                let tls = build_rustls_connector()?;
-                match connect_tls(&pg_cfg, tls.clone()).await {
-                    Ok(client) => (client, Some(tls)),
-                    Err(tls_err) => {
-                        tracing::info!(
-                            "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
-                        );
-                        let client = connect_plain(&pg_cfg).await?;
-                        (client, None)
+        let active = if database.trim().is_empty() {
+            // Connect to the standard 'postgres' maintenance DB first; fall back to user DB.
+            match open_pg_client(&conn_params, "postgres").await {
+                Ok(c) => c,
+                Err(first_err) => {
+                    if !user.is_empty() && user != "postgres" {
+                        open_pg_client(&conn_params, user)
+                            .await
+                            .map_err(|_| first_err)?
+                    } else {
+                        return Err(first_err);
                     }
                 }
             }
+        } else {
+            open_pg_client(&conn_params, database.trim()).await?
         };
-
-        let cancel_token = client.cancel_token();
-
-        if config.read_only {
-            client
-                .batch_execute("SET default_transaction_read_only = on;")
-                .await
-                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        }
 
         Ok(Self {
             label: config.name.clone(),
             read_only: config.read_only,
-            client: Arc::new(client),
-            cancel_token,
-            tls_connector,
+            conn_params,
+            state: Arc::new(RwLock::new(active)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
             _ssh_tunnel: ssh_tunnel,
         })
+    }
+
+    fn active_client(&self) -> Arc<Client> {
+        let guard = self.state.read().expect("Postgres state RwLock poisoned");
+        Arc::clone(&guard.client)
     }
 }
 
@@ -173,8 +241,10 @@ impl DatabaseDriver for PostgresDriver {
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
-        let token = self.cancel_token.clone();
-        let tls = self.tls_connector.clone();
+        let (token, tls) = {
+            let guard = self.state.read().ok()?;
+            (guard.cancel_token.clone(), guard.tls_connector.clone())
+        };
         Some(CancelHandle::new(move || {
             let token = token.clone();
             let tls = tls.clone();
@@ -191,16 +261,71 @@ impl DatabaseDriver for PostgresDriver {
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
-        self.client
+        let client = self.active_client();
+        client
             .simple_query("SELECT 1")
             .await
             .map(|_| ())
             .map_err(|e| DbError::ConnectionFailed(e.to_string()))
     }
 
+    async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        let client = self.active_client();
+        let rows = client
+            .query(
+                "SELECT datname
+                 FROM pg_database
+                 WHERE datistemplate = false
+                   AND datallowconn = true
+                 ORDER BY datname ASC",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
+    fn current_database(&self) -> Option<String> {
+        self.state
+            .read()
+            .ok()
+            .map(|g| g.database.clone())
+            .filter(|s| !s.is_empty())
+    }
+
+    async fn switch_database(&self, database: &str) -> Result<(), DbError> {
+        let target = database.trim();
+        if target.is_empty() {
+            return Err(DbError::InvalidConfig(
+                "Database name cannot be empty".into(),
+            ));
+        }
+        let next = open_pg_client(&self.conn_params, target).await?;
+        self.in_manual_tx.store(false, Ordering::SeqCst);
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| DbError::QueryFailed("Postgres state lock poisoned".into()))?;
+        *guard = next;
+        Ok(())
+    }
+
     async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
-        let tables_rows = self
-            .client
+        let client = self.active_client();
+        let schema_rows = client
+            .query(
+                "SELECT schema_name
+                 FROM information_schema.schemata
+                 WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
+                   AND schema_name NOT LIKE 'pg_toast%'
+                   AND schema_name NOT LIKE 'pg_temp%'
+                 ORDER BY schema_name",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let tables_rows = client
             .query(
                 "SELECT table_schema, table_name, table_type
                  FROM information_schema.tables
@@ -211,8 +336,7 @@ impl DatabaseDriver for PostgresDriver {
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let col_rows = self
-            .client
+        let col_rows = client
             .query(
                 "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default
                  FROM information_schema.columns
@@ -223,8 +347,7 @@ impl DatabaseDriver for PostgresDriver {
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let pk_rows = self
-            .client
+        let pk_rows = client
             .query(
                 "SELECT n.nspname, c.relname, a.attname
                  FROM pg_index i
@@ -243,8 +366,7 @@ impl DatabaseDriver for PostgresDriver {
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .collect();
 
-        let fk_rows = self
-            .client
+        let fk_rows = client
             .query(
                 "SELECT
                     ns.nspname AS source_schema,
@@ -305,8 +427,7 @@ impl DatabaseDriver for PostgresDriver {
                 });
         }
 
-        let idx_rows = self
-            .client
+        let idx_rows = client
             .query(
                 "SELECT n.nspname, t.relname, ic.relname, i.indisunique, i.indisprimary, a.attname
                  FROM pg_index i
@@ -343,8 +464,7 @@ impl DatabaseDriver for PostgresDriver {
             }
         }
 
-        let trg_rows = self
-            .client
+        let trg_rows = client
             .query(
                 "SELECT trigger_schema, event_object_table, trigger_name, action_timing, event_manipulation
                  FROM information_schema.triggers
@@ -369,8 +489,7 @@ impl DatabaseDriver for PostgresDriver {
                 });
         }
 
-        let routine_rows = self
-            .client
+        let routine_rows = client
             .query(
                 "SELECT n.nspname, p.proname,
                         CASE WHEN p.prokind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
@@ -400,8 +519,7 @@ impl DatabaseDriver for PostgresDriver {
                 });
         }
 
-        let seq_rows = self
-            .client
+        let seq_rows = client
             .query(
                 "SELECT sequence_schema, sequence_name
                  FROM information_schema.sequences
@@ -422,6 +540,10 @@ impl DatabaseDriver for PostgresDriver {
         }
 
         let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
+        for row in schema_rows {
+            let schema_name: String = row.get(0);
+            schemas.entry(schema_name).or_default();
+        }
         for row in tables_rows {
             let schema: String = row.get(0);
             let name: String = row.get(1);
@@ -481,8 +603,9 @@ impl DatabaseDriver for PostgresDriver {
         if trimmed.is_empty() {
             return Ok(());
         }
+        let client = self.active_client();
         let sql = format!("SET search_path TO {}", quote_ident(trimmed));
-        self.client.batch_execute(&sql).await.map_err(map_pg_err)?;
+        client.batch_execute(&sql).await.map_err(map_pg_err)?;
         Ok(())
     }
 
@@ -492,10 +615,10 @@ impl DatabaseDriver for PostgresDriver {
         name: &str,
         kind: &str,
     ) -> Result<String, DbError> {
+        let client = self.active_client();
         let upper = kind.to_ascii_uppercase();
         let ddl: Option<String> = match upper.as_str() {
-            "VIEW" | "MATERIALIZED VIEW" => self
-                .client
+            "VIEW" | "MATERIALIZED VIEW" => client
                 .query_opt(
                     "SELECT pg_get_viewdef(c.oid, true)
                      FROM pg_class c
@@ -514,8 +637,7 @@ impl DatabaseDriver for PostgresDriver {
                         quote_ident(name)
                     )
                 }),
-            "INDEX" => self
-                .client
+            "INDEX" => client
                 .query_opt(
                     "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
                     &[&schema, &name],
@@ -524,8 +646,7 @@ impl DatabaseDriver for PostgresDriver {
                 .ok()
                 .flatten()
                 .map(|r| format!("{};", r.get::<_, String>(0))),
-            "TRIGGER" => self
-                .client
+            "TRIGGER" => client
                 .query_opt(
                     "SELECT pg_get_triggerdef(t.oid, true)
                      FROM pg_trigger t
@@ -539,8 +660,7 @@ impl DatabaseDriver for PostgresDriver {
                 .ok()
                 .flatten()
                 .map(|r| format!("{};", r.get::<_, String>(0))),
-            "FUNCTION" | "PROCEDURE" => self
-                .client
+            "FUNCTION" | "PROCEDURE" => client
                 .query_opt(
                     "SELECT pg_get_functiondef(p.oid)
                      FROM pg_proc p
@@ -553,8 +673,7 @@ impl DatabaseDriver for PostgresDriver {
                 .ok()
                 .flatten()
                 .map(|r| r.get::<_, String>(0)),
-            "SEQUENCE" => self
-                .client
+            "SEQUENCE" => client
                 .query_opt(
                     "SELECT data_type, start_value, increment, minimum_value, maximum_value
                      FROM information_schema.sequences
@@ -582,8 +701,8 @@ impl DatabaseDriver for PostgresDriver {
     }
 
     async fn load_sessions(&self) -> Result<Vec<SessionInfo>, DbError> {
-        let rows = self
-            .client
+        let client = self.active_client();
+        let rows = client
             .query(
                 "SELECT pid::text,
                         COALESCE(usename, ''),
@@ -623,7 +742,8 @@ impl DatabaseDriver for PostgresDriver {
             .trim()
             .parse()
             .map_err(|_| DbError::InvalidConfig(format!("Invalid PostgreSQL PID: {pid}")))?;
-        self.client
+        let client = self.active_client();
+        client
             .query_one("SELECT pg_terminate_backend($1)", &[&pid_num])
             .await
             .map_err(map_pg_err)?;
@@ -644,11 +764,12 @@ impl DatabaseDriver for PostgresDriver {
         }
 
         let start = Instant::now();
+        let client = self.active_client();
 
-        let stmt = self.client.prepare(trimmed).await.map_err(map_pg_err)?;
+        let stmt = client.prepare(trimmed).await.map_err(map_pg_err)?;
 
         if stmt.columns().is_empty() {
-            let affected = self.client.execute(&stmt, &[]).await.map_err(map_pg_err)?;
+            let affected = client.execute(&stmt, &[]).await.map_err(map_pg_err)?;
             return Ok(QueryResult::command_ok(
                 affected,
                 start.elapsed().as_millis() as u64,
@@ -665,7 +786,7 @@ impl DatabaseDriver for PostgresDriver {
             })
             .collect();
 
-        let pg_rows = self.client.query(&stmt, &[]).await.map_err(map_pg_err)?;
+        let pg_rows = client.query(&stmt, &[]).await.map_err(map_pg_err)?;
 
         let truncated = pg_rows.len() > max_rows;
         let rows: Vec<Vec<CellValue>> = pg_rows
@@ -710,30 +831,22 @@ impl DatabaseDriver for PostgresDriver {
         if self.in_manual_tx.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.client
-            .batch_execute("BEGIN")
-            .await
-            .map_err(map_pg_err)?;
+        let client = self.active_client();
+        client.batch_execute("BEGIN").await.map_err(map_pg_err)?;
         self.in_manual_tx.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     async fn commit_transaction(&self) -> Result<(), DbError> {
-        let res = self
-            .client
-            .batch_execute("COMMIT")
-            .await
-            .map_err(map_pg_err);
+        let client = self.active_client();
+        let res = client.batch_execute("COMMIT").await.map_err(map_pg_err);
         self.in_manual_tx.store(false, Ordering::SeqCst);
         res
     }
 
     async fn rollback_transaction(&self) -> Result<(), DbError> {
-        let res = self
-            .client
-            .batch_execute("ROLLBACK")
-            .await
-            .map_err(map_pg_err);
+        let client = self.active_client();
+        let res = client.batch_execute("ROLLBACK").await.map_err(map_pg_err);
         self.in_manual_tx.store(false, Ordering::SeqCst);
         res
     }
@@ -746,20 +859,20 @@ impl DatabaseDriver for PostgresDriver {
             return Err(DbError::ReadOnlyViolation(statements[0].clone()));
         }
 
+        let client = self.active_client();
         let already_in_tx = self.in_manual_tx.load(Ordering::SeqCst);
         if already_in_tx {
-            self.client
+            client
                 .batch_execute("SAVEPOINT opengrip_apply")
                 .await
                 .map_err(map_pg_err)?;
 
             let mut total_affected = 0u64;
             for sql in statements {
-                match self.client.execute(sql.as_str(), &[]).await {
+                match client.execute(sql.as_str(), &[]).await {
                     Ok(n) => total_affected += n,
                     Err(err) => {
-                        let _ = self
-                            .client
+                        let _ = client
                             .batch_execute(
                                 "ROLLBACK TO SAVEPOINT opengrip_apply; RELEASE SAVEPOINT opengrip_apply;",
                             )
@@ -769,33 +882,27 @@ impl DatabaseDriver for PostgresDriver {
                 }
             }
 
-            self.client
+            client
                 .batch_execute("RELEASE SAVEPOINT opengrip_apply")
                 .await
                 .map_err(map_pg_err)?;
             return Ok(total_affected);
         }
 
-        self.client
-            .batch_execute("BEGIN")
-            .await
-            .map_err(map_pg_err)?;
+        client.batch_execute("BEGIN").await.map_err(map_pg_err)?;
 
         let mut total_affected = 0u64;
         for sql in statements {
-            match self.client.execute(sql.as_str(), &[]).await {
+            match client.execute(sql.as_str(), &[]).await {
                 Ok(n) => total_affected += n,
                 Err(err) => {
-                    let _ = self.client.batch_execute("ROLLBACK").await;
+                    let _ = client.batch_execute("ROLLBACK").await;
                     return Err(map_pg_err(err));
                 }
             }
         }
 
-        self.client
-            .batch_execute("COMMIT")
-            .await
-            .map_err(map_pg_err)?;
+        client.batch_execute("COMMIT").await.map_err(map_pg_err)?;
         Ok(total_affected)
     }
 }

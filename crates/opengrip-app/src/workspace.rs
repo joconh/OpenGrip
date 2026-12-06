@@ -177,6 +177,10 @@ pub struct OpenGripWorkspace {
     shared_schemas: SharedSchemas,
     active_schema: Option<String>,
     schema_dropdown_pos: Option<Point<Pixels>>,
+    databases: Vec<String>,
+    active_database: Option<String>,
+    database_dropdown_pos: Option<Point<Pixels>>,
+    is_switching_database: bool,
     hidden_schemas_by_conn: HashMap<Uuid, HashSet<String>>,
     sql_lsp: Rc<SqlLspProvider>,
     expanded_tables: HashSet<String>,
@@ -691,7 +695,7 @@ impl OpenGripWorkspace {
         });
         let connect_db_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("postgres")
+                .placeholder("postgres (optional — leave empty for all DBs)")
                 .default_value("postgres")
         });
         let connect_user_input = cx.new(|cx| {
@@ -857,6 +861,10 @@ impl OpenGripWorkspace {
             shared_schemas,
             active_schema: None,
             schema_dropdown_pos: None,
+            databases: Vec::new(),
+            active_database: None,
+            database_dropdown_pos: None,
+            is_switching_database: false,
             hidden_schemas_by_conn: HashMap::new(),
             sql_lsp,
             expanded_tables: HashSet::new(),
@@ -2947,15 +2955,25 @@ impl OpenGripWorkspace {
             return;
         };
         let target_id = self.active_connection_id;
-        let rx = runtime::spawn_db(async move { driver.load_schema().await });
+        let rx = runtime::spawn_db(async move {
+            let schemas_res = driver.load_schema().await;
+            let databases = driver.list_databases().await.unwrap_or_default();
+            let current_db = driver.current_database();
+            (schemas_res, databases, current_db)
+        });
 
         cx.spawn(async move |this, cx| {
-            let Ok(outcome) = rx.await else {
+            let Ok((outcome, databases, current_db)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
                 if ws.active_connection_id != target_id {
                     return;
+                }
+                ws.databases = databases;
+                ws.active_database = current_db;
+                if let Some(ref db_name) = ws.active_database {
+                    ws.expanded_tables.insert(format!("db:{db_name}"));
                 }
                 match outcome {
                     Ok(schemas) => {
@@ -2988,6 +3006,91 @@ impl OpenGripWorkspace {
                     }
                     Err(err) => {
                         ws.active_tab_mut().last_error = Some(format!("Schema load failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch_active_database(&mut self, database: String, cx: &mut Context<Self>) {
+        self.database_dropdown_pos = None;
+        self.schema_dropdown_pos = None;
+        if self
+            .active_database
+            .as_deref()
+            .is_some_and(|cur| cur == database)
+        {
+            self.expanded_tables.insert(format!("db:{database}"));
+            cx.notify();
+            return;
+        }
+        let Some(driver) = self.active_driver() else {
+            return;
+        };
+        let target_id = self.active_connection_id;
+        let db_name = database.clone();
+        self.is_switching_database = true;
+        self.status_notice = Some(format!("Switching database to '{db_name}'..."));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move {
+            driver.switch_database(&db_name).await?;
+            let schemas = driver.load_schema().await?;
+            let databases = driver.list_databases().await.unwrap_or_default();
+            let current_db = driver.current_database().or(Some(db_name));
+            Ok::<_, opengrip_core::DbError>((schemas, databases, current_db))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.is_switching_database = false;
+                if ws.active_connection_id != target_id {
+                    return;
+                }
+                match outcome {
+                    Ok((schemas, databases, current_db)) => {
+                        if let Some(entry) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            entry.in_transaction = false;
+                            entry.uncommitted_changes = 0;
+                        }
+                        ws.databases = databases;
+                        ws.active_database = current_db.clone();
+                        ws.schemas = schemas;
+                        ws.selected_table = None;
+                        ws.expanded_tables.clear();
+                        if let Some(ref db) = current_db {
+                            ws.expanded_tables.insert(format!("db:{db}"));
+                        }
+                        ws.active_schema = ws
+                            .schemas
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case("public"))
+                            .or_else(|| ws.schemas.first())
+                            .map(|s| s.name.clone());
+                        if let Some(ref focus_schema) = ws.active_schema {
+                            ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                            ws.expanded_tables
+                                .insert(format!("folder:{focus_schema}:tables"));
+                        }
+                        ws.sync_shared_schemas();
+                        let active_id = ws.active_tab().id;
+                        ws.refresh_tab_diagnostics(active_id, cx);
+                        ws.status_notice = Some(format!(
+                            "Active database: {}",
+                            current_db.as_deref().unwrap_or(&database)
+                        ));
+                    }
+                    Err(err) => {
+                        ws.active_tab_mut().last_error =
+                            Some(format!("Failed to switch to database '{database}': {err}"));
+                        ws.status_notice = Some(format!("Database switch failed: {err}"));
                     }
                 }
                 cx.notify();
@@ -3823,6 +3926,9 @@ impl OpenGripWorkspace {
             self.schemas.clear();
             self.active_schema = None;
             self.schema_dropdown_pos = None;
+            self.databases.clear();
+            self.active_database = None;
+            self.database_dropdown_pos = None;
             self.expanded_tables.clear();
             self.selected_table = None;
             self.status_notice = Some(format!("Switched to {}", entry.config.name));
@@ -3883,6 +3989,9 @@ impl OpenGripWorkspace {
             self.schemas.clear();
             self.active_schema = None;
             self.schema_dropdown_pos = None;
+            self.databases.clear();
+            self.active_database = None;
+            self.database_dropdown_pos = None;
             if let Ok(mut guard) = self.shared_schemas.write() {
                 guard.clear();
             }
@@ -5028,6 +5137,14 @@ impl OpenGripWorkspace {
             .clone()
             .unwrap_or_else(|| "All Schemas".to_string());
         let has_schemas = !self.schemas.is_empty();
+        let has_databases = !self.databases.is_empty();
+        let db_label = if self.is_switching_database {
+            "Switching...".to_string()
+        } else {
+            self.active_database
+                .clone()
+                .unwrap_or_else(|| "postgres".to_string())
+        };
         let supports_tx = active
             .and_then(|e| e.driver.as_ref())
             .is_some_and(|d| d.supports_transactions());
@@ -5086,6 +5203,58 @@ impl OpenGripWorkspace {
                             .text_color(cx.theme().muted_foreground)
                             .child(active_name),
                     )
+                    .when(has_databases, |this| {
+                        this.child(
+                            h_flex()
+                                .id("toolbar-database-dropdown")
+                                .gap_1()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if self.database_dropdown_pos.is_some() {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().border
+                                })
+                                .bg(cx.theme().secondary)
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                        ws.schema_dropdown_pos = None;
+                                        if ws.database_dropdown_pos.is_some() {
+                                            ws.database_dropdown_pos = None;
+                                        } else {
+                                            ws.database_dropdown_pos = Some(ev.position);
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("db:"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(db_label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("▾"),
+                                ),
+                        )
+                    })
                     .when(has_schemas, |this| {
                         this.child(
                             h_flex()
@@ -5107,6 +5276,7 @@ impl OpenGripWorkspace {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                        ws.database_dropdown_pos = None;
                                         if ws.schema_dropdown_pos.is_some() {
                                             ws.schema_dropdown_pos = None;
                                         } else {
@@ -7333,6 +7503,108 @@ impl OpenGripWorkspace {
 
                 schema_tree = schema_tree.child(schema_block);
             }
+        }
+
+        // On multi-database servers (PostgreSQL), wrap schemas inside the full Database tree
+        // so all databases on the server are always visible and clickable to browse.
+        if !self.databases.is_empty() {
+            let active_db_tree = schema_tree;
+            let mut db_tree = v_flex().w_full().gap_1();
+            let filtering = !schema_filter.is_empty();
+            let mut active_tree_opt = Some(active_db_tree);
+
+            for db_name in &self.databases {
+                let is_active_db = self
+                    .active_database
+                    .as_deref()
+                    .is_some_and(|cur| cur == db_name);
+                if filtering
+                    && !is_active_db
+                    && !db_name.to_ascii_lowercase().contains(&schema_filter)
+                {
+                    continue;
+                }
+                let db_key = format!("db:{db_name}");
+                let db_expanded =
+                    is_active_db && (filtering || self.expanded_tables.contains(&db_key));
+                let db_click_name = db_name.clone();
+                let db_key_toggle = db_key.clone();
+
+                let mut db_block = v_flex().w_full().gap_0p5().child(
+                    h_flex()
+                        .id(SharedString::from(format!("pg-db-node-{db_name}")))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .when(is_active_db, |el| el.bg(cx.theme().sidebar_accent))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            if is_active_db {
+                                if !ws.expanded_tables.remove(&db_key_toggle) {
+                                    ws.expanded_tables.insert(db_key_toggle.clone());
+                                }
+                                cx.notify();
+                            } else {
+                                ws.switch_active_database(db_click_name.clone(), cx);
+                            }
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if db_expanded { "▾" } else { "▸" }),
+                                )
+                                .child(render_engine_icon(EngineKind::Postgres, 12.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if is_active_db {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_active_db {
+                                            cx.theme().foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .truncate()
+                                        .child(db_name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if is_active_db {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(if is_active_db {
+                                    format!("{} sch", self.schemas.len())
+                                } else {
+                                    "open".to_string()
+                                }),
+                        ),
+                );
+
+                if db_expanded {
+                    if let Some(tree) = active_tree_opt.take() {
+                        db_block = db_block.child(div().w_full().pl_2().child(tree));
+                    }
+                }
+                db_tree = db_tree.child(db_block);
+            }
+            schema_tree = db_tree;
         }
 
         let mut scripts_list = v_flex().w_full().gap_0p5();
@@ -11889,6 +12161,111 @@ impl OpenGripWorkspace {
             .child(menu)
     }
 
+    fn render_database_dropdown(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_w = px(250.);
+        let menu_left = pos.x.max(px(12.));
+        let menu_top = (pos.y + px(14.)).max(px(44.));
+
+        let mut menu = v_flex()
+            .id("database-dropdown-card")
+            .absolute()
+            .left(menu_left)
+            .top(menu_top)
+            .w(menu_w)
+            .max_h(px(360.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("DATABASES ({})", self.databases.len())),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+
+        for db in &self.databases {
+            let db_name = db.clone();
+            let is_active = self.active_database.as_deref() == Some(db.as_str());
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("db-opt-{db}")))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.switch_active_database(db_name.clone(), cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(render_engine_icon(EngineKind::Postgres, 12.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(db.clone()),
+                            ),
+                    )
+                    .when(is_active, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().primary)
+                                .child("✓"),
+                        )
+                    }),
+            );
+        }
+
+        div()
+            .id("database-dropdown-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.database_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.database_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
     fn open_transfer_modal(&mut self, cx: &mut Context<Self>) {
         self.detected_datagrip_dirs = detect_datagrip_dirs();
         self.transfer_status = None;
@@ -14985,6 +15362,9 @@ impl Render for OpenGripWorkspace {
                     ws.pending_param_statements.clear();
                     ws.param_inputs.clear();
                     cx.notify();
+                } else if ws.database_dropdown_pos.is_some() {
+                    ws.database_dropdown_pos = None;
+                    cx.notify();
                 } else if ws.schema_dropdown_pos.is_some() {
                     ws.schema_dropdown_pos = None;
                     cx.notify();
@@ -15196,6 +15576,9 @@ impl Render for OpenGripWorkspace {
             })
             .when_some(self.copy_format_menu_pos, |this, pos| {
                 this.child(self.render_copy_format_menu(pos, cx))
+            })
+            .when_some(self.database_dropdown_pos, |this, pos| {
+                this.child(self.render_database_dropdown(pos, cx))
             })
             .when_some(self.schema_dropdown_pos, |this, pos| {
                 this.child(self.render_schema_dropdown(pos, cx))

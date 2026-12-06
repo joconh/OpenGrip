@@ -605,7 +605,7 @@ impl ConnectionConfig {
             .ok_or_else(|| "URI must start with postgres:// or postgresql://".to_string())?;
 
         let (user, password, host, port, database, ssl_mode) =
-            parse_sql_uri_parts(rest, 5432, "postgres", whoami_default())?;
+            parse_sql_uri_parts(rest, 5432, "", whoami_default())?;
 
         let mut cfg = Self::postgres(name, host, port, database, user, password);
         if let ConnectionTarget::Postgres {
@@ -863,10 +863,15 @@ impl ConnectionConfig {
                 password,
                 ..
             } => {
-                if password.is_empty() {
-                    format!("postgres://{user}@{host}:{port}/{database}")
+                let db_suffix = if database.is_empty() {
+                    String::new()
                 } else {
-                    format!("postgres://{user}:{password}@{host}:{port}/{database}")
+                    format!("/{database}")
+                };
+                if password.is_empty() {
+                    format!("postgres://{user}@{host}:{port}{db_suffix}")
+                } else {
+                    format!("postgres://{user}:{password}@{host}:{port}{db_suffix}")
                 }
             }
             ConnectionTarget::MySql {
@@ -949,10 +954,17 @@ impl ConnectionConfig {
                 user,
                 ssl_mode,
                 ..
-            } => format!(
-                "postgres://{user}@{host}:{port}/{database} (ssl={})",
-                ssl_mode.label().to_lowercase()
-            ),
+            } => {
+                let db_part = if database.is_empty() {
+                    " (all DBs)".to_string()
+                } else {
+                    format!("/{database}")
+                };
+                format!(
+                    "postgres://{user}@{host}:{port}{db_part} (ssl={})",
+                    ssl_mode.label().to_lowercase()
+                )
+            }
             ConnectionTarget::MySql {
                 host,
                 port,
@@ -1133,5 +1145,16 @@ mod tests {
         assert_eq!(pg_clone.db_password(), None);
         pg_clone.set_db_password("restored-pw");
         assert_eq!(pg_clone.db_password(), Some("restored-pw"));
+
+        // PostgreSQL URI without a database name keeps database empty (for browsing all DBs)
+        let pg_all = ConnectionConfig::from_postgres_uri(
+            "PG Server",
+            "postgres://alice@db.example.com:5432",
+        )
+        .unwrap();
+        assert_eq!(
+            pg_all.redacted_connection_string(),
+            "postgres://alice@db.example.com:5432"
+        );
     }
 }
