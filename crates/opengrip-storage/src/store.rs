@@ -1,5 +1,7 @@
 use crate::history::{NewHistoryEntry, QueryHistoryEntry};
-use crate::keychain::{MemorySecretStore, SecretStore, default_secret_store};
+use crate::keychain::{
+    MemorySecretStore, PasswordStorageBackend, SecretStore, default_secret_store_in_dir,
+};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use opengrip_core::{ConnectionConfig, ConnectionTarget, EngineKind, SshAuth};
@@ -85,7 +87,36 @@ impl WorkspaceStore {
 
     pub fn open_default() -> Result<Self> {
         let path = Self::default_db_path()?;
-        Self::open_with_secrets(path, default_secret_store())
+        let data_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let initial_secrets =
+            default_secret_store_in_dir(&data_dir, PasswordStorageBackend::LocalVault);
+        let store = Self::open_with_secrets(path, initial_secrets)?;
+        if let Ok(Some(saved_mode)) = store.get_setting("password_storage_backend") {
+            store
+                .secrets
+                .set_backend(PasswordStorageBackend::from_id(&saved_mode));
+        }
+        Ok(store)
+    }
+
+    pub fn password_storage_backend(&self) -> PasswordStorageBackend {
+        self.secrets.backend()
+    }
+
+    pub fn set_password_storage_backend(&self, backend: PasswordStorageBackend) -> Result<()> {
+        self.set_setting("password_storage_backend", backend.id())?;
+        self.secrets.set_backend(backend);
+        Ok(())
+    }
+
+    pub fn vault_path(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("vault.enc")
     }
 
     pub fn open_with_secrets(
@@ -168,7 +199,8 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    pub fn list_connections(&self) -> Result<Vec<ConnectionConfig>> {
+    /// Load all saved connections WITHOUT touching the secret store (zero Keychain reads on startup).
+    pub fn list_connections_lazy(&self) -> Result<Vec<ConnectionConfig>> {
         let guard = self
             .conn
             .lock()
@@ -182,11 +214,22 @@ impl WorkspaceStore {
         let mut configs = Vec::new();
         for row in rows {
             let json = row?;
-            let mut cfg: ConnectionConfig = serde_json::from_str(&json)?;
-            self.hydrate_secrets(&mut cfg)?;
+            let cfg: ConnectionConfig = serde_json::from_str(&json)?;
             configs.push(cfg);
         }
         Ok(configs)
+    }
+
+    pub fn list_connections(&self) -> Result<Vec<ConnectionConfig>> {
+        let mut configs = self.list_connections_lazy()?;
+        for cfg in &mut configs {
+            self.hydrate_connection_secrets(cfg)?;
+        }
+        Ok(configs)
+    }
+
+    pub fn hydrate_connection_secrets(&self, cfg: &mut ConnectionConfig) -> Result<()> {
+        self.hydrate_secrets(cfg)
     }
 
     pub fn delete_connection(&self, id: Uuid) -> Result<()> {

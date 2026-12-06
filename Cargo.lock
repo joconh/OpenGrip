@@ -6070,9 +6070,12 @@ dependencies = [
 name = "opengrip-storage"
 version = "0.12.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "dirs 6.0.0",
+ "getrandom 0.3.4",
  "opengrip-core",
  "rusqlite",
  "security-framework",

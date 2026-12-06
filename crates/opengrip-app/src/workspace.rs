@@ -38,11 +38,12 @@ use opengrip_sql::{
     statement_at_offset, unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
-    DetectedDataGripDir, NativeDumpTools, NewHistoryEntry, ParsedImportData, QueryHistoryEntry,
-    SavedConsole, SavedScript, WorkspaceStore, build_import_inserts, build_sql_dump,
-    default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools, export_connections_json,
-    import_connections_json, import_from_datagrip_path, infer_create_table_sql, list_scripts,
-    parse_import_file, read_script, write_script,
+    DetectedDataGripDir, NativeDumpTools, NewHistoryEntry, ParsedImportData,
+    PasswordStorageBackend, QueryHistoryEntry, SavedConsole, SavedScript, WorkspaceStore,
+    build_import_inserts, build_sql_dump, default_scripts_dir, detect_datagrip_dirs,
+    detect_native_dump_tools, export_connections_json, import_connections_json,
+    import_from_datagrip_path, infer_create_table_sql, list_scripts, parse_import_file,
+    read_script, write_script,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -538,7 +539,7 @@ impl OpenGripWorkspace {
             uncommitted_changes: 0,
         }];
 
-        if let Ok(saved) = store.list_connections() {
+        if let Ok(saved) = store.list_connections_lazy() {
             for cfg in saved {
                 connections.push(ConnectionEntry {
                     config: cfg,
@@ -4052,7 +4053,18 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    fn ensure_connection_hydrated(&mut self, id: Uuid) {
+        if let Some(entry) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.config.id == id && !c.is_demo)
+        {
+            let _ = self.store.hydrate_connection_secrets(&mut entry.config);
+        }
+    }
+
     fn connect_existing_entry(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_connection_hydrated(id);
         let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
@@ -4530,6 +4542,7 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_connection_hydrated(id);
         let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
@@ -6943,6 +6956,89 @@ impl OpenGripWorkspace {
                                         )
                                         .child(Input::new(&self.ai_key_input).small().mask_toggle())
                                     }),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("Password Storage"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("settings-vault-local")
+                                                    .xsmall()
+                                                    .with_variant(
+                                                        if self.store.password_storage_backend()
+                                                            == PasswordStorageBackend::LocalVault
+                                                        {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                    )
+                                                    .label("Local Encrypted Vault (No Prompts)")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        let _ = ws.store.set_password_storage_backend(
+                                                            PasswordStorageBackend::LocalVault,
+                                                        );
+                                                        ws.status_notice = Some(
+                                                            "Password storage: Local AES-256-GCM Vault (no Keychain prompts)"
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("settings-vault-keychain")
+                                                    .xsmall()
+                                                    .with_variant(
+                                                        if self.store.password_storage_backend()
+                                                            == PasswordStorageBackend::MacOsKeychain
+                                                        {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                    )
+                                                    .label("macOS Keychain (Lazy)")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        let _ = ws.store.set_password_storage_backend(
+                                                            PasswordStorageBackend::MacOsKeychain,
+                                                        );
+                                                        ws.status_notice = Some(
+                                                            "Password storage: macOS Keychain (loaded lazily on connect)"
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if self.store.password_storage_backend()
+                                                == PasswordStorageBackend::LocalVault
+                                            {
+                                                format!(
+                                                    "AES-256-GCM encrypted file (chmod 600): {}",
+                                                    self.store.vault_path().display()
+                                                )
+                                            } else {
+                                                "Credentials are loaded lazily from macOS Keychain only when connecting or editing."
+                                                    .to_string()
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
