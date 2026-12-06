@@ -226,8 +226,9 @@ pub struct OpenGripWorkspace {
     transfer_status: Option<Result<String, String>>,
     detected_datagrip_dirs: Vec<DetectedDataGripDir>,
 
-    // Right-click Context Menu for Sidebar Connections
+    // Right-click Context Menu & Delete Confirmation for Sidebar Connections
     conn_context_menu: Option<(Uuid, Point<Pixels>)>,
+    confirm_delete_connection: Option<Uuid>,
 
     // Results Copy Format Dropdown & DataGrip-style Export / Download Dialog
     copy_format: DataExtractorFormat,
@@ -643,6 +644,7 @@ impl OpenGripWorkspace {
             transfer_status: None,
             detected_datagrip_dirs: Vec::new(),
             conn_context_menu: None,
+            confirm_delete_connection: None,
             copy_format,
             copy_include_headers: true,
             copy_format_menu_pos: None,
@@ -5568,9 +5570,10 @@ impl OpenGripWorkspace {
                         .gap_2()
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
+                        .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.conn_context_menu = None;
-                            ws.delete_saved_connection(conn_id, window, cx);
+                            ws.confirm_delete_connection = Some(conn_id);
+                            cx.notify();
                         }))
                         .child(
                             div()
@@ -10466,6 +10469,133 @@ impl OpenGripWorkspace {
             }))
             .child(card)
     }
+    fn render_delete_connection_confirm_modal(
+        &self,
+        conn_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(entry) = self.connection_by_id(conn_id) else {
+            return div().into_any_element();
+        };
+        let conn_name = entry.config.name.clone();
+        let conn_sub = entry.config.subtitle();
+
+        let card = v_flex()
+            .id("confirm-delete-conn-card")
+            .w(px(440.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().danger)
+                            .child("Delete Connection?"),
+                    )
+                    .child(
+                        Button::new("close-del-confirm")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.confirm_delete_connection = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "Are you sure you want to permanently delete \"{conn_name}\"?"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(conn_sub),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("This will also remove its Keychain credentials, query history, and saved consoles."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("cancel-del-conn")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.confirm_delete_connection = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-del-conn")
+                            .danger()
+                            .small()
+                            .label("Delete Connection")
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.confirm_delete_connection = None;
+                                ws.delete_saved_connection(conn_id, window, cx);
+                            })),
+                    ),
+            );
+
+        div()
+            .id("confirm-delete-conn-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.confirm_delete_connection = None;
+                cx.notify();
+            }))
+            .child(card)
+            .into_any_element()
+    }
 }
 
 impl Focusable for OpenGripWorkspace {
@@ -10538,6 +10668,9 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.conn_context_menu.is_some() {
                     ws.conn_context_menu = None;
+                    cx.notify();
+                } else if ws.confirm_delete_connection.is_some() {
+                    ws.confirm_delete_connection = None;
                     cx.notify();
                 } else if ws.show_transfer_modal {
                     ws.show_transfer_modal = false;
@@ -10660,6 +10793,9 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_transfer_modal, |this| {
                 this.child(self.render_transfer_modal(cx))
+            })
+            .when_some(self.confirm_delete_connection, |this, conn_id| {
+                this.child(self.render_delete_connection_confirm_modal(conn_id, cx))
             })
             .when_some(self.conn_context_menu, |this, (conn_id, pos)| {
                 this.child(self.render_connection_context_menu(conn_id, pos, cx))

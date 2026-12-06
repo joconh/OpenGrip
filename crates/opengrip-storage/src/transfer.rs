@@ -129,14 +129,37 @@ pub fn detect_datagrip_dirs() -> Vec<DetectedDataGripDir> {
         }
     }
 
+    // Also scan ~/DataGripProjects/* (DataGrip's default macOS/Linux project workspace)
+    if let Some(home) = dirs::home_dir() {
+        let dg_projects = home.join("DataGripProjects");
+        if let Ok(entries) = std::fs::read_dir(&dg_projects) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let xml_files = collect_datasources_xml_files(&path);
+                if !xml_files.is_empty() {
+                    let proj_name = entry.file_name().to_string_lossy().into_owned();
+                    found.push(DetectedDataGripDir {
+                        label: format!("DataGrip Project · {proj_name}"),
+                        path,
+                        data_sources_count: xml_files.len(),
+                        consoles_dir_exists: false,
+                    });
+                }
+            }
+        }
+    }
+
     // Newest DataGrip versions first (e.g., DataGrip2025.3 before DataGrip2024.2)
     found.sort_by(|a, b| b.label.cmp(&a.label));
     found
 }
 
 /// Import DataGrip connections and their linked SQL consoles from either:
-/// - a `dataSources.xml` file,
-/// - a DataGrip project folder (containing `.idea/dataSources.xml`), or
+/// - a `dataSources.xml` (or `dataSources.local.xml`) file,
+/// - a DataGrip project folder (containing `.idea/dataSources.xml` + `.idea/dataSources.local.xml`), or
 /// - a JetBrains DataGrip config directory (e.g. `~/Library/Application Support/JetBrains/DataGrip2025.1`).
 pub fn import_from_datagrip_path(path: &Path) -> Result<DataGripImportResult> {
     if !path.exists() {
@@ -144,7 +167,20 @@ pub fn import_from_datagrip_path(path: &Path) -> Result<DataGripImportResult> {
     }
 
     let xml_files = if path.is_file() {
-        vec![path.to_path_buf()]
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if fname.eq_ignore_ascii_case("dataSources.local.xml") {
+            let sibling = path.with_file_name("dataSources.xml");
+            if sibling.is_file() {
+                vec![sibling]
+            } else {
+                vec![path.to_path_buf()]
+            }
+        } else {
+            vec![path.to_path_buf()]
+        }
     } else {
         collect_datasources_xml_files(path)
     };
@@ -156,6 +192,8 @@ pub fn import_from_datagrip_path(path: &Path) -> Result<DataGripImportResult> {
         ));
     }
 
+    // Collect local metadata (`dataSources.local.xml`) where JetBrains DataGrip stores `<user-name>`
+    let local_meta = collect_local_datasource_metadata(&xml_files, path);
     let console_roots = discover_console_roots(path);
 
     let mut result = DataGripImportResult::default();
@@ -180,14 +218,30 @@ pub fn import_from_datagrip_path(path: &Path) -> Result<DataGripImportResult> {
                 continue;
             };
 
-            let mut conn = match jdbc_url_to_connection(&ds.name, jdbc_url, ds.user.as_deref()) {
-                Ok(c) => c,
-                Err(reason) => {
-                    result.skipped.push(format!("{} ({reason})", ds.name));
-                    continue;
-                }
-            };
-            conn.read_only = ds.read_only;
+            // Merge username from dataSources.xml -> sibling dataSources.local.xml (by UUID or name) -> JDBC URL query params
+            let local_entry = (!ds.uuid.is_empty())
+                .then(|| local_meta.by_uuid.get(&ds.uuid))
+                .flatten()
+                .or_else(|| local_meta.by_name.get(&ds.name.to_ascii_lowercase()));
+
+            let resolved_user = ds
+                .user
+                .as_deref()
+                .or_else(|| local_entry.and_then(|m| m.user.as_deref()))
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_user_from_jdbc_query(jdbc_url));
+
+            let mut conn =
+                match jdbc_url_to_connection(&ds.name, jdbc_url, resolved_user.as_deref()) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        result.skipped.push(format!("{} ({reason})", ds.name));
+                        continue;
+                    }
+                };
+            conn.read_only = ds.read_only || local_entry.is_some_and(|m| m.read_only);
             conn.folder = Some("DataGrip".to_string());
             conn.environment = EnvironmentTag::Development;
             conn = conn.redacted_for_storage();
@@ -405,6 +459,9 @@ fn parse_datagrip_xml(xml: &str) -> Vec<ParsedDataGripSource> {
             .filter(|s| !s.is_empty());
         let user = extract_xml_tag_text(body, "user-name")
             .or_else(|| extract_xml_tag_text(body, "username"))
+            .or_else(|| extract_xml_tag_text(body, "user"))
+            .or_else(|| extract_xml_property_value(body, "user"))
+            .or_else(|| extract_xml_property_value(body, "userName"))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let read_only = extract_xml_tag_text(body, "read-only")
@@ -423,6 +480,122 @@ fn parse_datagrip_xml(xml: &str) -> Vec<ParsedDataGripSource> {
     }
 
     out
+}
+
+#[derive(Debug, Default)]
+struct LocalDataGripMeta {
+    user: Option<String>,
+    read_only: bool,
+}
+
+#[derive(Debug, Default)]
+struct LocalDataGripIndex {
+    by_uuid: HashMap<String, LocalDataGripMeta>,
+    by_name: HashMap<String, LocalDataGripMeta>,
+}
+
+fn collect_local_datasource_metadata(
+    xml_files: &[PathBuf],
+    root_path: &Path,
+) -> LocalDataGripIndex {
+    let mut local_files: Vec<PathBuf> = Vec::new();
+    for xml_path in xml_files {
+        let sibling = xml_path.with_file_name("dataSources.local.xml");
+        if sibling.is_file() && !local_files.contains(&sibling) {
+            local_files.push(sibling);
+        }
+    }
+
+    if root_path.is_dir() {
+        for rel in [
+            "dataSources.local.xml",
+            "options/dataSources.local.xml",
+            ".idea/dataSources.local.xml",
+        ] {
+            let candidate = root_path.join(rel);
+            if candidate.is_file() && !local_files.contains(&candidate) {
+                local_files.push(candidate);
+            }
+        }
+        let projects_dir = root_path.join("projects");
+        if let Ok(entries) = std::fs::read_dir(&projects_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                for rel in ["dataSources.local.xml", ".idea/dataSources.local.xml"] {
+                    let candidate = p.join(rel);
+                    if candidate.is_file() && !local_files.contains(&candidate) {
+                        local_files.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut index = LocalDataGripIndex::default();
+    for local_path in local_files {
+        let Ok(content) = std::fs::read_to_string(&local_path) else {
+            continue;
+        };
+        for parsed in parse_datagrip_xml(&content) {
+            let meta = LocalDataGripMeta {
+                user: parsed.user.clone(),
+                read_only: parsed.read_only,
+            };
+            if !parsed.uuid.is_empty() {
+                index.by_uuid.insert(
+                    parsed.uuid.clone(),
+                    LocalDataGripMeta {
+                        user: meta.user.clone(),
+                        read_only: meta.read_only,
+                    },
+                );
+            }
+            if !parsed.name.is_empty() {
+                index.by_name.insert(parsed.name.to_ascii_lowercase(), meta);
+            }
+        }
+    }
+    index
+}
+
+fn extract_xml_property_value(body: &str, prop_name: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("<property") {
+        let start = cursor + rel;
+        let Some(end_rel) = body[start..].find('>') else {
+            break;
+        };
+        let tag = &body[start..=start + end_rel];
+        if let Some(name) = extract_xml_attr(tag, "name") {
+            if name.eq_ignore_ascii_case(prop_name) {
+                if let Some(val) = extract_xml_attr(tag, "value") {
+                    if !val.trim().is_empty() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        cursor = start + end_rel + 1;
+    }
+    None
+}
+
+fn extract_user_from_jdbc_query(jdbc_url: &str) -> Option<String> {
+    let query = jdbc_url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("user") || k.eq_ignore_ascii_case("username") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
@@ -549,10 +722,22 @@ pub fn jdbc_url_to_connection(
     }
 
     if let Some(rest) = without_jdbc
-        .strip_prefix("oracle:thin:@")
-        .or_else(|| without_jdbc.strip_prefix("oracle:oci:@"))
+        .strip_prefix("oracle:thin:")
+        .or_else(|| without_jdbc.strip_prefix("oracle:oci:"))
     {
-        let clean = rest.trim_start_matches("//");
+        // Support both `jdbc:oracle:thin:@//host:port/service` AND `jdbc:oracle:thin:user/pass@//host:port/service`
+        let (embedded_user, after_at) = match rest.split_once('@') {
+            Some((creds, addr)) => {
+                let u = creds.split('/').next().unwrap_or("").trim();
+                ((!u.is_empty()).then(|| u.to_string()), addr)
+            }
+            None => return Err(format!("Unsupported Oracle JDBC URL format: {trimmed}")),
+        };
+        let clean = after_at.trim_start_matches("//");
+        let resolved_oracle_user = user_override
+            .map(str::to_string)
+            .or(embedded_user)
+            .unwrap_or_else(|| "system".to_string());
         // Forms:
         // 1) host:port/service
         // 2) host:port:sid
@@ -585,7 +770,7 @@ pub fn jdbc_url_to_connection(
                 host,
                 port,
                 service,
-                user: user_override.unwrap_or("system").to_string(),
+                user: resolved_oracle_user,
                 password: String::new(),
             },
             ssh_tunnel: None,
@@ -733,6 +918,67 @@ mod tests {
                 .filter(|c| c.connection_id == ora.id)
                 .count(),
             1
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merges_usernames_from_datagrip_local_xml() {
+        let tmp = std::env::temp_dir().join(format!("opengrip-dg-local-{}", Uuid::new_v4()));
+        let idea_dir = tmp.join(".idea");
+        std::fs::create_dir_all(&idea_dir).unwrap();
+
+        let ds_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="DataSourceManagerImpl" format="xml">
+    <data-source source="LOCAL" name="Prod Postgres" uuid="uuid-local-pg">
+      <jdbc-url>jdbc:postgresql://prod.internal:5432/orders</jdbc-url>
+    </data-source>
+    <data-source source="LOCAL" name="ERP Oracle" uuid="uuid-local-ora">
+      <jdbc-url>jdbc:oracle:thin:@//erp.internal:1521/ERPDB</jdbc-url>
+    </data-source>
+  </component>
+</project>"#;
+
+        let local_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="dataSourceStorageLocal">
+    <data-source name="Prod Postgres" uuid="uuid-local-pg">
+      <user-name>joaquin_prod</user-name>
+      <read-only>true</read-only>
+    </data-source>
+    <data-source name="ERP Oracle" uuid="uuid-local-ora">
+      <user-name>erp_admin</user-name>
+    </data-source>
+  </component>
+</project>"#;
+
+        std::fs::write(idea_dir.join("dataSources.xml"), ds_xml).unwrap();
+        std::fs::write(idea_dir.join("dataSources.local.xml"), local_xml).unwrap();
+
+        let res = import_from_datagrip_path(&tmp).unwrap();
+        assert_eq!(res.connections.len(), 2);
+
+        let pg = res
+            .connections
+            .iter()
+            .find(|c| c.name == "Prod Postgres")
+            .unwrap();
+        assert_eq!(
+            pg.connection_string(),
+            "postgres://joaquin_prod@prod.internal:5432/orders"
+        );
+        assert!(pg.read_only);
+
+        let ora = res
+            .connections
+            .iter()
+            .find(|c| c.name == "ERP Oracle")
+            .unwrap();
+        assert_eq!(
+            ora.connection_string(),
+            "oracle://erp_admin@erp.internal:1521/ERPDB"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
