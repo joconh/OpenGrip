@@ -110,8 +110,7 @@ enum ConnectFormEngine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
-    Results,
-    Explain,
+    Output,
     History,
 }
 
@@ -393,7 +392,7 @@ impl OpenGripWorkspace {
             active_tab_by_conn,
             next_console_by_conn,
             status_notice: Some(init_notice),
-            bottom_tab: BottomTab::Results,
+            bottom_tab: BottomTab::Output,
             history_entries,
             history_search_input,
             show_inspector: false,
@@ -610,7 +609,7 @@ impl OpenGripWorkspace {
         let explain_sql = build_explain_sql(&target_sql, engine);
         self.active_tab_mut().is_running = true;
         self.active_tab_mut().last_error = None;
-        self.bottom_tab = BottomTab::Explain;
+        self.bottom_tab = BottomTab::Output;
         self.status_notice = Some(format!(
             "Profiling query plan ({})...",
             engine.display_name()
@@ -633,15 +632,24 @@ impl OpenGripWorkspace {
                             let plan = parse_explain_result(&target_sql, engine, &res);
                             let nodes = plan.node_count();
                             let bnecks = plan.bottleneck_count();
-                            ws.tabs[idx].last_plan = Some(plan);
-                            ws.bottom_tab = BottomTab::Explain;
+                            let table_hint = ws
+                                .resolve_table_for_select(&target_sql, engine)
+                                .map(|t| t.name);
+                            let label = match table_hint {
+                                Some(t) => format!("Explain · {t}"),
+                                None => "Explain".to_string(),
+                            };
+                            ws.tabs[idx].push_replacing_unpinned(vec![
+                                StatementResult::new_explain(label, target_sql, plan),
+                            ]);
+                            ws.bottom_tab = BottomTab::Output;
                             ws.status_notice = Some(format!(
                                 "EXPLAIN complete — {nodes} plan node(s), {bnecks} bottleneck(s)"
                             ));
                         }
                         Err(err) => {
                             ws.tabs[idx].last_error = Some(format!("EXPLAIN failed: {err}"));
-                            ws.bottom_tab = BottomTab::Results;
+                            ws.bottom_tab = BottomTab::Output;
                             ws.status_notice = Some("EXPLAIN failed".to_string());
                         }
                     }
@@ -2114,7 +2122,7 @@ impl OpenGripWorkspace {
             tab.last_error = None;
             tab.active_cancel = driver.cancel_handle();
         }
-        self.bottom_tab = BottomTab::Results;
+        self.bottom_tab = BottomTab::Output;
         self.status_notice = Some(if stmt_count > 1 {
             format!("Running {stmt_count} statements...")
         } else {
@@ -2252,17 +2260,18 @@ impl OpenGripWorkspace {
                             } else {
                                 None
                             };
-                            let label = if stmt_count == 1 {
-                                "Result".to_string()
-                            } else {
-                                format!("Result {num}")
+                            let label = match (&resolved_table, stmt_count) {
+                                (Some(ti), 1) => ti.name.clone(),
+                                (Some(ti), _) => format!("{num}: {}", ti.name),
+                                (None, 1) => "Result".to_string(),
+                                (None, _) => format!("Result {num}"),
                             };
-                            results.push(StatementResult {
+                            results.push(StatementResult::new_query(
                                 label,
-                                source_sql: sql,
-                                result: qres,
+                                sql,
+                                qres,
                                 resolved_table,
-                            });
+                            ));
                         }
                         Err(err_str) => {
                             let _ = ws.store.record_history(&NewHistoryEntry {
@@ -2286,9 +2295,7 @@ impl OpenGripWorkspace {
                     tab.active_cancel = None;
                     tab.last_error = err_out.clone();
                     if !results.is_empty() {
-                        tab.results = results;
-                        tab.active_result_idx = 0;
-                        tab.sync_editable_table_from_active_result();
+                        tab.push_replacing_unpinned(results);
                         tab.sync_active_result_to_table(cx);
                     }
                 }
@@ -5751,9 +5758,20 @@ impl OpenGripWorkspace {
         let tab = self.active_tab();
         let is_table_tab = tab.kind == TabKind::TableViewer;
         let has_pending = tab.pending_edits_count() > 0;
+        let active_is_explain = tab.active_explain().is_some();
 
         let header_summary = if tab.is_running {
             "Executing...".to_string()
+        } else if let Some(plan) = tab.active_explain() {
+            let time_part = plan
+                .total_time_ms
+                .map(|ms| format!(" · {ms:.2} ms"))
+                .unwrap_or_default();
+            format!(
+                "{} node(s) · {} bottleneck(s){time_part}",
+                plan.node_count(),
+                plan.bottleneck_count()
+            )
         } else if let Some(res) = tab.active_result() {
             if let Some(affected) = res.rows_affected {
                 format!("{affected} row(s) affected · {} ms", res.elapsed_ms)
@@ -5769,69 +5787,142 @@ impl OpenGripWorkspace {
             "No results yet".to_string()
         };
 
-        let mut bottom_tabs = h_flex().gap_1().items_center();
-        if tab.results.len() <= 1 {
+        let mut bottom_tabs = h_flex().gap_1().items_center().overflow_hidden();
+        if tab.results.is_empty() {
             bottom_tabs = bottom_tabs.child(
-                Button::new("tab-results")
+                Button::new("tab-results-empty")
                     .xsmall()
-                    .with_variant(if self.bottom_tab == BottomTab::Results {
+                    .with_variant(if self.bottom_tab == BottomTab::Output {
                         ButtonVariant::Secondary
                     } else {
                         ButtonVariant::Ghost
                     })
                     .label("Results")
                     .on_click(cx.listener(|ws, _, _, cx| {
-                        ws.bottom_tab = BottomTab::Results;
+                        ws.bottom_tab = BottomTab::Output;
                         cx.notify();
                     })),
             );
         } else {
             for (ridx, stmt_res) in tab.results.iter().enumerate() {
                 let is_selected =
-                    self.bottom_tab == BottomTab::Results && tab.active_result_idx == ridx;
+                    self.bottom_tab == BottomTab::Output && tab.active_result_idx == ridx;
+                let is_pinned = stmt_res.pinned;
+                let is_explain = stmt_res.is_explain();
+                let tab_label = match stmt_res.query_result() {
+                    Some(qres) if !qres.columns.is_empty() => {
+                        format!("{} ({})", stmt_res.label, qres.rows.len())
+                    }
+                    _ => stmt_res.label.clone(),
+                };
+                let item_id = stmt_res.id;
+
                 bottom_tabs = bottom_tabs.child(
-                    Button::new(SharedString::from(format!("res-tab-{ridx}")))
-                        .xsmall()
-                        .with_variant(if is_selected {
-                            ButtonVariant::Secondary
+                    h_flex()
+                        .id(SharedString::from(format!("res-tab-{item_id}")))
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(if is_selected {
+                            cx.theme().tab_active
                         } else {
-                            ButtonVariant::Ghost
+                            cx.theme().transparent
                         })
-                        .label(format!(
-                            "{} ({})",
-                            stmt_res.label,
-                            stmt_res.result.rows.len()
-                        ))
+                        .border_1()
+                        .border_color(if is_selected {
+                            cx.theme().border
+                        } else if is_pinned {
+                            cx.theme().primary.opacity(0.4)
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.bottom_tab = BottomTab::Results;
+                            ws.bottom_tab = BottomTab::Output;
                             ws.active_tab_mut().active_result_idx = ridx;
                             ws.active_tab_mut().sync_editable_table_from_active_result();
                             ws.active_tab().sync_active_result_to_table(cx);
                             cx.notify();
-                        })),
+                        }))
+                        .when(is_explain, |el| {
+                            el.child(div().text_xs().text_color(cx.theme().warning).child("⚡"))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_selected {
+                                    cx.theme().tab_active_foreground
+                                } else {
+                                    cx.theme().tab_foreground
+                                })
+                                .child(tab_label),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("pin-res-{item_id}")))
+                                .px_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .when(!is_pinned, |el| el.opacity(0.35))
+                                .hover(|s| s.opacity(1.0).bg(cx.theme().secondary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |ws, _, _, cx| {
+                                        if let Some(pinned) =
+                                            ws.active_tab_mut().toggle_pin_result(ridx)
+                                        {
+                                            ws.status_notice = Some(if pinned {
+                                                "Pinned result tab (preserved across new runs)"
+                                                    .into()
+                                            } else {
+                                                "Unpinned result tab".into()
+                                            });
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("📌"),
+                        )
+                        .when(!is_pinned, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("close-res-{item_id}")))
+                                    .px_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.text_color(cx.theme().foreground).bg(cx.theme().secondary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            ws.active_tab_mut().close_result_tab(ridx);
+                                            ws.active_tab().sync_active_result_to_table(cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            )
+                        }),
                 );
             }
         }
 
         bottom_tabs = bottom_tabs
-            .child(
-                Button::new("tab-explain")
-                    .xsmall()
-                    .with_variant(if self.bottom_tab == BottomTab::Explain {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .label(if tab.last_plan.is_some() {
-                        "Explain ●"
-                    } else {
-                        "Explain"
-                    })
-                    .on_click(cx.listener(|ws, _, _, cx| {
-                        ws.bottom_tab = BottomTab::Explain;
-                        cx.notify();
-                    })),
-            )
+            .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(cx.theme().border))
             .child(
                 Button::new("tab-history")
                     .xsmall()
@@ -5849,23 +5940,8 @@ impl OpenGripWorkspace {
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::History => self.render_history_view(cx),
-            BottomTab::Explain => {
-                if let Some(plan) = &tab.last_plan {
-                    render_explain_plan(plan, cx)
-                } else {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Press ⌘E (or click Explain) to profile your SQL query plan")
-                        .into_any_element()
-                }
-            }
-            BottomTab::Results => {
-                let main_grid: AnyElement = if let Some(err) = &tab.last_error {
+            BottomTab::Output => {
+                if let Some(err) = &tab.last_error {
                     div()
                         .size_full()
                         .p_4()
@@ -5904,8 +5980,43 @@ impl OpenGripWorkspace {
                                 ),
                         )
                         .into_any_element()
-                } else if let Some(res) = tab.active_result() {
-                    if res.columns.is_empty() {
+                } else if let Some(plan) = tab.active_explain() {
+                    render_explain_plan(plan, cx)
+                } else {
+                    let main_grid: AnyElement = if let Some(res) = tab.active_result() {
+                        if res.columns.is_empty() {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    res.rows_affected
+                                        .map(|n| {
+                                            format!(
+                                                "Command completed cleanly ({n} rows affected)."
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            "Query returned no columns.".to_string()
+                                        }),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .key_context("ResultsGrid")
+                                .child(
+                                    DataTable::new(&tab.table_state)
+                                        .stripe(true)
+                                        .bordered(true)
+                                        .small(),
+                                )
+                                .into_any_element()
+                        }
+                    } else {
                         div()
                             .size_full()
                             .flex()
@@ -5913,52 +6024,26 @@ impl OpenGripWorkspace {
                             .justify_center()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(
-                                res.rows_affected
-                                    .map(|n| {
-                                        format!("Command completed cleanly ({n} rows affected).")
-                                    })
-                                    .unwrap_or_else(|| "Query returned no columns.".to_string()),
-                            )
+                            .child("Press ⌘↵ to run statement · ⌘⇧↵ to run script · ⌘E to EXPLAIN")
                             .into_any_element()
-                    } else {
-                        div()
-                            .size_full()
-                            .key_context("ResultsGrid")
-                            .child(
-                                DataTable::new(&tab.table_state)
-                                    .stripe(true)
-                                    .bordered(true)
-                                    .small(),
-                            )
-                            .into_any_element()
-                    }
-                } else {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Press ⌘↵ to run statement under cursor · ⌘⇧↵ to run full script")
-                        .into_any_element()
-                };
+                    };
 
-                h_flex()
-                    .size_full()
-                    .overflow_hidden()
-                    .child(div().flex_1().h_full().overflow_hidden().child(main_grid))
-                    .when(self.show_inspector, |row| {
-                        row.child(self.render_cell_inspector(cx))
-                    })
-                    .into_any_element()
+                    h_flex()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(div().flex_1().h_full().overflow_hidden().child(main_grid))
+                        .when(self.show_inspector, |row| {
+                            row.child(self.render_cell_inspector(cx))
+                        })
+                        .into_any_element()
+                }
             }
         };
 
-        let editable = self.is_active_tab_editable();
+        let is_output_query = self.bottom_tab == BottomTab::Output && !active_is_explain;
+        let editable = is_output_query && self.is_active_tab_editable();
         let pending_count = tab.pending_edits_count();
-        let has_rows = tab.active_result().is_some_and(|r| !r.rows.is_empty());
+        let has_rows = is_output_query && tab.active_result().is_some_and(|r| !r.rows.is_empty());
         let (sel_count, sel_summary) = {
             let tbl = tab.table_state.read(cx);
             let sel = tbl.delegate().selection();
@@ -5989,7 +6074,7 @@ impl OpenGripWorkspace {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .when(self.bottom_tab == BottomTab::Results && editable, |row| {
+                            .when(editable, |row| {
                                 row.child(
                                     Button::new("res-add-row")
                                         .ghost()
@@ -6080,7 +6165,7 @@ impl OpenGripWorkspace {
                                 })
                                 .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
                             })
-                            .when(self.bottom_tab == BottomTab::Results && has_rows, |row| {
+                            .when(has_rows, |row| {
                                 row.when_some(
                                     (sel_count > 1).then_some(sel_summary).flatten(),
                                     |r, badge| {
@@ -6172,10 +6257,10 @@ impl OpenGripWorkspace {
                             ),
                     ),
             )
-            .when(self.bottom_tab == BottomTab::Results && is_table_tab, |v| {
+            .when(is_output_query && is_table_tab, |v| {
                 v.child(self.render_table_filter_bar(cx))
             })
-            .when(self.bottom_tab == BottomTab::Results && has_pending, |v| {
+            .when(is_output_query && has_pending, |v| {
                 v.child(self.render_pending_changes_bar(cx))
             })
             .child(div().flex_1().w_full().overflow_hidden().child(body))

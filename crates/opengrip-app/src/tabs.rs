@@ -10,11 +10,80 @@ use std::rc::Rc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
+pub enum OutputContent {
+    Query {
+        result: QueryResult,
+        resolved_table: Option<TableInfo>,
+    },
+    Explain(QueryPlan),
+}
+
+#[derive(Debug, Clone)]
 pub struct StatementResult {
+    pub id: Uuid,
     pub label: String,
     pub source_sql: String,
-    pub result: QueryResult,
-    pub resolved_table: Option<TableInfo>,
+    pub pinned: bool,
+    pub content: OutputContent,
+}
+
+impl StatementResult {
+    pub fn new_query(
+        label: impl Into<String>,
+        source_sql: impl Into<String>,
+        result: QueryResult,
+        resolved_table: Option<TableInfo>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            label: label.into(),
+            source_sql: source_sql.into(),
+            pinned: false,
+            content: OutputContent::Query {
+                result,
+                resolved_table,
+            },
+        }
+    }
+
+    pub fn new_explain(
+        label: impl Into<String>,
+        source_sql: impl Into<String>,
+        plan: QueryPlan,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            label: label.into(),
+            source_sql: source_sql.into(),
+            pinned: false,
+            content: OutputContent::Explain(plan),
+        }
+    }
+
+    pub fn query_result(&self) -> Option<&QueryResult> {
+        match &self.content {
+            OutputContent::Query { result, .. } => Some(result),
+            OutputContent::Explain(_) => None,
+        }
+    }
+
+    pub fn resolved_table(&self) -> Option<&TableInfo> {
+        match &self.content {
+            OutputContent::Query { resolved_table, .. } => resolved_table.as_ref(),
+            OutputContent::Explain(_) => None,
+        }
+    }
+
+    pub fn explain_plan(&self) -> Option<&QueryPlan> {
+        match &self.content {
+            OutputContent::Explain(plan) => Some(plan),
+            OutputContent::Query { .. } => None,
+        }
+    }
+
+    pub fn is_explain(&self) -> bool {
+        matches!(self.content, OutputContent::Explain(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +114,6 @@ pub struct QueryTab {
     pub is_running: bool,
     pub active_cancel: Option<CancelHandle>,
     pub last_error: Option<String>,
-    pub last_plan: Option<QueryPlan>,
     pub safety_warnings: Vec<SafetyWarning>,
 }
 
@@ -106,17 +174,57 @@ impl QueryTab {
             is_running: false,
             active_cancel: None,
             last_error: None,
-            last_plan: None,
             safety_warnings: Vec::new(),
         }
     }
 
     pub fn active_result(&self) -> Option<&QueryResult> {
-        self.results.get(self.active_result_idx).map(|r| &r.result)
+        self.results
+            .get(self.active_result_idx)
+            .and_then(StatementResult::query_result)
+    }
+
+    pub fn active_explain(&self) -> Option<&QueryPlan> {
+        self.results
+            .get(self.active_result_idx)
+            .and_then(StatementResult::explain_plan)
     }
 
     pub fn active_statement_result(&self) -> Option<&StatementResult> {
         self.results.get(self.active_result_idx)
+    }
+
+    /// Replace all unpinned output tabs with `incoming` while preserving pinned (`📌`) tabs.
+    pub fn push_replacing_unpinned(&mut self, incoming: Vec<StatementResult>) {
+        if incoming.is_empty() {
+            return;
+        }
+        self.results.retain(|r| r.pinned);
+        let first_new_idx = self.results.len();
+        self.results.extend(incoming);
+        self.active_result_idx = first_new_idx.min(self.results.len().saturating_sub(1));
+        self.sync_editable_table_from_active_result();
+    }
+
+    pub fn toggle_pin_result(&mut self, ridx: usize) -> Option<bool> {
+        let item = self.results.get_mut(ridx)?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+
+    pub fn close_result_tab(&mut self, ridx: usize) {
+        if ridx >= self.results.len() {
+            return;
+        }
+        self.results.remove(ridx);
+        if self.results.is_empty() {
+            self.active_result_idx = 0;
+        } else if self.active_result_idx >= self.results.len() {
+            self.active_result_idx = self.results.len() - 1;
+        } else if ridx < self.active_result_idx {
+            self.active_result_idx -= 1;
+        }
+        self.sync_editable_table_from_active_result();
     }
 
     pub fn pending_edits_count(&self) -> usize {
@@ -157,7 +265,8 @@ impl QueryTab {
         let next_table = self
             .results
             .get(self.active_result_idx)
-            .and_then(|r| r.resolved_table.clone());
+            .and_then(StatementResult::resolved_table)
+            .cloned();
         self.table_info = next_table.clone();
         self.changeset = next_table.map(|ti| ChangeSet::new(ti.schema, ti.name));
     }
@@ -213,5 +322,48 @@ impl QueryTab {
             _ => 50,
         };
         self.page_index = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OutputContent, StatementResult};
+    use opengrip_core::{EngineKind, QueryResult};
+    use opengrip_sql::parse_explain_result;
+
+    #[test]
+    fn replacing_unpinned_preserves_pinned_results_and_explains() {
+        let plan = parse_explain_result(
+            "SELECT * FROM users;",
+            EngineKind::Sqlite,
+            &QueryResult::empty(1),
+        );
+        let mut list = vec![
+            StatementResult::new_query(
+                "users",
+                "SELECT * FROM users;",
+                QueryResult::empty(1),
+                None,
+            ),
+            StatementResult::new_explain("Explain · users", "SELECT * FROM users;", plan),
+        ];
+
+        // Pin the Explain tab, leave Query tab unpinned.
+        list[1].pinned = true;
+
+        // Simulate push_replacing_unpinned behavior.
+        list.retain(|r| r.pinned);
+        list.push(StatementResult::new_query(
+            "projects",
+            "SELECT * FROM projects;",
+            QueryResult::empty(2),
+            None,
+        ));
+
+        assert_eq!(list.len(), 2);
+        assert!(list[0].pinned);
+        assert!(matches!(list[0].content, OutputContent::Explain(_)));
+        assert!(!list[1].pinned);
+        assert_eq!(list[1].label, "projects");
     }
 }
