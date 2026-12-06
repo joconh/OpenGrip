@@ -5159,31 +5159,7 @@ impl OpenGripWorkspace {
             .unwrap_or(EnvironmentTag::Local);
         let is_read_only = active.is_some_and(|e| e.config.read_only);
         let has_ssh = active.is_some_and(|e| e.config.ssh_tunnel.is_some());
-        let schema_label = self
-            .active_schema
-            .clone()
-            .unwrap_or_else(|| "All Schemas".to_string());
-        let has_schemas = !self.schemas.is_empty();
-        let has_databases = !self.databases.is_empty();
-        let db_label = if self.is_switching_database {
-            "Switching...".to_string()
-        } else {
-            self.active_database
-                .clone()
-                .unwrap_or_else(|| "postgres".to_string())
-        };
-        let supports_tx = active
-            .and_then(|e| e.driver.as_ref())
-            .is_some_and(|d| d.supports_transactions());
-        let auto_commit = active.is_none_or(|e| e.auto_commit);
-        let uncommitted_count = active
-            .filter(|e| e.in_transaction)
-            .map(|e| e.uncommitted_changes)
-            .unwrap_or(0);
-        let has_uncommitted_tx = uncommitted_count > 0;
-        let tab = self.active_tab();
         let (env_bg, env_fg) = self.env_colors(env_tag, cx);
-        let tokens = DataGripTokens::for_theme(cx);
 
         h_flex()
             .w_full()
@@ -5239,118 +5215,6 @@ impl OpenGripWorkspace {
                                     .child("▾"),
                             ),
                     )
-                    .when(has_databases, |this| {
-                        this.child(
-                            h_flex()
-                                .id("toolbar-database-dropdown")
-                                .h(px(24.))
-                                .gap_1()
-                                .items_center()
-                                .px_2()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if self.database_dropdown_pos.is_some() {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().transparent
-                                })
-                                .bg(if self.database_dropdown_pos.is_some() {
-                                    tokens.rail_active_bg
-                                } else {
-                                    cx.theme().secondary
-                                })
-                                .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                        ws.schema_dropdown_pos = None;
-                                        if ws.database_dropdown_pos.is_some() {
-                                            ws.database_dropdown_pos = None;
-                                        } else {
-                                            ws.database_dropdown_pos = Some(ev.position);
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("db:"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .child(db_label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("▾"),
-                                ),
-                        )
-                    })
-                    .when(has_schemas, |this| {
-                        this.child(
-                            h_flex()
-                                .id("toolbar-schema-dropdown")
-                                .h(px(24.))
-                                .gap_1()
-                                .items_center()
-                                .px_2()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if self.schema_dropdown_pos.is_some() {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().transparent
-                                })
-                                .bg(if self.schema_dropdown_pos.is_some() {
-                                    tokens.rail_active_bg
-                                } else {
-                                    cx.theme().secondary
-                                })
-                                .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                        ws.database_dropdown_pos = None;
-                                        if ws.schema_dropdown_pos.is_some() {
-                                            ws.schema_dropdown_pos = None;
-                                        } else {
-                                            ws.schema_dropdown_pos = Some(ev.position);
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("schema:"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .child(schema_label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("▾"),
-                                ),
-                        )
-                    })
                     .when(has_ssh, |this| {
                         this.child(
                             div()
@@ -5381,110 +5245,6 @@ impl OpenGripWorkspace {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(
-                        jb_icon_btn(
-                            "run-smart",
-                            UiIcon::Play,
-                            14.,
-                            false,
-                            Some(tokens.run_green),
-                            cx,
-                        )
-                        .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
-                    )
-                    .child(
-                        jb_icon_btn(
-                            "run-all",
-                            UiIcon::PlayAll,
-                            14.,
-                            false,
-                            Some(tokens.run_green),
-                            cx,
-                        )
-                        .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx))),
-                    )
-                    .when(tab.is_running, |this| {
-                        this.child(
-                            jb_icon_btn(
-                                "cancel-query",
-                                UiIcon::Stop,
-                                13.,
-                                false,
-                                Some(tokens.stop_red),
-                                cx,
-                            )
-                            .on_click(cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx))),
-                        )
-                    })
-                    .child(
-                        jb_icon_btn("explain-btn", UiIcon::Explain, 14., false, None, cx)
-                            .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
-                    )
-                    .child(jb_hairline_v(cx))
-                    .child(
-                        h_flex()
-                            .id("tx-mode-toggle")
-                            .h(px(24.))
-                            .px_2()
-                            .items_center()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(if !auto_commit && supports_tx {
-                                tokens.rail_active_bg
-                            } else {
-                                cx.theme().transparent
-                            })
-                            .hover(|s| s.bg(cx.theme().list_hover))
-                            .text_xs()
-                            .text_color(if has_uncommitted_tx {
-                                cx.theme().warning
-                            } else {
-                                cx.theme().foreground
-                            })
-                            .on_click(cx.listener(|ws, _, window, cx| {
-                                ws.toggle_auto_commit(window, cx);
-                            }))
-                            .child(if !supports_tx || auto_commit {
-                                "Tx: Auto"
-                            } else if has_uncommitted_tx {
-                                "Tx: Manual ●"
-                            } else {
-                                "Tx: Manual"
-                            }),
-                    )
-                    .when(has_uncommitted_tx, |this| {
-                        this.child(
-                            jb_icon_btn(
-                                "tx-commit-btn",
-                                UiIcon::Commit,
-                                14.,
-                                false,
-                                Some(tokens.run_green),
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                |ws, _, window, cx| {
-                                    ws.commit_manual_transaction(window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            jb_icon_btn(
-                                "tx-rollback-btn",
-                                UiIcon::Rollback,
-                                14.,
-                                false,
-                                Some(tokens.stop_red),
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                |ws, _, window, cx| {
-                                    ws.rollback_manual_transaction(window, cx);
-                                },
-                            )),
-                        )
-                    })
-                    .child(jb_hairline_v(cx))
                     .child(
                         jb_icon_btn("er-diagram-btn", UiIcon::ErDiagram, 14., false, None, cx)
                             .on_click(cx.listener(|ws, _, _, cx| {
@@ -8042,6 +7802,8 @@ impl OpenGripWorkspace {
     }
 
     fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let active_entry = self.active_entry();
         let active_tab = self.active_tab();
         let active_conn_id = self.active_connection_id;
         let conn_tabs: Vec<(usize, &QueryTab)> = self
@@ -8052,7 +7814,30 @@ impl OpenGripWorkspace {
             .collect();
         let can_close = conn_tabs.len() > 1;
 
-        let mut tab_strip = h_flex().gap_1().items_center().overflow_hidden();
+        let supports_tx = active_entry
+            .and_then(|e| e.driver.as_ref())
+            .is_some_and(|d| d.supports_transactions());
+        let auto_commit = active_entry.is_none_or(|e| e.auto_commit);
+        let uncommitted_count = active_entry
+            .filter(|e| e.in_transaction)
+            .map(|e| e.uncommitted_changes)
+            .unwrap_or(0);
+        let has_uncommitted_tx = uncommitted_count > 0;
+        let has_databases = !self.databases.is_empty();
+        let db_label = if self.is_switching_database {
+            "Switching...".to_string()
+        } else {
+            self.active_database
+                .clone()
+                .unwrap_or_else(|| "postgres".to_string())
+        };
+        let has_schemas = !self.schemas.is_empty();
+        let schema_label = self
+            .active_schema
+            .clone()
+            .unwrap_or_else(|| "All Schemas".to_string());
+
+        let mut tab_strip = h_flex().h_full().items_center().overflow_hidden();
         for (idx, tab) in conn_tabs {
             let is_active = idx == self.active_tab_idx;
             let env_tag = self
@@ -8060,46 +7845,49 @@ impl OpenGripWorkspace {
                 .map(|c| c.config.environment)
                 .unwrap_or(EnvironmentTag::Local);
             let (dot_color, _) = self.env_colors(env_tag, cx);
-            let badge_prefix = if tab.kind == TabKind::TableViewer {
-                "⊞ "
-            } else {
-                ""
-            };
-            let dirty_suffix = if tab.pending_edits_count() > 0 {
-                format!(" ({}●)", tab.pending_edits_count())
-            } else {
-                String::new()
-            };
+            let pending_n = tab.pending_edits_count();
 
             tab_strip = tab_strip.child(
                 h_flex()
                     .id(SharedString::from(format!("editor-tab-{}", tab.id)))
-                    .h(px(26.))
-                    .px_2()
+                    .h_full()
+                    .px_2p5()
                     .gap_1p5()
                     .items_center()
-                    .rounded_t_md()
                     .cursor_pointer()
                     .bg(if is_active {
                         cx.theme().tab_active
                     } else {
                         cx.theme().tab
                     })
-                    .border_1()
+                    .border_b_2()
                     .border_color(if is_active {
-                        cx.theme().border
+                        tokens.tab_underline
                     } else {
                         cx.theme().transparent
+                    })
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(cx.theme().list_hover)
+                        }
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         ws.select_tab(idx, window, cx);
                     }))
-                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
+                    .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
+                    .child(if tab.kind == TabKind::TableViewer {
+                        render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
+                            .into_any_element()
+                    } else {
+                        render_ui_icon(UiIcon::SqlFile, 12., cx.theme().info).into_any_element()
+                    })
                     .child(
                         div()
                             .text_xs()
                             .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
+                                FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
@@ -8108,34 +7896,54 @@ impl OpenGripWorkspace {
                             } else {
                                 cx.theme().tab_foreground
                             })
-                            .child(format!("{badge_prefix}{}{dirty_suffix}", tab.title)),
+                            .child(tab.title.clone()),
                     )
+                    .when(pending_n > 0, |el| {
+                        el.child(
+                            div()
+                                .px_1()
+                                .rounded_full()
+                                .bg(cx.theme().primary)
+                                .text_size(px(9.))
+                                .text_color(cx.theme().primary_foreground)
+                                .child(format!("{pending_n}")),
+                        )
+                    })
                     .when(can_close, |el| {
                         el.child(
-                            Button::new(SharedString::from(format!("close-tab-{}", tab.id)))
-                                .ghost()
-                                .xsmall()
-                                .label("×")
-                                .on_click(cx.listener(move |ws, _, _, cx| ws.close_tab(idx, cx))),
+                            div()
+                                .id(SharedString::from(format!("close-tab-{}", tab.id)))
+                                .px_0p5()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .hover(|s| {
+                                    s.text_color(cx.theme().foreground).bg(cx.theme().secondary)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |ws, _, _, cx| {
+                                        ws.close_tab(idx, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("×"),
                         )
                     }),
             );
         }
 
         tab_strip = tab_strip.child(
-            Button::new("add-console-tab")
-                .ghost()
-                .xsmall()
-                .label("+")
-                .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
+            div().pl_1().child(
+                jb_icon_btn("add-console-tab", UiIcon::Plus, 13., false, None, cx)
+                    .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
+            ),
         );
 
         let active_sql_text = active_tab.editor_state.read(cx).value().to_string();
-        let quick_stmts: Vec<String> = split_statements(&active_sql_text)
-            .into_iter()
-            .take(6)
-            .map(str::to_string)
-            .collect();
+        let all_stmts = split_statements(&active_sql_text);
+        let stmt_count = all_stmts.len();
+        let quick_stmts: Vec<String> = all_stmts.into_iter().take(6).map(str::to_string).collect();
         let split_tab_editor = self.split_editor_tab_id.and_then(|sid| {
             self.tabs
                 .iter()
@@ -8143,94 +7951,360 @@ impl OpenGripWorkspace {
                 .map(|t| (t.title.clone(), t.editor_state.clone()))
         });
 
-        let mut stmt_run_strip = h_flex().gap_1().items_center();
+        let mut stmt_run_strip = h_flex().gap_0p5().items_center();
         if quick_stmts.len() > 1 {
             for (sidx, stmt_sql) in quick_stmts.into_iter().enumerate() {
                 stmt_run_strip = stmt_run_strip.child(
-                    Button::new(SharedString::from(format!("run-stmt-pill-{sidx}")))
-                        .ghost()
-                        .xsmall()
-                        .label(format!("▶{}", sidx + 1))
+                    h_flex()
+                        .id(SharedString::from(format!("run-stmt-pill-{sidx}")))
+                        .h(px(20.))
+                        .px_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .items_center()
+                        .gap_0p5()
+                        .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.execute_statements_in_active_tab(vec![stmt_sql.clone()], cx);
-                        })),
+                        }))
+                        .child(render_ui_icon(UiIcon::Play, 9., tokens.run_green))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{}", sidx + 1)),
+                        ),
                 );
             }
         }
 
+        let conn_crumb = active_entry
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Disconnected".to_string());
+        let mut breadcrumb_parts = vec![conn_crumb];
+        if let Some(ref db) = self.active_database {
+            breadcrumb_parts.push(db.clone());
+        }
+        if let Some(ref sch) = self.active_schema {
+            breadcrumb_parts.push(sch.clone());
+        }
+        breadcrumb_parts.push(active_tab.title.clone());
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
+            // 1. JetBrains New UI 34px Editor Tab Strip (2px #3574F0 active underline)
             .child(
                 h_flex()
                     .w_full()
                     .h(px(34.))
-                    .px_2()
+                    .pr_2()
                     .items_center()
                     .justify_between()
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(tab_strip)
+                    .child(tab_strip),
+            )
+            // 2. DataGrip 30px Console Action Strip (Run, Stop, Explain, Tx, DB/Schema, Refactor)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(30.))
+                    .px_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                jb_icon_btn(
+                                    "run-smart",
+                                    UiIcon::Play,
+                                    13.,
+                                    false,
+                                    Some(tokens.run_green),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "run-all",
+                                    UiIcon::PlayAll,
+                                    13.,
+                                    false,
+                                    Some(tokens.run_green),
+                                    cx,
+                                )
+                                .on_click(
+                                    cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx)),
+                                ),
+                            )
+                            .when(active_tab.is_running, |row| {
+                                row.child(
+                                    jb_icon_btn(
+                                        "cancel-query",
+                                        UiIcon::Stop,
+                                        12.,
+                                        false,
+                                        Some(tokens.stop_red),
+                                        cx,
+                                    )
+                                    .on_click(
+                                        cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx)),
+                                    ),
+                                )
+                            })
+                            .child(
+                                jb_icon_btn("explain-btn", UiIcon::Explain, 13., false, None, cx)
+                                    .on_click(
+                                        cx.listener(|ws, _, _, cx| ws.explain_active_query(cx)),
+                                    ),
+                            )
+                            .child(jb_hairline_v(cx))
+                            .child(
+                                h_flex()
+                                    .id("tx-mode-toggle")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if !auto_commit && supports_tx {
+                                        tokens.rail_active_bg
+                                    } else {
+                                        cx.theme().transparent
+                                    })
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(if has_uncommitted_tx {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.toggle_auto_commit(window, cx);
+                                    }))
+                                    .child(if !supports_tx || auto_commit {
+                                        "Tx: Auto"
+                                    } else if has_uncommitted_tx {
+                                        "Tx: Manual ●"
+                                    } else {
+                                        "Tx: Manual"
+                                    }),
+                            )
+                            .when(has_uncommitted_tx, |row| {
+                                row.child(
+                                    jb_icon_btn(
+                                        "tx-commit-btn",
+                                        UiIcon::Commit,
+                                        13.,
+                                        false,
+                                        Some(tokens.run_green),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.commit_manual_transaction(window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    jb_icon_btn(
+                                        "tx-rollback-btn",
+                                        UiIcon::Rollback,
+                                        13.,
+                                        false,
+                                        Some(tokens.stop_red),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.rollback_manual_transaction(window, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(has_databases || has_schemas, |row| {
+                                row.child(jb_hairline_v(cx))
+                            })
+                            .when(has_databases, |row| {
+                                row.child(
+                                    h_flex()
+                                        .id("toolbar-database-dropdown")
+                                        .h(px(22.))
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(if self.database_dropdown_pos.is_some() {
+                                            tokens.rail_active_bg
+                                        } else {
+                                            cx.theme().transparent
+                                        })
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                                ws.schema_dropdown_pos = None;
+                                                if ws.database_dropdown_pos.is_some() {
+                                                    ws.database_dropdown_pos = None;
+                                                } else {
+                                                    ws.database_dropdown_pos = Some(ev.position);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(render_engine_icon(EngineKind::Postgres, 11.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .child(db_label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("▾"),
+                                        ),
+                                )
+                            })
+                            .when(has_schemas, |row| {
+                                row.child(
+                                    h_flex()
+                                        .id("toolbar-schema-dropdown")
+                                        .h(px(22.))
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(if self.schema_dropdown_pos.is_some() {
+                                            tokens.rail_active_bg
+                                        } else {
+                                            cx.theme().transparent
+                                        })
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                                ws.database_dropdown_pos = None;
+                                                if ws.schema_dropdown_pos.is_some() {
+                                                    ws.schema_dropdown_pos = None;
+                                                } else {
+                                                    ws.schema_dropdown_pos = Some(ev.position);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(render_object_icon(
+                                            SchemaObjectIcon::Schema,
+                                            11.,
+                                            cx.theme().info,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .child(schema_label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("▾"),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
                             .items_center()
                             .child(stmt_run_strip)
                             .child(
-                                Button::new("refactor-expand-star")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Expand *")
+                                h_flex()
+                                    .id("refactor-expand-star")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_expand_select_star(window, cx);
-                                    })),
+                                    }))
+                                    .child("Expand *"),
                             )
                             .child(
-                                Button::new("refactor-qualify")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Qualify")
+                                h_flex()
+                                    .id("refactor-qualify")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_qualify_columns(window, cx);
-                                    })),
+                                    }))
+                                    .child("Qualify"),
                             )
                             .child(
-                                Button::new("refactor-cte")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("→ CTE")
+                                h_flex()
+                                    .id("refactor-cte")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_extract_cte(window, cx);
-                                    })),
+                                    }))
+                                    .child("→ CTE"),
                             )
+                            .child(jb_hairline_v(cx))
                             .child(
-                                Button::new("split-editor-btn")
-                                    .xsmall()
-                                    .with_variant(if self.split_editor_tab_id.is_some() {
-                                        ButtonVariant::Secondary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .label("Split")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                jb_icon_btn(
+                                    "split-editor-btn",
+                                    UiIcon::Split,
+                                    13.,
+                                    self.split_editor_tab_id.is_some(),
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
                                         ws.toggle_split_editor(window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                Button::new("format-sql-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Format")
+                                jb_icon_btn("format-sql-btn", UiIcon::Format, 13., false, None, cx)
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.format_active_sql(window, cx);
                                     })),
                             )
                             .child(
-                                Button::new("save-script-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Save")
+                                jb_icon_btn("save-script-btn", UiIcon::Save, 13., false, None, cx)
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.save_active_tab_script(window, cx);
                                     })),
@@ -8307,6 +8381,35 @@ impl OpenGripWorkspace {
                                     )),
                             )
                     }),
+            )
+            // 3. 22px JetBrains Editor Breadcrumb Bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(22.))
+                    .px_2p5()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().background)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(breadcrumb_parts.join("  ›  ")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if stmt_count == 1 {
+                                "1 statement · ⌘↵ Run".to_string()
+                            } else {
+                                format!("{stmt_count} statements · ⌘↵ Run · ⌘⇧↵ Script")
+                            }),
+                    ),
             )
     }
 
