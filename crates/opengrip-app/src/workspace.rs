@@ -284,7 +284,9 @@ impl OpenGripWorkspace {
             }
         }
 
-        let history_entries = store.list_history(None, 100).unwrap_or_default();
+        let history_entries = store
+            .list_history(Some(demo_id), None, 100)
+            .unwrap_or_default();
 
         let shared_schemas: SharedSchemas = Arc::new(RwLock::new(Vec::new()));
         let sql_lsp = Rc::new(SqlLspProvider::new(Arc::clone(&shared_schemas)));
@@ -302,13 +304,17 @@ impl OpenGripWorkspace {
         );
 
         let history_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter history by SQL or connection...")
+            InputState::new(window, cx).placeholder("Filter history for this connection...")
         });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Jump to table, connection, script, export, or command...")
         });
-        let inspector_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
+        let inspector_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .submit_on_enter(true)
+        });
         let diff_preview_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let insert_row_editor = cx.new(|cx| EditorState::new(window, cx).language("json"));
         let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
@@ -359,6 +365,17 @@ impl OpenGripWorkspace {
                 InputEvent::Change => ws.refresh_palette_items(cx),
                 InputEvent::PressEnter { .. } => ws.confirm_palette_selection(window, cx),
                 _ => {}
+            },
+        );
+        let insp_sub = cx.subscribe_in(
+            &inspector_editor,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift, .. } = ev {
+                    if !shift && ws.show_inspector && ws.is_active_tab_editable() {
+                        ws.apply_inspector_cell_edit(false, window, cx);
+                    }
+                }
             },
         );
 
@@ -452,7 +469,7 @@ impl OpenGripWorkspace {
             show_settings_modal: false,
             theme_preset,
             max_rows,
-            _subscriptions: vec![hist_sub, pal_sub],
+            _subscriptions: vec![hist_sub, pal_sub, insp_sub],
         };
 
         workspace.subscribe_tab_events(0, window, cx);
@@ -849,12 +866,24 @@ impl OpenGripWorkspace {
             return;
         };
         self.tabs[idx].selected_cell = Some((row_ix, col_ix));
-        if open_drawer {
+        if idx == self.active_tab_idx {
+            if open_drawer {
+                self.open_inspector_focused(window, cx);
+                return;
+            }
+            self.load_selected_cell_into_inspector(window, cx);
+        } else if open_drawer {
             self.show_inspector = true;
         }
-        if idx == self.active_tab_idx {
-            self.load_selected_cell_into_inspector(window, cx);
-        }
+        cx.notify();
+    }
+
+    fn open_inspector_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_inspector = true;
+        self.load_selected_cell_into_inspector(window, cx);
+        self.inspector_editor.update(cx, |ed, cx| {
+            ed.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -956,7 +985,10 @@ impl OpenGripWorkspace {
     fn reload_history(&mut self, cx: &mut Context<Self>) {
         let query = self.history_search_input.read(cx).value().to_string();
         let filter = (!query.trim().is_empty()).then_some(query.as_str());
-        if let Ok(entries) = self.store.list_history(filter, 100) {
+        if let Ok(entries) = self
+            .store
+            .list_history(Some(self.active_connection_id), filter, 100)
+        {
             self.history_entries = entries;
         }
         cx.notify();
@@ -1040,11 +1072,12 @@ impl OpenGripWorkspace {
                 self.reload_history(cx);
             }
             PaletteAction::ToggleInspector => {
-                self.show_inspector = !self.show_inspector;
                 if self.show_inspector {
-                    self.load_selected_cell_into_inspector(window, cx);
+                    self.show_inspector = false;
+                    cx.notify();
+                } else {
+                    self.open_inspector_focused(window, cx);
                 }
-                cx.notify();
             }
             PaletteAction::OpenDiffPreview => self.open_diff_modal(window, cx),
             PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
@@ -1193,6 +1226,7 @@ impl OpenGripWorkspace {
         if tab_conn != self.active_connection_id {
             self.active_connection_id = tab_conn;
             self.refresh_schema(cx);
+            self.reload_history(cx);
         }
         if self.show_inspector {
             self.load_selected_cell_into_inspector(window, cx);
@@ -2425,6 +2459,7 @@ impl OpenGripWorkspace {
             self.selected_table = None;
             self.status_notice = Some(format!("Switched to {}", entry.config.name));
             self.refresh_schema(cx);
+            self.reload_history(cx);
             cx.notify();
             return;
         }
@@ -2447,6 +2482,7 @@ impl OpenGripWorkspace {
                     self.ensure_active_tab_for_connection(id, window, cx);
                     self.status_notice = Some("Reset built-in Demo SQLite database".to_string());
                     self.refresh_schema(cx);
+                    self.reload_history(cx);
                     cx.notify();
                 }
                 return;
@@ -2524,6 +2560,7 @@ impl OpenGripWorkspace {
                         ws.active_tab_mut().last_error = None;
                         ws.status_notice = Some(format!("Connected to {name}"));
                         ws.refresh_schema(cx);
+                        ws.reload_history(cx);
                     }
                     Err(err) => {
                         ws.active_tab_mut().last_error =
@@ -5467,7 +5504,7 @@ impl OpenGripWorkspace {
                                     Button::new("apply-cell-edit")
                                         .primary()
                                         .xsmall()
-                                        .label("Stage Edit")
+                                        .label("Stage (↵)")
                                         .on_click(cx.listener(|ws, _, window, cx| {
                                             ws.apply_inspector_cell_edit(false, window, cx);
                                         })),
@@ -5734,11 +5771,17 @@ impl OpenGripWorkspace {
                         Button::new("hist-clear")
                             .ghost()
                             .small()
-                            .label("Clear All")
+                            .label("Clear")
                             .on_click(cx.listener(|ws, _, _, cx| {
-                                let _ = ws.store.clear_history();
+                                let conn_id = ws.active_connection_id;
+                                let conn_name = ws
+                                    .active_entry()
+                                    .map(|e| e.config.name.clone())
+                                    .unwrap_or_else(|| "connection".to_string());
+                                let _ = ws.store.clear_history_for_connection(conn_id);
                                 ws.history_entries.clear();
-                                ws.status_notice = Some("Cleared query history".to_string());
+                                ws.status_notice =
+                                    Some(format!("Cleared query history for {conn_name}"));
                                 cx.notify();
                             })),
                     ),
@@ -6104,9 +6147,7 @@ impl OpenGripWorkspace {
                                                     return;
                                                 }
                                             }
-                                            ws.show_inspector = true;
-                                            ws.load_selected_cell_into_inspector(window, cx);
-                                            cx.notify();
+                                            ws.open_inspector_focused(window, cx);
                                         })),
                                 )
                                 .child(
@@ -6248,11 +6289,12 @@ impl OpenGripWorkspace {
                                     })
                                     .label("Inspector")
                                     .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.show_inspector = !ws.show_inspector;
                                         if ws.show_inspector {
-                                            ws.load_selected_cell_into_inspector(window, cx);
+                                            ws.show_inspector = false;
+                                            cx.notify();
+                                        } else {
+                                            ws.open_inspector_focused(window, cx);
                                         }
-                                        cx.notify();
                                     })),
                             ),
                     ),

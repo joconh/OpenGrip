@@ -173,6 +173,10 @@ impl WorkspaceStore {
             "DELETE FROM saved_connections WHERE id = ?1",
             params![id.to_string()],
         )?;
+        guard.execute(
+            "DELETE FROM query_history WHERE connection_id = ?1",
+            params![id.to_string()],
+        )?;
         let _ = self.secrets.delete_secret(&db_secret_account(id));
         let _ = self.secrets.delete_secret(&ssh_secret_account(id));
         Ok(())
@@ -205,6 +209,7 @@ impl WorkspaceStore {
 
     pub fn list_history(
         &self,
+        connection_id: Option<Uuid>,
         search: Option<&str>,
         limit: usize,
     ) -> Result<Vec<QueryHistoryEntry>> {
@@ -233,33 +238,76 @@ impl WorkspaceStore {
             })
         };
 
-        if let Some(q) = filter {
-            let pattern = format!("%{q}%");
-            let mut stmt = guard.prepare(
-                "SELECT id, connection_id, connection_name, engine, sql, elapsed_ms, row_count, succeeded, error_message, executed_at
-                 FROM query_history
-                 WHERE sql LIKE ?1 OR connection_name LIKE ?1
-                 ORDER BY id DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![pattern, limit as i64], map_row)?;
-            for row in rows {
-                results.push(row?);
+        match (connection_id, filter) {
+            (Some(cid), Some(q)) => {
+                let pattern = format!("%{q}%");
+                let mut stmt = guard.prepare(
+                    "SELECT id, connection_id, connection_name, engine, sql, elapsed_ms, row_count, succeeded, error_message, executed_at
+                     FROM query_history
+                     WHERE connection_id = ?1 AND (sql LIKE ?2 OR connection_name LIKE ?2)
+                     ORDER BY id DESC
+                     LIMIT ?3",
+                )?;
+                let rows =
+                    stmt.query_map(params![cid.to_string(), pattern, limit as i64], map_row)?;
+                for row in rows {
+                    results.push(row?);
+                }
             }
-        } else {
-            let mut stmt = guard.prepare(
-                "SELECT id, connection_id, connection_name, engine, sql, elapsed_ms, row_count, succeeded, error_message, executed_at
-                 FROM query_history
-                 ORDER BY id DESC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit as i64], map_row)?;
-            for row in rows {
-                results.push(row?);
+            (Some(cid), None) => {
+                let mut stmt = guard.prepare(
+                    "SELECT id, connection_id, connection_name, engine, sql, elapsed_ms, row_count, succeeded, error_message, executed_at
+                     FROM query_history
+                     WHERE connection_id = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![cid.to_string(), limit as i64], map_row)?;
+                for row in rows {
+                    results.push(row?);
+                }
+            }
+            (None, Some(q)) => {
+                let pattern = format!("%{q}%");
+                let mut stmt = guard.prepare(
+                    "SELECT id, connection_id, connection_name, engine, sql, elapsed_ms, row_count, succeeded, error_message, executed_at
+                     FROM query_history
+                     WHERE sql LIKE ?1 OR connection_name LIKE ?1
+                     ORDER BY id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![pattern, limit as i64], map_row)?;
+                for row in rows {
+                    results.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = guard.prepare(
+                    "SELECT id, connection_id, connection_name, engine, sql, elapsed_ms, row_count, succeeded, error_message, executed_at
+                     FROM query_history
+                     ORDER BY id DESC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], map_row)?;
+                for row in rows {
+                    results.push(row?);
+                }
             }
         }
 
         Ok(results)
+    }
+
+    pub fn clear_history_for_connection(&self, connection_id: Uuid) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute(
+            "DELETE FROM query_history WHERE connection_id = ?1",
+            params![connection_id.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn clear_history(&self) -> Result<()> {
@@ -409,12 +457,13 @@ mod tests {
     #[test]
     fn records_and_searches_query_history() {
         let store = WorkspaceStore::open_in_memory().unwrap();
-        let conn_id = Uuid::new_v4();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
 
         store
             .record_history(&NewHistoryEntry {
-                connection_id: conn_id,
-                connection_name: "Demo".to_string(),
+                connection_id: conn_a,
+                connection_name: "Conn A".to_string(),
                 engine: EngineKind::Sqlite,
                 sql: "SELECT * FROM users;".to_string(),
                 elapsed_ms: 4,
@@ -426,8 +475,8 @@ mod tests {
 
         store
             .record_history(&NewHistoryEntry {
-                connection_id: conn_id,
-                connection_name: "Demo".to_string(),
+                connection_id: conn_a,
+                connection_name: "Conn A".to_string(),
                 engine: EngineKind::Sqlite,
                 sql: "SELECT * FROM projects;".to_string(),
                 elapsed_ms: 9,
@@ -437,12 +486,40 @@ mod tests {
             })
             .unwrap();
 
-        let all = store.list_history(None, 20).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].sql, "SELECT * FROM projects;");
+        store
+            .record_history(&NewHistoryEntry {
+                connection_id: conn_b,
+                connection_name: "Conn B".to_string(),
+                engine: EngineKind::Postgres,
+                sql: "SELECT * FROM orders;".to_string(),
+                elapsed_ms: 12,
+                row_count: Some(10),
+                succeeded: true,
+                error_message: None,
+            })
+            .unwrap();
 
-        let filtered = store.list_history(Some("users"), 20).unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].sql, "SELECT * FROM users;");
+        // Scoped per connection
+        let hist_a = store.list_history(Some(conn_a), None, 20).unwrap();
+        assert_eq!(hist_a.len(), 2);
+        assert_eq!(hist_a[0].sql, "SELECT * FROM projects;");
+
+        let hist_b = store.list_history(Some(conn_b), None, 20).unwrap();
+        assert_eq!(hist_b.len(), 1);
+        assert_eq!(hist_b[0].sql, "SELECT * FROM orders;");
+
+        let filtered_a = store.list_history(Some(conn_a), Some("users"), 20).unwrap();
+        assert_eq!(filtered_a.len(), 1);
+        assert_eq!(filtered_a[0].sql, "SELECT * FROM users;");
+
+        // Clearing Conn A leaves Conn B history untouched
+        store.clear_history_for_connection(conn_a).unwrap();
+        assert!(
+            store
+                .list_history(Some(conn_a), None, 20)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.list_history(Some(conn_b), None, 20).unwrap().len(), 1);
     }
 }
