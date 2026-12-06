@@ -13,7 +13,7 @@ use crate::themes::{
     CustomThemeDef, DataGripTokens, ThemePreset, custom_themes_dir, export_preset_theme_json,
     load_custom_themes,
 };
-use crate::ui_chrome::{jb_hairline_v, jb_icon_btn, jb_rail_btn};
+use crate::ui_chrome::{JbTooltip, jb_hairline_v, jb_icon_btn, jb_rail_btn, jb_tab_divider};
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -5280,19 +5280,46 @@ impl OpenGripWorkspace {
                     .items_center()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
-                        jb_icon_btn("er-diagram-btn", UiIcon::ErDiagram, 14., false, None, cx)
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_er_modal = true;
-                                cx.notify();
-                            })),
+                        jb_icon_btn(
+                            "er-diagram-btn",
+                            UiIcon::ErDiagram,
+                            14.,
+                            false,
+                            None,
+                            "ER Diagram",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.show_er_modal = true;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        jb_icon_btn("schema-diff-btn", UiIcon::Diff, 14., false, None, cx)
-                            .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
+                        jb_icon_btn(
+                            "schema-diff-btn",
+                            UiIcon::Diff,
+                            14.,
+                            false,
+                            None,
+                            "Schema Diff",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
                     )
                     .child(
-                        jb_icon_btn("data-compare-btn", UiIcon::Transfer, 14., false, None, cx)
-                            .on_click(cx.listener(|ws, _, _, cx| ws.open_data_compare_modal(cx))),
+                        jb_icon_btn(
+                            "data-compare-btn",
+                            UiIcon::Transfer,
+                            14.,
+                            false,
+                            None,
+                            "Data Compare",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.open_data_compare_modal(cx))),
                     )
                     .child(
                         jb_icon_btn(
@@ -5304,6 +5331,12 @@ impl OpenGripWorkspace {
                             },
                             14.,
                             false,
+                            None,
+                            if self.results_on_right {
+                                "Dock Results Bottom"
+                            } else {
+                                "Dock Results Right"
+                            },
                             None,
                             cx,
                         )
@@ -5323,6 +5356,7 @@ impl OpenGripWorkspace {
                             .border_1()
                             .border_color(cx.theme().border)
                             .hover(|s| s.bg(cx.theme().list_hover))
+                            .tooltip(|_, cx| JbTooltip::build("Search Everywhere", Some("⌘K"), cx))
                             .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
                             .child(render_ui_icon(
                                 UiIcon::Search,
@@ -5337,11 +5371,20 @@ impl OpenGripWorkspace {
                             ),
                     )
                     .child(
-                        jb_icon_btn("settings-btn", UiIcon::Settings, 14., false, None, cx)
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_settings_modal = true;
-                                cx.notify();
-                            })),
+                        jb_icon_btn(
+                            "settings-btn",
+                            UiIcon::Settings,
+                            14.,
+                            false,
+                            None,
+                            "Settings",
+                            Some("⌘,"),
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.show_settings_modal = true;
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -5369,51 +5412,74 @@ impl OpenGripWorkspace {
                     .gap_1p5()
                     .items_center()
                     .child(
-                        jb_rail_btn("rail-db", UiIcon::DatabaseExplorer, db_active, cx).on_click(
-                            cx.listener(|ws, _, _, cx| {
-                                if ws.show_sidebar
-                                    && ws.left_tool_window == LeftToolWindow::Database
-                                {
-                                    ws.show_sidebar = false;
-                                } else {
-                                    ws.show_sidebar = true;
-                                    ws.left_tool_window = LeftToolWindow::Database;
-                                }
+                        jb_rail_btn(
+                            "rail-db",
+                            UiIcon::DatabaseExplorer,
+                            db_active,
+                            "Database Explorer",
+                            Some("⌘B"),
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Database {
+                                ws.show_sidebar = false;
+                            } else {
+                                ws.show_sidebar = true;
+                                ws.left_tool_window = LeftToolWindow::Database;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        jb_rail_btn(
+                            "rail-files",
+                            UiIcon::Files,
+                            files_active,
+                            "Files (.sql Scripts)",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Files {
+                                ws.show_sidebar = false;
+                            } else {
+                                ws.show_sidebar = true;
+                                ws.left_tool_window = LeftToolWindow::Files;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        jb_rail_btn(
+                            "rail-history",
+                            UiIcon::History,
+                            history_active,
+                            "Query History",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.bottom_tab == BottomTab::History {
+                                ws.bottom_tab = BottomTab::Output;
                                 cx.notify();
-                            }),
-                        ),
+                            } else {
+                                ws.bottom_tab = BottomTab::History;
+                                ws.reload_history(cx);
+                            }
+                        })),
                     )
                     .child(
-                        jb_rail_btn("rail-files", UiIcon::Files, files_active, cx).on_click(
-                            cx.listener(|ws, _, _, cx| {
-                                if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Files {
-                                    ws.show_sidebar = false;
-                                } else {
-                                    ws.show_sidebar = true;
-                                    ws.left_tool_window = LeftToolWindow::Files;
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        jb_rail_btn("rail-history", UiIcon::History, history_active, cx).on_click(
-                            cx.listener(|ws, _, _, cx| {
-                                if ws.bottom_tab == BottomTab::History {
-                                    ws.bottom_tab = BottomTab::Output;
-                                    cx.notify();
-                                } else {
-                                    ws.bottom_tab = BottomTab::History;
-                                    ws.reload_history(cx);
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        jb_rail_btn("rail-sessions", UiIcon::Services, sessions_active, cx)
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.open_sessions_modal(cx);
-                            })),
+                        jb_rail_btn(
+                            "rail-sessions",
+                            UiIcon::Services,
+                            sessions_active,
+                            "Live Server Sessions",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.open_sessions_modal(cx);
+                        })),
                     ),
             )
             .child(
@@ -5421,19 +5487,27 @@ impl OpenGripWorkspace {
                     .gap_1p5()
                     .items_center()
                     .child(
-                        jb_rail_btn("rail-ai", UiIcon::AiSpark, self.show_ai_modal, cx).on_click(
-                            cx.listener(|ws, _, _, cx| {
-                                ws.show_ai_modal = !ws.show_ai_modal;
-                                ws.ai_error = None;
-                                cx.notify();
-                            }),
-                        ),
+                        jb_rail_btn(
+                            "rail-ai",
+                            UiIcon::AiSpark,
+                            self.show_ai_modal,
+                            "AI SQL Assistant",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.show_ai_modal = !ws.show_ai_modal;
+                            ws.ai_error = None;
+                            cx.notify();
+                        })),
                     )
                     .child(
                         jb_rail_btn(
                             "rail-settings",
                             UiIcon::Settings,
                             self.show_settings_modal,
+                            "Settings",
+                            Some("⌘,"),
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| {
@@ -7152,6 +7226,8 @@ impl OpenGripWorkspace {
                                         13.,
                                         false,
                                         None,
+                                        "New SQL Console",
+                                        Some("⌘T"),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -7166,6 +7242,8 @@ impl OpenGripWorkspace {
                                         UiIcon::Files,
                                         13.,
                                         false,
+                                        None,
+                                        "Choose Scripts Folder",
                                         None,
                                         cx,
                                     )
@@ -7944,6 +8022,8 @@ impl OpenGripWorkspace {
                                     13.,
                                     false,
                                     None,
+                                    "New Connection",
+                                    Some("⌘⇧N"),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -7959,6 +8039,8 @@ impl OpenGripWorkspace {
                                     13.,
                                     false,
                                     None,
+                                    "Refresh Schema",
+                                    Some("⌘R"),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -7974,6 +8056,8 @@ impl OpenGripWorkspace {
                                     13.,
                                     false,
                                     None,
+                                    "Import / Export Connections",
+                                    None,
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -7988,6 +8072,8 @@ impl OpenGripWorkspace {
                                     UiIcon::CollapseAll,
                                     13.,
                                     false,
+                                    None,
+                                    "Collapse All",
                                     None,
                                     cx,
                                 )
@@ -8065,96 +8151,107 @@ impl OpenGripWorkspace {
             let (dot_color, _) = self.env_colors(env_tag, cx);
             let pending_n = tab.pending_edits_count();
 
-            tab_strip = tab_strip.child(
-                h_flex()
-                    .id(SharedString::from(format!("editor-tab-{}", tab.id)))
-                    .h_full()
-                    .px_2p5()
-                    .gap_1p5()
-                    .items_center()
-                    .cursor_pointer()
-                    .bg(if is_active {
-                        cx.theme().tab_active
-                    } else {
-                        cx.theme().tab
-                    })
-                    .border_b_2()
-                    .border_color(if is_active {
-                        tokens.tab_underline
-                    } else {
-                        cx.theme().transparent
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s
+            tab_strip = tab_strip
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("editor-tab-{}", tab.id)))
+                        .h_full()
+                        .px_2p5()
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            cx.theme().tab_active
                         } else {
-                            s.bg(cx.theme().list_hover)
-                        }
-                    })
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.select_tab(idx, window, cx);
-                    }))
-                    .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
-                    .child(if tab.kind == TabKind::TableViewer {
-                        render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
-                            .into_any_element()
-                    } else {
-                        render_ui_icon(UiIcon::SqlFile, 12., cx.theme().info).into_any_element()
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if is_active {
-                                FontWeight::MEDIUM
+                            cx.theme().tab
+                        })
+                        .border_b_2()
+                        .border_color(if is_active {
+                            tokens.tab_underline
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .hover(|s| {
+                            if is_active {
+                                s
                             } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_active {
-                                cx.theme().tab_active_foreground
-                            } else {
-                                cx.theme().tab_foreground
-                            })
-                            .child(tab.title.clone()),
-                    )
-                    .when(pending_n > 0, |el| {
-                        el.child(
+                                s.bg(cx.theme().list_hover)
+                            }
+                        })
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.select_tab(idx, window, cx);
+                        }))
+                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
+                        .child(if tab.kind == TabKind::TableViewer {
+                            render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
+                                .into_any_element()
+                        } else {
+                            render_ui_icon(UiIcon::SqlFile, 12., cx.theme().info).into_any_element()
+                        })
+                        .child(
                             div()
-                                .px_1()
-                                .rounded_full()
-                                .bg(cx.theme().primary)
-                                .text_size(px(9.))
-                                .text_color(cx.theme().primary_foreground)
-                                .child(format!("{pending_n}")),
-                        )
-                    })
-                    .when(can_close, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("close-tab-{}", tab.id)))
-                                .px_0p5()
-                                .rounded_sm()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .hover(|s| {
-                                    s.text_color(cx.theme().foreground).bg(cx.theme().secondary)
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |ws, _, _, cx| {
-                                        ws.close_tab(idx, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child("×"),
+                                .text_color(if is_active {
+                                    cx.theme().tab_active_foreground
+                                } else {
+                                    cx.theme().tab_foreground
+                                })
+                                .child(tab.title.clone()),
                         )
-                    }),
-            );
+                        .when(pending_n > 0, |el| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded_full()
+                                    .bg(cx.theme().primary)
+                                    .text_size(px(9.))
+                                    .text_color(cx.theme().primary_foreground)
+                                    .child(format!("{pending_n}")),
+                            )
+                        })
+                        .when(can_close, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("close-tab-{}", tab.id)))
+                                    .px_0p5()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.text_color(cx.theme().foreground).bg(cx.theme().secondary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            ws.close_tab(idx, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("×"),
+                            )
+                        }),
+                )
+                .child(jb_tab_divider(cx));
         }
 
         tab_strip = tab_strip.child(
             div().pl_1().child(
-                jb_icon_btn("add-console-tab", UiIcon::Plus, 13., false, None, cx)
-                    .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
+                jb_icon_btn(
+                    "add-console-tab",
+                    UiIcon::Plus,
+                    13.,
+                    false,
+                    None,
+                    "New SQL Console",
+                    Some("⌘T"),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
             ),
         );
 
@@ -8246,6 +8343,8 @@ impl OpenGripWorkspace {
                                     13.,
                                     false,
                                     Some(tokens.run_green),
+                                    "Run Statement",
+                                    Some("⌘↵"),
                                     cx,
                                 )
                                 .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
@@ -8257,6 +8356,8 @@ impl OpenGripWorkspace {
                                     13.,
                                     false,
                                     Some(tokens.run_green),
+                                    "Run Full Script",
+                                    Some("⌘⇧↵"),
                                     cx,
                                 )
                                 .on_click(
@@ -8271,6 +8372,8 @@ impl OpenGripWorkspace {
                                         12.,
                                         false,
                                         Some(tokens.stop_red),
+                                        "Stop Running Query",
+                                        Some("⌘."),
                                         cx,
                                     )
                                     .on_click(
@@ -8279,10 +8382,17 @@ impl OpenGripWorkspace {
                                 )
                             })
                             .child(
-                                jb_icon_btn("explain-btn", UiIcon::Explain, 13., false, None, cx)
-                                    .on_click(
-                                        cx.listener(|ws, _, _, cx| ws.explain_active_query(cx)),
-                                    ),
+                                jb_icon_btn(
+                                    "explain-btn",
+                                    UiIcon::Explain,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Explain Query Plan",
+                                    Some("⌘E"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
                             )
                             .child(jb_hairline_v(cx))
                             .child(
@@ -8299,6 +8409,13 @@ impl OpenGripWorkspace {
                                         cx.theme().transparent
                                     })
                                     .hover(|s| s.bg(cx.theme().list_hover))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build(
+                                            "Toggle Transaction Mode (Auto / Manual)",
+                                            None,
+                                            cx,
+                                        )
+                                    })
                                     .text_size(px(11.))
                                     .text_color(if has_uncommitted_tx {
                                         cx.theme().warning
@@ -8324,6 +8441,8 @@ impl OpenGripWorkspace {
                                         13.,
                                         false,
                                         Some(tokens.run_green),
+                                        "Commit Transaction",
+                                        None,
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -8339,6 +8458,8 @@ impl OpenGripWorkspace {
                                         13.,
                                         false,
                                         Some(tokens.stop_red),
+                                        "Rollback Transaction",
+                                        None,
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -8507,6 +8628,8 @@ impl OpenGripWorkspace {
                                     13.,
                                     self.split_editor_tab_id.is_some(),
                                     None,
+                                    "Split Editor",
+                                    None,
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -8516,16 +8639,38 @@ impl OpenGripWorkspace {
                                 )),
                             )
                             .child(
-                                jb_icon_btn("format-sql-btn", UiIcon::Format, 13., false, None, cx)
-                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                jb_icon_btn(
+                                    "format-sql-btn",
+                                    UiIcon::Format,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Format SQL",
+                                    Some("⌘⌥L"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
                                         ws.format_active_sql(window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                jb_icon_btn("save-script-btn", UiIcon::Save, 13., false, None, cx)
-                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                jb_icon_btn(
+                                    "save-script-btn",
+                                    UiIcon::Save,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Save SQL Script",
+                                    Some("⌘S"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
                                         ws.save_active_tab_script(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -8652,14 +8797,56 @@ impl OpenGripWorkspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                div()
+                h_flex()
                     .flex_1()
-                    .child(Input::new(&tab.filter_where_input).xsmall()),
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().primary)
+                            .flex_shrink_0()
+                            .child("WHERE"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&tab.filter_where_input).xsmall()),
+                    ),
             )
             .child(
-                div()
-                    .w(px(170.))
-                    .child(Input::new(&tab.filter_order_input).xsmall()),
+                h_flex()
+                    .w(px(235.))
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().primary)
+                            .flex_shrink_0()
+                            .child("ORDER BY"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&tab.filter_order_input).xsmall()),
+                    ),
             )
             .child(
                 Button::new("apply-filter")
@@ -9449,115 +9636,118 @@ impl OpenGripWorkspace {
                 };
                 let item_id = stmt_res.id;
 
-                bottom_tabs = bottom_tabs.child(
-                    h_flex()
-                        .id(SharedString::from(format!("res-tab-{item_id}")))
-                        .h_full()
-                        .px_2p5()
-                        .gap_1p5()
-                        .items_center()
-                        .cursor_pointer()
-                        .bg(if is_selected {
-                            cx.theme().tab_active
-                        } else {
-                            cx.theme().transparent
-                        })
-                        .border_b_2()
-                        .border_color(if is_selected {
-                            tokens.tab_underline
-                        } else {
-                            cx.theme().transparent
-                        })
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.bottom_tab = BottomTab::Output;
-                            ws.active_tab_mut().active_result_idx = ridx;
-                            ws.active_tab_mut().sync_editable_table_from_active_result();
-                            ws.active_tab().sync_active_result_to_table(cx);
-                            cx.notify();
-                        }))
-                        .when(is_explain, |el| {
-                            el.child(render_ui_icon(UiIcon::Explain, 11., cx.theme().warning))
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if is_selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_selected {
-                                    cx.theme().tab_active_foreground
-                                } else {
-                                    cx.theme().tab_foreground
-                                })
-                                .child(tab_label),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("pin-res-{item_id}")))
-                                .p_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .when(!is_pinned, |el| el.opacity(0.4))
-                                .hover(|s| s.opacity(1.0).bg(cx.theme().secondary))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |ws, _, _, cx| {
-                                        if let Some(pinned) =
-                                            ws.active_tab_mut().toggle_pin_result(ridx)
-                                        {
-                                            ws.status_notice = Some(if pinned {
-                                                "Pinned result tab (preserved across new runs)"
-                                                    .into()
-                                            } else {
-                                                "Unpinned result tab".into()
-                                            });
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(render_ui_icon(
-                                    if is_pinned {
-                                        UiIcon::PinFilled
-                                    } else {
-                                        UiIcon::Pin
-                                    },
-                                    11.,
-                                    if is_pinned {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    },
-                                )),
-                        )
-                        .when(!is_pinned, |el| {
-                            el.child(
+                bottom_tabs = bottom_tabs
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("res-tab-{item_id}")))
+                            .h_full()
+                            .px_2p5()
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                cx.theme().tab_active
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .border_b_2()
+                            .border_color(if is_selected {
+                                tokens.tab_underline
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.bottom_tab = BottomTab::Output;
+                                ws.active_tab_mut().active_result_idx = ridx;
+                                ws.active_tab_mut().sync_editable_table_from_active_result();
+                                ws.active_tab().sync_active_result_to_table(cx);
+                                cx.notify();
+                            }))
+                            .when(is_explain, |el| {
+                                el.child(render_ui_icon(UiIcon::Explain, 11., cx.theme().warning))
+                            })
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("close-res-{item_id}")))
-                                    .px_0p5()
+                                    .text_xs()
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_selected {
+                                        cx.theme().tab_active_foreground
+                                    } else {
+                                        cx.theme().tab_foreground
+                                    })
+                                    .child(tab_label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pin-res-{item_id}")))
+                                    .p_0p5()
                                     .rounded_sm()
                                     .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.text_color(cx.theme().foreground).bg(cx.theme().secondary)
-                                    })
+                                    .when(!is_pinned, |el| el.opacity(0.4))
+                                    .hover(|s| s.opacity(1.0).bg(cx.theme().secondary))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |ws, _, _, cx| {
-                                            ws.active_tab_mut().close_result_tab(ridx);
-                                            ws.active_tab().sync_active_result_to_table(cx);
+                                            if let Some(pinned) =
+                                                ws.active_tab_mut().toggle_pin_result(ridx)
+                                            {
+                                                ws.status_notice = Some(if pinned {
+                                                    "Pinned result tab (preserved across new runs)"
+                                                        .into()
+                                                } else {
+                                                    "Unpinned result tab".into()
+                                                });
+                                            }
                                             cx.stop_propagation();
                                             cx.notify();
                                         }),
                                     )
-                                    .child("×"),
+                                    .child(render_ui_icon(
+                                        if is_pinned {
+                                            UiIcon::PinFilled
+                                        } else {
+                                            UiIcon::Pin
+                                        },
+                                        11.,
+                                        if is_pinned {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        },
+                                    )),
                             )
-                        }),
-                );
+                            .when(!is_pinned, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("close-res-{item_id}")))
+                                        .px_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .hover(|s| {
+                                            s.text_color(cx.theme().foreground)
+                                                .bg(cx.theme().secondary)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |ws, _, _, cx| {
+                                                ws.active_tab_mut().close_result_tab(ridx);
+                                                ws.active_tab().sync_active_result_to_table(cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("×"),
+                                )
+                            }),
+                    )
+                    .child(jb_tab_divider(cx));
             }
         }
 
@@ -9877,10 +10067,21 @@ impl OpenGripWorkspace {
                             .items_center()
                             .when(editable, |row| {
                                 row.child(
-                                    jb_icon_btn("res-add-row", UiIcon::Plus, 13., false, None, cx)
-                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                    jb_icon_btn(
+                                        "res-add-row",
+                                        UiIcon::Plus,
+                                        13.,
+                                        false,
+                                        None,
+                                        "Insert New Row",
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
                                             ws.open_insert_modal(window, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
                                     jb_icon_btn(
@@ -9889,6 +10090,8 @@ impl OpenGripWorkspace {
                                         13.,
                                         false,
                                         None,
+                                        "Edit Selected Cell",
+                                        Some("↵"),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -9923,6 +10126,12 @@ impl OpenGripWorkspace {
                                         } else {
                                             None
                                         },
+                                        if selected_row_deleted {
+                                            "Undo Row Delete"
+                                        } else {
+                                            "Delete Selected Row"
+                                        },
+                                        None,
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -9983,6 +10192,8 @@ impl OpenGripWorkspace {
                                             13.,
                                             false,
                                             Some(tokens.stop_red),
+                                            "Revert Pending Changes",
+                                            None,
                                             cx,
                                         )
                                         .on_click(
@@ -10010,10 +10221,21 @@ impl OpenGripWorkspace {
                                     },
                                 )
                                 .child(
-                                    jb_icon_btn("res-copy-btn", UiIcon::Copy, 13., false, None, cx)
-                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                    jb_icon_btn(
+                                        "res-copy-btn",
+                                        UiIcon::Copy,
+                                        13.,
+                                        false,
+                                        None,
+                                        "Copy Selection",
+                                        Some("⌘C"),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, _, cx| {
                                             ws.copy_selection_formatted(cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
                                     div()
@@ -10028,6 +10250,9 @@ impl OpenGripWorkspace {
                                         .border_1()
                                         .border_color(cx.theme().border)
                                         .hover(|s| s.bg(cx.theme().list_hover))
+                                        .tooltip(|_, cx| {
+                                            JbTooltip::build("Data Extractor Format", None, cx)
+                                        })
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(cx.theme().secondary_foreground)
@@ -10052,6 +10277,8 @@ impl OpenGripWorkspace {
                                         13.,
                                         false,
                                         None,
+                                        "Export / Download Results",
+                                        None,
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -10066,6 +10293,8 @@ impl OpenGripWorkspace {
                                         UiIcon::Chart,
                                         13.,
                                         self.show_chart_view,
+                                        None,
+                                        "Toggle GPU Charts View",
                                         None,
                                         cx,
                                     )
@@ -10086,6 +10315,8 @@ impl OpenGripWorkspace {
                                         12.,
                                         false,
                                         Some(tokens.stop_red),
+                                        "Stop Running Query",
+                                        Some("⌘."),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -10186,6 +10417,8 @@ impl OpenGripWorkspace {
                                         13.,
                                         is_transposed,
                                         None,
+                                        "Transpose Grid (Rows ↔ Columns)",
+                                        None,
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -10216,6 +10449,8 @@ impl OpenGripWorkspace {
                                     UiIcon::Inspector,
                                     13.,
                                     self.show_inspector,
+                                    None,
+                                    "Toggle Cell Inspector",
                                     None,
                                     cx,
                                 )

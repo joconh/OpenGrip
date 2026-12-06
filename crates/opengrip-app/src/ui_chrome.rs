@@ -1,16 +1,74 @@
 use crate::assets::{UiIcon, render_ui_icon};
 use crate::themes::DataGripTokens;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+/// Compact JetBrains New UI hover tooltip with optional macOS keyboard shortcut pill.
+pub struct JbTooltip {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+}
+
+impl JbTooltip {
+    pub fn build(
+        label: impl Into<SharedString>,
+        shortcut: Option<&'static str>,
+        cx: &mut App,
+    ) -> AnyView {
+        let label = label.into();
+        let shortcut = shortcut.map(SharedString::from);
+        cx.new(|_| Self { label, shortcut }).into()
+    }
+}
+
+impl Render for JbTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().popover_foreground)
+                    .child(self.label.clone()),
+            )
+            .when_some(self.shortcut.clone(), |row, sc| {
+                row.child(
+                    div()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(sc),
+                )
+            })
+    }
+}
+
 /// Crisp JetBrains New UI 24x24 flat icon button (transparent at rest, subtle hover fill,
-/// rounded-md corners, optional `#2E436E` active pill).
+/// rounded-md corners, optional `#2E436E` active pill, and native hover tooltip with shortcut).
 pub fn jb_icon_btn(
     id: impl Into<ElementId>,
     icon: UiIcon,
     icon_size: f32,
     active: bool,
     tint: Option<Hsla>,
+    tooltip: &'static str,
+    shortcut: Option<&'static str>,
     cx: &App,
 ) -> Stateful<Div> {
     let tokens = DataGripTokens::for_theme(cx);
@@ -35,14 +93,17 @@ pub fn jb_icon_btn(
             cx.theme().transparent
         })
         .hover(|s| s.bg(cx.theme().list_hover))
+        .tooltip(move |_window, cx| JbTooltip::build(tooltip, shortcut, cx))
         .child(render_ui_icon(icon, icon_size, icon_color))
 }
 
-/// 30x30 vertical Tool Window Rail icon button (JetBrains New UI left/right rail).
+/// 30x30 vertical Tool Window Rail icon button (JetBrains New UI left/right rail) with tooltip.
 pub fn jb_rail_btn(
     id: impl Into<ElementId>,
     icon: UiIcon,
     active: bool,
+    tooltip: &'static str,
+    shortcut: Option<&'static str>,
     cx: &App,
 ) -> Stateful<Div> {
     let tokens = DataGripTokens::for_theme(cx);
@@ -65,6 +126,7 @@ pub fn jb_rail_btn(
             cx.theme().transparent
         })
         .hover(|s| s.bg(cx.theme().list_hover))
+        .tooltip(move |_window, cx| JbTooltip::build(tooltip, shortcut, cx))
         .child(render_ui_icon(icon, 16., icon_color))
 }
 
@@ -75,5 +137,15 @@ pub fn jb_hairline_v(cx: &App) -> Div {
         .h(px(14.))
         .mx_1()
         .bg(cx.theme().border)
+        .flex_shrink_0()
+}
+
+/// 1px full-height subtle vertical divider between DataGrip editor/result tabs.
+pub fn jb_tab_divider(cx: &App) -> Div {
+    div()
+        .w(px(1.))
+        .h(px(18.))
+        .bg(cx.theme().border)
+        .opacity(0.65)
         .flex_shrink_0()
 }
