@@ -62,8 +62,9 @@ if [[ -f "$ICON_SVG" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   TMP_ICON_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_ICON_DIR"' EXIT
   BASE_PNG=""
+  ICON_RENDERER=""
   if command -v rsvg-convert >/dev/null 2>&1; then
-    rsvg-convert -w 1024 -h 1024 "$ICON_SVG" -o "$TMP_ICON_DIR/icon_1024.png" && BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
+    rsvg-convert -w 1024 -h 1024 "$ICON_SVG" -o "$TMP_ICON_DIR/icon_1024.png" && BASE_PNG="$TMP_ICON_DIR/icon_1024.png" && ICON_RENDERER="rsvg-convert"
   elif command -v swift >/dev/null 2>&1; then
     cat > "$TMP_ICON_DIR/render_svg.swift" <<'SWIFT'
 import Cocoa
@@ -89,6 +90,21 @@ final class SvgRenderer: NSObject, WKNavigationDelegate {
         super.init()
         self.webView.setValue(false, forKey: "drawsBackground")
         self.webView.navigationDelegate = self
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        fputs("WebView navigation failed: \(error)\n", stderr)
+        exit(1)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        fputs("WebView provisional navigation failed: \(error)\n", stderr)
+        exit(1)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        fputs("WebView content process terminated\n", stderr)
+        exit(1)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -149,12 +165,17 @@ svg { width: 1024px; height: 1024px; display: block; }
 </html>
 """
 let renderer = SvgRenderer(outURL: outURL)
+DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) {
+    fputs("Timed out rendering SVG via WKWebView\n", stderr)
+    exit(1)
+}
 renderer.webView.loadHTMLString(html, baseURL: svgURL.deletingLastPathComponent())
 app.run()
 SWIFT
     swift "$TMP_ICON_DIR/render_svg.swift" "$ICON_SVG" "$TMP_ICON_DIR/icon_1024.png" >/dev/null 2>&1 || true
     if [[ -f "$TMP_ICON_DIR/icon_1024.png" ]]; then
       BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
+      ICON_RENDERER="WKWebView (transparent RGBA)"
     fi
   fi
 
@@ -162,6 +183,7 @@ SWIFT
     qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ICON_SVG" >/dev/null 2>&1 || true
     if [[ -f "$TMP_ICON_DIR/icon.svg.png" ]]; then
       BASE_PNG="$TMP_ICON_DIR/icon.svg.png"
+      ICON_RENDERER="qlmanage"
     fi
   fi
 
@@ -174,7 +196,7 @@ SWIFT
       sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
     done
     iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/${APP_NAME}.icns"
-    echo "==> Generated ${APP_NAME}.icns"
+    echo "==> Generated ${APP_NAME}.icns via ${ICON_RENDERER}"
   else
     cp "$ICON_SVG" "$RESOURCES_DIR/icon.svg"
     echo "==> Skipped .icns rasterization (no SVG rasterizer available); copied icon.svg"
