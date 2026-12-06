@@ -175,6 +175,19 @@ struct ConnectionEntry {
     auto_commit: bool,
     in_transaction: bool,
     uncommitted_changes: usize,
+    cached_databases: Vec<String>,
+    cached_active_database: Option<String>,
+    cached_schemas_by_db: HashMap<String, Vec<SchemaInfo>>,
+    cached_active_schema: Option<String>,
+}
+
+impl ConnectionEntry {
+    fn clear_schema_cache(&mut self) {
+        self.cached_databases.clear();
+        self.cached_active_database = None;
+        self.cached_schemas_by_db.clear();
+        self.cached_active_schema = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -838,6 +851,10 @@ impl OpenGripWorkspace {
             auto_commit: true,
             in_transaction: false,
             uncommitted_changes: 0,
+            cached_databases: Vec::new(),
+            cached_active_database: None,
+            cached_schemas_by_db: HashMap::new(),
+            cached_active_schema: None,
         }];
 
         if let Ok(saved) = store.list_connections_lazy() {
@@ -849,6 +866,10 @@ impl OpenGripWorkspace {
                     auto_commit: true,
                     in_transaction: false,
                     uncommitted_changes: 0,
+                    cached_databases: Vec::new(),
+                    cached_active_database: None,
+                    cached_schemas_by_db: HashMap::new(),
+                    cached_active_schema: None,
                 });
             }
         }
@@ -4852,14 +4873,14 @@ impl OpenGripWorkspace {
                     return;
                 }
                 ws.is_loading_schema = false;
-                ws.databases = databases;
-                ws.active_database = current_db;
+                ws.databases = databases.clone();
+                ws.active_database = current_db.clone();
                 if let Some(ref db_name) = ws.active_database {
                     ws.expanded_tables.insert(format!("db:{db_name}"));
                 }
                 match outcome {
                     Ok(schemas) => {
-                        ws.schemas = schemas;
+                        ws.schemas = schemas.clone();
                         // Keep current active_schema if it still exists; otherwise pick "public" or first schema.
                         let still_valid = ws.active_schema.as_ref().is_some_and(|cur| {
                             ws.schemas.iter().any(|s| s.name.eq_ignore_ascii_case(cur))
@@ -4871,6 +4892,16 @@ impl OpenGripWorkspace {
                                 .find(|s| s.name.eq_ignore_ascii_case("public"))
                                 .or_else(|| ws.schemas.first())
                                 .map(|s| s.name.clone());
+                        }
+                        // Persist databases & schemas in the per-connection cache until Refresh or Reconnect.
+                        if let Some(entry) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            entry.cached_databases = databases;
+                            entry.cached_active_database = current_db.clone();
+                            let db_key = current_db.clone().unwrap_or_default();
+                            entry.cached_schemas_by_db.insert(db_key, schemas);
+                            entry.cached_active_schema = ws.active_schema.clone();
                         }
                         // Auto-expand the active (or first) schema and its Tables folder so tables show immediately.
                         if let Some(focus_schema) = ws
@@ -4913,6 +4944,13 @@ impl OpenGripWorkspace {
         };
         let target_id = self.active_connection_id;
         let db_name = database.clone();
+        let cached_schemas = self
+            .connection_by_id(target_id)
+            .and_then(|e| e.cached_schemas_by_db.get(&db_name).cloned());
+        let cached_dbs = self
+            .connection_by_id(target_id)
+            .map(|e| e.cached_databases.clone())
+            .unwrap_or_default();
         self.is_switching_database = true;
         self.switching_database_name = Some(db_name.clone());
         self.status_notice = Some(format!("Switching database to '{db_name}'..."));
@@ -4920,10 +4958,17 @@ impl OpenGripWorkspace {
 
         let rx = runtime::spawn_db(async move {
             driver.switch_database(&db_name).await?;
-            let schemas = driver.load_schema().await?;
-            let databases = driver.list_databases().await.unwrap_or_default();
+            let (schemas, from_cache) = match cached_schemas {
+                Some(cached) => (cached, true),
+                None => (driver.load_schema().await?, false),
+            };
+            let databases = if cached_dbs.is_empty() {
+                driver.list_databases().await.unwrap_or_default()
+            } else {
+                cached_dbs
+            };
             let current_db = driver.current_database().or(Some(db_name));
-            Ok::<_, opengrip_core::DbError>((schemas, databases, current_db))
+            Ok::<_, opengrip_core::DbError>((schemas, databases, current_db, from_cache))
         });
 
         cx.spawn(async move |this, cx| {
@@ -4942,16 +4987,10 @@ impl OpenGripWorkspace {
                     return;
                 }
                 match outcome {
-                    Ok((schemas, databases, current_db)) => {
-                        if let Some(entry) =
-                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
-                        {
-                            entry.in_transaction = false;
-                            entry.uncommitted_changes = 0;
-                        }
-                        ws.databases = databases;
+                    Ok((schemas, databases, current_db, from_cache)) => {
+                        ws.databases = databases.clone();
                         ws.active_database = current_db.clone();
-                        ws.schemas = schemas;
+                        ws.schemas = schemas.clone();
                         ws.selected_table = None;
                         ws.expanded_tables.clear();
                         if let Some(ref db) = current_db {
@@ -4963,6 +5002,17 @@ impl OpenGripWorkspace {
                             .find(|s| s.name.eq_ignore_ascii_case("public"))
                             .or_else(|| ws.schemas.first())
                             .map(|s| s.name.clone());
+                        if let Some(entry) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            entry.in_transaction = false;
+                            entry.uncommitted_changes = 0;
+                            entry.cached_databases = databases;
+                            entry.cached_active_database = current_db.clone();
+                            let db_key = current_db.clone().unwrap_or_default();
+                            entry.cached_schemas_by_db.insert(db_key, schemas);
+                            entry.cached_active_schema = ws.active_schema.clone();
+                        }
                         if let Some(ref focus_schema) = ws.active_schema {
                             ws.expanded_tables.insert(format!("schema:{focus_schema}"));
                             ws.expanded_tables
@@ -4972,8 +5022,9 @@ impl OpenGripWorkspace {
                         let active_id = ws.active_tab().id;
                         ws.refresh_tab_diagnostics(active_id, cx);
                         ws.status_notice = Some(format!(
-                            "Active database: {}",
-                            current_db.as_deref().unwrap_or(&database)
+                            "Active database: {}{}",
+                            current_db.as_deref().unwrap_or(&database),
+                            if from_cache { " (cached)" } else { "" }
                         ));
                     }
                     Err(err) => {
@@ -5899,27 +5950,93 @@ impl OpenGripWorkspace {
         };
 
         if entry.driver.is_some() {
+            // Save outgoing connection's active schema selection before switching.
+            let prev_id = self.active_connection_id;
+            if let Some(prev) = self.connections.iter_mut().find(|c| c.config.id == prev_id) {
+                if !self.databases.is_empty() {
+                    prev.cached_databases = self.databases.clone();
+                }
+                prev.cached_active_database = self.active_database.clone();
+                prev.cached_active_schema = self.active_schema.clone();
+            }
+
             self.active_connection_id = id;
             if let Ok(mut guard) = self.shared_engine.write() {
                 *guard = entry.config.engine();
             }
             self.ensure_active_tab_for_connection(id, window, cx);
-            self.schemas.clear();
-            self.active_schema = None;
             self.schema_dropdown_pos = None;
-            self.databases.clear();
-            self.active_database = None;
             self.database_dropdown_pos = None;
             self.expanded_tables.clear();
             self.selected_table = None;
-            self.status_notice = Some(format!("Switched to {}", entry.config.name));
-            self.refresh_schema(cx);
+
+            let db_key = entry.cached_active_database.clone().unwrap_or_default();
+            if let Some(cached_schemas) = entry.cached_schemas_by_db.get(&db_key).cloned() {
+                self.databases = entry.cached_databases.clone();
+                self.active_database = entry.cached_active_database.clone();
+                self.schemas = cached_schemas;
+                self.active_schema = entry.cached_active_schema.clone().or_else(|| {
+                    self.schemas
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case("public"))
+                        .or_else(|| self.schemas.first())
+                        .map(|s| s.name.clone())
+                });
+                if let Some(ref db_name) = self.active_database {
+                    self.expanded_tables.insert(format!("db:{db_name}"));
+                }
+                if let Some(focus_schema) = self
+                    .active_schema
+                    .clone()
+                    .or_else(|| self.schemas.first().map(|s| s.name.clone()))
+                {
+                    self.expanded_tables
+                        .insert(format!("schema:{focus_schema}"));
+                    self.expanded_tables
+                        .insert(format!("folder:{focus_schema}:tables"));
+                }
+                self.sync_shared_schemas();
+                let active_id = self.active_tab().id;
+                self.refresh_tab_diagnostics(active_id, cx);
+                self.status_notice = Some(format!("Switched to {} (cached)", entry.config.name));
+            } else {
+                self.schemas.clear();
+                self.active_schema = None;
+                self.databases.clear();
+                self.active_database = None;
+                self.status_notice = Some(format!("Switched to {}", entry.config.name));
+                self.refresh_schema(cx);
+            }
             self.reload_history(cx);
             cx.notify();
             return;
         }
 
         self.connect_existing_entry(id, window, cx);
+    }
+
+    fn refresh_connection_metadata(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            entry.clear_schema_cache();
+        }
+        let is_connected = self
+            .connection_by_id(id)
+            .is_some_and(|e| e.driver.is_some());
+        if !is_connected {
+            self.reconnect_connection(id, window, cx);
+            return;
+        }
+        if self.active_connection_id != id {
+            self.switch_connection(id, window, cx);
+        } else {
+            self.status_notice = Some("Refreshing databases & schemas...".to_string());
+            self.refresh_schema(cx);
+        }
     }
 
     fn reconnect_active_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5930,6 +6047,7 @@ impl OpenGripWorkspace {
         if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
             entry.in_transaction = false;
             entry.uncommitted_changes = 0;
+            entry.clear_schema_cache();
             if entry.is_demo {
                 if let Ok(driver) = opengrip_drivers::connect_demo() {
                     entry.driver = Some(driver);
@@ -5955,6 +6073,7 @@ impl OpenGripWorkspace {
         entry.driver = None;
         entry.in_transaction = false;
         entry.uncommitted_changes = 0;
+        entry.clear_schema_cache();
 
         for tab in &mut self.tabs {
             if tab.connection_id == id {
@@ -6368,6 +6487,10 @@ impl OpenGripWorkspace {
                         auto_commit: true,
                         in_transaction: false,
                         uncommitted_changes: 0,
+                        cached_databases: Vec::new(),
+                        cached_active_database: None,
+                        cached_schemas_by_db: HashMap::new(),
+                        cached_active_schema: None,
                     });
                     id
                 }
@@ -6963,6 +7086,7 @@ impl OpenGripWorkspace {
                             slot.driver = Some(driver);
                             slot.in_transaction = false;
                             slot.uncommitted_changes = 0;
+                            slot.clear_schema_cache();
                             true
                         } else {
                             ws.connections.push(ConnectionEntry {
@@ -6972,6 +7096,10 @@ impl OpenGripWorkspace {
                                 auto_commit: true,
                                 in_transaction: false,
                                 uncommitted_changes: 0,
+                                cached_databases: Vec::new(),
+                                cached_active_database: None,
+                                cached_schemas_by_db: HashMap::new(),
+                                cached_active_schema: None,
                             });
                             false
                         };
@@ -9919,6 +10047,33 @@ impl OpenGripWorkspace {
 
         if is_connected {
             menu = menu
+                .child(
+                    h_flex()
+                        .id("ctx-refresh-schema")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.conn_context_menu = None;
+                            ws.refresh_connection_metadata(conn_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⟳ Refresh"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘R"),
+                        ),
+                )
                 .child(
                     h_flex()
                         .id("ctx-reconnect")
@@ -18791,6 +18946,10 @@ impl OpenGripWorkspace {
                 auto_commit: true,
                 in_transaction: false,
                 uncommitted_changes: 0,
+                cached_databases: Vec::new(),
+                cached_active_database: None,
+                cached_schemas_by_db: HashMap::new(),
+                cached_active_schema: None,
             });
             added_conns += 1;
         }
