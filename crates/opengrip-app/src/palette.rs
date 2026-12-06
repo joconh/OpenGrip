@@ -42,8 +42,16 @@ pub enum PaletteAction {
     RunScript,
     ExplainQuery,
     FormatSql,
+    ExpandSelectStar,
+    QualifyColumns,
+    ExtractCte,
     OpenErDiagram,
     OpenSchemaDiff,
+    OpenDataCompare,
+    OpenDbSearch,
+    ToggleSidebar,
+    ToggleResultsLayout,
+    ToggleTranspose,
     InspectTableDdl,
     SaveScript,
     ToggleConnect,
@@ -122,6 +130,62 @@ pub fn build_palette_items(
         subtitle: "View CREATE TABLE DDL and generate ADD COLUMN statements".to_string(),
         shortcut: None,
         action: PaletteAction::InspectTableDdl,
+    });
+    candidates.push(PaletteItem {
+        category: "REFACTOR",
+        title: "Expand SELECT * to Explicit Columns".to_string(),
+        subtitle: "Replace SELECT * with schema-resolved column names".to_string(),
+        shortcut: None,
+        action: PaletteAction::ExpandSelectStar,
+    });
+    candidates.push(PaletteItem {
+        category: "REFACTOR",
+        title: "Qualify Column Names with Table Alias".to_string(),
+        subtitle: "Prefix unqualified SELECT columns with table/alias names".to_string(),
+        shortcut: None,
+        action: PaletteAction::QualifyColumns,
+    });
+    candidates.push(PaletteItem {
+        category: "REFACTOR",
+        title: "Extract Subquery into CTE (WITH ...)".to_string(),
+        subtitle: "Refactor FROM (SELECT ...) into a clean CTE".to_string(),
+        shortcut: None,
+        action: PaletteAction::ExtractCte,
+    });
+    candidates.push(PaletteItem {
+        category: "DIFF",
+        title: "Data Compare (Row-Level Diff & Sync SQL)".to_string(),
+        subtitle: "Compare two result sets row-by-row and generate sync SQL".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenDataCompare,
+    });
+    candidates.push(PaletteItem {
+        category: "SEARCH",
+        title: "Find in Database (Tables, Columns, Routines)".to_string(),
+        subtitle: "Search across all database objects in active connection".to_string(),
+        shortcut: Some("⌘⇧F"),
+        action: PaletteAction::OpenDbSearch,
+    });
+    candidates.push(PaletteItem {
+        category: "VIEW",
+        title: "Toggle Sidebar Visibility".to_string(),
+        subtitle: "Show or hide the left Connections & Schema Explorer".to_string(),
+        shortcut: Some("⌘B"),
+        action: PaletteAction::ToggleSidebar,
+    });
+    candidates.push(PaletteItem {
+        category: "VIEW",
+        title: "Toggle Results Pane Position (Bottom / Right)".to_string(),
+        subtitle: "Dock results below editor or side-by-side on ultrawide monitors".to_string(),
+        shortcut: None,
+        action: PaletteAction::ToggleResultsLayout,
+    });
+    candidates.push(PaletteItem {
+        category: "VIEW",
+        title: "Toggle Transpose Results Grid".to_string(),
+        subtitle: "Pivot rows and columns for wide tables".to_string(),
+        shortcut: None,
+        action: PaletteAction::ToggleTranspose,
     });
     candidates.push(PaletteItem {
         category: "ACTION",

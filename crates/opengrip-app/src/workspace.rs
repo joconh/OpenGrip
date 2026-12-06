@@ -23,10 +23,11 @@ use opengrip_core::{
     quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
-    ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, bind_query_params, build_explain_sql,
-    diff_schemas, extract_single_select_table, format_sql, generate_add_column_sql,
-    generate_table_ddl, parse_explain_result, split_statements, statement_at_offset,
-    unique_param_names, wrap_paginated_select,
+    DataDiff, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff, analyze_sql, bind_query_params,
+    build_explain_sql, compare_query_results, diff_schemas, expand_select_star,
+    extract_single_select_table, extract_subquery_to_cte, format_sql, generate_add_column_sql,
+    generate_table_ddl, parse_explain_result, qualify_columns, split_statements,
+    statement_at_offset, unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     DetectedDataGripDir, NewHistoryEntry, QueryHistoryEntry, SavedConsole, SavedScript,
@@ -48,6 +49,8 @@ const COPY_FORMAT_SETTING_KEY: &str = "copy_format";
 const EDITOR_FONT_SIZE_KEY: &str = "editor_font_size";
 const GRID_FONT_SIZE_KEY: &str = "grid_font_size";
 const COMPACT_ROWS_KEY: &str = "compact_rows";
+const RESULTS_ON_RIGHT_KEY: &str = "results_on_right";
+const KEYMAP_PRESET_KEY: &str = "keymap_preset";
 
 const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
 -- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
@@ -83,6 +86,8 @@ actions!(
         CancelQuery,
         TogglePalette,
         ToggleConnect,
+        ToggleSidebar,
+        OpenDbSearch,
         OpenSettings,
         NewTab,
         CloseTab,
@@ -147,6 +152,7 @@ pub struct OpenGripWorkspace {
     shared_schemas: SharedSchemas,
     active_schema: Option<String>,
     schema_dropdown_pos: Option<Point<Pixels>>,
+    hidden_schemas_by_conn: HashMap<Uuid, HashSet<String>>,
     sql_lsp: Rc<SqlLspProvider>,
     expanded_tables: HashSet<String>,
     selected_table: Option<String>,
@@ -257,6 +263,18 @@ pub struct OpenGripWorkspace {
     export_selected_only: bool,
     export_preview_editor: Entity<EditorState>,
 
+    // P1: Flexible Layouts, Data Compare, DB Search & Keymaps
+    show_sidebar: bool,
+    results_on_right: bool,
+    split_editor_tab_id: Option<Uuid>,
+    show_data_compare_modal: bool,
+    data_compare_left_idx: usize,
+    data_compare_right_idx: usize,
+    data_compare_result: Option<DataDiff>,
+    show_db_search_modal: bool,
+    db_search_input: Entity<InputState>,
+    keymap_preset: String,
+
     // Settings Dialog & Persisted Preferences
     show_settings_modal: bool,
     settings_max_rows_input: Entity<InputState>,
@@ -321,6 +339,17 @@ impl OpenGripWorkspace {
             .flatten()
             .map(|v| v != "false")
             .unwrap_or(true);
+        let results_on_right = store
+            .get_setting(RESULTS_ON_RIGHT_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let keymap_preset = store
+            .get_setting(KEYMAP_PRESET_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "macos".to_string());
 
         let scripts_dir = store
             .get_setting(SCRIPTS_DIR_SETTING_KEY)
@@ -460,6 +489,10 @@ impl OpenGripWorkspace {
                 .placeholder("500")
                 .default_value(max_rows.to_string())
         });
+        let db_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search tables, views, columns, indexes, triggers, routines...")
+        });
 
         let connect_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -594,6 +627,11 @@ impl OpenGripWorkspace {
                 cx.notify();
             }
         });
+        let db_search_sub = cx.subscribe(&db_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let inline_edit_sub = cx.subscribe_in(
             &inline_edit_input,
             window,
@@ -638,6 +676,7 @@ impl OpenGripWorkspace {
             shared_schemas,
             active_schema: None,
             schema_dropdown_pos: None,
+            hidden_schemas_by_conn: HashMap::new(),
             sql_lsp,
             expanded_tables: HashSet::new(),
             selected_table: None,
@@ -723,6 +762,16 @@ impl OpenGripWorkspace {
             export_delimiter: CsvDelimiter::Comma,
             export_selected_only: false,
             export_preview_editor,
+            show_sidebar: true,
+            results_on_right,
+            split_editor_tab_id: None,
+            show_data_compare_modal: false,
+            data_compare_left_idx: 0,
+            data_compare_right_idx: 1,
+            data_compare_result: None,
+            show_db_search_modal: false,
+            db_search_input,
+            keymap_preset,
             show_settings_modal: false,
             settings_max_rows_input,
             settings_max_rows_error: None,
@@ -744,6 +793,7 @@ impl OpenGripWorkspace {
                 pass_sub,
                 uri_sub,
                 schema_filter_sub,
+                db_search_sub,
                 inline_edit_sub,
                 settings_max_rows_sub,
             ],
@@ -1404,7 +1454,14 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         }
-        let col_ix = visual_col_ix - 1;
+        let Some(col_ix) = self.tabs[idx]
+            .table_state
+            .read(cx)
+            .delegate()
+            .visual_to_data_col(visual_col_ix)
+        else {
+            return;
+        };
         self.tabs[idx].selected_cell = Some((row_ix, col_ix));
         if idx == self.active_tab_idx {
             if open_drawer {
@@ -1581,11 +1638,22 @@ impl OpenGripWorkspace {
             PaletteAction::RunScript => self.run_active_tab_full_script(cx),
             PaletteAction::ExplainQuery => self.explain_active_query(cx),
             PaletteAction::FormatSql => self.format_active_sql(window, cx),
+            PaletteAction::ExpandSelectStar => self.refactor_expand_select_star(window, cx),
+            PaletteAction::QualifyColumns => self.refactor_qualify_columns(window, cx),
+            PaletteAction::ExtractCte => self.refactor_extract_cte(window, cx),
             PaletteAction::OpenErDiagram => {
                 self.show_er_modal = true;
                 cx.notify();
             }
             PaletteAction::OpenSchemaDiff => self.open_schema_diff_modal(cx),
+            PaletteAction::OpenDataCompare => self.open_data_compare_modal(cx),
+            PaletteAction::OpenDbSearch => self.open_db_search_modal(window, cx),
+            PaletteAction::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                cx.notify();
+            }
+            PaletteAction::ToggleResultsLayout => self.toggle_results_layout(cx),
+            PaletteAction::ToggleTranspose => self.toggle_transpose_active_grid(cx),
             PaletteAction::InspectTableDdl => {
                 if let Some(tbl) = self
                     .active_tab()
@@ -2654,7 +2722,13 @@ impl OpenGripWorkspace {
     }
 
     fn sync_shared_schemas(&self) {
-        let mut ordered = self.schemas.clone();
+        let hidden = self.hidden_schemas_by_conn.get(&self.active_connection_id);
+        let mut ordered: Vec<SchemaInfo> = self
+            .schemas
+            .iter()
+            .filter(|s| hidden.is_none_or(|h| !h.contains(&s.name.to_ascii_lowercase())))
+            .cloned()
+            .collect();
         if let Some(ref active) = self.active_schema {
             if let Some(pos) = ordered
                 .iter()
@@ -2669,6 +2743,19 @@ impl OpenGripWorkspace {
         if let Ok(mut guard) = self.shared_schemas.write() {
             *guard = ordered;
         }
+    }
+
+    fn toggle_schema_visibility(&mut self, schema_name: String, cx: &mut Context<Self>) {
+        let entry = self
+            .hidden_schemas_by_conn
+            .entry(self.active_connection_id)
+            .or_default();
+        let key = schema_name.to_ascii_lowercase();
+        if !entry.remove(&key) {
+            entry.insert(key);
+        }
+        self.sync_shared_schemas();
+        cx.notify();
     }
 
     fn select_active_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
@@ -4811,6 +4898,33 @@ impl OpenGripWorkspace {
                             .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
                     )
                     .child(
+                        Button::new("data-compare-btn")
+                            .ghost()
+                            .small()
+                            .label("Compare")
+                            .on_click(cx.listener(|ws, _, _, cx| ws.open_data_compare_modal(cx))),
+                    )
+                    .child(
+                        Button::new("db-search-btn")
+                            .ghost()
+                            .small()
+                            .label("Find")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.open_db_search_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("layout-toggle-btn")
+                            .ghost()
+                            .small()
+                            .label(if self.results_on_right {
+                                "◫ Right"
+                            } else {
+                                "⬓ Bottom"
+                            })
+                            .on_click(cx.listener(|ws, _, _, cx| ws.toggle_results_layout(cx))),
+                    )
+                    .child(
                         Button::new("palette-btn")
                             .small()
                             .ghost()
@@ -5771,6 +5885,61 @@ impl OpenGripWorkspace {
                                                     ),
                                             ),
                                     ),
+                            )
+                            .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("KEYMAP & SHORTCUTS"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("⌘↵ Run · ⌘E Explain · ⌘B Sidebar · ⌘⇧F Find in DB · ⌘K Palette"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("keymap-macos")
+                                                            .xsmall()
+                                                            .with_variant(if self.keymap_preset == "macos" {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            })
+                                                            .label("macOS Native")
+                                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                                ws.set_keymap_preset("macos", cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("keymap-datagrip")
+                                                            .xsmall()
+                                                            .with_variant(if self.keymap_preset == "datagrip" {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            })
+                                                            .label("DataGrip")
+                                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                                ws.set_keymap_preset("datagrip", cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    ),
                             ),
                     )
                     .child(
@@ -6066,7 +6235,8 @@ impl OpenGripWorkspace {
                     .child("No database objects found."),
             );
         } else {
-            // Focus on active_schema when chosen in the top bar (or show all schemas when "All Schemas" is selected)
+            // Focus on active_schema when chosen in the top bar (respecting selective schema visibility)
+            let hidden = self.hidden_schemas_by_conn.get(&self.active_connection_id);
             let visible_schemas: Vec<&SchemaInfo> = match &self.active_schema {
                 Some(active) if self.schemas.len() > 1 => {
                     let matched: Vec<&SchemaInfo> = self
@@ -6075,12 +6245,21 @@ impl OpenGripWorkspace {
                         .filter(|s| s.name.eq_ignore_ascii_case(active))
                         .collect();
                     if matched.is_empty() {
-                        self.schemas.iter().collect()
+                        self.schemas
+                            .iter()
+                            .filter(|s| {
+                                hidden.is_none_or(|h| !h.contains(&s.name.to_ascii_lowercase()))
+                            })
+                            .collect()
                     } else {
                         matched
                     }
                 }
-                _ => self.schemas.iter().collect(),
+                _ => self
+                    .schemas
+                    .iter()
+                    .filter(|s| hidden.is_none_or(|h| !h.contains(&s.name.to_ascii_lowercase())))
+                    .collect(),
             };
 
             for schema in visible_schemas {
@@ -6775,6 +6954,34 @@ impl OpenGripWorkspace {
                 .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
         );
 
+        let active_sql_text = active_tab.editor_state.read(cx).value().to_string();
+        let quick_stmts: Vec<String> = split_statements(&active_sql_text)
+            .into_iter()
+            .take(6)
+            .map(str::to_string)
+            .collect();
+        let split_tab_editor = self.split_editor_tab_id.and_then(|sid| {
+            self.tabs
+                .iter()
+                .find(|t| t.id == sid && t.id != active_tab.id)
+                .map(|t| (t.title.clone(), t.editor_state.clone()))
+        });
+
+        let mut stmt_run_strip = h_flex().gap_1().items_center();
+        if quick_stmts.len() > 1 {
+            for (sidx, stmt_sql) in quick_stmts.into_iter().enumerate() {
+                stmt_run_strip = stmt_run_strip.child(
+                    Button::new(SharedString::from(format!("run-stmt-pill-{sidx}")))
+                        .ghost()
+                        .xsmall()
+                        .label(format!("▶{}", sidx + 1))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.execute_statements_in_active_tab(vec![stmt_sql.clone()], cx);
+                        })),
+                );
+            }
+        }
+
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -6791,13 +6998,54 @@ impl OpenGripWorkspace {
                     .child(tab_strip)
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .items_center()
+                            .child(stmt_run_strip)
+                            .child(
+                                Button::new("refactor-expand-star")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Expand *")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.refactor_expand_select_star(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("refactor-qualify")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Qualify")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.refactor_qualify_columns(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("refactor-cte")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("→ CTE")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.refactor_extract_cte(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("split-editor-btn")
+                                    .xsmall()
+                                    .with_variant(if self.split_editor_tab_id.is_some() {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("Split")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.toggle_split_editor(window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("format-sql-btn")
                                     .ghost()
                                     .xsmall()
-                                    .label("Format (⌘⌥L)")
+                                    .label("Format")
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.format_active_sql(window, cx);
                                     })),
@@ -6806,20 +7054,10 @@ impl OpenGripWorkspace {
                                 Button::new("save-script-btn")
                                     .ghost()
                                     .xsmall()
-                                    .label("Save (⌘S)")
+                                    .label("Save")
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.save_active_tab_script(window, cx);
                                     })),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(cx.theme().muted)
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("SQL · LSP"),
                             ),
                     ),
             )
@@ -6843,11 +7081,56 @@ impl OpenGripWorkspace {
                 )
             })
             .child(
-                div().flex_1().w_full().p_1().overflow_hidden().child(
-                    Editor::new(&active_tab.editor_state)
-                        .bordered(false)
-                        .h(relative(1.)),
-                ),
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div().flex_1().h_full().p_1().overflow_hidden().child(
+                            Editor::new(&active_tab.editor_state)
+                                .bordered(false)
+                                .h(relative(1.)),
+                        ),
+                    )
+                    .when_some(split_tab_editor, |row, (split_title, split_ed)| {
+                        row.child(div().w(px(1.)).h_full().bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_2()
+                                            .py_0p5()
+                                            .justify_between()
+                                            .items_center()
+                                            .bg(cx.theme().sidebar)
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("Split · {split_title}")),
+                                            )
+                                            .child(
+                                                Button::new("close-split-editor")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("×")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.split_editor_tab_id = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(div().flex_1().w_full().p_1().overflow_hidden().child(
+                                        Editor::new(&split_ed).bordered(false).h(relative(1.)),
+                                    )),
+                            )
+                    }),
             )
     }
 
@@ -7891,13 +8174,19 @@ impl OpenGripWorkspace {
             } else {
                 None
             };
-        let (sel_count, sel_summary, sel_stats_bar) = {
+        let (sel_count, sel_summary, sel_stats_bar, is_transposed, hidden_cols) = {
             let tbl = tab.table_state.read(cx);
             let del = tbl.delegate();
             let sel = del.selection();
             let stats =
                 CellSelectionStats::compute(del.current_result(), sel).map(|s| s.format_bar());
-            (sel.cell_count(), sel.summary(), stats)
+            (
+                sel.cell_count(),
+                sel.summary(),
+                stats,
+                del.is_transposed(),
+                del.hidden_col_count(),
+            )
         };
         let selected_row_deleted = tab.selected_cell.is_some_and(|(r, _)| {
             tab.changeset
@@ -8166,6 +8455,36 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(header_summary),
                             )
+                            .when(is_output_query && has_rows, |row| {
+                                row.child(
+                                    Button::new("res-transpose-btn")
+                                        .xsmall()
+                                        .with_variant(if is_transposed {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Ghost
+                                        })
+                                        .label("⇄")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.toggle_transpose_active_grid(cx);
+                                        })),
+                                )
+                                .when(hidden_cols > 0, |r| {
+                                    r.child(
+                                        Button::new("res-unhide-cols")
+                                            .secondary()
+                                            .xsmall()
+                                            .label(format!("Show +{hidden_cols} cols"))
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.active_tab().table_state.update(cx, |t, cx| {
+                                                    t.delegate_mut().show_all_cols();
+                                                    t.refresh(cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                            })
                             .child(
                                 Button::new("toggle-inspector")
                                     .xsmall()
@@ -10594,6 +10913,11 @@ impl OpenGripWorkspace {
                     .count()
             );
             let name_for_click = name.clone();
+            let name_for_vis = name.clone();
+            let is_hidden = self
+                .hidden_schemas_by_conn
+                .get(&self.active_connection_id)
+                .is_some_and(|h| h.contains(&name.to_ascii_lowercase()));
             menu = menu.child(
                 h_flex()
                     .id(SharedString::from(format!("schema-opt-{name}")))
@@ -10610,16 +10934,44 @@ impl OpenGripWorkspace {
                         ws.select_active_schema(Some(name_for_click.clone()), cx);
                     }))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .child(name),
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("schema-vis-{name}")))
+                                    .text_xs()
+                                    .text_color(if is_hidden {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().primary
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            ws.toggle_schema_visibility(name_for_vis.clone(), cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if is_hidden { "☐" } else { "☑" }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_hidden {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .truncate()
+                                    .child(name),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -11355,6 +11707,723 @@ impl OpenGripWorkspace {
             .child(card)
             .into_any_element()
     }
+    fn refactor_expand_select_star(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        if let Some(expanded) = expand_select_star(&sql, &self.schemas) {
+            self.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(expanded, window, cx);
+            });
+            self.status_notice = Some("Refactored: Expanded SELECT * to explicit columns".into());
+        } else {
+            self.status_notice =
+                Some("No expandable SELECT * found for loaded schema tables".into());
+        }
+        cx.notify();
+    }
+
+    fn refactor_qualify_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        if let Some(qualified) = qualify_columns(&sql, &self.schemas) {
+            self.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(qualified, window, cx);
+            });
+            self.status_notice = Some("Refactored: Qualified SELECT column names".into());
+        } else {
+            self.status_notice = Some("All SELECT columns are already qualified".into());
+        }
+        cx.notify();
+    }
+
+    fn refactor_extract_cte(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        if let Some(cte_sql) = extract_subquery_to_cte(&sql, "extracted_cte") {
+            self.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(cte_sql, window, cx);
+            });
+            self.status_notice = Some("Refactored: Extracted subquery into WITH CTE".into());
+        } else {
+            self.status_notice =
+                Some("No FROM (SELECT ...) subquery found to extract into a CTE".into());
+        }
+        cx.notify();
+    }
+
+    fn toggle_results_layout(&mut self, cx: &mut Context<Self>) {
+        self.results_on_right = !self.results_on_right;
+        let _ = self.store.set_setting(
+            RESULTS_ON_RIGHT_KEY,
+            if self.results_on_right {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        self.status_notice = Some(if self.results_on_right {
+            "Results docked on the right (ultrawide mode)".into()
+        } else {
+            "Results docked on the bottom".into()
+        });
+        cx.notify();
+    }
+
+    fn toggle_split_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split_editor_tab_id.is_some() {
+            self.split_editor_tab_id = None;
+            cx.notify();
+            return;
+        }
+        let active_id = self.active_tab().id;
+        let conn_id = self.active_connection_id;
+        if let Some(other) = self
+            .tabs
+            .iter()
+            .find(|t| t.connection_id == conn_id && t.id != active_id)
+        {
+            self.split_editor_tab_id = Some(other.id);
+        } else {
+            let title = self.next_console_title_for(conn_id);
+            let tab = QueryTab::new(
+                title,
+                TabKind::Console,
+                conn_id,
+                "-- Split console\n",
+                None,
+                None,
+                self.sql_lsp.clone(),
+                window,
+                cx,
+            );
+            let new_id = tab.id;
+            self.tabs.push(tab);
+            let idx = self.tabs.len() - 1;
+            self.subscribe_tab_events(idx, window, cx);
+            self.persist_consoles_for_connection(conn_id, cx);
+            self.split_editor_tab_id = Some(new_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_transpose_active_grid(&mut self, cx: &mut Context<Self>) {
+        let next = !self
+            .active_tab()
+            .table_state
+            .read(cx)
+            .delegate()
+            .is_transposed();
+        self.active_tab().table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_transposed(next);
+            table.refresh(cx);
+        });
+        self.status_notice = Some(if next {
+            "Transposed Results grid (rows ↔ columns)".into()
+        } else {
+            "Restored standard Results grid".into()
+        });
+        cx.notify();
+    }
+
+    fn set_keymap_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        self.keymap_preset = preset.to_string();
+        let _ = self.store.set_setting(KEYMAP_PRESET_KEY, preset);
+        self.status_notice = Some(format!("Keymap preset set to {preset}"));
+        cx.notify();
+    }
+
+    fn open_data_compare_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_data_compare_modal = true;
+        self.data_compare_left_idx = 0;
+        self.data_compare_right_idx = 1.min(self.active_tab().results.len().saturating_sub(1));
+        self.recompute_data_compare();
+        cx.notify();
+    }
+
+    fn recompute_data_compare(&mut self) {
+        let results: Vec<&StatementResult> = self
+            .active_tab()
+            .results
+            .iter()
+            .filter(|r| r.query_result().is_some_and(|q| !q.columns.is_empty()))
+            .collect();
+        let Some(left_sr) = results.get(self.data_compare_left_idx) else {
+            self.data_compare_result = None;
+            return;
+        };
+        let Some(right_sr) = results.get(self.data_compare_right_idx) else {
+            self.data_compare_result = None;
+            return;
+        };
+        let (Some(left), Some(right)) = (left_sr.query_result(), right_sr.query_result()) else {
+            self.data_compare_result = None;
+            return;
+        };
+        let (schema, table) = right_sr
+            .resolved_table()
+            .or_else(|| left_sr.resolved_table())
+            .map(|t| (t.schema.as_str(), t.name.as_str()))
+            .unwrap_or(("main", "target_table"));
+        self.data_compare_result = Some(compare_query_results(
+            left,
+            right,
+            None,
+            schema,
+            table,
+            self.active_engine(),
+        ));
+    }
+
+    fn render_data_compare_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query_results: Vec<(usize, String)> = self
+            .active_tab()
+            .results
+            .iter()
+            .filter(|r| r.query_result().is_some_and(|q| !q.columns.is_empty()))
+            .enumerate()
+            .map(|(i, r)| {
+                let rows = r.query_result().map(|q| q.rows.len()).unwrap_or(0);
+                (i, format!("{} ({rows} rows)", r.label))
+            })
+            .collect();
+        let total = query_results.len();
+        let left_name = query_results
+            .get(self.data_compare_left_idx)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| "None".to_string());
+        let right_name = query_results
+            .get(self.data_compare_right_idx)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| "None".to_string());
+
+        let mut diff_list = v_flex().w_full().gap_1();
+        let mut sync_sql = String::new();
+        let mut summary =
+            "Pin or run at least 2 query results in this tab to compare rows.".to_string();
+
+        if let Some(diff) = &self.data_compare_result {
+            sync_sql = diff.sync_sql.clone();
+            summary = format!(
+                "Key: {} · +{} added · −{} removed · ~{} modified · {} unchanged",
+                diff.key_column,
+                diff.added_count(),
+                diff.removed_count(),
+                diff.modified_count(),
+                diff.unchanged_count
+            );
+            if diff.entries.is_empty() {
+                diff_list = diff_list.child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(cx.theme().success)
+                        .child("✓ Both result sets are identical!"),
+                );
+            } else {
+                for entry in diff.entries.iter().take(80) {
+                    let (badge, color) = match &entry.kind {
+                        RowDiffKind::Added => ("+ ADD", cx.theme().success),
+                        RowDiffKind::Removed => ("− DEL", cx.theme().danger),
+                        RowDiffKind::Modified { .. } => ("~ MOD", cx.theme().warning),
+                    };
+                    let preview = entry
+                        .left_row
+                        .as_ref()
+                        .or(entry.right_row.as_ref())
+                        .map(|r| {
+                            r.iter()
+                                .take(5)
+                                .map(CellValue::display_text)
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        })
+                        .unwrap_or_default();
+                    diff_list = diff_list.child(
+                        h_flex()
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(cx.theme().sidebar)
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(54.))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("key={}", entry.key)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(preview),
+                            ),
+                    );
+                }
+            }
+        }
+
+        let card = v_flex()
+            .id("data-compare-card")
+            .w(px(740.))
+            .h(px(520.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Data Compare · Row-Level Diff"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        Button::new("close-data-compare")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_data_compare_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("dc-cycle-left")
+                            .secondary()
+                            .xsmall()
+                            .label(format!("Source: {left_name}"))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if total > 0 {
+                                    ws.data_compare_left_idx =
+                                        (ws.data_compare_left_idx + 1) % total;
+                                    ws.recompute_data_compare();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("vs"),
+                    )
+                    .child(
+                        Button::new("dc-cycle-right")
+                            .secondary()
+                            .xsmall()
+                            .label(format!("Target: {right_name}"))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if total > 0 {
+                                    ws.data_compare_right_idx =
+                                        (ws.data_compare_right_idx + 1) % total;
+                                    ws.recompute_data_compare();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("data-compare-scroll")
+                    .flex_1()
+                    .w_full()
+                    .p_3()
+                    .overflow_y_scroll()
+                    .child(diff_list),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .when(!sync_sql.is_empty(), |row| {
+                        let sql_open = sync_sql.clone();
+                        row.child(
+                            Button::new("dc-open-sync-sql")
+                                .primary()
+                                .small()
+                                .label("Open Sync SQL in Console")
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.show_data_compare_modal = false;
+                                    ws.open_sql_in_new_tab(
+                                        "data_sync.sql".to_string(),
+                                        sql_open.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            );
+
+        div()
+            .id("data-compare-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_data_compare_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
+
+    fn open_db_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_db_search_modal = true;
+        self.db_search_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_db_search_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self
+            .db_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+
+        let mut results_list = v_flex().w_full().gap_1();
+        let mut match_count = 0usize;
+
+        for schema in &self.schemas {
+            for tbl in &schema.tables {
+                if match_count >= 60 {
+                    break;
+                }
+                if query.is_empty() || tbl.name.to_ascii_lowercase().contains(&query) {
+                    let tbl_clone = tbl.clone();
+                    let kind_label = tbl.kind.badge();
+                    match_count += 1;
+                    results_list = results_list.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "dbs-tbl-{}",
+                                tbl.qualified_name()
+                            )))
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_db_search_modal = false;
+                                ws.preview_table(&tbl_clone, window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().primary)
+                                            .child(kind_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(tbl.qualified_name()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} cols", tbl.columns.len())),
+                            ),
+                    );
+                }
+                if !query.is_empty() {
+                    for col in &tbl.columns {
+                        if match_count < 60 && col.name.to_ascii_lowercase().contains(&query) {
+                            let tbl_clone = tbl.clone();
+                            match_count += 1;
+                            results_list = results_list.child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "dbs-col-{}-{}",
+                                        tbl.qualified_name(),
+                                        col.name
+                                    )))
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .justify_between()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        ws.show_db_search_modal = false;
+                                        ws.preview_table(&tbl_clone, window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(cx.theme().info)
+                                                    .child("COL"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(format!("{}.{}", tbl.name, col.name)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(col.data_type.to_lowercase()),
+                                    ),
+                            );
+                        }
+                    }
+                    for ix in &tbl.indexes {
+                        if match_count < 60 && ix.name.to_ascii_lowercase().contains(&query) {
+                            let s = tbl.schema.clone();
+                            let n = ix.name.clone();
+                            match_count += 1;
+                            results_list = results_list.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("dbs-ix-{n}")))
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .justify_between()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        ws.show_db_search_modal = false;
+                                        ws.open_object_ddl_modal(
+                                            s.clone(),
+                                            n.clone(),
+                                            "INDEX".into(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(cx.theme().success)
+                                                    .child("IDX"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(ix.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(tbl.name.clone()),
+                                    ),
+                            );
+                        }
+                    }
+                }
+            }
+            for r in &schema.routines {
+                if match_count < 60
+                    && (query.is_empty() || r.name.to_ascii_lowercase().contains(&query))
+                {
+                    let s = schema.name.clone();
+                    let n = r.name.clone();
+                    let k = r.kind.clone();
+                    match_count += 1;
+                    results_list = results_list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("dbs-rout-{s}-{n}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_db_search_modal = false;
+                                ws.open_object_ddl_modal(
+                                    s.clone(),
+                                    n.clone(),
+                                    k.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().warning)
+                                            .child(r.kind.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("{}.{}", schema.name, r.name)),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+
+        if match_count == 0 {
+            results_list = results_list.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No matching database objects found."),
+            );
+        }
+
+        let card = v_flex()
+            .id("db-search-card")
+            .w(px(620.))
+            .h(px(460.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.db_search_input).small()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{match_count} hits")),
+                    )
+                    .child(
+                        Button::new("close-db-search")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_db_search_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("db-search-scroll")
+                    .flex_1()
+                    .w_full()
+                    .p_2()
+                    .overflow_y_scroll()
+                    .child(results_list),
+            );
+
+        div()
+            .id("db-search-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_db_search_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
 }
 
 impl Focusable for OpenGripWorkspace {
@@ -11429,6 +12498,18 @@ impl Render for OpenGripWorkspace {
                 ws.show_settings_modal = !ws.show_settings_modal;
                 cx.notify();
             }))
+            .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
+                ws.show_sidebar = !ws.show_sidebar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenDbSearch, window, cx| {
+                if ws.show_db_search_modal {
+                    ws.show_db_search_modal = false;
+                    cx.notify();
+                } else {
+                    ws.open_db_search_modal(window, cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &NewTab, window, cx| ws.new_console_tab(window, cx)))
             .on_action(cx.listener(|ws, _: &CloseTab, _, cx| {
                 let idx = ws.active_tab_idx;
@@ -11463,6 +12544,12 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.confirm_delete_connection.is_some() {
                     ws.confirm_delete_connection = None;
+                    cx.notify();
+                } else if ws.show_db_search_modal {
+                    ws.show_db_search_modal = false;
+                    cx.notify();
+                } else if ws.show_data_compare_modal {
+                    ws.show_data_compare_modal = false;
                     cx.notify();
                 } else if ws.show_transfer_modal {
                     ws.show_transfer_modal = false;
@@ -11535,8 +12622,30 @@ impl Render for OpenGripWorkspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
-            .child(
-                div().flex_1().w_full().overflow_hidden().child(
+            .child(div().flex_1().w_full().overflow_hidden().child({
+                let editor_results: AnyElement = if self.results_on_right {
+                    h_resizable("editor-results-split-h")
+                        .child(
+                            resizable_panel()
+                                .size(px(460.))
+                                .size_range(px(240.)..px(900.))
+                                .child(self.render_editor_pane(cx)),
+                        )
+                        .child(resizable_panel().child(self.render_results_pane(cx)))
+                        .into_any_element()
+                } else {
+                    v_resizable("editor-results-split")
+                        .child(
+                            resizable_panel()
+                                .size(px(260.))
+                                .size_range(px(110.)..px(580.))
+                                .child(self.render_editor_pane(cx)),
+                        )
+                        .child(resizable_panel().child(self.render_results_pane(cx)))
+                        .into_any_element()
+                };
+
+                if self.show_sidebar {
                     h_resizable("main-horizontal-split")
                         .child(
                             resizable_panel()
@@ -11544,20 +12653,12 @@ impl Render for OpenGripWorkspace {
                                 .size_range(px(190.)..px(460.))
                                 .child(self.render_sidebar(cx)),
                         )
-                        .child(
-                            resizable_panel().child(
-                                v_resizable("editor-results-split")
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(260.))
-                                            .size_range(px(110.)..px(580.))
-                                            .child(self.render_editor_pane(cx)),
-                                    )
-                                    .child(resizable_panel().child(self.render_results_pane(cx))),
-                            ),
-                        ),
-                ),
-            )
+                        .child(resizable_panel().child(editor_results))
+                        .into_any_element()
+                } else {
+                    editor_results
+                }
+            }))
             .child(self.render_status_bar(cx))
             .when(self.show_palette, |this| {
                 this.child(self.render_palette_overlay(cx))
@@ -11591,6 +12692,12 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_params_modal, |this| {
                 this.child(self.render_params_modal(cx))
+            })
+            .when(self.show_data_compare_modal, |this| {
+                this.child(self.render_data_compare_modal(cx))
+            })
+            .when(self.show_db_search_modal, |this| {
+                this.child(self.render_db_search_modal(cx))
             })
             .when_some(self.confirm_delete_connection, |this, conn_id| {
                 this.child(self.render_delete_connection_confirm_modal(conn_id, cx))

@@ -1,10 +1,13 @@
+pub mod compare;
 pub mod ddl;
 pub mod er;
 pub mod explain;
 pub mod formatter;
 pub mod intel;
 pub mod params;
+pub mod refactor;
 
+pub use compare::{DataDiff, RowDiffEntry, RowDiffKind, compare_query_results};
 pub use ddl::{DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql, generate_table_ddl};
 pub use er::{ErDiagram, ErEdge, ErNode};
 pub use explain::{PlanNode, QueryPlan, build_explain_sql, parse_explain_result};
@@ -14,6 +17,9 @@ pub use intel::{
     complete_sql, diagnose_sql, hover_sql,
 };
 pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
+pub use refactor::{
+    expand_select_star, extract_subquery_to_cte, qualify_columns, rename_sql_identifier,
+};
 
 use opengrip_core::EngineKind;
 use sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};

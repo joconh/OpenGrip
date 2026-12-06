@@ -17,9 +17,9 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
     CancelQuery, CloseTab, CopyGridSelection, DismissOverlay, EditSelectedCell, ExplainQuery,
-    FormatSql, NewTab, OpenGripWorkspace, OpenSettings, PaletteConfirm, PaletteDown, PaletteUp,
-    Quit, RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid, ToggleConnect,
-    TogglePalette,
+    FormatSql, NewTab, OpenDbSearch, OpenGripWorkspace, OpenSettings, PaletteConfirm, PaletteDown,
+    PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid, ToggleConnect,
+    TogglePalette, ToggleSidebar,
 };
 
 fn configure_sql_editor(cx: &mut App) {
@@ -69,6 +69,8 @@ fn main() {
                 KeyBinding::new("cmd-e", ExplainQuery, None),
                 KeyBinding::new("cmd-.", CancelQuery, None),
                 KeyBinding::new("cmd-k", TogglePalette, None),
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("cmd-shift-f", OpenDbSearch, None),
                 KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("cmd-shift-n", ToggleConnect, None),
                 KeyBinding::new("cmd-t", NewTab, None),
@@ -92,7 +94,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("OpenGrip 0.9")),
+                    title: Some(SharedString::from("OpenGrip 0.10")),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),

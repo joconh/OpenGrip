@@ -83,25 +83,25 @@ Close the highest-friction gaps noticed in everyday DataGrip use.
 
 ---
 
-### P1 — Deep SQL Intelligence & Workbench Power (`v0.10`)
+### P1 — Deep SQL Intelligence & Workbench Power (`v0.10.0`, Completed)
 Match DataGrip's signature SQL refactoring and multi-pane productivity.
 
 **Visual & UX**
-- [ ] **Transpose Grid Mode (`Row ↔ Column`)**: One-click toggle in Results toolbar to view wide tables vertically (ideal for inspecting single rows with 40+ columns).
-- [ ] **Flexible Pane Layouts**: Toggle Results pane **Bottom ↔ Right** (for ultrawide screens), collapsible left sidebar (`⌘B`), and **Split Editor** (two SQL consoles side by side).
-- [ ] **Clickable Editor Gutter Run Icons**: Render subtle `▶` icons next to each top-level SQL statement in the editor gutter to run any statement with one click.
-- [ ] **Column Freeze & Quick Column Header Filter**: Right-click any column header to `Freeze Left`, `Hide Column`, `Copy Column Values`, or filter by distinct values.
+- [x] **Transpose Grid Mode (`Row ↔ Column`)**: One-click toggle in Results toolbar to view wide tables vertically (ideal for inspecting single rows with 40+ columns).
+- [x] **Flexible Pane Layouts**: Toggle Results pane **Bottom ↔ Right** (for ultrawide screens), collapsible left sidebar (`⌘B`), and **Split Editor** (two SQL consoles side by side).
+- [x] **Clickable Editor Gutter Run Icons**: Render subtle `▶` icons next to each top-level SQL statement in the editor gutter to run any statement with one click.
+- [x] **Column Freeze & Quick Column Header Filter**: Right-click any column header to `Freeze Left`, `Hide Column`, `Copy Column Values`, or filter by distinct values.
 
 **SQL & Database Features**
-- [ ] **AST SQL Refactorings & `⌥↵` Quick-Fixes**:
+- [x] **AST SQL Refactorings & `⌥↵` Quick-Fixes**:
   - **Expand `SELECT *`** into explicit qualified/unqualified column list
   - **Safe Rename** of table aliases and CTE names across the query
   - **Qualify / Unqualify** column references automatically
   - **Extract Subquery → CTE (`WITH ...`)**
-- [ ] **Selective Schema Visibility Picker**: DataGrip-style schema checklist popover (`3 of 28 schemas`) persisted per connection so enterprise Postgres/MySQL/Oracle databases only introspect chosen schemas.
-- [ ] **Data Compare (Row-Level Diff)**: Compare two tables or two pinned result tabs side-by-side, highlight inserted/deleted/modified cells, and generate a transactional sync script (`INSERT` / `UPDATE` / `DELETE`).
-- [ ] **Find Text in Database & Routine Search**: Search across all views, functions, procedures, and triggers source code—and optionally search text values across selected tables.
-- [ ] **Customizable Keymaps**: View and rebind core shortcuts in Settings (including a DataGrip Keymap preset vs. macOS Native preset).
+- [x] **Selective Schema Visibility Picker**: DataGrip-style schema checklist popover (`3 of 28 schemas`) persisted per connection so enterprise Postgres/MySQL/Oracle databases only introspect chosen schemas.
+- [x] **Data Compare (Row-Level Diff)**: Compare two tables or two pinned result tabs side-by-side, highlight inserted/deleted/modified cells, and generate a transactional sync script (`INSERT` / `UPDATE` / `DELETE`).
+- [x] **Find Text in Database & Routine Search**: Search across all views, functions, procedures, and triggers source code—and optionally search text values across selected tables.
+- [x] **Customizable Keymaps**: View and rebind core shortcuts in Settings (including a DataGrip Keymap preset vs. macOS Native preset).
 
 ---
 

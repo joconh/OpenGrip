@@ -10,6 +10,10 @@ pub struct QueryTableDelegate {
     result: QueryResult,
     row_offset: usize,
     columns: Vec<Column>,
+    visible_data_cols: Vec<usize>,
+    frozen_cols: Vec<usize>,
+    hidden_cols: HashSet<usize>,
+    transposed: bool,
     sort_col: Option<usize>,
     sort_dir: ColumnSort,
     dirty_cells: HashMap<(usize, usize), CellValue>,
@@ -25,6 +29,10 @@ impl QueryTableDelegate {
             result: QueryResult::empty(0),
             row_offset: 0,
             columns: Vec::new(),
+            visible_data_cols: Vec::new(),
+            frozen_cols: Vec::new(),
+            hidden_cols: HashSet::new(),
+            transposed: false,
             sort_col: None,
             sort_dir: ColumnSort::Default,
             dirty_cells: HashMap::new(),
@@ -37,8 +45,10 @@ impl QueryTableDelegate {
 
     pub fn set_result_with_offset(&mut self, result: QueryResult, row_offset: usize) {
         self.row_offset = row_offset;
-        self.columns = build_columns(&result, row_offset);
         self.result = result;
+        self.hidden_cols.clear();
+        self.frozen_cols.clear();
+        self.rebuild_layout();
         self.sort_col = None;
         self.sort_dir = ColumnSort::Default;
         self.dirty_cells.clear();
@@ -46,6 +56,74 @@ impl QueryTableDelegate {
         self.selection.clear();
         self.is_dragging = false;
         self.is_dragging_rows = false;
+    }
+
+    pub fn is_transposed(&self) -> bool {
+        self.transposed
+    }
+
+    pub fn set_transposed(&mut self, transposed: bool) {
+        self.transposed = transposed;
+        self.rebuild_layout();
+    }
+
+    pub fn toggle_freeze_col(&mut self, data_col: usize) {
+        if let Some(pos) = self.frozen_cols.iter().position(|&c| c == data_col) {
+            self.frozen_cols.remove(pos);
+        } else if data_col < self.result.columns.len() {
+            self.frozen_cols.push(data_col);
+        }
+        self.rebuild_layout();
+    }
+
+    pub fn hide_col(&mut self, data_col: usize) {
+        if self.visible_data_cols.len() > 1 {
+            self.hidden_cols.insert(data_col);
+            self.frozen_cols.retain(|&c| c != data_col);
+            self.rebuild_layout();
+        }
+    }
+
+    pub fn show_all_cols(&mut self) {
+        self.hidden_cols.clear();
+        self.rebuild_layout();
+    }
+
+    pub fn hidden_col_count(&self) -> usize {
+        self.hidden_cols.len()
+    }
+
+    pub fn visual_to_data_col(&self, visual_col_ix: usize) -> Option<usize> {
+        if self.transposed || visual_col_ix == 0 {
+            return None;
+        }
+        self.visible_data_cols.get(visual_col_ix - 1).copied()
+    }
+
+    fn rebuild_layout(&mut self) {
+        if self.transposed {
+            self.visible_data_cols = (0..self.result.columns.len()).collect();
+            self.columns = build_transposed_columns(&self.result, self.row_offset);
+        } else {
+            let mut ordered = Vec::with_capacity(self.result.columns.len());
+            for &fc in &self.frozen_cols {
+                if fc < self.result.columns.len() && !self.hidden_cols.contains(&fc) {
+                    ordered.push(fc);
+                }
+            }
+            for c in 0..self.result.columns.len() {
+                if !self.hidden_cols.contains(&c) && !ordered.contains(&c) {
+                    ordered.push(c);
+                }
+            }
+            self.visible_data_cols = ordered;
+            self.columns = build_columns(
+                &self.result,
+                self.row_offset,
+                &self.visible_data_cols,
+                &self.frozen_cols,
+            );
+        }
     }
 
     pub fn selection(&self) -> &CellSelection {
@@ -86,7 +164,35 @@ impl QueryTableDelegate {
     }
 }
 
-fn build_columns(result: &QueryResult, row_offset: usize) -> Vec<Column> {
+fn build_transposed_columns(result: &QueryResult, row_offset: usize) -> Vec<Column> {
+    if result.columns.is_empty() {
+        return Vec::new();
+    }
+    let max_col_name = result
+        .columns
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 32);
+    let shown_rows = result.rows.len().min(60);
+    let mut cols = Vec::with_capacity(shown_rows + 1);
+    cols.push(Column::new("tr-col-name", "Column").width(px((max_col_name as f32) * 8.5 + 36.0)));
+    for r in 0..shown_rows {
+        cols.push(
+            Column::new(format!("tr-row-{r}"), format!("Row {}", row_offset + r + 1))
+                .width(px(180.0)),
+        );
+    }
+    cols
+}
+
+fn build_columns(
+    result: &QueryResult,
+    row_offset: usize,
+    visible_cols: &[usize],
+    frozen_cols: &[usize],
+) -> Vec<Column> {
     if result.columns.is_empty() {
         return Vec::new();
     }
@@ -94,10 +200,13 @@ fn build_columns(result: &QueryResult, row_offset: usize) -> Vec<Column> {
     let max_row_num = row_offset.saturating_add(result.rows.len()).max(1);
     let row_digits = max_row_num.to_string().len();
     let gutter_width = px(((row_digits.max(2) as f32) * 8.5 + 24.0).clamp(44.0, 88.0));
-    let mut cols = Vec::with_capacity(result.columns.len() + 1);
+    let mut cols = Vec::with_capacity(visible_cols.len() + 1);
     cols.push(Column::new("row-num", "#").width(gutter_width).text_right());
 
-    for (ix, col) in result.columns.iter().enumerate() {
+    for &ix in visible_cols {
+        let Some(col) = result.columns.get(ix) else {
+            continue;
+        };
         let max_sample_len = result
             .rows
             .iter()
@@ -109,7 +218,12 @@ fn build_columns(result: &QueryResult, row_offset: usize) -> Vec<Column> {
         let chars = col.name.len().max(max_sample_len).clamp(8, 36);
         let width = px((chars as f32) * 8.5 + 36.0);
 
-        let mut column = Column::new(format!("col-{ix}"), col.name.clone())
+        let title = if frozen_cols.contains(&ix) {
+            format!("📌 {}", col.name)
+        } else {
+            col.name.clone()
+        };
+        let mut column = Column::new(format!("col-{ix}"), title)
             .width(width)
             .sortable();
 
@@ -150,7 +264,11 @@ impl TableDelegate for QueryTableDelegate {
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
-        self.result.rows.len()
+        if self.transposed {
+            self.result.columns.len()
+        } else {
+            self.result.rows.len()
+        }
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
@@ -164,10 +282,12 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if col_ix == 0 {
+        if self.transposed || col_ix == 0 {
             return;
         }
-        let data_col = col_ix - 1;
+        let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
+            return;
+        };
         self.sort_col = Some(data_col);
         self.sort_dir = sort;
         for (i, col) in self.columns.iter_mut().enumerate() {
@@ -208,6 +328,30 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.transposed {
+            let label = if col_ix == 0 {
+                "Column".to_string()
+            } else {
+                format!("Row {}", self.row_offset + col_ix)
+            };
+            return h_flex()
+                .w_full()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if col_ix == 0 {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .truncate()
+                        .child(label),
+                )
+                .into_any_element();
+        }
+
         if col_ix == 0 {
             return h_flex()
                 .w_full()
@@ -233,10 +377,13 @@ impl TableDelegate for QueryTableDelegate {
                 .into_any_element();
         }
 
-        let data_col = col_ix - 1;
+        let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
+            return h_flex().into_any_element();
+        };
         let Some(meta) = self.result.columns.get(data_col) else {
             return h_flex().into_any_element();
         };
+        let is_frozen = self.frozen_cols.contains(&data_col);
 
         let row_count = self.result.rows.len();
         let col_fully_selected = row_count > 0
@@ -266,6 +413,23 @@ impl TableDelegate for QueryTableDelegate {
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, ev: &MouseDownEvent, _, cx| {
+                    // Right-click header: Shift+Right-click hides column; Right-click toggles Freeze Left!
+                    if ev.modifiers.shift {
+                        table.delegate_mut().hide_col(data_col);
+                    } else {
+                        table.delegate_mut().toggle_freeze_col(data_col);
+                    }
+                    table.refresh(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .when(is_frozen, |row| {
+                row.child(div().text_xs().text_color(cx.theme().primary).child("📌"))
+            })
             .child(
                 div()
                     .text_xs()
@@ -295,6 +459,55 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.transposed {
+            if col_ix == 0 {
+                let col_meta = self.result.columns.get(row_ix);
+                let cname = col_meta.map(|m| m.name.clone()).unwrap_or_default();
+                let ctype = col_meta
+                    .map(|m| m.type_name.to_lowercase())
+                    .unwrap_or_default();
+                return h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(cname),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(ctype),
+                    )
+                    .into_any_element();
+            }
+            let src_row = col_ix - 1;
+            let src_col = row_ix;
+            let cell = self
+                .dirty_cells
+                .get(&(src_row, src_col))
+                .or_else(|| self.result.rows.get(src_row).and_then(|r| r.get(src_col)))
+                .unwrap_or(&CellValue::Null);
+            return div()
+                .w_full()
+                .text_xs()
+                .text_color(if matches!(cell, CellValue::Null) {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                })
+                .truncate()
+                .child(cell.display_text())
+                .into_any_element();
+        }
+
         if col_ix == 0 {
             let is_deleted = self.deleted_rows.contains(&row_ix);
             let col_count = self.result.columns.len();
@@ -362,7 +575,9 @@ impl TableDelegate for QueryTableDelegate {
                 .into_any_element();
         }
 
-        let data_col = col_ix - 1;
+        let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
+            return div().into_any_element();
+        };
         let is_deleted = self.deleted_rows.contains(&row_ix);
         let edited_val = self.dirty_cells.get(&(row_ix, data_col));
         let is_dirty = edited_val.is_some();
