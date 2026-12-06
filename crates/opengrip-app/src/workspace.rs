@@ -353,6 +353,8 @@ pub struct OpenGripWorkspace {
     export_include_headers: bool,
     export_delimiter: CsvDelimiter,
     export_selected_only: bool,
+    export_all_no_limit: bool,
+    export_is_fetching_all: bool,
     export_preview_editor: Entity<EditorState>,
 
     // P1: Flexible Layouts, Data Compare, DB Search & Keymaps
@@ -1018,6 +1020,8 @@ impl OpenGripWorkspace {
             export_include_headers: true,
             export_delimiter: CsvDelimiter::Comma,
             export_selected_only: false,
+            export_all_no_limit: false,
+            export_is_fetching_all: false,
             export_preview_editor,
             show_sidebar: true,
             left_tool_window: LeftToolWindow::Database,
@@ -5197,9 +5201,49 @@ impl OpenGripWorkspace {
         self.export_format = self.copy_format;
         self.export_include_headers = self.copy_include_headers;
         self.export_selected_only = has_multi_sel;
+        self.export_all_no_limit = false;
+        self.export_is_fetching_all = false;
         self.show_export_modal = true;
         self.refresh_export_preview(window, cx);
         cx.notify();
+    }
+
+    fn active_unlimited_export_sql(&self, cx: &App) -> Option<String> {
+        let tab = self.active_tab();
+        if tab.kind == TabKind::TableViewer {
+            if let Some(ref tbl) = tab.table_info {
+                let engine = self.active_engine();
+                let mut sql = format!(
+                    "SELECT * FROM {}",
+                    qualified_table(&tbl.schema, &tbl.name, engine)
+                );
+                let where_clause = tab.filter_where_input.read(cx).value().trim().to_string();
+                if !where_clause.is_empty() {
+                    sql.push_str(&format!(" WHERE {where_clause}"));
+                }
+                let order_clause = tab.filter_order_input.read(cx).value().trim().to_string();
+                if !order_clause.is_empty() {
+                    sql.push_str(&format!(" ORDER BY {order_clause}"));
+                }
+                return Some(sql);
+            }
+        }
+        tab.active_statement_result()
+            .map(|r| r.source_sql.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn format_query_result_for_export(
+        res: &opengrip_core::QueryResult,
+        use_custom: bool,
+        tpl: &(String, String, String),
+        opts: &ExportOptions,
+    ) -> String {
+        if use_custom {
+            res.render_custom_template(None, &tpl.0, &tpl.1, &tpl.2, None)
+        } else {
+            res.extract_formatted(None, opts)
+        }
     }
 
     fn refresh_export_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5277,7 +5321,76 @@ impl OpenGripWorkspace {
         (res.extract_formatted(sel, &opts), row_count)
     }
 
-    fn copy_from_export_modal(&mut self, cx: &mut Context<Self>) {
+    fn copy_from_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_is_fetching_all {
+            return;
+        }
+        if self.export_all_no_limit {
+            let Some(sql) = self.active_unlimited_export_sql(cx) else {
+                self.status_notice = Some("No query available to fetch all rows".into());
+                cx.notify();
+                return;
+            };
+            let Some(driver) = self.active_driver() else {
+                self.status_notice =
+                    Some("Connect to the database first to export all rows".into());
+                cx.notify();
+                return;
+            };
+            let use_custom = self.export_use_custom_template;
+            let tpl = (
+                self.export_tpl_header.read(cx).value().to_string(),
+                self.export_tpl_row.read(cx).value().to_string(),
+                self.export_tpl_footer.read(cx).value().to_string(),
+            );
+            let opts = self.build_export_options(
+                self.export_format,
+                self.export_include_headers,
+                self.export_delimiter,
+                None,
+            );
+            let fmt_label = self.export_format.label();
+            self.export_is_fetching_all = true;
+            self.status_notice =
+                Some("Fetching all rows (no limit) for clipboard export...".into());
+            cx.notify();
+
+            let rx = runtime::spawn_db(async move {
+                let res = driver.execute_query(&sql, usize::MAX).await?;
+                let row_count = res.rows.len();
+                let payload = OpenGripWorkspace::format_query_result_for_export(
+                    &res, use_custom, &tpl, &opts,
+                );
+                Ok::<_, opengrip_core::DbError>((payload, row_count))
+            });
+
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(outcome) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    ws.export_is_fetching_all = false;
+                    match outcome {
+                        Ok((payload, row_count)) => {
+                            if !payload.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(payload));
+                            }
+                            ws.show_export_modal = false;
+                            ws.status_notice = Some(format!(
+                                "Copied all {row_count} row(s) (no limit) as {fmt_label}"
+                            ));
+                        }
+                        Err(err) => {
+                            ws.status_notice = Some(format!("Unlimited export failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let (payload, row_count) = self.build_full_export_payload(cx);
         if payload.is_empty() {
             return;
@@ -5292,8 +5405,7 @@ impl OpenGripWorkspace {
     }
 
     fn save_from_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (payload, row_count) = self.build_full_export_payload(cx);
-        if payload.is_empty() {
+        if self.export_is_fetching_all {
             return;
         }
         let (_, table_name) = self.active_export_table_meta();
@@ -5301,6 +5413,86 @@ impl OpenGripWorkspace {
         let fmt_label = self.export_format.label();
         let suggested = format!("{table_name}.{ext}");
         let dir = self.scripts_dir.clone();
+
+        if self.export_all_no_limit {
+            let Some(sql) = self.active_unlimited_export_sql(cx) else {
+                self.status_notice = Some("No query available to fetch all rows".into());
+                cx.notify();
+                return;
+            };
+            let Some(driver) = self.active_driver() else {
+                self.status_notice =
+                    Some("Connect to the database first to export all rows".into());
+                cx.notify();
+                return;
+            };
+            let use_custom = self.export_use_custom_template;
+            let tpl = (
+                self.export_tpl_header.read(cx).value().to_string(),
+                self.export_tpl_row.read(cx).value().to_string(),
+                self.export_tpl_footer.read(cx).value().to_string(),
+            );
+            let opts = self.build_export_options(
+                self.export_format,
+                self.export_include_headers,
+                self.export_delimiter,
+                None,
+            );
+            let path_rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(path))) = path_rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    ws.export_is_fetching_all = true;
+                    ws.status_notice =
+                        Some("Fetching all rows (no limit) and writing file...".into());
+                    cx.notify();
+                });
+
+                let db_rx = runtime::spawn_db(async move {
+                    let res = driver.execute_query(&sql, usize::MAX).await?;
+                    let row_count = res.rows.len();
+                    let payload = OpenGripWorkspace::format_query_result_for_export(
+                        &res, use_custom, &tpl, &opts,
+                    );
+                    Ok::<_, opengrip_core::DbError>((payload, row_count))
+                });
+
+                let Ok(outcome) = db_rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    ws.export_is_fetching_all = false;
+                    match outcome {
+                        Ok((payload, row_count)) => match std::fs::write(&path, payload) {
+                            Ok(()) => {
+                                ws.show_export_modal = false;
+                                ws.status_notice = Some(format!(
+                                    "Saved all {row_count} row(s) (no limit) as {fmt_label} to {}",
+                                    path.display()
+                                ));
+                            }
+                            Err(err) => {
+                                ws.status_notice = Some(format!("Export write failed: {err}"));
+                            }
+                        },
+                        Err(err) => {
+                            ws.status_notice = Some(format!("Unlimited export failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let (payload, row_count) = self.build_full_export_payload(cx);
+        if payload.is_empty() {
+            return;
+        }
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
 
         cx.spawn_in(window, async move |this, cx| {
@@ -11279,6 +11471,8 @@ impl OpenGripWorkspace {
         };
         let (_, table_name) = self.active_export_table_meta();
         let has_sel = sel_count > 0;
+        let can_export_unlimited =
+            self.active_driver().is_some() && self.active_unlimited_export_sql(cx).is_some();
         let show_delimiter = self.export_format == DataExtractorFormat::Csv;
         let show_headers_opt = matches!(
             self.export_format,
@@ -11388,9 +11582,15 @@ impl OpenGripWorkspace {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{total_rows} row(s) × {total_cols} col(s) · Live preview of first 25 rows"
-                                            )),
+                                            .child(if self.export_all_no_limit {
+                                                format!(
+                                                    "All matching rows (no limit · re-runs query on export) × {total_cols} col(s) · Preview of first 25 loaded rows"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{total_rows} loaded row(s) × {total_cols} col(s) · Live preview of first 25 rows"
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
@@ -11491,20 +11691,47 @@ impl OpenGripWorkspace {
                                                     .child("SCOPE:"),
                                             )
                                             .child(
-                                                Button::new("exp-scope-all")
+                                                Button::new("exp-scope-loaded")
                                                     .xsmall()
-                                                    .with_variant(if !self.export_selected_only {
-                                                        ButtonVariant::Primary
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    })
-                                                    .label(format!("All Rows ({total_rows})"))
+                                                    .with_variant(
+                                                        if !self.export_selected_only
+                                                            && !self.export_all_no_limit
+                                                        {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                    )
+                                                    .label(format!("Loaded ({total_rows})"))
                                                     .on_click(cx.listener(|ws, _, window, cx| {
                                                         ws.export_selected_only = false;
+                                                        ws.export_all_no_limit = false;
                                                         ws.refresh_export_preview(window, cx);
                                                         cx.notify();
                                                     })),
                                             )
+                                            .when(can_export_unlimited, |row| {
+                                                row.child(
+                                                    Button::new("exp-scope-unlimited")
+                                                        .xsmall()
+                                                        .with_variant(if self.export_all_no_limit {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        })
+                                                        .label("All Rows (No Limit)")
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.export_selected_only = false;
+                                                                ws.export_all_no_limit = true;
+                                                                ws.refresh_export_preview(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .when(has_sel, |row| {
                                                 let lbl = sel_summary
                                                     .clone()
@@ -11522,6 +11749,7 @@ impl OpenGripWorkspace {
                                                         .on_click(cx.listener(
                                                             |ws, _, window, cx| {
                                                                 ws.export_selected_only = true;
+                                                                ws.export_all_no_limit = false;
                                                                 ws.refresh_export_preview(
                                                                     window, cx,
                                                                 );
@@ -11625,16 +11853,24 @@ impl OpenGripWorkspace {
                                         Button::new("exp-copy-clip")
                                             .secondary()
                                             .small()
-                                            .label("Copy to Clipboard")
-                                            .on_click(cx.listener(|ws, _, _, cx| {
-                                                ws.copy_from_export_modal(cx);
+                                            .label(if self.export_is_fetching_all {
+                                                "Exporting..."
+                                            } else {
+                                                "Copy to Clipboard"
+                                            })
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.copy_from_export_modal(window, cx);
                                             })),
                                     )
                                     .child(
                                         Button::new("exp-save-file")
                                             .primary()
                                             .small()
-                                            .label("Save to File...")
+                                            .label(if self.export_is_fetching_all {
+                                                "Exporting..."
+                                            } else {
+                                                "Save to File..."
+                                            })
                                             .on_click(cx.listener(|ws, _, window, cx| {
                                                 ws.save_from_export_modal(window, cx);
                                             })),
