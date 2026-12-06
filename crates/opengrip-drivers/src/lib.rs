@@ -41,7 +41,30 @@ pub use sqlite::SqliteDriver;
 pub use ssh::SshTunnel;
 
 use opengrip_core::{ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Shared fan-out registry for streaming real-time server logs to active UI subscribers.
+pub type LiveMessageSubscribers = Arc<Mutex<Vec<std::sync::mpsc::Sender<String>>>>;
+
+pub fn new_live_subscribers() -> LiveMessageSubscribers {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+pub fn subscribe_live(subs: &LiveMessageSubscribers) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut guard) = subs.lock() {
+        guard.push(tx);
+    }
+    rx
+}
+
+pub fn emit_live_message(subs: &LiveMessageSubscribers, msg: impl Into<String>) -> String {
+    let text = msg.into();
+    if let Ok(mut guard) = subs.lock() {
+        guard.retain(|tx| tx.send(text.clone()).is_ok());
+    }
+    text
+}
 
 /// Connect to SQLite, PostgreSQL, MySQL, DuckDB, or ClickHouse using a unified `ConnectionConfig`.
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver>, DbError> {

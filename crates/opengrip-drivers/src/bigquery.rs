@@ -1,5 +1,6 @@
 //! Pure-Rust Google BigQuery REST API v2 driver over `hyper` + `hyper-rustls`.
 
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -21,6 +22,7 @@ pub struct BigQueryDriver {
     project_id: String,
     dataset: String,
     token: String,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl BigQueryDriver {
@@ -44,6 +46,7 @@ impl BigQueryDriver {
             project_id,
             dataset,
             token,
+            live_subscribers: new_live_subscribers(),
         })
     }
 
@@ -119,6 +122,10 @@ impl DatabaseDriver for BigQueryDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -230,13 +237,45 @@ impl DatabaseDriver for BigQueryDriver {
             }
         }
 
+        let mut messages = Vec::new();
+        if let Some(job_id) = val.pointer("/jobReference/jobId").and_then(Value::as_str) {
+            let bytes = val
+                .get("totalBytesProcessed")
+                .and_then(Value::as_str)
+                .unwrap_or("0");
+            let cached = val
+                .get("cacheHit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            messages.push(emit_live_message(
+                &self.live_subscribers,
+                format!("[BIGQUERY] job={job_id} · bytes_processed={bytes} · cache_hit={cached}"),
+            ));
+        }
+        if let Some(dml) = val.get("numDmlAffectedRows").and_then(Value::as_str) {
+            messages.push(emit_live_message(
+                &self.live_subscribers,
+                format!("[INFO] DML affected rows: {dml}"),
+            ));
+        }
+        if let Some(errors) = val.get("errors").and_then(Value::as_array) {
+            for e in errors {
+                if let Some(msg) = e.get("message").and_then(Value::as_str) {
+                    messages.push(emit_live_message(
+                        &self.live_subscribers,
+                        format!("[WARNING] {msg}"),
+                    ));
+                }
+            }
+        }
+
         Ok(QueryResult {
             columns,
             rows,
             rows_affected: None,
             elapsed_ms,
             truncated: false,
-            messages: Vec::new(),
+            messages,
         })
     }
 

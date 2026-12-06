@@ -1,3 +1,4 @@
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use base64::Engine as _;
 use http_body_util::{BodyExt as _, Full};
@@ -29,6 +30,14 @@ pub struct ClickHouseDriver {
     user: String,
     password: String,
     client: HttpClient,
+    live_subscribers: LiveMessageSubscribers,
+}
+
+#[derive(Deserialize)]
+struct ChStats {
+    elapsed: Option<f64>,
+    rows_read: Option<u64>,
+    bytes_read: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +51,8 @@ struct ChMeta {
 struct ChJsonCompact {
     meta: Vec<ChMeta>,
     data: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    statistics: Option<ChStats>,
 }
 
 impl ClickHouseDriver {
@@ -76,6 +87,7 @@ impl ClickHouseDriver {
             user: user.clone(),
             password: password.clone(),
             client,
+            live_subscribers: new_live_subscribers(),
         })
     }
 
@@ -110,6 +122,16 @@ impl ClickHouseDriver {
             .map_err(|e| DbError::ConnectionFailed(format!("ClickHouse HTTP error: {e}")))?;
 
         let status = resp.status();
+        let ch_query_id = resp
+            .headers()
+            .get("x-clickhouse-query-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let ch_summary = resp
+            .headers()
+            .get("x-clickhouse-summary")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body_bytes = resp
             .into_body()
             .collect()
@@ -123,6 +145,17 @@ impl ClickHouseDriver {
                 "ClickHouse ({status}): {}",
                 body.trim()
             )));
+        }
+
+        if let Some(qid) = ch_query_id {
+            let summary_part = ch_summary
+                .as_deref()
+                .map(|s| format!(" · summary={s}"))
+                .unwrap_or_default();
+            emit_live_message(
+                &self.live_subscribers,
+                format!("[CLICKHOUSE] query_id={qid}{summary_part}"),
+            );
         }
 
         Ok(body)
@@ -153,6 +186,10 @@ impl DatabaseDriver for ClickHouseDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -309,13 +346,26 @@ impl DatabaseDriver for ClickHouseDriver {
             .map(|row| row.into_iter().map(decode_json_cell).collect())
             .collect();
 
+        let mut messages = Vec::new();
+        if let Some(st) = parsed.statistics {
+            messages.push(emit_live_message(
+                &self.live_subscribers,
+                format!(
+                    "[CLICKHOUSE] rows_read={} · bytes_read={} · elapsed={:.3}s",
+                    st.rows_read.unwrap_or(0),
+                    st.bytes_read.unwrap_or(0),
+                    st.elapsed.unwrap_or(0.0),
+                ),
+            ));
+        }
+
         Ok(QueryResult {
             columns,
             rows,
             rows_affected: None,
             elapsed_ms: start.elapsed().as_millis() as u64,
             truncated,
-            messages: Vec::new(),
+            messages,
         })
     }
 

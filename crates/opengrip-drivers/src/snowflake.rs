@@ -1,5 +1,6 @@
 //! Pure-Rust Snowflake SQL REST API v2 driver over `hyper` + `hyper-rustls`.
 
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -23,6 +24,7 @@ pub struct SnowflakeDriver {
     database: String,
     schema: String,
     token: String,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl SnowflakeDriver {
@@ -60,6 +62,7 @@ impl SnowflakeDriver {
             database,
             schema,
             token,
+            live_subscribers: new_live_subscribers(),
         })
     }
 
@@ -130,6 +133,10 @@ impl DatabaseDriver for SnowflakeDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -253,13 +260,45 @@ impl DatabaseDriver for SnowflakeDriver {
             }
         }
 
+        let mut messages = Vec::new();
+        if let Some(msg) = val.get("message").and_then(Value::as_str) {
+            if !msg.trim().is_empty() {
+                messages.push(emit_live_message(
+                    &self.live_subscribers,
+                    format!("[SNOWFLAKE] {msg}"),
+                ));
+            }
+        }
+        if let Some(handle) = val.get("statementHandle").and_then(Value::as_str) {
+            messages.push(emit_live_message(
+                &self.live_subscribers,
+                format!("[INFO] Statement handle: {handle}"),
+            ));
+        }
+        if let Some(stats) = val.get("stats").and_then(Value::as_object) {
+            let mut parts = Vec::new();
+            for (k, v) in stats {
+                if let Some(n) = v.as_i64() {
+                    if n != 0 {
+                        parts.push(format!("{k}={n}"));
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                messages.push(emit_live_message(
+                    &self.live_subscribers,
+                    format!("[STATS] {}", parts.join(", ")),
+                ));
+            }
+        }
+
         Ok(QueryResult {
             columns,
             rows,
             rows_affected: None,
             elapsed_ms,
             truncated,
-            messages: Vec::new(),
+            messages,
         })
     }
 

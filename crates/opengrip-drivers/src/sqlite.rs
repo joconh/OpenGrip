@@ -1,3 +1,4 @@
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
@@ -17,6 +18,7 @@ pub struct SqliteDriver {
     conn: Arc<Mutex<Connection>>,
     interrupt: Arc<rusqlite::InterruptHandle>,
     in_manual_tx: Arc<AtomicBool>,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl SqliteDriver {
@@ -54,6 +56,7 @@ impl SqliteDriver {
             conn: Arc::new(Mutex::new(conn)),
             interrupt,
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers: new_live_subscribers(),
         })
     }
 
@@ -85,6 +88,10 @@ impl DatabaseDriver for SqliteDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
@@ -355,6 +362,7 @@ impl DatabaseDriver for SqliteDriver {
 
         let conn = Arc::clone(&self.conn);
         let sql_owned = trimmed.to_string();
+        let live_subscribers = Arc::clone(&self.live_subscribers);
 
         tokio::task::spawn_blocking(move || {
             let start = Instant::now();
@@ -367,10 +375,19 @@ impl DatabaseDriver for SqliteDriver {
 
             if col_count == 0 {
                 let affected = stmt.execute([]).map_err(map_sqlite_err)? as u64;
-                return Ok(QueryResult::command_ok(
-                    affected,
-                    start.elapsed().as_millis() as u64,
-                ));
+                let elapsed = start.elapsed().as_millis() as u64;
+                let last_id = guard.last_insert_rowid();
+                let mut messages = Vec::new();
+                let upper = sql_owned.trim_start().to_ascii_uppercase();
+                let detail = if upper.starts_with("INSERT") && last_id > 0 {
+                    format!(
+                        "[SQLITE] {affected} row(s) affected · last_insert_rowid={last_id} · {elapsed} ms"
+                    )
+                } else {
+                    format!("[SQLITE] Command completed ({affected} row(s) affected · {elapsed} ms)")
+                };
+                messages.push(emit_live_message(&live_subscribers, detail));
+                return Ok(QueryResult::command_ok(affected, elapsed).with_messages(messages));
             }
 
             let columns: Vec<ColumnMeta> = stmt

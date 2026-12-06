@@ -1,4 +1,5 @@
 use crate::ssh::SshTunnel;
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
@@ -18,6 +19,7 @@ pub struct OracleDriver {
     schema_owner: String,
     conn: Arc<Mutex<OracleConnection>>,
     in_manual_tx: Arc<AtomicBool>,
+    live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<SshTunnel>,
 }
 
@@ -63,7 +65,10 @@ impl OracleDriver {
                 .set_credentials(&user_clone, &pass_clone)
                 .set_connect_string(&connect_str)
                 .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-            oracledb::connect(cfg).map_err(|e| DbError::ConnectionFailed(e.to_string()))
+            let c = oracledb::connect(cfg).map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            // Enable Oracle DBMS_OUTPUT buffer so PL/SQL `DBMS_OUTPUT.PUT_LINE(...)` logs are captured.
+            let _ = c.execute("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[]);
+            Ok::<_, DbError>(c)
         })
         .await
         .map_err(|e| DbError::ConnectionFailed(e.to_string()))??;
@@ -74,6 +79,7 @@ impl OracleDriver {
             schema_owner,
             conn: Arc::new(Mutex::new(conn)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers: new_live_subscribers(),
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -91,6 +97,10 @@ impl DatabaseDriver for OracleDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -463,6 +473,7 @@ impl DatabaseDriver for OracleDriver {
         let cleaned = normalize_oracle_sql(trimmed);
         let conn = Arc::clone(&self.conn);
         let in_manual_tx = self.in_manual_tx.load(Ordering::SeqCst);
+        let live_subscribers = Arc::clone(&self.live_subscribers);
 
         tokio::task::spawn_blocking(move || {
             let start = Instant::now();
@@ -489,7 +500,9 @@ impl DatabaseDriver for OracleDriver {
                 let cursor = guard
                     .query(&cleaned, &[])
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                collect_cursor(cursor, max_rows, start)
+                let mut res = collect_cursor(cursor, max_rows, start)?;
+                res.messages = drain_oracle_dbms_output(&guard, &live_subscribers);
+                Ok(res)
             } else {
                 let exec_res = guard
                     .execute(&cleaned, &[])
@@ -499,10 +512,12 @@ impl DatabaseDriver for OracleDriver {
                         .commit()
                         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
                 }
+                let messages = drain_oracle_dbms_output(&guard, &live_subscribers);
                 Ok(QueryResult::command_ok(
                     exec_res.rows_affected(),
                     start.elapsed().as_millis() as u64,
-                ))
+                )
+                .with_messages(messages))
             }
         })
         .await
@@ -687,6 +702,28 @@ impl DatabaseDriver for OracleDriver {
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
+}
+
+/// Drain Oracle `DBMS_OUTPUT` buffer lines (populated by `DBMS_OUTPUT.PUT_LINE(...)`).
+fn drain_oracle_dbms_output(
+    conn: &OracleConnection,
+    live_subscribers: &LiveMessageSubscribers,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    // Query buffered lines using standard SYS.DBMS_OUTPUT.GET_LINES via a pipelined/table helper if available,
+    // or fallback to single-line anonymous cursor fetch.
+    let fetch_sql = "SELECT COLUMN_VALUE FROM TABLE(SYS.DBMS_OUTPUT.GET_LINES_TABLE())";
+    if let Ok(cursor) = conn.query(fetch_sql, &[]) {
+        for row in cursor.flatten() {
+            if let Ok(Some(line)) = row.get::<Option<String>>(0) {
+                messages.push(emit_live_message(
+                    live_subscribers,
+                    format!("[DBMS_OUTPUT] {line}"),
+                ));
+            }
+        }
+    }
+    messages
 }
 
 /// Strip trailing semicolons from single Oracle SQL statements while keeping PL/SQL blocks intact.

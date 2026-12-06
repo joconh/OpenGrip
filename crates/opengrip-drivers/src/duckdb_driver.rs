@@ -1,3 +1,4 @@
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use duckdb::types::ValueRef;
 use duckdb::{AccessMode, Config, Connection};
@@ -17,6 +18,7 @@ pub struct DuckDbDriver {
     read_only: bool,
     conn: Arc<Mutex<Connection>>,
     in_manual_tx: Arc<AtomicBool>,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl DuckDbDriver {
@@ -48,6 +50,7 @@ impl DuckDbDriver {
             read_only: config.read_only,
             conn: Arc::new(Mutex::new(conn)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers: new_live_subscribers(),
         })
     }
 }
@@ -64,6 +67,10 @@ impl DatabaseDriver for DuckDbDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -294,6 +301,7 @@ impl DatabaseDriver for DuckDbDriver {
 
         let conn = Arc::clone(&self.conn);
         let sql_owned = trimmed.to_string();
+        let live_subscribers = Arc::clone(&self.live_subscribers);
 
         tokio::task::spawn_blocking(move || {
             let start = Instant::now();
@@ -312,10 +320,12 @@ impl DatabaseDriver for DuckDbDriver {
             let col_count = rows_cursor.as_ref().map(|s| s.column_count()).unwrap_or(0);
 
             if col_count == 0 {
-                return Ok(QueryResult::command_ok(
-                    0,
-                    start.elapsed().as_millis() as u64,
-                ));
+                let elapsed = start.elapsed().as_millis() as u64;
+                let msg = emit_live_message(
+                    &live_subscribers,
+                    format!("[DUCKDB] Statement executed cleanly ({elapsed} ms)"),
+                );
+                return Ok(QueryResult::command_ok(0, elapsed).with_messages(vec![msg]));
             }
 
             let columns: Vec<ColumnMeta> = rows_cursor

@@ -1,10 +1,12 @@
 //! Pure-Rust RESP2/RESP3 Redis driver over `tokio::net::TcpStream`.
 
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
     EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
 };
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -120,8 +122,9 @@ pub struct RedisDriver {
     read_only: bool,
     host: String,
     port: u16,
-    db_index: u8,
+    db_index: AtomicU8,
     password: String,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl RedisDriver {
@@ -140,8 +143,9 @@ impl RedisDriver {
             read_only: config.read_only,
             host,
             port,
-            db_index,
+            db_index: AtomicU8::new(db_index),
             password,
+            live_subscribers: new_live_subscribers(),
         };
         // Verify connectivity via PING
         let resp = drv.send_command(&["PING".to_string()]).await?;
@@ -149,6 +153,10 @@ impl RedisDriver {
             return Err(DbError::ConnectionFailed(format!("Redis PING failed: {e}")));
         }
         Ok(drv)
+    }
+
+    fn active_db(&self) -> u8 {
+        self.db_index.load(Ordering::SeqCst)
     }
 
     async fn send_command(&self, args: &[String]) -> Result<RespValue, DbError> {
@@ -169,8 +177,9 @@ impl RedisDriver {
                 return Err(DbError::ConnectionFailed(format!("Redis AUTH failed: {e}")));
             }
         }
-        if self.db_index > 0 {
-            let sel = encode_resp_command(&["SELECT".to_string(), self.db_index.to_string()]);
+        let db = self.active_db();
+        if db > 0 {
+            let sel = encode_resp_command(&["SELECT".to_string(), db.to_string()]);
             write_half
                 .write_all(&sel)
                 .await
@@ -189,6 +198,258 @@ impl RedisDriver {
             .map_err(|e| DbError::QueryFailed(format!("Redis flush failed: {e}")))?;
         read_resp_value(&mut reader).await
     }
+
+    /// Type-aware key inspection (DataGrip-style): checks `TYPE` + `TTL` and fetches
+    /// `GET` / `HGETALL` / `LRANGE` / `SMEMBERS` / `ZRANGE WITHSCORES` / `XRANGE`.
+    async fn inspect_key(&self, key: &str, limit: usize) -> Result<QueryResult, DbError> {
+        let started = Instant::now();
+        let key_type = match self.send_command(&["TYPE".into(), key.to_string()]).await? {
+            RespValue::SimpleString(s) => s.to_ascii_lowercase(),
+            RespValue::BulkString(Some(s)) => s.to_ascii_lowercase(),
+            _ => "none".to_string(),
+        };
+        let ttl = match self.send_command(&["TTL".into(), key.to_string()]).await {
+            Ok(RespValue::Integer(t)) => t,
+            _ => -1,
+        };
+        let ttl_str = if ttl < 0 {
+            "∞ (no expiry)".to_string()
+        } else {
+            format!("{ttl}s")
+        };
+
+        let log_line = emit_live_message(
+            &self.live_subscribers,
+            format!("[REDIS] key=\"{key}\" · type={key_type} · ttl={ttl_str}"),
+        );
+
+        let end_idx = limit.saturating_sub(1).to_string();
+        match key_type.as_str() {
+            "none" => Ok(
+                QueryResult::command_ok(0, started.elapsed().as_millis() as u64)
+                    .with_messages(vec![log_line]),
+            ),
+            "hash" => {
+                let resp = self
+                    .send_command(&["HGETALL".into(), key.to_string()])
+                    .await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let mut rows = Vec::new();
+                if let RespValue::Array(items) = resp {
+                    for pair in items.chunks(2).take(limit) {
+                        let f = pair.first().map(RespValue::as_display).unwrap_or_default();
+                        let v = pair.get(1).map(RespValue::as_display).unwrap_or_default();
+                        rows.push(vec![CellValue::Text(f.into()), CellValue::Text(v.into())]);
+                    }
+                }
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnMeta {
+                            name: "field".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(false),
+                        },
+                        ColumnMeta {
+                            name: "value".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(true),
+                        },
+                    ],
+                    rows,
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![log_line],
+                })
+            }
+            "list" => {
+                let resp = self
+                    .send_command(&["LRANGE".into(), key.to_string(), "0".into(), end_idx])
+                    .await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let mut rows = Vec::new();
+                if let RespValue::Array(items) = resp {
+                    for (idx, item) in items.into_iter().take(limit).enumerate() {
+                        rows.push(vec![
+                            CellValue::Int(idx as i64),
+                            CellValue::Text(item.as_display().into()),
+                        ]);
+                    }
+                }
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnMeta {
+                            name: "index".into(),
+                            type_name: "INT".into(),
+                            nullable: Some(false),
+                        },
+                        ColumnMeta {
+                            name: "value".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(true),
+                        },
+                    ],
+                    rows,
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![log_line],
+                })
+            }
+            "set" => {
+                let resp = self
+                    .send_command(&["SMEMBERS".into(), key.to_string()])
+                    .await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let mut rows = Vec::new();
+                if let RespValue::Array(items) = resp {
+                    for item in items.into_iter().take(limit) {
+                        rows.push(vec![CellValue::Text(item.as_display().into())]);
+                    }
+                }
+                Ok(QueryResult {
+                    columns: vec![ColumnMeta {
+                        name: "member".into(),
+                        type_name: "STRING".into(),
+                        nullable: Some(false),
+                    }],
+                    rows,
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![log_line],
+                })
+            }
+            "zset" => {
+                let resp = self
+                    .send_command(&[
+                        "ZRANGE".into(),
+                        key.to_string(),
+                        "0".into(),
+                        end_idx,
+                        "WITHSCORES".into(),
+                    ])
+                    .await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let mut rows = Vec::new();
+                if let RespValue::Array(items) = resp {
+                    for pair in items.chunks(2).take(limit) {
+                        let m = pair.first().map(RespValue::as_display).unwrap_or_default();
+                        let s = pair.get(1).map(RespValue::as_display).unwrap_or_default();
+                        rows.push(vec![CellValue::Text(m.into()), CellValue::Text(s.into())]);
+                    }
+                }
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnMeta {
+                            name: "member".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(false),
+                        },
+                        ColumnMeta {
+                            name: "score".into(),
+                            type_name: "DOUBLE".into(),
+                            nullable: Some(false),
+                        },
+                    ],
+                    rows,
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![log_line],
+                })
+            }
+            "stream" => {
+                let resp = self
+                    .send_command(&[
+                        "XRANGE".into(),
+                        key.to_string(),
+                        "-".into(),
+                        "+".into(),
+                        "COUNT".into(),
+                        limit.to_string(),
+                    ])
+                    .await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let mut rows = Vec::new();
+                if let RespValue::Array(entries) = resp {
+                    for entry in entries.into_iter().take(limit) {
+                        if let RespValue::Array(parts) = entry {
+                            let id = parts.first().map(RespValue::as_display).unwrap_or_default();
+                            let body = parts.get(1).map(RespValue::as_display).unwrap_or_default();
+                            rows.push(vec![
+                                CellValue::Text(id.into()),
+                                CellValue::Text(body.into()),
+                            ]);
+                        }
+                    }
+                }
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnMeta {
+                            name: "id".into(),
+                            type_name: "STREAM_ID".into(),
+                            nullable: Some(false),
+                        },
+                        ColumnMeta {
+                            name: "fields".into(),
+                            type_name: "JSON".into(),
+                            nullable: Some(true),
+                        },
+                    ],
+                    rows,
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![log_line],
+                })
+            }
+            _ => {
+                let resp = self.send_command(&["GET".into(), key.to_string()]).await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let val_str = resp.as_display();
+                let cell = if val_str.starts_with('{') || val_str.starts_with('[') {
+                    CellValue::Json(val_str.into())
+                } else {
+                    CellValue::Text(val_str.into())
+                };
+                Ok(QueryResult {
+                    columns: vec![
+                        ColumnMeta {
+                            name: "key".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(false),
+                        },
+                        ColumnMeta {
+                            name: "type".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(false),
+                        },
+                        ColumnMeta {
+                            name: "ttl".into(),
+                            type_name: "STRING".into(),
+                            nullable: Some(true),
+                        },
+                        ColumnMeta {
+                            name: "value".into(),
+                            type_name: "TEXT".into(),
+                            nullable: Some(true),
+                        },
+                    ],
+                    rows: vec![vec![
+                        CellValue::Text(key.to_string().into()),
+                        CellValue::Text(key_type.into()),
+                        CellValue::Text(ttl_str.into()),
+                        cell,
+                    ]],
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![log_line],
+                })
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -205,29 +466,105 @@ impl DatabaseDriver for RedisDriver {
         self.read_only
     }
 
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
+    }
+
+    async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        let mut dbs: Vec<String> = (0..16).map(|i| format!("db{i}")).collect();
+        if let Ok(RespValue::BulkString(Some(info))) =
+            self.send_command(&["INFO".into(), "keyspace".into()]).await
+        {
+            for line in info.lines() {
+                if let Some((db_name, _)) = line.split_once(':') {
+                    if db_name.starts_with("db") && !dbs.iter().any(|d| d == db_name) {
+                        dbs.push(db_name.to_string());
+                    }
+                }
+            }
+        }
+        Ok(dbs)
+    }
+
+    fn current_database(&self) -> Option<String> {
+        Some(format!("db{}", self.active_db()))
+    }
+
+    async fn switch_database(&self, database: &str) -> Result<(), DbError> {
+        let trimmed = database.trim();
+        let num_str = trimmed.strip_prefix("db").unwrap_or(trimmed);
+        let idx: u8 = num_str.parse().map_err(|_| {
+            DbError::InvalidConfig(format!("Invalid Redis database index: {database}"))
+        })?;
+        self.db_index.store(idx, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn test_connection(&self) -> Result<(), DbError> {
         self.send_command(&["PING".to_string()]).await?;
         Ok(())
     }
 
     async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+        let db_name = format!("db{}", self.active_db());
         let resp = self
-            .send_command(&["SCAN".into(), "0".into(), "COUNT".into(), "100".into()])
+            .send_command(&["SCAN".into(), "0".into(), "COUNT".into(), "200".into()])
             .await?;
 
-        let mut tables = Vec::new();
+        let mut key_names = Vec::new();
         if let RespValue::Array(parts) = resp {
             if let Some(RespValue::Array(keys)) = parts.get(1) {
                 for k in keys {
-                    let key_name = k.as_display();
-                    tables.push(TableInfo {
-                        schema: format!("db{}", self.db_index),
-                        name: key_name,
-                        kind: TableKind::Table,
-                        columns: vec![
+                    key_names.push(k.as_display());
+                }
+            }
+        }
+        key_names.sort();
+
+        let mut tables = Vec::new();
+        for key_name in key_names {
+            let key_type = match self.send_command(&["TYPE".into(), key_name.clone()]).await {
+                Ok(RespValue::SimpleString(s)) => s.to_ascii_uppercase(),
+                Ok(RespValue::BulkString(Some(s))) => s.to_ascii_uppercase(),
+                _ => "STRING".to_string(),
+            };
+            let ttl = match self.send_command(&["TTL".into(), key_name.clone()]).await {
+                Ok(RespValue::Integer(t)) if t >= 0 => format!("TTL {t}s"),
+                _ => "TTL ∞".to_string(),
+            };
+
+            let (columns, row_estimate) = match key_type.as_str() {
+                "HASH" => {
+                    let mut cols = Vec::new();
+                    if let Ok(RespValue::Array(fields)) =
+                        self.send_command(&["HKEYS".into(), key_name.clone()]).await
+                    {
+                        let count = fields.len() as i64;
+                        for f in fields.into_iter().take(50) {
+                            cols.push(ColumnInfo {
+                                name: f.as_display(),
+                                data_type: "FIELD".into(),
+                                nullable: true,
+                                is_primary_key: false,
+                                default_value: None,
+                                comment: None,
+                            });
+                        }
+                        (cols, Some(count))
+                    } else {
+                        (Vec::new(), None)
+                    }
+                }
+                "LIST" => {
+                    let len = match self.send_command(&["LLEN".into(), key_name.clone()]).await {
+                        Ok(RespValue::Integer(n)) if n >= 0 => Some(n),
+                        _ => None,
+                    };
+                    (
+                        vec![
                             ColumnInfo {
-                                name: "key".into(),
-                                data_type: "STRING".into(),
+                                name: "index".into(),
+                                data_type: "INT".into(),
                                 nullable: false,
                                 is_primary_key: true,
                                 default_value: None,
@@ -235,24 +572,88 @@ impl DatabaseDriver for RedisDriver {
                             },
                             ColumnInfo {
                                 name: "value".into(),
-                                data_type: "REDIS".into(),
+                                data_type: "LIST_ITEM".into(),
                                 nullable: true,
                                 is_primary_key: false,
                                 default_value: None,
                                 comment: None,
                             },
                         ],
-                        foreign_keys: vec![],
-                        indexes: vec![],
-                        triggers: vec![],
-                        row_estimate: None,
-                        comment: None,
-                    });
+                        len,
+                    )
                 }
-            }
+                "SET" => {
+                    let len = match self.send_command(&["SCARD".into(), key_name.clone()]).await {
+                        Ok(RespValue::Integer(n)) if n >= 0 => Some(n),
+                        _ => None,
+                    };
+                    (
+                        vec![ColumnInfo {
+                            name: "member".into(),
+                            data_type: "SET_MEMBER".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        }],
+                        len,
+                    )
+                }
+                "ZSET" => {
+                    let len = match self.send_command(&["ZCARD".into(), key_name.clone()]).await {
+                        Ok(RespValue::Integer(n)) if n >= 0 => Some(n),
+                        _ => None,
+                    };
+                    (
+                        vec![
+                            ColumnInfo {
+                                name: "member".into(),
+                                data_type: "ZSET_MEMBER".into(),
+                                nullable: false,
+                                is_primary_key: true,
+                                default_value: None,
+                                comment: None,
+                            },
+                            ColumnInfo {
+                                name: "score".into(),
+                                data_type: "DOUBLE".into(),
+                                nullable: false,
+                                is_primary_key: false,
+                                default_value: None,
+                                comment: None,
+                            },
+                        ],
+                        len,
+                    )
+                }
+                _ => (
+                    vec![ColumnInfo {
+                        name: "value".into(),
+                        data_type: key_type.clone(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: Some(ttl.clone()),
+                    }],
+                    Some(1),
+                ),
+            };
+
+            tables.push(TableInfo {
+                schema: db_name.clone(),
+                name: key_name,
+                kind: TableKind::Table,
+                columns,
+                foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
+                row_estimate,
+                comment: Some(format!("{key_type} · {ttl}")),
+            });
         }
+
         Ok(vec![SchemaInfo {
-            name: format!("db{}", self.db_index),
+            name: db_name,
             tables,
             routines: vec![],
             sequences: vec![],
@@ -262,20 +663,30 @@ impl DatabaseDriver for RedisDriver {
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let started = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';');
-        // Allow clicking a key in Database Explorer (`SELECT * FROM "mykey"`)
-        let args = if trimmed.to_ascii_uppercase().starts_with("SELECT ") {
-            let key = trimmed
+        // Allow clicking a key in Database Explorer (`SELECT * FROM "db0"."mykey"` or `SELECT * FROM "mykey"`)
+        if trimmed.to_ascii_uppercase().starts_with("SELECT ") {
+            let raw_target = trimmed
                 .split_whitespace()
                 .skip_while(|w| !w.eq_ignore_ascii_case("FROM"))
                 .nth(1)
-                .map(|k| k.trim_matches(&['"', '`', '\''][..]))
                 .unwrap_or("*");
-            vec!["GET".to_string(), key.to_string()]
-        } else {
-            parse_command_args(trimmed)
-        };
+            let key = raw_target
+                .rsplit_once('.')
+                .map(|(_, k)| k)
+                .unwrap_or(raw_target)
+                .trim_matches(&['"', '`', '\''][..]);
+            return self.inspect_key(key, max_rows).await;
+        }
+
+        let args = parse_command_args(trimmed);
         if args.is_empty() {
             return Ok(QueryResult::empty(0));
+        }
+        let cmd_upper = args[0].to_ascii_uppercase();
+        if cmd_upper == "SELECT" && args.len() == 2 {
+            if let Ok(idx) = args[1].parse::<u8>() {
+                self.db_index.store(idx, Ordering::SeqCst);
+            }
         }
 
         let resp = self.send_command(&args).await?;
@@ -283,6 +694,62 @@ impl DatabaseDriver for RedisDriver {
         match resp {
             RespValue::Error(err) => Err(DbError::QueryFailed(err)),
             RespValue::Array(items) => {
+                let is_pairs = cmd_upper == "HGETALL"
+                    || (cmd_upper == "ZRANGE"
+                        && args.iter().any(|a| a.eq_ignore_ascii_case("WITHSCORES")));
+                let msg = emit_live_message(
+                    &self.live_subscribers,
+                    format!(
+                        "[REDIS] {cmd_upper} -> {} element(s) · {elapsed_ms} ms",
+                        items.len()
+                    ),
+                );
+                if is_pairs {
+                    let (c1, c2) = if cmd_upper == "HGETALL" {
+                        ("field", "value")
+                    } else {
+                        ("member", "score")
+                    };
+                    let rows = items
+                        .chunks(2)
+                        .take(max_rows)
+                        .map(|pair| {
+                            vec![
+                                CellValue::Text(
+                                    pair.first()
+                                        .map(RespValue::as_display)
+                                        .unwrap_or_default()
+                                        .into(),
+                                ),
+                                CellValue::Text(
+                                    pair.get(1)
+                                        .map(RespValue::as_display)
+                                        .unwrap_or_default()
+                                        .into(),
+                                ),
+                            ]
+                        })
+                        .collect();
+                    return Ok(QueryResult {
+                        columns: vec![
+                            ColumnMeta {
+                                name: c1.into(),
+                                type_name: "STRING".into(),
+                                nullable: Some(false),
+                            },
+                            ColumnMeta {
+                                name: c2.into(),
+                                type_name: "STRING".into(),
+                                nullable: Some(true),
+                            },
+                        ],
+                        rows,
+                        rows_affected: None,
+                        elapsed_ms,
+                        truncated: false,
+                        messages: vec![msg],
+                    });
+                }
                 let rows = items
                     .into_iter()
                     .take(max_rows)
@@ -311,21 +778,28 @@ impl DatabaseDriver for RedisDriver {
                     rows_affected: None,
                     elapsed_ms,
                     truncated: false,
-                    messages: Vec::new(),
+                    messages: vec![msg],
                 })
             }
-            other => Ok(QueryResult {
-                columns: vec![ColumnMeta {
-                    name: "result".into(),
-                    type_name: "TEXT".into(),
-                    nullable: Some(true),
-                }],
-                rows: vec![vec![CellValue::Text(other.as_display().into())]],
-                rows_affected: None,
-                elapsed_ms,
-                truncated: false,
-                messages: Vec::new(),
-            }),
+            other => {
+                let display = other.as_display();
+                let msg = emit_live_message(
+                    &self.live_subscribers,
+                    format!("[REDIS] {cmd_upper} -> {display} · {elapsed_ms} ms"),
+                );
+                Ok(QueryResult {
+                    columns: vec![ColumnMeta {
+                        name: "result".into(),
+                        type_name: "TEXT".into(),
+                        nullable: Some(true),
+                    }],
+                    rows: vec![vec![CellValue::Text(display.into())]],
+                    rows_affected: None,
+                    elapsed_ms,
+                    truncated: false,
+                    messages: vec![msg],
+                })
+            }
         }
     }
 
@@ -335,7 +809,7 @@ impl DatabaseDriver for RedisDriver {
         table: &str,
         limit: usize,
     ) -> Result<QueryResult, DbError> {
-        self.execute_query(&format!("GET \"{table}\""), limit).await
+        self.inspect_key(table, limit).await
     }
 
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {

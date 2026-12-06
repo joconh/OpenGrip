@@ -5819,8 +5819,13 @@ impl OpenGripWorkspace {
     /// without disturbing the user's current SQL console text.
     fn quick_select_table_into_result(&mut self, table: &TableInfo, cx: &mut Context<Self>) {
         let engine = self.active_engine();
-        let qname = qualified_table(&table.schema, &table.name, engine);
-        let sql = format!("SELECT * FROM {qname};");
+        let sql = match engine {
+            EngineKind::MongoDb => format!("db.{}.find({{}});", table.name),
+            _ => {
+                let qname = qualified_table(&table.schema, &table.name, engine);
+                format!("SELECT * FROM {qname};")
+            }
+        };
         self.selected_table = Some(table.qualified_name());
         self.execute_statements_in_active_tab(vec![sql], cx);
     }
@@ -10519,7 +10524,13 @@ impl OpenGripWorkspace {
                 if schema_expanded {
                     let mut folder_list = v_flex().w_full().pl_2().gap_0p5();
 
-                    // 1. Tables folder
+                    // 1. Tables / Collections / Keys folder (DataGrip-style per engine)
+                    let active_engine = self.active_engine();
+                    let primary_folder_label = match active_engine {
+                        EngineKind::MongoDb => "Collections",
+                        EngineKind::Redis => "Keys",
+                        _ => "Tables",
+                    };
                     let tables_folder_key = format!("folder:{}:tables", schema.name);
                     let tables_expanded =
                         filtering || self.expanded_tables.contains(&tables_folder_key);
@@ -10559,7 +10570,7 @@ impl OpenGripWorkspace {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("Tables"),
+                                            .child(primary_folder_label),
                                     ),
                             )
                             .child(
@@ -17798,10 +17809,30 @@ impl OpenGripWorkspace {
         let node_key_toggle = node_key.clone();
         let cols_key_auto = cols_key.clone();
 
-        let row_meta = table
-            .row_estimate
-            .map(|n| format!("{n}"))
-            .unwrap_or_else(|| table.kind.badge().to_string());
+        let active_engine = self.active_engine();
+        let row_meta = match active_engine {
+            EngineKind::Redis => {
+                let kind_badge = table
+                    .comment
+                    .as_deref()
+                    .and_then(|c| c.split('·').next())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("KEY");
+                match table.row_estimate {
+                    Some(n) if kind_badge != "STRING" => format!("{kind_badge} ({n})"),
+                    _ => kind_badge.to_string(),
+                }
+            }
+            EngineKind::MongoDb => table
+                .row_estimate
+                .map(|n| format!("{n} docs"))
+                .unwrap_or_else(|| "coll".to_string()),
+            _ => table
+                .row_estimate
+                .map(|n| format!("{n}"))
+                .unwrap_or_else(|| table.kind.badge().to_string()),
+        };
 
         let mut table_block = v_flex().w_full().child(
             h_flex()
@@ -17899,7 +17930,11 @@ impl OpenGripWorkspace {
         if expanded {
             let mut sub = v_flex().w_full().pl_3().pr_1().py_0p5().gap_0p5();
 
-            // Subfolder 1: Columns
+            // Subfolder 1: Columns / Fields
+            let cols_folder_label = match active_engine {
+                EngineKind::MongoDb | EngineKind::Redis => "Fields",
+                _ => "Columns",
+            };
             let cols_expanded = self.expanded_tables.contains(&cols_key);
             let cols_toggle = cols_key.clone();
             let mut cols_group = v_flex().w_full().child(
@@ -17936,7 +17971,7 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Columns"),
+                                    .child(cols_folder_label),
                             ),
                     )
                     .child(

@@ -1,4 +1,5 @@
 use crate::ssh::SshTunnel;
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
@@ -20,6 +21,7 @@ pub struct MySqlDriver {
     active_schema: RwLock<Option<String>>,
     pool: Pool,
     tx_conn: Arc<AsyncMutex<Option<Conn>>>,
+    live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<SshTunnel>,
 }
 
@@ -80,6 +82,7 @@ impl MySqlDriver {
             active_schema: RwLock::new((!database.is_empty()).then(|| database.clone())),
             pool,
             tx_conn: Arc::new(AsyncMutex::new(None)),
+            live_subscribers: new_live_subscribers(),
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -97,6 +100,10 @@ impl DatabaseDriver for MySqlDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -412,7 +419,7 @@ impl DatabaseDriver for MySqlDriver {
         let start = Instant::now();
         let mut tx_guard = self.tx_conn.lock().await;
         if let Some(conn) = tx_guard.as_mut() {
-            return run_mysql_query(conn, trimmed, max_rows, start).await;
+            return run_mysql_query(conn, trimmed, max_rows, start, &self.live_subscribers).await;
         }
         drop(tx_guard);
 
@@ -430,7 +437,7 @@ impl DatabaseDriver for MySqlDriver {
             let use_sql = format!("USE {}", quote_ident_for(&schema, EngineKind::MySql));
             let _ = conn.query_drop(&use_sql).await;
         }
-        run_mysql_query(&mut conn, trimmed, max_rows, start).await
+        run_mysql_query(&mut conn, trimmed, max_rows, start, &self.live_subscribers).await
     }
 
     async fn preview_table(
@@ -606,25 +613,58 @@ impl DatabaseDriver for MySqlDriver {
     }
 }
 
+async fn collect_mysql_warnings(
+    conn: &mut Conn,
+    live_subscribers: &LiveMessageSubscribers,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    if let Ok(rows) = conn
+        .query::<(String, u32, String), _>("SHOW WARNINGS")
+        .await
+    {
+        for (level, code, msg) in rows {
+            let tag = level.to_ascii_uppercase();
+            messages.push(emit_live_message(
+                live_subscribers,
+                format!("[{tag} {code}] {msg}"),
+            ));
+        }
+    }
+    messages
+}
+
 async fn run_mysql_query(
     conn: &mut Conn,
     trimmed: &str,
     max_rows: usize,
     start: Instant,
+    live_subscribers: &LiveMessageSubscribers,
 ) -> Result<QueryResult, DbError> {
     let mut result = conn
         .query_iter(trimmed)
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
+    let info_line = result.info().into_owned();
+    let warn_count = result.warnings();
     let cols = result.columns_ref();
     if cols.is_empty() {
         let affected = result.affected_rows();
         drop(result);
-        return Ok(QueryResult::command_ok(
-            affected,
-            start.elapsed().as_millis() as u64,
-        ));
+        let mut messages = Vec::new();
+        if !info_line.trim().is_empty() {
+            messages.push(emit_live_message(
+                live_subscribers,
+                format!("[MYSQL] {}", info_line.trim()),
+            ));
+        }
+        if warn_count > 0 && !trimmed.to_ascii_uppercase().starts_with("SHOW WARNINGS") {
+            messages.extend(collect_mysql_warnings(conn, live_subscribers).await);
+        }
+        return Ok(
+            QueryResult::command_ok(affected, start.elapsed().as_millis() as u64)
+                .with_messages(messages),
+        );
     }
 
     let columns: Vec<ColumnMeta> = cols
@@ -640,6 +680,17 @@ async fn run_mysql_query(
         .collect()
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let mut messages = Vec::new();
+    if !info_line.trim().is_empty() {
+        messages.push(emit_live_message(
+            live_subscribers,
+            format!("[MYSQL] {}", info_line.trim()),
+        ));
+    }
+    if warn_count > 0 && !trimmed.to_ascii_uppercase().starts_with("SHOW WARNINGS") {
+        messages.extend(collect_mysql_warnings(conn, live_subscribers).await);
+    }
 
     let truncated = raw_rows.len() > max_rows;
     let rows: Vec<Vec<CellValue>> = raw_rows
@@ -659,7 +710,7 @@ async fn run_mysql_query(
         rows_affected: None,
         elapsed_ms: start.elapsed().as_millis() as u64,
         truncated,
-        messages: Vec::new(),
+        messages,
     })
 }
 

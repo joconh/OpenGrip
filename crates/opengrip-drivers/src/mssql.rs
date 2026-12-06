@@ -1,5 +1,6 @@
 //! Pure-Rust Microsoft SQL Server (MSSQL / Azure SQL) TDS 7.4 driver over `tokio::net::TcpStream`.
 
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
     CellValue, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError, EngineKind,
@@ -62,6 +63,45 @@ pub fn build_tds_sql_batch_packet(sql: &str) -> Vec<u8> {
     frame_tds_packet(TDS_PKT_SQL_BATCH, &payload)
 }
 
+/// Decode TDS 7.4 `INFO` (`0xAB`, e.g. `PRINT` / `RAISERROR WITH NOWAIT`) and `ERROR` (`0xAA`)
+/// tokens from a TDS token stream.
+pub fn parse_tds_info_tokens(buf: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 10 < buf.len() {
+        let token = buf[i];
+        if token == 0xAB || token == 0xAA {
+            let token_len = u16::from_le_bytes([buf[i + 1], buf[i + 2]]) as usize;
+            let end = (i + 3 + token_len).min(buf.len());
+            if i + 11 <= end {
+                let msg_number =
+                    i32::from_le_bytes([buf[i + 3], buf[i + 4], buf[i + 5], buf[i + 6]]);
+                let severity = buf[i + 8];
+                let char_len = u16::from_le_bytes([buf[i + 9], buf[i + 10]]) as usize;
+                let msg_start = i + 11;
+                let msg_end = (msg_start + char_len * 2).min(end);
+                if msg_end > msg_start {
+                    let units: Vec<u16> = buf[msg_start..msg_end]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let text = String::from_utf16_lossy(&units);
+                    let tag = if token == 0xAA || severity > 10 {
+                        "WARNING"
+                    } else {
+                        "PRINT"
+                    };
+                    out.push(format!("[{tag} {msg_number}] {text}"));
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 pub struct MsSqlDriver {
     label: String,
     read_only: bool,
@@ -69,6 +109,7 @@ pub struct MsSqlDriver {
     port: u16,
     database: String,
     user: String,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl MsSqlDriver {
@@ -113,6 +154,7 @@ impl MsSqlDriver {
             port,
             database,
             user,
+            live_subscribers: new_live_subscribers(),
         })
     }
 }
@@ -129,6 +171,10 @@ impl DatabaseDriver for MsSqlDriver {
 
     fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -174,23 +220,28 @@ impl DatabaseDriver for MsSqlDriver {
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        let status_msg = format!(
+            "TDS 7.4 PreLogin verified on {}:{}/{} (user={})",
+            self.host, self.port, self.database, self.user
+        );
+        let mut messages = vec![emit_live_message(
+            &self.live_subscribers,
+            format!("[TDS INFO] {status_msg}"),
+        )];
+        for info in parse_tds_info_tokens(&hdr) {
+            messages.push(emit_live_message(&self.live_subscribers, info));
+        }
         Ok(QueryResult {
             columns: vec![ColumnMeta {
                 name: "tds_status".into(),
                 type_name: "NVARCHAR".into(),
                 nullable: Some(false),
             }],
-            rows: vec![vec![CellValue::Text(
-                format!(
-                    "TDS 7.4 PreLogin verified on {}:{}/{} (user={})",
-                    self.host, self.port, self.database, self.user
-                )
-                .into(),
-            )]],
+            rows: vec![vec![CellValue::Text(status_msg.into())]],
             rows_affected: None,
             elapsed_ms,
             truncated: false,
-            messages: Vec::new(),
+            messages,
         })
     }
 

@@ -410,6 +410,12 @@ pub fn complete_sql(
     engine: EngineKind,
 ) -> CompletionResult {
     let clamped = floor_char_boundary(sql, cursor_byte);
+    if engine == EngineKind::Redis {
+        return complete_redis(sql, clamped, schemas);
+    }
+    if engine == EngineKind::MongoDb {
+        return complete_mongodb(sql, clamped, schemas);
+    }
     let before = &sql[..clamped];
 
     // Find current word prefix
@@ -1911,6 +1917,681 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
     diags
 }
 
+/// Context-aware autocomplete for Redis commands, live keys, and hash fields.
+fn complete_redis(sql: &str, clamped: usize, schemas: &[SchemaInfo]) -> CompletionResult {
+    const REDIS_COMMANDS: &[(&str, &str, &str)] = &[
+        ("GET", "GET key", "Get the string value of a key"),
+        (
+            "SET",
+            "SET key value [EX seconds]",
+            "Set the string value of a key",
+        ),
+        (
+            "MGET",
+            "MGET key [key ...]",
+            "Get the values of all given keys",
+        ),
+        (
+            "MSET",
+            "MSET key value [key value ...]",
+            "Set multiple keys to multiple values",
+        ),
+        ("DEL", "DEL key [key ...]", "Delete one or more keys"),
+        (
+            "UNLINK",
+            "UNLINK key [key ...]",
+            "Delete keys asynchronously",
+        ),
+        (
+            "EXISTS",
+            "EXISTS key [key ...]",
+            "Determine if a key exists",
+        ),
+        (
+            "EXPIRE",
+            "EXPIRE key seconds",
+            "Set a key's time to live in seconds",
+        ),
+        (
+            "PEXPIRE",
+            "PEXPIRE key milliseconds",
+            "Set a key's TTL in milliseconds",
+        ),
+        (
+            "TTL",
+            "TTL key",
+            "Get the time to live for a key in seconds",
+        ),
+        (
+            "PTTL",
+            "PTTL key",
+            "Get the time to live for a key in milliseconds",
+        ),
+        ("PERSIST", "PERSIST key", "Remove the expiration from a key"),
+        ("TYPE", "TYPE key", "Determine the type stored at key"),
+        ("RENAME", "RENAME key newkey", "Rename a key"),
+        (
+            "INCR",
+            "INCR key",
+            "Increment the integer value of a key by one",
+        ),
+        (
+            "DECR",
+            "DECR key",
+            "Decrement the integer value of a key by one",
+        ),
+        (
+            "INCRBY",
+            "INCRBY key increment",
+            "Increment the integer value of a key by the given amount",
+        ),
+        (
+            "DECRBY",
+            "DECRBY key decrement",
+            "Decrement the integer value of a key by the given amount",
+        ),
+        ("APPEND", "APPEND key value", "Append a value to a key"),
+        (
+            "STRLEN",
+            "STRLEN key",
+            "Get the length of the value stored in a key",
+        ),
+        ("HGET", "HGET key field", "Get the value of a hash field"),
+        (
+            "HSET",
+            "HSET key field value [field value ...]",
+            "Set the value of a hash field",
+        ),
+        (
+            "HMGET",
+            "HMGET key field [field ...]",
+            "Get values of multiple hash fields",
+        ),
+        (
+            "HGETALL",
+            "HGETALL key",
+            "Get all the fields and values in a hash",
+        ),
+        (
+            "HDEL",
+            "HDEL key field [field ...]",
+            "Delete one or more hash fields",
+        ),
+        (
+            "HEXISTS",
+            "HEXISTS key field",
+            "Determine if a hash field exists",
+        ),
+        ("HKEYS", "HKEYS key", "Get all the fields in a hash"),
+        ("HVALS", "HVALS key", "Get all the values in a hash"),
+        ("HLEN", "HLEN key", "Get the number of fields in a hash"),
+        (
+            "HINCRBY",
+            "HINCRBY key field increment",
+            "Increment the integer value of a hash field",
+        ),
+        (
+            "LPUSH",
+            "LPUSH key element [element ...]",
+            "Prepend one or multiple elements to a list",
+        ),
+        (
+            "RPUSH",
+            "RPUSH key element [element ...]",
+            "Append one or multiple elements to a list",
+        ),
+        (
+            "LPOP",
+            "LPOP key [count]",
+            "Remove and get the first elements in a list",
+        ),
+        (
+            "RPOP",
+            "RPOP key [count]",
+            "Remove and get the last elements in a list",
+        ),
+        (
+            "LRANGE",
+            "LRANGE key start stop",
+            "Get a range of elements from a list",
+        ),
+        ("LLEN", "LLEN key", "Get the length of a list"),
+        (
+            "LINDEX",
+            "LINDEX key index",
+            "Get an element from a list by its index",
+        ),
+        (
+            "LSET",
+            "LSET key index element",
+            "Set the value of an element in a list by its index",
+        ),
+        (
+            "SADD",
+            "SADD key member [member ...]",
+            "Add one or more members to a set",
+        ),
+        (
+            "SREM",
+            "SREM key member [member ...]",
+            "Remove one or more members from a set",
+        ),
+        ("SMEMBERS", "SMEMBERS key", "Get all the members in a set"),
+        (
+            "SISMEMBER",
+            "SISMEMBER key member",
+            "Determine if a given value is a member of a set",
+        ),
+        ("SCARD", "SCARD key", "Get the number of members in a set"),
+        ("SUNION", "SUNION key [key ...]", "Add multiple sets"),
+        ("SINTER", "SINTER key [key ...]", "Intersect multiple sets"),
+        ("SDIFF", "SDIFF key [key ...]", "Subtract multiple sets"),
+        (
+            "ZADD",
+            "ZADD key score member [score member ...]",
+            "Add members to a sorted set",
+        ),
+        (
+            "ZREM",
+            "ZREM key member [member ...]",
+            "Remove members from a sorted set",
+        ),
+        (
+            "ZRANGE",
+            "ZRANGE key start stop [WITHSCORES]",
+            "Return a range of members in a sorted set",
+        ),
+        (
+            "ZREVRANGE",
+            "ZREVRANGE key start stop [WITHSCORES]",
+            "Return a range of members in reverse order",
+        ),
+        (
+            "ZRANGEBYSCORE",
+            "ZRANGEBYSCORE key min max",
+            "Return members with scores between min and max",
+        ),
+        (
+            "ZSCORE",
+            "ZSCORE key member",
+            "Get the score associated with a member in a sorted set",
+        ),
+        (
+            "ZRANK",
+            "ZRANK key member",
+            "Determine the index of a member in a sorted set",
+        ),
+        (
+            "ZCARD",
+            "ZCARD key",
+            "Get the number of members in a sorted set",
+        ),
+        (
+            "ZINCRBY",
+            "ZINCRBY key increment member",
+            "Increment the score of a member in a sorted set",
+        ),
+        (
+            "XADD",
+            "XADD key * field value [...]",
+            "Append a new entry to a stream",
+        ),
+        (
+            "XRANGE",
+            "XRANGE key start end [COUNT n]",
+            "Return a range of elements in a stream",
+        ),
+        (
+            "XLEN",
+            "XLEN key",
+            "Return the number of entries in a stream",
+        ),
+        (
+            "KEYS",
+            "KEYS pattern",
+            "Find all keys matching the given pattern",
+        ),
+        (
+            "SCAN",
+            "SCAN cursor [MATCH pattern] [COUNT n]",
+            "Incrementally iterate the keys space",
+        ),
+        (
+            "DBSIZE",
+            "DBSIZE",
+            "Return the number of keys in the selected database",
+        ),
+        (
+            "INFO",
+            "INFO [section]",
+            "Get information and statistics about the server",
+        ),
+        ("PING", "PING [message]", "Ping the server"),
+        (
+            "SELECT",
+            "SELECT index",
+            "Change the selected database for the current connection",
+        ),
+        (
+            "CONFIG GET",
+            "CONFIG GET parameter",
+            "Get the value of a configuration parameter",
+        ),
+        (
+            "CLIENT LIST",
+            "CLIENT LIST",
+            "Get the list of client connections",
+        ),
+        (
+            "PUBLISH",
+            "PUBLISH channel message",
+            "Post a message to a channel",
+        ),
+        (
+            "JSON.GET",
+            "JSON.GET key [path]",
+            "Return the value at path in JSON serialized form",
+        ),
+        (
+            "JSON.SET",
+            "JSON.SET key path value",
+            "Set the JSON value at path in key",
+        ),
+        (
+            "FT.SEARCH",
+            "FT.SEARCH index query",
+            "Search a RediSearch index",
+        ),
+    ];
+
+    let before = &sql[..clamped];
+    let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let line = &before[line_start..];
+    let word_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || *c == '"' || *c == '\'')
+        .map(|(p, c)| p + c.len_utf8())
+        .unwrap_or(line_start);
+    let prefix = &before[word_start..];
+    let prefix_lower = prefix.to_ascii_lowercase();
+
+    let ends_with_ws = line.ends_with(char::is_whitespace);
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let arg_index = if ends_with_ws {
+        tokens.len()
+    } else {
+        tokens.len().saturating_sub(1)
+    };
+
+    let mut items = Vec::new();
+    let all_keys: Vec<&TableInfo> = schemas.iter().flat_map(|s| s.tables.iter()).collect();
+
+    if arg_index == 0 {
+        for &(cmd, sig, doc) in REDIS_COMMANDS {
+            if prefix_lower.is_empty() || cmd.to_ascii_lowercase().starts_with(&prefix_lower) {
+                items.push(SqlCompletion {
+                    label: cmd.to_string(),
+                    insert_text: cmd.to_string(),
+                    kind: CompletionKind::Keyword,
+                    detail: sig.to_string(),
+                    documentation: Some(doc.to_string()),
+                    sort_priority: 10,
+                });
+            }
+        }
+    } else if arg_index == 1 {
+        // Key name completion from live Redis SCAN metadata
+        for key in &all_keys {
+            if prefix_lower.is_empty() || key.name.to_ascii_lowercase().contains(&prefix_lower) {
+                let starts = key.name.to_ascii_lowercase().starts_with(&prefix_lower);
+                items.push(SqlCompletion {
+                    label: key.name.clone(),
+                    insert_text: if key.name.contains(' ') {
+                        format!("\"{}\"", key.name)
+                    } else {
+                        key.name.clone()
+                    },
+                    kind: CompletionKind::Table,
+                    detail: key
+                        .comment
+                        .clone()
+                        .unwrap_or_else(|| "Redis key".to_string()),
+                    documentation: key
+                        .row_estimate
+                        .map(|n| format!("Schema: {} · {n} item(s)", key.schema)),
+                    sort_priority: if starts { 5 } else { 15 },
+                });
+            }
+        }
+    } else if arg_index >= 2 {
+        // Hash field completion for HGET/HSET/HDEL/HEXISTS/HINCRBY <key> <field>
+        let cmd_upper = tokens[0].to_ascii_uppercase();
+        if matches!(
+            cmd_upper.as_str(),
+            "HGET" | "HSET" | "HMGET" | "HDEL" | "HEXISTS" | "HINCRBY"
+        ) {
+            let key_arg = tokens[1].trim_matches(&['"', '\''][..]);
+            if let Some(key_info) = all_keys.iter().find(|k| k.name == key_arg) {
+                for col in &key_info.columns {
+                    if prefix_lower.is_empty()
+                        || col.name.to_ascii_lowercase().contains(&prefix_lower)
+                    {
+                        items.push(SqlCompletion {
+                            label: col.name.clone(),
+                            insert_text: col.name.clone(),
+                            kind: CompletionKind::Column,
+                            detail: format!("Hash field ({})", key_info.name),
+                            documentation: None,
+                            sort_priority: 5,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.sort_priority
+            .cmp(&b.sort_priority)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    CompletionResult {
+        replace_start: word_start,
+        items,
+    }
+}
+
+/// Context-aware autocomplete for MongoDB shell (`db.<collection>.<method>(...)`),
+/// inferred BSON fields, and `$` query/update/aggregation operators.
+fn complete_mongodb(sql: &str, clamped: usize, schemas: &[SchemaInfo]) -> CompletionResult {
+    const MONGO_METHODS: &[(&str, &str, &str)] = &[
+        ("find", "find({})", "Find documents matching a filter"),
+        ("findOne", "findOne({})", "Find the first matching document"),
+        ("aggregate", "aggregate([])", "Run an aggregation pipeline"),
+        (
+            "countDocuments",
+            "countDocuments({})",
+            "Count documents matching a filter",
+        ),
+        ("insertOne", "insertOne({})", "Insert a single document"),
+        (
+            "insertMany",
+            "insertMany([{}])",
+            "Insert multiple documents",
+        ),
+        (
+            "updateOne",
+            "updateOne({}, { \"$set\": {} })",
+            "Update a single matching document",
+        ),
+        (
+            "updateMany",
+            "updateMany({}, { \"$set\": {} })",
+            "Update all matching documents",
+        ),
+        (
+            "deleteOne",
+            "deleteOne({})",
+            "Delete a single matching document",
+        ),
+        (
+            "deleteMany",
+            "deleteMany({})",
+            "Delete all matching documents",
+        ),
+        (
+            "distinct",
+            "distinct(\"\")",
+            "Return distinct values for a field",
+        ),
+        (
+            "getIndexes",
+            "getIndexes()",
+            "List all indexes on the collection",
+        ),
+        ("drop", "drop()", "Drop the collection"),
+    ];
+
+    const MONGO_OPERATORS: &[(&str, &str)] = &[
+        ("$eq", "Matches values equal to a specified value"),
+        ("$ne", "Matches values not equal to a specified value"),
+        ("$gt", "Matches values greater than a specified value"),
+        (
+            "$gte",
+            "Matches values greater than or equal to a specified value",
+        ),
+        ("$lt", "Matches values less than a specified value"),
+        (
+            "$lte",
+            "Matches values less than or equal to a specified value",
+        ),
+        ("$in", "Matches any of the values specified in an array"),
+        ("$nin", "Matches none of the values specified in an array"),
+        ("$and", "Joins query clauses with a logical AND"),
+        ("$or", "Joins query clauses with a logical OR"),
+        ("$nor", "Joins query clauses with a logical NOR"),
+        ("$not", "Inverts the effect of a query expression"),
+        ("$exists", "Matches documents that have the specified field"),
+        (
+            "$type",
+            "Selects documents if a field is of the specified BSON type",
+        ),
+        (
+            "$regex",
+            "Selects documents where values match a regular expression",
+        ),
+        (
+            "$elemMatch",
+            "Matches array elements matching all conditions",
+        ),
+        (
+            "$size",
+            "Selects documents if the array field is a specified size",
+        ),
+        ("$all", "Matches arrays that contain all elements specified"),
+        (
+            "$set",
+            "Replaces the value of a field with the specified value",
+        ),
+        ("$unset", "Deletes a particular field"),
+        (
+            "$inc",
+            "Increments the value of the field by the specified amount",
+        ),
+        ("$push", "Appends a specified value to an array"),
+        (
+            "$pull",
+            "Removes array elements matching a specified condition",
+        ),
+        (
+            "$addToSet",
+            "Adds elements to an array only if not already present",
+        ),
+        ("$match", "Aggregation stage: filters documents"),
+        (
+            "$group",
+            "Aggregation stage: groups documents by an expression",
+        ),
+        ("$project", "Aggregation stage: reshapes each document"),
+        ("$sort", "Aggregation stage: reorders documents"),
+        ("$limit", "Aggregation stage: limits output documents"),
+        ("$skip", "Aggregation stage: skips the first N documents"),
+        ("$unwind", "Aggregation stage: deconstructs an array field"),
+        ("$lookup", "Aggregation stage: performs a left outer join"),
+        ("$count", "Aggregation stage: counts documents"),
+        (
+            "$addFields",
+            "Aggregation stage: adds new fields to documents",
+        ),
+        ("$sum", "Accumulator: calculates the sum of numeric values"),
+        (
+            "$avg",
+            "Accumulator: calculates the average of numeric values",
+        ),
+        ("$min", "Accumulator: returns the minimum value"),
+        ("$max", "Accumulator: returns the maximum value"),
+    ];
+
+    let before = &sql[..clamped];
+    let word_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '$'))
+        .map(|(p, c)| p + c.len_utf8())
+        .unwrap_or(0);
+    let prefix = &before[word_start..];
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let all_colls: Vec<&TableInfo> = schemas.iter().flat_map(|s| s.tables.iter()).collect();
+    let mut items = Vec::new();
+
+    // 1. `$` operator completion anywhere in a MongoDB query or pipeline
+    if prefix.starts_with('$') {
+        for &(op, doc) in MONGO_OPERATORS {
+            if op.to_ascii_lowercase().starts_with(&prefix_lower) {
+                items.push(SqlCompletion {
+                    label: op.to_string(),
+                    insert_text: op.to_string(),
+                    kind: CompletionKind::Keyword,
+                    detail: "MongoDB operator".to_string(),
+                    documentation: Some(doc.to_string()),
+                    sort_priority: 5,
+                });
+            }
+        }
+        return CompletionResult {
+            replace_start: word_start,
+            items,
+        };
+    }
+
+    // 2. Right after a dot: `db.` -> collections; `db.<coll>.` -> methods
+    if word_start > 0 && before.as_bytes()[word_start - 1] == b'.' {
+        let chain = &before[..word_start - 1];
+        let chain_tail = chain
+            .rsplit(|c: char| c.is_whitespace() || c == ';')
+            .next()
+            .unwrap_or(chain);
+
+        if chain_tail.eq_ignore_ascii_case("db") {
+            for coll in &all_colls {
+                if prefix_lower.is_empty() || coll.name.to_ascii_lowercase().contains(&prefix_lower)
+                {
+                    let detail = match coll.row_estimate {
+                        Some(n) => format!("Collection · {n} docs · {} fields", coll.columns.len()),
+                        None => format!("Collection · {} fields", coll.columns.len()),
+                    };
+                    items.push(SqlCompletion {
+                        label: coll.name.clone(),
+                        insert_text: coll.name.clone(),
+                        kind: CompletionKind::Table,
+                        detail,
+                        documentation: None,
+                        sort_priority: 5,
+                    });
+                }
+            }
+            return CompletionResult {
+                replace_start: word_start,
+                items,
+            };
+        }
+
+        if chain_tail.starts_with("db.") && chain_tail.matches('.').count() == 1 {
+            for &(method, snippet, doc) in MONGO_METHODS {
+                if prefix_lower.is_empty() || method.to_ascii_lowercase().starts_with(&prefix_lower)
+                {
+                    items.push(SqlCompletion {
+                        label: method.to_string(),
+                        insert_text: snippet.to_string(),
+                        kind: CompletionKind::Function,
+                        detail: snippet.to_string(),
+                        documentation: Some(doc.to_string()),
+                        sort_priority: 5,
+                    });
+                }
+            }
+            return CompletionResult {
+                replace_start: word_start,
+                items,
+            };
+        }
+    }
+
+    // 3. Inside `db.<coll>.<method>(...)`: suggest inferred BSON fields of `<coll>`
+    if let Some(db_pos) = before.rfind("db.") {
+        let after_db = &before[db_pos + 3..];
+        if let Some((coll_name, rest)) = after_db.split_once('.') {
+            if rest.contains('(') {
+                if let Some(coll) = all_colls.iter().find(|c| c.name == coll_name) {
+                    for col in &coll.columns {
+                        if prefix_lower.is_empty()
+                            || col.name.to_ascii_lowercase().contains(&prefix_lower)
+                        {
+                            items.push(SqlCompletion {
+                                label: col.name.clone(),
+                                insert_text: col.name.clone(),
+                                kind: CompletionKind::Column,
+                                detail: format!("{} ({})", col.data_type, coll.name),
+                                documentation: None,
+                                sort_priority: 4,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Top-level shell commands & collection quick snippets
+    for &(label, insert, detail) in &[
+        ("db.", "db.", "Active MongoDB database"),
+        ("show dbs", "show dbs", "List all MongoDB databases"),
+        (
+            "show collections",
+            "show collections",
+            "List all collections in active database",
+        ),
+    ] {
+        if prefix_lower.is_empty() || label.to_ascii_lowercase().starts_with(&prefix_lower) {
+            items.push(SqlCompletion {
+                label: label.to_string(),
+                insert_text: insert.to_string(),
+                kind: CompletionKind::Keyword,
+                detail: detail.to_string(),
+                documentation: None,
+                sort_priority: 10,
+            });
+        }
+    }
+    for coll in &all_colls {
+        let snip = format!("db.{}.find({{}})", coll.name);
+        if prefix_lower.is_empty()
+            || coll.name.to_ascii_lowercase().contains(&prefix_lower)
+            || snip.to_ascii_lowercase().starts_with(&prefix_lower)
+        {
+            items.push(SqlCompletion {
+                label: snip.clone(),
+                insert_text: snip,
+                kind: CompletionKind::InsertSnippet,
+                detail: format!("Query {} collection", coll.name),
+                documentation: None,
+                sort_priority: 15,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.sort_priority
+            .cmp(&b.sort_priority)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    CompletionResult {
+        replace_start: word_start,
+        items,
+    }
+}
+
 enum ProceduralCheck {
     Valid,
     SyntaxError(String),
@@ -2698,5 +3379,110 @@ $$;
         let genuinely_bad = "SELECT FROM;";
         let diags_bad = diagnose_sql(genuinely_bad, EngineKind::Postgres, &schemas);
         assert!(!diags_bad.is_empty());
+    }
+
+    #[test]
+    fn completes_redis_commands_keys_and_hash_fields() {
+        let redis_schemas = vec![SchemaInfo {
+            name: "db0".into(),
+            tables: vec![TableInfo {
+                schema: "db0".into(),
+                name: "user:42".into(),
+                kind: TableKind::Table,
+                columns: vec![
+                    ColumnInfo {
+                        name: "email".into(),
+                        data_type: "FIELD".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                    ColumnInfo {
+                        name: "role".into(),
+                        data_type: "FIELD".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                ],
+                foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
+                row_estimate: Some(2),
+                comment: Some("HASH · TTL ∞".into()),
+            }],
+            routines: vec![],
+            sequences: vec![],
+        }];
+
+        let cmds = complete_sql("HG", 2, &redis_schemas, EngineKind::Redis);
+        assert!(cmds.items.iter().any(|i| i.label == "HGETALL"));
+
+        let keys = complete_sql("HGETALL user:", 13, &redis_schemas, EngineKind::Redis);
+        assert!(keys.items.iter().any(|i| i.label == "user:42"));
+
+        let fields = complete_sql("HGET user:42 em", 15, &redis_schemas, EngineKind::Redis);
+        assert!(fields.items.iter().any(|i| i.label == "email"));
+    }
+
+    #[test]
+    fn completes_mongodb_collections_methods_fields_and_operators() {
+        let mongo_schemas = vec![SchemaInfo {
+            name: "app".into(),
+            tables: vec![TableInfo {
+                schema: "app".into(),
+                name: "orders".into(),
+                kind: TableKind::Table,
+                columns: vec![
+                    ColumnInfo {
+                        name: "_id".into(),
+                        data_type: "ObjectId".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        default_value: None,
+                        comment: None,
+                    },
+                    ColumnInfo {
+                        name: "total".into(),
+                        data_type: "Double".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                ],
+                foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
+                row_estimate: Some(120),
+                comment: Some("collection".into()),
+            }],
+            routines: vec![],
+            sequences: vec![],
+        }];
+
+        let colls = complete_sql("db.ord", 6, &mongo_schemas, EngineKind::MongoDb);
+        assert!(colls.items.iter().any(|i| i.label == "orders"));
+
+        let methods = complete_sql("db.orders.fi", 12, &mongo_schemas, EngineKind::MongoDb);
+        assert!(methods.items.iter().any(|i| i.label == "find"));
+
+        let fields = complete_sql(
+            "db.orders.find({ \"to",
+            20,
+            &mongo_schemas,
+            EngineKind::MongoDb,
+        );
+        assert!(fields.items.iter().any(|i| i.label == "total"));
+
+        let ops = complete_sql(
+            "db.orders.find({ \"total\": { \"$g",
+            30,
+            &mongo_schemas,
+            EngineKind::MongoDb,
+        );
+        assert!(ops.items.iter().any(|i| i.label == "$gte"));
     }
 }

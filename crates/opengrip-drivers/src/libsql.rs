@@ -1,3 +1,4 @@
+use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
@@ -27,6 +28,7 @@ pub struct LibSqlDriver {
     endpoint: String,
     auth_token: String,
     client: HttpClient,
+    live_subscribers: LiveMessageSubscribers,
 }
 
 impl LibSqlDriver {
@@ -61,6 +63,7 @@ impl LibSqlDriver {
             endpoint,
             auth_token: auth_token.clone(),
             client,
+            live_subscribers: new_live_subscribers(),
         })
     }
 
@@ -236,6 +239,10 @@ impl DatabaseDriver for LibSqlDriver {
         self.read_only
     }
 
+    fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        Some(subscribe_live(&self.live_subscribers))
+    }
+
     async fn test_connection(&self) -> Result<(), DbError> {
         self.run_pipeline(&["SELECT 1"]).await.map(|_| ())
     }
@@ -347,10 +354,38 @@ impl DatabaseDriver for LibSqlDriver {
         let start = Instant::now();
         let results = self.run_pipeline(&[trimmed]).await?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        Ok(results
+        let mut qres = results
             .first()
             .map(|r| hrana_result_to_query_result(r, max_rows, elapsed_ms))
-            .unwrap_or_else(|| QueryResult::empty(elapsed_ms)))
+            .unwrap_or_else(|| QueryResult::empty(elapsed_ms));
+        if let Some(first) = results.first() {
+            let affected = first
+                .get("affected_row_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let last_id = first
+                .get("last_insert_rowid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let repl = first
+                .get("replication_index")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            if qres.columns.is_empty() || affected > 0 || last_id.is_some() || repl.is_some() {
+                let mut parts = vec![format!("affected={affected}")];
+                if let Some(id) = last_id {
+                    parts.push(format!("last_insert_rowid={id}"));
+                }
+                if let Some(idx) = repl {
+                    parts.push(format!("replication_index={idx}"));
+                }
+                qres.messages.push(emit_live_message(
+                    &self.live_subscribers,
+                    format!("[LIBSQL] {} · {elapsed_ms} ms", parts.join(" · ")),
+                ));
+            }
+        }
+        Ok(qres)
     }
 
     async fn preview_table(
