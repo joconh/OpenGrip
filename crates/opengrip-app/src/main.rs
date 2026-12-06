@@ -8,6 +8,7 @@ mod runtime;
 mod sql_lsp;
 mod tabs;
 mod themes;
+mod ui_chrome;
 mod visuals;
 mod workspace;
 
@@ -202,9 +203,9 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("OpenGrip 0.12")),
-                    appears_transparent: false,
-                    traffic_light_position: None,
+                    title: Some(SharedString::from("OpenGrip")),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(12.))),
                 }),
                 ..Default::default()
             };

@@ -1,5 +1,7 @@
 use crate::ai::{AiProvider, AiRequestConfig, extract_sql_from_reply, generate_sql_with_ai};
-use crate::assets::{SchemaObjectIcon, render_engine_icon, render_object_icon};
+use crate::assets::{
+    SchemaObjectIcon, UiIcon, render_engine_icon, render_object_icon, render_ui_icon,
+};
 use crate::charts::{ChartKind, build_chart_svg, extract_chart_series, render_chart_canvas};
 use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
@@ -8,8 +10,10 @@ use crate::tabs::{
     OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
 };
 use crate::themes::{
-    CustomThemeDef, ThemePreset, custom_themes_dir, export_preset_theme_json, load_custom_themes,
+    CustomThemeDef, DataGripTokens, ThemePreset, custom_themes_dir, export_preset_theme_json,
+    load_custom_themes,
 };
+use crate::ui_chrome::{jb_hairline_v, jb_icon_btn, jb_rail_btn};
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -183,6 +187,12 @@ enum BottomTab {
     History,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftToolWindow {
+    Database,
+    Files,
+}
+
 pub struct OpenGripWorkspace {
     focus_handle: FocusHandle,
     store: Arc<WorkspaceStore>,
@@ -312,6 +322,7 @@ pub struct OpenGripWorkspace {
 
     // P1: Flexible Layouts, Data Compare, DB Search & Keymaps
     show_sidebar: bool,
+    left_tool_window: LeftToolWindow,
     results_on_right: bool,
     split_editor_tab_id: Option<Uuid>,
     show_data_compare_modal: bool,
@@ -970,6 +981,7 @@ impl OpenGripWorkspace {
             export_selected_only: false,
             export_preview_editor,
             show_sidebar: true,
+            left_tool_window: LeftToolWindow::Database,
             results_on_right,
             split_editor_tab_id: None,
             show_data_compare_modal: false,
@@ -5142,9 +5154,6 @@ impl OpenGripWorkspace {
         let active_name = active
             .map(|e| e.config.name.clone())
             .unwrap_or_else(|| "Disconnected".to_string());
-        let engine_badge = active
-            .map(|e| e.config.engine().display_name())
-            .unwrap_or("None");
         let env_tag = active
             .map(|e| e.config.environment)
             .unwrap_or(EnvironmentTag::Local);
@@ -5174,11 +5183,13 @@ impl OpenGripWorkspace {
         let has_uncommitted_tx = uncommitted_count > 0;
         let tab = self.active_tab();
         let (env_bg, env_fg) = self.env_colors(env_tag, cx);
+        let tokens = DataGripTokens::for_theme(cx);
 
         h_flex()
             .w_full()
-            .h(px(46.))
-            .px_3()
+            .h(px(38.))
+            .pl(px(76.))
+            .pr_2p5()
             .gap_2()
             .items_center()
             .justify_between()
@@ -5187,57 +5198,68 @@ impl OpenGripWorkspace {
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("OpenGrip"),
-                    )
-                    .child(
                         h_flex()
+                            .id("header-conn-pill")
+                            .h(px(26.))
+                            .px_2()
                             .gap_1p5()
                             .items_center()
-                            .px_2()
-                            .py_0p5()
                             .rounded_md()
-                            .bg(cx.theme().secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
                             .when_some(active.map(|e| e.config.engine()), |row, eng| {
-                                row.child(render_engine_icon(eng, 13.))
+                                row.child(render_engine_icon(eng, 14.))
                             })
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().secondary_foreground)
-                                    .child(engine_badge),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(active_name),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(env_bg)
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(env_fg)
+                                    .child(env_tag.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("▾"),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(active_name),
                     )
                     .when(has_databases, |this| {
                         this.child(
                             h_flex()
                                 .id("toolbar-database-dropdown")
+                                .h(px(24.))
                                 .gap_1()
                                 .items_center()
                                 .px_2()
-                                .py_0p5()
                                 .rounded_md()
                                 .cursor_pointer()
                                 .border_1()
                                 .border_color(if self.database_dropdown_pos.is_some() {
                                     cx.theme().primary
                                 } else {
-                                    cx.theme().border
+                                    cx.theme().transparent
                                 })
-                                .bg(cx.theme().secondary)
+                                .bg(if self.database_dropdown_pos.is_some() {
+                                    tokens.rail_active_bg
+                                } else {
+                                    cx.theme().secondary
+                                })
                                 .hover(|s| s.bg(cx.theme().list_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -5261,7 +5283,7 @@ impl OpenGripWorkspace {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(cx.theme().foreground)
                                         .child(db_label.clone()),
                                 )
@@ -5277,19 +5299,23 @@ impl OpenGripWorkspace {
                         this.child(
                             h_flex()
                                 .id("toolbar-schema-dropdown")
+                                .h(px(24.))
                                 .gap_1()
                                 .items_center()
                                 .px_2()
-                                .py_0p5()
                                 .rounded_md()
                                 .cursor_pointer()
                                 .border_1()
                                 .border_color(if self.schema_dropdown_pos.is_some() {
                                     cx.theme().primary
                                 } else {
-                                    cx.theme().border
+                                    cx.theme().transparent
                                 })
-                                .bg(cx.theme().secondary)
+                                .bg(if self.schema_dropdown_pos.is_some() {
+                                    tokens.rail_active_bg
+                                } else {
+                                    cx.theme().secondary
+                                })
                                 .hover(|s| s.bg(cx.theme().list_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -5313,7 +5339,7 @@ impl OpenGripWorkspace {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(cx.theme().foreground)
                                         .child(schema_label.clone()),
                                 )
@@ -5325,17 +5351,6 @@ impl OpenGripWorkspace {
                                 ),
                         )
                     })
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(env_bg)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(env_fg)
-                            .child(env_tag.label()),
-                    )
                     .when(has_ssh, |this| {
                         this.child(
                             div()
@@ -5343,7 +5358,7 @@ impl OpenGripWorkspace {
                                 .py_0p5()
                                 .rounded_sm()
                                 .bg(cx.theme().secondary)
-                                .text_xs()
+                                .text_size(px(10.))
                                 .text_color(cx.theme().info)
                                 .child("SSH"),
                         )
@@ -5355,7 +5370,7 @@ impl OpenGripWorkspace {
                                 .py_0p5()
                                 .rounded_sm()
                                 .bg(cx.theme().warning)
-                                .text_xs()
+                                .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(cx.theme().background)
                                 .child("READ-ONLY"),
@@ -5364,145 +5379,273 @@ impl OpenGripWorkspace {
             )
             .child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_1()
                     .items_center()
                     .child(
-                        Button::new("run-smart")
-                            .primary()
-                            .small()
-                            .label(if tab.is_running {
-                                "Running..."
-                            } else {
-                                "▶ Run (⌘↵)"
-                            })
-                            .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
+                        jb_icon_btn(
+                            "run-smart",
+                            UiIcon::Play,
+                            14.,
+                            false,
+                            Some(tokens.run_green),
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
                     )
                     .child(
-                        Button::new("run-all")
-                            .secondary()
-                            .small()
-                            .label("▶▶ Script")
-                            .on_click(
-                                cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("explain-btn")
-                            .ghost()
-                            .small()
-                            .label("Explain (⌘E)")
-                            .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
+                        jb_icon_btn(
+                            "run-all",
+                            UiIcon::PlayAll,
+                            14.,
+                            false,
+                            Some(tokens.run_green),
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx))),
                     )
                     .when(tab.is_running, |this| {
                         this.child(
-                            Button::new("cancel-query")
-                                .danger()
-                                .small()
-                                .label("Stop")
-                                .on_click(cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx))),
+                            jb_icon_btn(
+                                "cancel-query",
+                                UiIcon::Stop,
+                                13.,
+                                false,
+                                Some(tokens.stop_red),
+                                cx,
+                            )
+                            .on_click(cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx))),
                         )
                     })
                     .child(
-                        Button::new("tx-mode-toggle")
-                            .small()
-                            .with_variant(if !auto_commit && supports_tx {
-                                ButtonVariant::Secondary
+                        jb_icon_btn("explain-btn", UiIcon::Explain, 14., false, None, cx)
+                            .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
+                    )
+                    .child(jb_hairline_v(cx))
+                    .child(
+                        h_flex()
+                            .id("tx-mode-toggle")
+                            .h(px(24.))
+                            .px_2()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if !auto_commit && supports_tx {
+                                tokens.rail_active_bg
                             } else {
-                                ButtonVariant::Ghost
+                                cx.theme().transparent
                             })
-                            .label(if !supports_tx {
-                                "Tx: Auto"
-                            } else if auto_commit {
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .text_xs()
+                            .text_color(if has_uncommitted_tx {
+                                cx.theme().warning
+                            } else {
+                                cx.theme().foreground
+                            })
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.toggle_auto_commit(window, cx);
+                            }))
+                            .child(if !supports_tx || auto_commit {
                                 "Tx: Auto"
                             } else if has_uncommitted_tx {
                                 "Tx: Manual ●"
                             } else {
                                 "Tx: Manual"
-                            })
-                            .on_click(cx.listener(|ws, _, window, cx| {
-                                ws.toggle_auto_commit(window, cx);
-                            })),
+                            }),
                     )
                     .when(has_uncommitted_tx, |this| {
                         this.child(
-                            Button::new("tx-commit-btn")
-                                .primary()
-                                .small()
-                                .label(format!("✓ Commit ({uncommitted_count})"))
-                                .on_click(cx.listener(|ws, _, window, cx| {
+                            jb_icon_btn(
+                                "tx-commit-btn",
+                                UiIcon::Commit,
+                                14.,
+                                false,
+                                Some(tokens.run_green),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |ws, _, window, cx| {
                                     ws.commit_manual_transaction(window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            Button::new("tx-rollback-btn")
-                                .danger()
-                                .small()
-                                .label("↩ Rollback")
-                                .on_click(cx.listener(|ws, _, window, cx| {
+                            jb_icon_btn(
+                                "tx-rollback-btn",
+                                UiIcon::Rollback,
+                                14.,
+                                false,
+                                Some(tokens.stop_red),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |ws, _, window, cx| {
                                     ws.rollback_manual_transaction(window, cx);
-                                })),
+                                },
+                            )),
                         )
                     })
+                    .child(jb_hairline_v(cx))
                     .child(
-                        Button::new("er-diagram-btn")
-                            .ghost()
-                            .small()
-                            .label("ER")
+                        jb_icon_btn("er-diagram-btn", UiIcon::ErDiagram, 14., false, None, cx)
                             .on_click(cx.listener(|ws, _, _, cx| {
                                 ws.show_er_modal = true;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Button::new("schema-diff-btn")
-                            .ghost()
-                            .small()
-                            .label("Diff")
+                        jb_icon_btn("schema-diff-btn", UiIcon::Diff, 14., false, None, cx)
                             .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
                     )
                     .child(
-                        Button::new("data-compare-btn")
-                            .ghost()
-                            .small()
-                            .label("Compare")
+                        jb_icon_btn("data-compare-btn", UiIcon::Transfer, 14., false, None, cx)
                             .on_click(cx.listener(|ws, _, _, cx| ws.open_data_compare_modal(cx))),
                     )
                     .child(
-                        Button::new("db-search-btn")
-                            .ghost()
-                            .small()
-                            .label("Find")
-                            .on_click(cx.listener(|ws, _, window, cx| {
-                                ws.open_db_search_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("layout-toggle-btn")
-                            .ghost()
-                            .small()
-                            .label(if self.results_on_right {
-                                "◫ Right"
+                        jb_icon_btn(
+                            "layout-toggle-btn",
+                            if self.results_on_right {
+                                UiIcon::DockRight
                             } else {
-                                "⬓ Bottom"
-                            })
-                            .on_click(cx.listener(|ws, _, _, cx| ws.toggle_results_layout(cx))),
+                                UiIcon::DockBottom
+                            },
+                            14.,
+                            false,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.toggle_results_layout(cx))),
+                    )
+                    .child(jb_hairline_v(cx))
+                    .child(
+                        h_flex()
+                            .id("palette-btn")
+                            .h(px(24.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
+                            .child(render_ui_icon(
+                                UiIcon::Search,
+                                12.,
+                                cx.theme().muted_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Search ⌘K"),
+                            ),
                     )
                     .child(
-                        Button::new("palette-btn")
-                            .small()
-                            .ghost()
-                            .label("⌘K Palette")
-                            .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx))),
-                    )
-                    .child(
-                        Button::new("settings-btn")
-                            .ghost()
-                            .small()
-                            .label("⚙ Settings")
+                        jb_icon_btn("settings-btn", UiIcon::Settings, 14., false, None, cx)
                             .on_click(cx.listener(|ws, _, _, cx| {
                                 ws.show_settings_modal = true;
                                 cx.notify();
                             })),
+                    ),
+            )
+    }
+
+    /// 40px JetBrains New UI vertical Tool Window Rail on the far-left edge.
+    fn render_tool_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let db_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Database;
+        let files_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Files;
+        let history_active = self.bottom_tab == BottomTab::History;
+        let sessions_active = self.show_sessions_modal;
+
+        v_flex()
+            .w(px(40.))
+            .h_full()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .bg(tokens.rail_bg)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .flex_shrink_0()
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        jb_rail_btn("rail-db", UiIcon::DatabaseExplorer, db_active, cx).on_click(
+                            cx.listener(|ws, _, _, cx| {
+                                if ws.show_sidebar
+                                    && ws.left_tool_window == LeftToolWindow::Database
+                                {
+                                    ws.show_sidebar = false;
+                                } else {
+                                    ws.show_sidebar = true;
+                                    ws.left_tool_window = LeftToolWindow::Database;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        jb_rail_btn("rail-files", UiIcon::Files, files_active, cx).on_click(
+                            cx.listener(|ws, _, _, cx| {
+                                if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Files {
+                                    ws.show_sidebar = false;
+                                } else {
+                                    ws.show_sidebar = true;
+                                    ws.left_tool_window = LeftToolWindow::Files;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        jb_rail_btn("rail-history", UiIcon::History, history_active, cx).on_click(
+                            cx.listener(|ws, _, _, cx| {
+                                if ws.bottom_tab == BottomTab::History {
+                                    ws.bottom_tab = BottomTab::Output;
+                                    cx.notify();
+                                } else {
+                                    ws.bottom_tab = BottomTab::History;
+                                    ws.reload_history(cx);
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        jb_rail_btn("rail-sessions", UiIcon::Services, sessions_active, cx)
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.open_sessions_modal(cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        jb_rail_btn("rail-ai", UiIcon::AiSpark, self.show_ai_modal, cx).on_click(
+                            cx.listener(|ws, _, _, cx| {
+                                ws.show_ai_modal = !ws.show_ai_modal;
+                                ws.ai_error = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        jb_rail_btn(
+                            "rail-settings",
+                            UiIcon::Settings,
+                            self.show_settings_modal,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.show_settings_modal = !ws.show_settings_modal;
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -11331,20 +11474,36 @@ impl OpenGripWorkspace {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let subtitle = self
-            .active_entry()
-            .map(|e| e.config.subtitle())
-            .unwrap_or_else(|| "No connection".to_string());
+        let active = self.active_entry();
+        let conn_name = active
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Disconnected".to_string());
+        let engine_label = active
+            .map(|e| e.config.engine().display_name())
+            .unwrap_or("SQL");
         let notice = self
             .status_notice
             .clone()
             .unwrap_or_else(|| "Ready".to_string());
         let tab = self.active_tab();
+        let agg_stats = {
+            let tbl = tab.table_state.read(cx);
+            let del = tbl.delegate();
+            CellSelectionStats::compute(del.current_result(), del.selection())
+                .map(|s| s.format_bar())
+        };
+        let mut crumb = conn_name;
+        if let Some(ref db) = self.active_database {
+            crumb.push_str(&format!(" › {db}"));
+        }
+        if let Some(ref sch) = self.active_schema {
+            crumb.push_str(&format!(" › {sch}"));
+        }
 
         h_flex()
             .w_full()
-            .h(px(26.))
-            .px_3()
+            .h(px(24.))
+            .px_2p5()
             .items_center()
             .justify_between()
             .bg(cx.theme().status_bar)
@@ -11354,13 +11513,15 @@ impl OpenGripWorkspace {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(
+                    .overflow_hidden()
+                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(
                         if tab.last_error.is_some() {
                             cx.theme().danger
                         } else if tab.is_running
                             || self.is_connecting
                             || self.is_testing_connection
                             || self.is_committing
+                            || self.is_switching_database
                         {
                             cx.theme().warning
                         } else {
@@ -11369,21 +11530,40 @@ impl OpenGripWorkspace {
                     ))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(crumb),
+                    )
+                    .child(div().w(px(1.)).h(px(10.)).bg(cx.theme().border))
+                    .child(
+                        div()
+                            .text_size(px(11.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(subtitle),
+                            .truncate()
+                            .child(notice),
                     ),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .flex_shrink_0()
+                    .when_some(agg_stats, |row, stats| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().primary)
+                                .child(stats),
+                        )
+                        .child(div().w(px(1.)).h(px(10.)).bg(cx.theme().border))
+                    })
                     .when(self.vim_mode, |row| {
                         row.child(
                             div()
                                 .id("status-vim-pill")
                                 .px_1p5()
-                                .py_0p5()
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .bg(if self.vim_insert {
@@ -11391,7 +11571,7 @@ impl OpenGripWorkspace {
                                 } else {
                                     cx.theme().warning
                                 })
-                                .text_xs()
+                                .text_size(px(10.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(cx.theme().primary_foreground)
                                 .on_click(cx.listener(|ws, _, _, cx| {
@@ -11399,17 +11579,23 @@ impl OpenGripWorkspace {
                                     cx.notify();
                                 }))
                                 .child(if self.vim_insert {
-                                    "-- VIM INSERT --"
+                                    "VIM INSERT"
                                 } else {
-                                    "-- VIM NORMAL --"
+                                    "VIM NORMAL"
                                 }),
                         )
                     })
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(notice),
+                            .child(engine_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("UTF-8"),
                     ),
             )
     }
@@ -15546,43 +15732,50 @@ impl Render for OpenGripWorkspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().w_full().overflow_hidden().child({
-                let editor_results: AnyElement = if self.results_on_right {
-                    h_resizable("editor-results-split-h")
-                        .child(
-                            resizable_panel()
-                                .size(px(460.))
-                                .size_range(px(240.)..px(900.))
-                                .child(self.render_editor_pane(cx)),
-                        )
-                        .child(resizable_panel().child(self.render_results_pane(cx)))
-                        .into_any_element()
-                } else {
-                    v_resizable("editor-results-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(110.)..px(580.))
-                                .child(self.render_editor_pane(cx)),
-                        )
-                        .child(resizable_panel().child(self.render_results_pane(cx)))
-                        .into_any_element()
-                };
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(self.render_tool_rail(cx))
+                    .child(div().flex_1().h_full().overflow_hidden().child({
+                        let editor_results: AnyElement = if self.results_on_right {
+                            h_resizable("editor-results-split-h")
+                                .child(
+                                    resizable_panel()
+                                        .size(px(460.))
+                                        .size_range(px(240.)..px(900.))
+                                        .child(self.render_editor_pane(cx)),
+                                )
+                                .child(resizable_panel().child(self.render_results_pane(cx)))
+                                .into_any_element()
+                        } else {
+                            v_resizable("editor-results-split")
+                                .child(
+                                    resizable_panel()
+                                        .size(px(260.))
+                                        .size_range(px(110.)..px(580.))
+                                        .child(self.render_editor_pane(cx)),
+                                )
+                                .child(resizable_panel().child(self.render_results_pane(cx)))
+                                .into_any_element()
+                        };
 
-                if self.show_sidebar {
-                    h_resizable("main-horizontal-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(270.))
-                                .size_range(px(190.)..px(460.))
-                                .child(self.render_sidebar(cx)),
-                        )
-                        .child(resizable_panel().child(editor_results))
-                        .into_any_element()
-                } else {
-                    editor_results
-                }
-            }))
+                        if self.show_sidebar {
+                            h_resizable("main-horizontal-split")
+                                .child(
+                                    resizable_panel()
+                                        .size(px(270.))
+                                        .size_range(px(190.)..px(460.))
+                                        .child(self.render_sidebar(cx)),
+                                )
+                                .child(resizable_panel().child(editor_results))
+                                .into_any_element()
+                        } else {
+                            editor_results
+                        }
+                    })),
+            )
             .child(self.render_status_bar(cx))
             .when(self.show_palette, |this| {
                 this.child(self.render_palette_overlay(cx))
