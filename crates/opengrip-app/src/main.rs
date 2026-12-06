@@ -267,9 +267,11 @@ fn main() {
                 let workspace = cx.new(|cx| OpenGripWorkspace::new(startup_paths, window, cx));
                 let ws_for_close = workspace.clone();
                 window.on_window_should_close(cx, move |window, cx| {
-                    let ws = ws_for_close.read(cx);
-                    ws.persist_all_consoles(cx);
-                    ws.persist_window_size(window.viewport_size());
+                    ws_for_close.update(cx, |ws, cx| {
+                        ws.persist_all_consoles(cx);
+                        ws.persist_window_size(window.viewport_size());
+                        ws.close_open_dialog_window(cx);
+                    });
                     true
                 });
                 workspace
