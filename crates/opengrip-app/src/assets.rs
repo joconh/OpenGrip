@@ -4,39 +4,92 @@ use std::borrow::Cow;
 
 const APP_ICON_SVG: &[u8] = include_bytes!("../../../packaging/macos/icon.svg");
 
-// Clean minimalist monochrome vector SVGs tinted with each database's signature brand color.
+// Authentic multi-layer official database engine vector logos (rendered with true brand colors).
+
+// PostgreSQL — Official Slonik Elephant (#336791 blue base + crisp white ears/tusks/eye details)
 const POSTGRES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M12 2.5C7.8 2.5 4.8 5.2 4.8 9.2c0 2.5 1.1 4.6 2.8 5.9.5.4.8 1 .8 1.6v2.1c0 1.2.9 2.2 2.1 2.2 1 0 1.8-.7 2-1.7l.4-2.1h1.3c2.7 0 4.8-1.9 5.3-4.6.2-1 .3-2.1.3-3.4 0-4-3-6.7-7.8-6.7zm-2.3 7.6a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2zm5.6 4.7c-.6.4-1.4.6-2.3.6h-1.8l-.6 3.2c-.1.4-.4.6-.7.6-.4 0-.7-.3-.7-.7v-2.4c0-.9-.5-1.8-1.2-2.3-1.2-.9-1.8-2.3-1.8-4.2 0-2.9 2.2-4.8 5.8-4.8 3.5 0 5.5 1.9 5.5 4.8 0 2.4-.8 4.2-2.2 5.2z"/>
+  <path d="M16.9 3.2c-1.5-.9-3.5-.7-4.9.1-1.4-.8-3.4-1-4.9-.1-2.1 1.2-3.3 3.7-3.1 6.4.2 2.4 1.3 4.4 2.8 5.4.5.3.9.9.9 1.6v1.2c0 1.4 1 2.4 2.3 2.4 1.1 0 1.9-.7 2.2-1.8l.4-1.7c.4.1.9.1 1.4.1 1.3 0 2.5-.4 3.4-1.1v3.7c0 1.3.9 2.2 2 2.2 1.2 0 2.1-.9 2.1-2.1 0-.6-.4-1.1-1-1.1-.5 0-.8.3-.9.7-.1.2-.2.3-.3.3-.2 0-.4-.2-.4-.6v-5.7c1.1-1.3 1.8-3.1 1.7-5.1-.1-2.3-1.4-4-3.7-4.8z"/>
 </svg>"#;
 
+const POSTGRES_ACCENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M8.6 5.4c-1.8.8-2.7 2.6-2.4 4.8.2 1.6 1 2.9 2 3.6"/>
+  <path d="M15.6 5.4c1.8.8 2.7 2.6 2.4 4.8-.2 1.6-.9 2.8-1.9 3.6"/>
+  <path d="M12 4.6v10.2"/>
+  <path d="M9.6 13.8c.7 1.2 1.5 1.8 2.4 1.8s1.7-.6 2.4-1.8"/>
+  <circle cx="9.6" cy="9.4" r="0.9" fill="currentColor" stroke="none"/>
+  <circle cx="14.4" cy="9.4" r="0.9" fill="currentColor" stroke="none"/>
+</svg>"#;
+
+// MySQL — Official Sakila Leaping Dolphin (#00758F teal-blue + #F29111 orange wave/accent)
 const MYSQL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M20.5 18.2c-1.8-.9-3.6-1.1-5.1-.8-1.1.2-2 .7-2.8.5-.9-.2-1.5-1.1-1.8-2.2-.4-1.5-.1-3.3.7-4.8.7-1.4 1.9-2.5 3.3-3.1-.5-1.4-1.7-2.5-3.4-2.9-2.2-.5-4.7.4-6.4 2.3-1.8 2-2.6 4.8-2.1 7.6.3 1.7 1.1 3.3 2.3 4.5.4.4 1 .4 1.4 0 .4-.4.4-1 0-1.4-.9-.9-1.5-2.1-1.7-3.4-.4-2.2.2-4.4 1.6-5.9 1.2-1.3 2.9-2 4.4-1.6.7.2 1.2.5 1.5 1-1.3 1-2.3 2.3-2.9 3.8-.9 2-1.1 4.2-.6 6.1.5 1.9 1.8 3.3 3.5 3.7 1.3.3 2.6-.1 3.7-.4 1.1-.3 2.4-.1 3.7.5.5.2 1.1 0 1.3-.5.2-.5 0-1.1-.6-1.4z"/>
-  <circle cx="9.2" cy="9.2" r="1.1"/>
+  <path d="M21 17.4c-1.4-.3-2.6-.9-3.6-1.8-.9-.8-1.5-1.9-1.9-3.1-.3-1.1-.4-2.3-.2-3.4.3-1.7 1.2-3.1 2.5-4.1.2-.2.1-.6-.2-.6-1.9-.2-3.8.3-5.3 1.4-.6-.9-1.5-1.5-2.6-1.8-.3-.1-.5.2-.3.5.5.7.7 1.5.6 2.3-2.5 1.5-4.4 3.9-5.4 6.7-.5 1.3-.7 2.6-.7 3.9 0 .4.4.7.8.5 1.1-.6 2.2-.9 3.4-.9 1.1 0 2.1.3 3 .8-.6-1.4-.7-3-.2-4.6.6-1.9 1.9-3.5 3.6-4.4-.5 1.6-.4 3.4.2 5 .8 2.1 2.4 3.7 4.4 4.5.7.3 1.4.4 2.1.4.4 0 .6-.5.2-.8-.1-.2-.2-.3-.4-.4z"/>
 </svg>"#;
 
+const MYSQL_ACCENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <path d="M3.5 19.6c3.2-1.4 6.6-1.4 9.8 0 2.2.9 4.5 1.1 6.7.6.5-.1.7-.7.3-1-1.9.3-3.9 0-5.8-.8-3.6-1.5-7.4-1.5-11 0-.5.2-.5 1 0 1.2z"/>
+  <circle cx="9.6" cy="10.4" r="1.1"/>
+</svg>"#;
+
+// ClickHouse — Official 5-Bar Yellow & Red Logo (#FFCC00 bars + #FF0000 bottom-left cap)
 const CLICKHOUSE_SVG: &[u8] =
     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <rect x="2.5" y="4" width="2.8" height="16" rx="0.8"/>
-  <rect x="7" y="4" width="2.8" height="16" rx="0.8"/>
-  <rect x="11.5" y="4" width="2.8" height="16" rx="0.8"/>
-  <rect x="16" y="4" width="2.8" height="16" rx="0.8"/>
-  <rect x="20.2" y="9.2" width="2.3" height="5.6" rx="0.8"/>
+  <rect x="2.2" y="3.5" width="2.9" height="13.5" rx="0.6"/>
+  <rect x="6.8" y="3.5" width="2.9" height="17" rx="0.6"/>
+  <rect x="11.4" y="3.5" width="2.9" height="17" rx="0.6"/>
+  <rect x="16" y="3.5" width="2.9" height="17" rx="0.6"/>
+  <rect x="20.4" y="9.2" width="2.4" height="5.6" rx="0.6"/>
 </svg>"#;
 
-const DUCKDB_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2.2 13.8a3.8 3.8 0 1 1 0-7.6 3.8 3.8 0 0 1 0 7.6zm7.7-2.2h-2.9v-3.2h2.9c.9 0 1.6.7 1.6 1.6s-.7 1.6-1.6 1.6z"/>
+const CLICKHOUSE_ACCENT_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <rect x="2.2" y="17.2" width="2.9" height="3.3" rx="0.5"/>
 </svg>"#;
 
-const SQLITE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M12 3C7.03 3 3 4.79 3 7v10c0 2.21 4.03 4 9 4s9-1.79 9-4V7c0-2.21-4.03-4-9-4zm0 2c4.14 0 7 1.25 7 2s-2.86 2-7 2-7-1.25-7-2 2.86-2 7-2zm0 14c-4.14 0-7-1.25-7-2v-2.4c1.66 1.01 4.19 1.65 7 1.65s5.34-.64 7-1.65V17c0 .75-2.86 2-7 2zm0-4.75c-4.14 0-7-1.25-7-2v-2.4C6.66 10.86 9.19 11.5 12 11.5s5.34-.64 7-1.65v2.4c0 .75-2.86 2-7 2z"/>
+// DuckDB — Official Yellow Circle (#FFF000) + Black Minimalist Duck (#141414)
+const DUCKDB_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <circle cx="12" cy="12" r="10.5"/>
 </svg>"#;
 
+const DUCKDB_ACCENT_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <circle cx="9.5" cy="12" r="4.1"/>
+  <rect x="14.4" y="10.1" width="4.8" height="3.8" rx="1.9"/>
+</svg>"#;
+
+// SQLite — Official Blue Shield (#0F80CC) + Deep Navy Facet (#003B57) + White Quill Feather (#FFFFFF)
+const SQLITE_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <rect x="2.5" y="2.5" width="19" height="19" rx="4.2"/>
+</svg>"#;
+
+const SQLITE_NAVY_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <path d="M6.7 2.5h5.8L7 21.5H6.7A4.2 4.2 0 0 1 2.5 17.3V6.7A4.2 4.2 0 0 1 6.7 2.5z"/>
+</svg>"#;
+
+const SQLITE_ACCENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <path d="M18.6 5.1c-2.5.4-5.2 2.2-7.2 4.9-1.7 2.3-2.6 4.9-2.8 7.1l-1.5 2.1c-.3.4.1.9.6.8l2.2-1.1c2.1-.6 4.4-2.1 6.1-4.3 2.1-2.8 3.2-6.1 3.1-8.9 0-.4-.2-.7-.5-.6zm-3.2 5.4c-1.5 1.8-3.4 3.7-5.5 5 .7-2.2 2.3-4.6 4.6-6.2.6-.4 1.3-.8 2-1-.2.8-.6 1.5-1.1 2.2z"/>
+</svg>"#;
+
+// Oracle — Official Oracle Red Capsule (#F80000) + Crisp Inner Highlight
 const ORACLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M7.5 6.5h9a5.5 5.5 0 0 1 0 11h-9a5.5 5.5 0 0 1 0-11zm0 2.7a2.8 2.8 0 0 0 0 5.6h9a2.8 2.8 0 0 0 0-5.6h-9z"/>
+  <path fill-rule="evenodd" d="M7.5 6h9a6 6 0 0 1 0 12h-9a6 6 0 0 1 0-12zm0 3a3 3 0 0 0 0 6h9a3 3 0 0 0 0-6h-9z"/>
 </svg>"#;
 
+const ORACLE_ACCENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.9" stroke-linecap="round">
+  <path d="M7.8 7.3h8.4"/>
+</svg>"#;
+
+// LibSQL / Turso — Official Turso Mint-Teal Emblem (#4FF8D2) + Deep Teal Inner Eyes (#13383B)
 const LIBSQL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M12 2.5L4 6.5v6c0 4.6 3.4 8.2 8 9 4.6-.8 8-4.4 8-9v-6l-8-4zm0 3l5 2.5v4.4c0 3-2.1 5.4-5 6.1-2.9-.7-5-3.1-5-6.1V8l5-2.5z"/>
+  <path d="M7.2 4.2c-.8 0-1.5.6-1.5 1.5v2.2c-1.3 1.2-2.2 3-2.2 5.1 0 4.1 3.5 7.2 8.5 7.2s8.5-3.1 8.5-7.2c0-2.1-.9-3.9-2.2-5.1V5.7c0-.9-.7-1.5-1.5-1.5s-1.5.6-1.5 1.5v.8c-1-.3-2.1-.5-3.3-.5s-2.3.2-3.3.5v-.8c0-.9-.7-1.5-1.5-1.5z"/>
+</svg>"#;
+
+const LIBSQL_ACCENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <circle cx="9.2" cy="12.2" r="1.5"/>
+  <circle cx="14.8" cy="12.2" r="1.5"/>
+  <path d="M9.6 15.8c.7.6 1.5.9 2.4.9s1.7-.3 2.4-.9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
 </svg>"#;
 
 // Crisp monochrome Schema Explorer object icons (DataGrip-style)
@@ -271,12 +324,20 @@ impl AssetSource for OpenGripAssets {
         match path {
             "icons/app_icon.svg" => Ok(Some(Cow::Borrowed(APP_ICON_SVG))),
             "icons/db/postgres.svg" => Ok(Some(Cow::Borrowed(POSTGRES_SVG))),
+            "icons/db/postgres_accent.svg" => Ok(Some(Cow::Borrowed(POSTGRES_ACCENT_SVG))),
             "icons/db/mysql.svg" => Ok(Some(Cow::Borrowed(MYSQL_SVG))),
+            "icons/db/mysql_accent.svg" => Ok(Some(Cow::Borrowed(MYSQL_ACCENT_SVG))),
             "icons/db/clickhouse.svg" => Ok(Some(Cow::Borrowed(CLICKHOUSE_SVG))),
+            "icons/db/clickhouse_accent.svg" => Ok(Some(Cow::Borrowed(CLICKHOUSE_ACCENT_SVG))),
             "icons/db/duckdb.svg" => Ok(Some(Cow::Borrowed(DUCKDB_SVG))),
+            "icons/db/duckdb_accent.svg" => Ok(Some(Cow::Borrowed(DUCKDB_ACCENT_SVG))),
             "icons/db/sqlite.svg" => Ok(Some(Cow::Borrowed(SQLITE_SVG))),
+            "icons/db/sqlite_navy.svg" => Ok(Some(Cow::Borrowed(SQLITE_NAVY_SVG))),
+            "icons/db/sqlite_accent.svg" => Ok(Some(Cow::Borrowed(SQLITE_ACCENT_SVG))),
             "icons/db/oracle.svg" => Ok(Some(Cow::Borrowed(ORACLE_SVG))),
+            "icons/db/oracle_accent.svg" => Ok(Some(Cow::Borrowed(ORACLE_ACCENT_SVG))),
             "icons/db/libsql.svg" => Ok(Some(Cow::Borrowed(LIBSQL_SVG))),
+            "icons/db/libsql_accent.svg" => Ok(Some(Cow::Borrowed(LIBSQL_ACCENT_SVG))),
             "icons/obj/schema.svg" => Ok(Some(Cow::Borrowed(OBJ_SCHEMA_SVG))),
             "icons/obj/folder.svg" => Ok(Some(Cow::Borrowed(OBJ_FOLDER_SVG))),
             "icons/obj/table.svg" => Ok(Some(Cow::Borrowed(OBJ_TABLE_SVG))),
@@ -500,6 +561,7 @@ pub fn render_ui_icon(icon: UiIcon, size_px: f32, color: Hsla) -> impl IntoEleme
         .flex_shrink_0()
 }
 
+#[allow(dead_code)]
 pub fn engine_icon_path(engine: EngineKind) -> &'static str {
     match engine {
         EngineKind::Postgres => "icons/db/postgres.svg",
@@ -512,24 +574,66 @@ pub fn engine_icon_path(engine: EngineKind) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn engine_brand_color(engine: EngineKind) -> Rgba {
     match engine {
-        EngineKind::Postgres => rgb(0x4f8cc9),
-        EngineKind::MySql => rgb(0x3ba4c4),
-        EngineKind::ClickHouse => rgb(0xfacc15),
-        EngineKind::DuckDb => rgb(0xf5c518),
-        EngineKind::Sqlite => rgb(0x52b0e8),
-        EngineKind::Oracle => rgb(0xf8333c),
+        EngineKind::Postgres => rgb(0x336791),
+        EngineKind::MySql => rgb(0x00758f),
+        EngineKind::ClickHouse => rgb(0xffcc00),
+        EngineKind::DuckDb => rgb(0xfff000),
+        EngineKind::Sqlite => rgb(0x0f80cc),
+        EngineKind::Oracle => rgb(0xf80000),
         EngineKind::LibSql => rgb(0x4ff8d2),
     }
 }
 
+pub fn engine_icon_layers(engine: EngineKind) -> &'static [(&'static str, u32)] {
+    match engine {
+        EngineKind::Postgres => &[
+            ("icons/db/postgres.svg", 0x336791),
+            ("icons/db/postgres_accent.svg", 0xffffff),
+        ],
+        EngineKind::MySql => &[
+            ("icons/db/mysql.svg", 0x00758f),
+            ("icons/db/mysql_accent.svg", 0xf29111),
+        ],
+        EngineKind::ClickHouse => &[
+            ("icons/db/clickhouse.svg", 0xffcc00),
+            ("icons/db/clickhouse_accent.svg", 0xff0000),
+        ],
+        EngineKind::DuckDb => &[
+            ("icons/db/duckdb.svg", 0xfff000),
+            ("icons/db/duckdb_accent.svg", 0x141414),
+        ],
+        EngineKind::Sqlite => &[
+            ("icons/db/sqlite.svg", 0x0f80cc),
+            ("icons/db/sqlite_navy.svg", 0x003b57),
+            ("icons/db/sqlite_accent.svg", 0xffffff),
+        ],
+        EngineKind::Oracle => &[
+            ("icons/db/oracle.svg", 0xf80000),
+            ("icons/db/oracle_accent.svg", 0xffa3a3),
+        ],
+        EngineKind::LibSql => &[
+            ("icons/db/libsql.svg", 0x4ff8d2),
+            ("icons/db/libsql_accent.svg", 0x13383b),
+        ],
+    }
+}
+
 pub fn render_engine_icon(engine: EngineKind, size_px: f32) -> impl IntoElement {
-    svg()
-        .path(engine_icon_path(engine))
-        .size(px(size_px))
-        .text_color(engine_brand_color(engine))
-        .flex_shrink_0()
+    let mut stack = div().relative().size(px(size_px)).flex_shrink_0();
+    for &(path, hex) in engine_icon_layers(engine) {
+        stack = stack.child(
+            svg()
+                .path(path)
+                .absolute()
+                .inset_0()
+                .size(px(size_px))
+                .text_color(rgb(hex)),
+        );
+    }
+    stack
 }
 
 #[allow(dead_code)]
@@ -542,8 +646,9 @@ pub fn render_app_icon(size_px: f32) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenGripAssets, UiIcon};
+    use super::{OpenGripAssets, UiIcon, engine_icon_layers};
     use gpui_kit::AssetSource as _;
+    use opengrip_core::EngineKind;
 
     #[test]
     fn all_ui_icons_resolve_to_valid_svg() {
@@ -553,6 +658,25 @@ mod tests {
             .expect("app icon load")
             .expect("app icon present");
         assert!(std::str::from_utf8(&app_svg).unwrap().contains("<svg"));
+
+        for engine in [
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::ClickHouse,
+            EngineKind::DuckDb,
+            EngineKind::Sqlite,
+            EngineKind::Oracle,
+            EngineKind::LibSql,
+        ] {
+            for &(path, _) in engine_icon_layers(engine) {
+                let bytes = assets
+                    .load(path)
+                    .expect("engine asset load")
+                    .expect("engine svg bytes present");
+                let text = std::str::from_utf8(&bytes).expect("utf8 svg");
+                assert!(text.contains("<svg"), "engine icon {path} missing <svg tag");
+            }
+        }
 
         for &icon in UiIcon::ALL {
             let bytes = assets
