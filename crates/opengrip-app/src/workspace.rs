@@ -60,7 +60,7 @@ use opengrip_storage::{
     install_sample_plugin, list_scripts, load_plugins, parse_github_release_json,
     parse_import_file, read_script, write_script, write_xlsx_file,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
@@ -187,6 +187,115 @@ impl ConnectionEntry {
         self.cached_active_database = None;
         self.cached_schemas_by_db.clear();
         self.cached_active_schema = None;
+    }
+}
+
+/// Drag-and-drop payload for organizing connections and nested folders in the Database Explorer.
+#[derive(Clone, Debug)]
+enum ExplorerDragItem {
+    Connection {
+        id: Uuid,
+        name: String,
+        engine: EngineKind,
+    },
+    Folder {
+        path: String,
+        name: String,
+    },
+}
+
+struct ExplorerDragGhost {
+    label: String,
+    engine: Option<EngineKind>,
+}
+
+impl Render for ExplorerDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().primary)
+            .shadow_md()
+            .child(match self.engine {
+                Some(eng) => render_engine_icon(eng, 13.),
+                None => render_object_icon(SchemaObjectIcon::Folder, 13., cx.theme().primary)
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+/// Recursive folder tree built from slash-separated `ConnectionConfig::folder` paths.
+#[derive(Default)]
+struct ConnFolderNode {
+    subfolders: BTreeMap<String, ConnFolderNode>,
+    connection_indices: Vec<usize>,
+}
+
+impl ConnFolderNode {
+    fn total_connections(&self) -> usize {
+        self.connection_indices.len()
+            + self
+                .subfolders
+                .values()
+                .map(ConnFolderNode::total_connections)
+                .sum::<usize>()
+    }
+}
+
+fn normalize_folder_path(raw: Option<&str>) -> Option<String> {
+    let segments: Vec<&str> = raw?
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+/// Compute the new folder path for a connection currently in `current_folder` when moving
+/// folder `src_folder` into `target_parent` (`None` = Root). Returns `None` if unaffected or invalid.
+fn rewrite_folder_path_on_move(
+    current_folder: Option<&str>,
+    src_folder: &str,
+    target_parent: Option<&str>,
+) -> Option<String> {
+    let src = normalize_folder_path(Some(src_folder))?;
+    let dest = normalize_folder_path(target_parent);
+    if let Some(ref d) = dest {
+        if d == &src || d.starts_with(&format!("{src}/")) {
+            return None; // Prevent dropping a folder into itself or its own descendant
+        }
+    }
+    let leaf = src.rsplit('/').next().unwrap_or(&src);
+    let new_prefix = match dest {
+        Some(d) => format!("{d}/{leaf}"),
+        None => leaf.to_string(),
+    };
+    if new_prefix == src {
+        return None;
+    }
+    let cur = normalize_folder_path(current_folder)?;
+    if cur == src {
+        Some(new_prefix)
+    } else if let Some(suffix) = cur.strip_prefix(&format!("{src}/")) {
+        Some(format!("{new_prefix}/{suffix}"))
+    } else {
+        None
     }
 }
 
@@ -11349,136 +11458,55 @@ impl OpenGripWorkspace {
             schema_tree = db_tree;
         }
 
-        // Single unified DataGrip Database Explorer tree: Connections -> Databases -> Schemas -> Objects
-        let mut unified_tree = v_flex().w_full().gap_0p5();
+        // Single unified DataGrip Database Explorer tree:
+        // Nested Folders -> Connections -> Databases -> Schemas -> Objects
+        let mut root_folder = ConnFolderNode::default();
+        for (idx, entry) in self.connections.iter().enumerate() {
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                let mut cursor = &mut root_folder;
+                for seg in norm.split('/') {
+                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
+                }
+                cursor.connection_indices.push(idx);
+            } else {
+                root_folder.connection_indices.push(idx);
+            }
+        }
+
         let mut active_subtree_opt = Some(schema_tree);
         let filtering = !schema_filter.is_empty();
+        let mut unified_tree = v_flex().w_full().gap_0p5();
+        self.render_conn_folder_contents(
+            &root_folder,
+            "",
+            filtering,
+            &tokens,
+            &mut active_subtree_opt,
+            &mut unified_tree,
+            cx,
+        );
 
-        for entry in &self.connections {
-            let id = entry.config.id;
-            let is_active = id == self.active_connection_id;
-            let is_connected = entry.driver.is_some();
-            let engine = entry.config.engine();
-            let label = match &entry.config.folder {
-                Some(folder) => format!("{folder} / {}", entry.config.name),
-                None => entry.config.name.clone(),
-            };
-            let collapsed_key = format!("conn-collapsed:{id}");
-            let is_expanded = is_active
-                && is_connected
-                && (filtering || !self.expanded_tables.contains(&collapsed_key));
-            let collapsed_key_toggle = collapsed_key.clone();
-
-            let is_connecting_this = self.connecting_connection_id == Some(id);
-            let is_loading_dbs_under_conn =
-                is_active && is_connected && self.is_loading_schema && self.databases.is_empty();
-            let show_conn_expanded = is_expanded || is_connecting_this || is_loading_dbs_under_conn;
-
-            let mut conn_node = v_flex().w_full().gap_0p5().child(
-                div()
-                    .id(SharedString::from(format!("conn-{id}")))
-                    .w_full()
-                    .h(px(24.))
-                    .px_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.sidebar_focus_handle.focus(window, cx);
-                        if is_active && is_connected {
-                            if !ws.expanded_tables.remove(&collapsed_key_toggle) {
-                                ws.expanded_tables.insert(collapsed_key_toggle.clone());
-                            }
-                            cx.notify();
-                        } else {
-                            ws.expanded_tables.remove(&collapsed_key_toggle);
-                            ws.switch_connection(id, window, cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                            ws.conn_context_menu = Some((id, ev.position));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .child(render_tree_chevron(
-                                        show_conn_expanded,
-                                        cx.theme().muted_foreground,
-                                    ))
-                                    .child(render_engine_icon(engine, 14.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if is_active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(label),
-                                    ),
-                            )
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
-                                if is_connected {
-                                    tokens.run_green
-                                } else {
-                                    cx.theme().muted_foreground.opacity(0.35)
-                                },
-                            )),
-                    ),
-            );
-
-            if is_connecting_this || is_loading_dbs_under_conn {
-                conn_node = conn_node.child(
-                    div()
-                        .w_full()
-                        .ml_2p5()
-                        .pl_1p5()
-                        .py_1()
-                        .border_l_1()
-                        .border_color(tokens.tree_guide)
-                        .child(jb_loader_pill(
-                            SharedString::from(format!("conn-sub-loader-{id}")),
-                            if is_connecting_this {
-                                "Connecting…"
-                            } else {
-                                "Loading databases…"
-                            },
-                            cx,
-                        )),
-                );
-            } else if is_expanded {
-                if let Some(sub) = active_subtree_opt.take() {
-                    conn_node = conn_node.child(
-                        div()
-                            .w_full()
-                            .ml_2p5()
-                            .pl_1p5()
-                            .border_l_1()
-                            .border_color(tokens.tree_guide)
-                            .child(sub),
-                    );
-                }
-            }
-            unified_tree = unified_tree.child(conn_node);
-        }
+        // Root drop zone: drag any connection or subfolder here to move it to the Root level
+        unified_tree = unified_tree.child(
+            div()
+                .id("conn-root-drop-zone")
+                .w_full()
+                .min_h(px(40.))
+                .mt_1()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().transparent)
+                .drag_over::<ExplorerDragItem>(|style, _, _, cx| {
+                    style
+                        .bg(cx.theme().primary.opacity(0.12))
+                        .border_color(cx.theme().primary)
+                })
+                .on_drop(cx.listener(|ws, item: &ExplorerDragItem, _, cx| {
+                    ws.handle_explorer_drop(item, None, cx);
+                })),
+        );
 
         v_flex()
             .size_full()
@@ -18138,6 +18166,354 @@ impl OpenGripWorkspace {
             .child(menu)
     }
 
+    fn handle_explorer_drop(
+        &mut self,
+        item: &ExplorerDragItem,
+        target_folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let dest = normalize_folder_path(target_folder.as_deref());
+        match item {
+            ExplorerDragItem::Connection { id, name, .. } => {
+                self.ensure_connection_hydrated(*id);
+                let Some(entry) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.config.id == *id && !c.is_demo)
+                else {
+                    return;
+                };
+                if normalize_folder_path(entry.config.folder.as_deref()) == dest {
+                    return;
+                }
+                entry.config.folder = dest.clone();
+                let cfg_clone = entry.config.clone();
+                let _ = self.store.save_connection(&cfg_clone);
+                self.status_notice = Some(match dest {
+                    Some(ref f) => format!("Moved '{name}' into folder '{f}'"),
+                    None => format!("Moved '{name}' to Root"),
+                });
+                cx.notify();
+            }
+            ExplorerDragItem::Folder { path: src_path, .. } => {
+                let mut ids_to_update: Vec<(Uuid, String)> = Vec::new();
+                for entry in &self.connections {
+                    if entry.is_demo {
+                        continue;
+                    }
+                    if let Some(new_folder) = rewrite_folder_path_on_move(
+                        entry.config.folder.as_deref(),
+                        src_path,
+                        dest.as_deref(),
+                    ) {
+                        ids_to_update.push((entry.config.id, new_folder));
+                    }
+                }
+                if ids_to_update.is_empty() {
+                    return;
+                }
+                let moved_count = ids_to_update.len();
+                for (cid, new_folder) in ids_to_update {
+                    self.ensure_connection_hydrated(cid);
+                    if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == cid) {
+                        entry.config.folder = Some(new_folder);
+                        let cfg_clone = entry.config.clone();
+                        let _ = self.store.save_connection(&cfg_clone);
+                    }
+                }
+                self.status_notice = Some(match dest {
+                    Some(ref d) => format!(
+                        "Moved folder '{src_path}' into '{d}' ({moved_count} connection(s))"
+                    ),
+                    None => {
+                        format!("Moved folder '{src_path}' to Root ({moved_count} connection(s))")
+                    }
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_conn_folder_contents(
+        &self,
+        node: &ConnFolderNode,
+        parent_path: &str,
+        filtering: bool,
+        tokens: &DataGripTokens,
+        active_subtree_opt: &mut Option<Div>,
+        out: &mut Div,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. Render nested real folders first (alphabetically)
+        for (folder_name, child_node) in &node.subfolders {
+            let full_path = if parent_path.is_empty() {
+                folder_name.clone()
+            } else {
+                format!("{parent_path}/{folder_name}")
+            };
+            let collapsed_key = format!("conn-folder-collapsed:{full_path}");
+            let is_expanded = filtering || !self.expanded_tables.contains(&collapsed_key);
+            let collapsed_key_toggle = collapsed_key.clone();
+            let drag_path = full_path.clone();
+            let drag_name = folder_name.clone();
+            let drop_target = full_path.clone();
+            let total_count = child_node.total_connections();
+
+            let mut folder_block = v_flex().w_full().gap_0p5().child(
+                div()
+                    .id(SharedString::from(format!("conn-folder-{full_path}")))
+                    .w_full()
+                    .h(px(24.))
+                    .px_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().transparent)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_drag(
+                        ExplorerDragItem::Folder {
+                            path: drag_path,
+                            name: drag_name,
+                        },
+                        |item, _pos, _window, cx| {
+                            let label = match item {
+                                ExplorerDragItem::Folder { name, .. } => name.clone(),
+                                ExplorerDragItem::Connection { name, .. } => name.clone(),
+                            };
+                            cx.new(|_| ExplorerDragGhost {
+                                label,
+                                engine: None,
+                            })
+                        },
+                    )
+                    .drag_over::<ExplorerDragItem>(|style, _, _, cx| {
+                        style
+                            .bg(cx.theme().primary.opacity(0.16))
+                            .border_color(cx.theme().primary)
+                    })
+                    .on_drop(cx.listener(move |ws, item: &ExplorerDragItem, _, cx| {
+                        ws.handle_explorer_drop(item, Some(drop_target.clone()), cx);
+                    }))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        if !ws.expanded_tables.remove(&collapsed_key_toggle) {
+                            ws.expanded_tables.insert(collapsed_key_toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(render_tree_chevron(
+                                        is_expanded,
+                                        cx.theme().muted_foreground,
+                                    ))
+                                    .child(render_object_icon(
+                                        SchemaObjectIcon::Folder,
+                                        13.,
+                                        cx.theme().warning_foreground,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(folder_name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .flex_shrink_0()
+                                    .child(format!("{total_count}")),
+                            ),
+                    ),
+            );
+
+            if is_expanded {
+                let mut children_box = v_flex()
+                    .w_full()
+                    .ml_2p5()
+                    .pl_1p5()
+                    .gap_0p5()
+                    .border_l_1()
+                    .border_color(tokens.tree_guide);
+                self.render_conn_folder_contents(
+                    child_node,
+                    &full_path,
+                    filtering,
+                    tokens,
+                    active_subtree_opt,
+                    &mut children_box,
+                    cx,
+                );
+                folder_block = folder_block.child(children_box);
+            }
+
+            *out = std::mem::replace(out, v_flex().w_full().gap_0p5()).child(folder_block);
+        }
+
+        // 2. Render connections directly inside this folder (or root)
+        for &conn_idx in &node.connection_indices {
+            let entry = &self.connections[conn_idx];
+            let id = entry.config.id;
+            let is_active = id == self.active_connection_id;
+            let is_connected = entry.driver.is_some();
+            let is_demo = entry.is_demo;
+            let engine = entry.config.engine();
+            let conn_name = entry.config.name.clone();
+            let collapsed_key = format!("conn-collapsed:{id}");
+            let is_expanded = is_active
+                && is_connected
+                && (filtering || !self.expanded_tables.contains(&collapsed_key));
+            let collapsed_key_toggle = collapsed_key.clone();
+
+            let is_connecting_this = self.connecting_connection_id == Some(id);
+            let is_loading_dbs_under_conn =
+                is_active && is_connected && self.is_loading_schema && self.databases.is_empty();
+            let show_conn_expanded = is_expanded || is_connecting_this || is_loading_dbs_under_conn;
+
+            let drag_name = conn_name.clone();
+            let mut row = div()
+                .id(SharedString::from(format!("conn-{id}")))
+                .w_full()
+                .h(px(24.))
+                .px_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                .hover(|s| s.bg(cx.theme().list_hover))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.sidebar_focus_handle.focus(window, cx);
+                    if is_active && is_connected {
+                        if !ws.expanded_tables.remove(&collapsed_key_toggle) {
+                            ws.expanded_tables.insert(collapsed_key_toggle.clone());
+                        }
+                        cx.notify();
+                    } else {
+                        ws.expanded_tables.remove(&collapsed_key_toggle);
+                        ws.switch_connection(id, window, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                        ws.conn_context_menu = Some((id, ev.position));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+
+            if !is_demo {
+                row = row.on_drag(
+                    ExplorerDragItem::Connection {
+                        id,
+                        name: drag_name,
+                        engine,
+                    },
+                    |item, _pos, _window, cx| {
+                        let (label, eng) = match item {
+                            ExplorerDragItem::Connection { name, engine, .. } => {
+                                (name.clone(), Some(*engine))
+                            }
+                            ExplorerDragItem::Folder { name, .. } => (name.clone(), None),
+                        };
+                        cx.new(|_| ExplorerDragGhost { label, engine: eng })
+                    },
+                );
+            }
+
+            let mut conn_node = v_flex().w_full().gap_0p5().child(
+                row.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(render_tree_chevron(
+                                    show_conn_expanded,
+                                    cx.theme().muted_foreground,
+                                ))
+                                .child(render_engine_icon(engine, 14.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(conn_name),
+                                ),
+                        )
+                        .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
+                            if is_connected {
+                                tokens.run_green
+                            } else {
+                                cx.theme().muted_foreground.opacity(0.35)
+                            },
+                        )),
+                ),
+            );
+
+            if is_connecting_this || is_loading_dbs_under_conn {
+                conn_node = conn_node.child(
+                    div()
+                        .w_full()
+                        .ml_2p5()
+                        .pl_1p5()
+                        .py_1()
+                        .border_l_1()
+                        .border_color(tokens.tree_guide)
+                        .child(jb_loader_pill(
+                            SharedString::from(format!("conn-sub-loader-{id}")),
+                            if is_connecting_this {
+                                "Connecting…"
+                            } else {
+                                "Loading databases…"
+                            },
+                            cx,
+                        )),
+                );
+            } else if is_expanded {
+                if let Some(sub) = active_subtree_opt.take() {
+                    conn_node = conn_node.child(
+                        div()
+                            .w_full()
+                            .ml_2p5()
+                            .pl_1p5()
+                            .border_l_1()
+                            .border_color(tokens.tree_guide)
+                            .child(sub),
+                    );
+                }
+            }
+
+            *out = std::mem::replace(out, v_flex().w_full().gap_0p5()).child(conn_node);
+        }
+    }
+
     fn render_sidebar_table_node(
         &self,
         table: &TableInfo,
@@ -23297,4 +23673,38 @@ fn parse_console_number(title: &str) -> Option<usize> {
         .strip_prefix("console-")
         .and_then(|s| s.strip_suffix(".sql"))
         .and_then(|n| n.parse::<usize>().ok())
+}
+
+#[cfg(test)]
+mod folder_drag_tests {
+    use super::{normalize_folder_path, rewrite_folder_path_on_move};
+
+    #[core::prelude::v1::test]
+    fn normalizes_and_rewrites_nested_folder_paths_on_drag_and_drop() {
+        assert_eq!(
+            normalize_folder_path(Some(" Production / EU / ")),
+            Some("Production/EU".to_string())
+        );
+        assert_eq!(normalize_folder_path(Some(" / ")), None);
+
+        // Move folder "Staging" into "Cloud/AWS"
+        assert_eq!(
+            rewrite_folder_path_on_move(Some("Staging"), "Staging", Some("Cloud/AWS")),
+            Some("Cloud/AWS/Staging".to_string())
+        );
+        assert_eq!(
+            rewrite_folder_path_on_move(Some("Staging/EU"), "Staging", Some("Cloud/AWS")),
+            Some("Cloud/AWS/Staging/EU".to_string())
+        );
+        // Move subfolder "Cloud/AWS/Staging" back to Root
+        assert_eq!(
+            rewrite_folder_path_on_move(Some("Cloud/AWS/Staging/EU"), "Cloud/AWS/Staging", None),
+            Some("Staging/EU".to_string())
+        );
+        // Cycle prevention: cannot move "Cloud" into "Cloud/AWS"
+        assert_eq!(
+            rewrite_folder_path_on_move(Some("Cloud"), "Cloud", Some("Cloud/AWS")),
+            None
+        );
+    }
 }
