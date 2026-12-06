@@ -28,11 +28,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use opengrip_core::{
-    CellEdit, CellSelectionStats, CellValue, ConnectionConfig, ConnectionTarget, CsvDelimiter,
-    DataExtractorFormat, DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions, ForeignKeyInfo,
-    SchemaInfo, SessionInfo, SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields,
-    TableInfo, TableKind, build_table_query, csv_to_insert_statements, parse_cell_input,
-    qualified_table, quote_ident_for, sql_literal,
+    CellEdit, CellSelectionStats, CellValue, ColumnInputKind, ConnectionConfig, ConnectionTarget,
+    CsvDelimiter, DataExtractorFormat, DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions,
+    ForeignKeyInfo, SchemaInfo, SessionInfo, SshAuth, SshTunnelConfig, SslMode,
+    StructuredConnectionFields, TableInfo, TableKind, build_table_query, calendar_month_grid,
+    classify_column_type, csv_to_insert_statements, qualified_table, quote_ident_for, sql_literal,
+    validate_and_parse_cell_input,
 };
 use opengrip_sql::{
     DataDiff, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff, analyze_sql, bind_query_params,
@@ -277,6 +278,11 @@ pub struct OpenGripWorkspace {
     inspector_editor: Entity<EditorState>,
     inline_edit_active: bool,
     inline_edit_input: Entity<InputState>,
+    cell_edit_error: Option<String>,
+    date_picker_open: bool,
+    date_picker_year: i32,
+    date_picker_month: u32,
+    date_picker_time: String,
 
     // Query Parameters Prompt Modal (:name, $1, ?)
     show_params_modal: bool,
@@ -994,6 +1000,11 @@ impl OpenGripWorkspace {
             inspector_editor,
             inline_edit_active: false,
             inline_edit_input,
+            cell_edit_error: None,
+            date_picker_open: false,
+            date_picker_year: 2026,
+            date_picker_month: 12,
+            date_picker_time: "00:00:00".to_string(),
             show_params_modal: false,
             pending_param_statements: Vec::new(),
             param_inputs: Vec::new(),
@@ -1526,6 +1537,128 @@ impl OpenGripWorkspace {
         .detach();
     }
 
+    fn selected_cell_column_spec(&self) -> Option<(String, String, bool, ColumnInputKind)> {
+        let (_, col_ix) = self.active_tab().selected_cell?;
+        let res = self.active_tab().active_result()?;
+        let col_meta = res.columns.get(col_ix)?;
+        let col_name = col_meta.name.clone();
+        if let Some(col_info) = self.active_tab().table_info.as_ref().and_then(|t| {
+            t.columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+        }) {
+            let kind = classify_column_type(&col_info.data_type);
+            return Some((
+                col_name,
+                col_info.data_type.clone(),
+                col_info.nullable,
+                kind,
+            ));
+        }
+        let kind = classify_column_type(&col_meta.type_name);
+        Some((col_name, col_meta.type_name.clone(), true, kind))
+    }
+
+    fn seed_date_picker_from_value(&mut self, value: &str) {
+        let trimmed = value.trim();
+        let date_part = trimmed.split(|c| c == ' ' || c == 'T').next().unwrap_or("");
+        let parts: Vec<&str> = date_part.split('-').collect();
+        if parts.len() == 3 {
+            if let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>()) {
+                if (1900..=2200).contains(&y) && (1..=12).contains(&m) {
+                    self.date_picker_year = y;
+                    self.date_picker_month = m;
+                }
+            }
+        }
+        if let Some(time_part) = trimmed.split(|c| c == ' ' || c == 'T').nth(1) {
+            let clean = time_part
+                .split(|c| c == '+' || c == '-' || c == 'Z' || c == '.')
+                .next()
+                .unwrap_or("00:00:00");
+            if clean.len() >= 5 {
+                self.date_picker_time = if clean.len() == 5 {
+                    format!("{clean}:00")
+                } else {
+                    clean[..8.min(clean.len())].to_string()
+                };
+            }
+        }
+    }
+
+    fn apply_picked_date_value(
+        &mut self,
+        formatted: String,
+        for_inspector: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cell_edit_error = None;
+        if for_inspector {
+            self.inspector_editor
+                .update(cx, |ed, cx| ed.set_value(formatted.clone(), window, cx));
+        } else {
+            self.inline_edit_input
+                .update(cx, |inp, cx| inp.set_value(formatted.clone(), window, cx));
+        }
+        self.date_picker_open = false;
+        cx.notify();
+    }
+
+    fn stage_direct_typed_cell_value(
+        &mut self,
+        new_val: CellValue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((row_ix, col_ix)) = self.active_tab().selected_cell else {
+            return;
+        };
+        let Some(pks) = self.active_tab().extract_pk_values(row_ix) else {
+            self.cell_edit_error =
+                Some("Cannot stage edit: primary key column missing".to_string());
+            cx.notify();
+            return;
+        };
+        let Some((col_name, _, nullable, _)) = self.selected_cell_column_spec() else {
+            return;
+        };
+        if matches!(new_val, CellValue::Null) && !nullable {
+            self.cell_edit_error = Some(format!("Column '{col_name}' is NOT NULL"));
+            cx.notify();
+            return;
+        }
+        let original = self
+            .active_tab()
+            .active_result()
+            .and_then(|res| res.rows.get(row_ix))
+            .and_then(|r| r.get(col_ix))
+            .cloned()
+            .unwrap_or(CellValue::Null);
+        if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
+            cs.set_cell_edit(CellEdit {
+                row_ix,
+                col_ix,
+                column: col_name.clone(),
+                old_value: original,
+                new_value: new_val,
+                pk_values: pks,
+            });
+        }
+        self.cell_edit_error = None;
+        self.date_picker_open = false;
+        self.active_tab().sync_overlays_to_table(cx);
+        if self.show_inspector {
+            self.load_selected_cell_into_inspector(window, cx);
+        }
+        self.inline_edit_active = false;
+        self.results_focus_handle.focus(window, cx);
+        self.status_notice = Some(format!(
+            "Staged edit on {col_name} — click ↑ Apply or press ⌘S to commit"
+        ));
+        cx.notify();
+    }
+
     fn open_inline_cell_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_active_tab_editable() {
             return;
@@ -1541,6 +1674,13 @@ impl OpenGripWorkspace {
             Some(CellValue::Null) | None => String::new(),
             Some(v) => v.display_text(),
         };
+        self.cell_edit_error = None;
+        self.seed_date_picker_from_value(&initial);
+        self.date_picker_open = self
+            .selected_cell_column_spec()
+            .is_some_and(|(_, _, _, k)| {
+                matches!(k, ColumnInputKind::Date | ColumnInputKind::DateTime)
+            });
         self.inline_edit_active = true;
         self.inline_edit_input.update(cx, |inp, cx| {
             inp.set_value(initial, window, cx);
@@ -1557,34 +1697,44 @@ impl OpenGripWorkspace {
     ) {
         let Some((row_ix, col_ix)) = self.active_tab().selected_cell else {
             self.inline_edit_active = false;
+            self.cell_edit_error = None;
             cx.notify();
             return;
         };
         let raw_text = self.inline_edit_input.read(cx).value().to_string();
         let tab = self.active_tab();
         let Some(pks) = tab.extract_pk_values(row_ix) else {
-            self.status_notice = Some("Cannot stage edit: primary key column missing".to_string());
-            self.inline_edit_active = false;
+            self.cell_edit_error =
+                Some("Cannot stage edit: primary key column missing".to_string());
             cx.notify();
             return;
         };
-        let Some(res) = tab.active_result() else {
+        let Some((col_name, data_type, nullable, _)) = self.selected_cell_column_spec() else {
             return;
         };
-        let Some(col_meta) = res.columns.get(col_ix) else {
-            return;
-        };
-        let col_name = col_meta.name.clone();
-        let original = res
-            .rows
-            .get(row_ix)
+        let original = self
+            .active_tab()
+            .active_result()
+            .and_then(|res| res.rows.get(row_ix))
             .and_then(|r| r.get(col_ix))
             .cloned()
             .unwrap_or(CellValue::Null);
-        let new_val = if set_null {
-            CellValue::Null
+        let validated = if set_null {
+            if !nullable {
+                Err(format!("Column '{col_name}' is NOT NULL"))
+            } else {
+                Ok(CellValue::Null)
+            }
         } else {
-            parse_cell_input(&raw_text, &original)
+            validate_and_parse_cell_input(&raw_text, &data_type, nullable, &col_name, &original)
+        };
+        let new_val = match validated {
+            Ok(val) => val,
+            Err(err_msg) => {
+                self.cell_edit_error = Some(err_msg);
+                cx.notify();
+                return;
+            }
         };
         if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
             cs.set_cell_edit(CellEdit {
@@ -1596,6 +1746,8 @@ impl OpenGripWorkspace {
                 pk_values: pks,
             });
         }
+        self.cell_edit_error = None;
+        self.date_picker_open = false;
         self.active_tab().sync_overlays_to_table(cx);
         self.inline_edit_active = false;
         self.results_focus_handle.focus(window, cx);
@@ -2412,25 +2564,37 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         };
-        let (col_name, old_val) = {
-            let Some(res) = self.active_tab().active_result() else {
-                return;
-            };
-            let Some(col) = res.columns.get(col_ix) else {
-                return;
-            };
-            let Some(val) = res.rows.get(row_ix).and_then(|r| r.get(col_ix)) else {
-                return;
-            };
-            (col.name.clone(), val.clone())
+        let Some((col_name, data_type, nullable, _)) = self.selected_cell_column_spec() else {
+            return;
         };
+        let old_val = self
+            .active_tab()
+            .active_result()
+            .and_then(|res| res.rows.get(row_ix))
+            .and_then(|r| r.get(col_ix))
+            .cloned()
+            .unwrap_or(CellValue::Null);
 
-        let new_val = if set_null {
-            CellValue::Null
+        let validated = if set_null {
+            if !nullable {
+                Err(format!("Column '{col_name}' is NOT NULL"))
+            } else {
+                Ok(CellValue::Null)
+            }
         } else {
             let raw = self.inspector_editor.read(cx).value().to_string();
-            parse_cell_input(&raw, &old_val)
+            validate_and_parse_cell_input(&raw, &data_type, nullable, &col_name, &old_val)
         };
+        let new_val = match validated {
+            Ok(val) => val,
+            Err(err_msg) => {
+                self.cell_edit_error = Some(err_msg);
+                cx.notify();
+                return;
+            }
+        };
+        self.cell_edit_error = None;
+        self.date_picker_open = false;
 
         if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
             cs.set_cell_edit(CellEdit {
@@ -9885,6 +10049,163 @@ impl OpenGripWorkspace {
                             })),
                     ),
             )
+            .when_some(
+                editable.then(|| self.selected_cell_column_spec()).flatten(),
+                |panel, (_, _, nullable, kind)| match kind {
+                    ColumnInputKind::Boolean => panel.child(
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .gap_1()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("insp-bool-true")
+                                    .xsmall()
+                                    .secondary()
+                                    .label("true")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.stage_direct_typed_cell_value(
+                                            CellValue::Bool(true),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("insp-bool-false")
+                                    .xsmall()
+                                    .secondary()
+                                    .label("false")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.stage_direct_typed_cell_value(
+                                            CellValue::Bool(false),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(nullable, |row| {
+                                row.child(
+                                    Button::new("insp-bool-null")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("NULL")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.stage_direct_typed_cell_value(
+                                                CellValue::Null,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    ),
+                    ColumnInputKind::Date | ColumnInputKind::DateTime => {
+                        let is_dt = kind == ColumnInputKind::DateTime;
+                        panel.child(
+                            v_flex()
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .gap_1()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("insp-date-toggle")
+                                                .xsmall()
+                                                .secondary()
+                                                .label("📅 Calendar")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.date_picker_open = !ws.date_picker_open;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("insp-date-today")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if is_dt { "Now" } else { "Today" })
+                                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                                    let val = if is_dt {
+                                                        format!(
+                                                            "{:04}-{:02}-{:02} {}",
+                                                            ws.date_picker_year,
+                                                            ws.date_picker_month,
+                                                            6,
+                                                            ws.date_picker_time
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{:04}-{:02}-{:02}",
+                                                            ws.date_picker_year,
+                                                            ws.date_picker_month,
+                                                            6
+                                                        )
+                                                    };
+                                                    ws.apply_picked_date_value(
+                                                        val, true, window, cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                                .when(self.date_picker_open, |col| {
+                                    col.child(self.render_calendar_date_picker(is_dt, true, cx))
+                                }),
+                        )
+                    }
+                    ColumnInputKind::Text {
+                        max_len: Some(limit),
+                    } => {
+                        let cur_len = self.inspector_editor.read(cx).value().chars().count();
+                        panel.child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Max length"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if cur_len > limit {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(format!("{cur_len} / {limit} chars")),
+                                ),
+                        )
+                    }
+                    _ => panel,
+                },
+            )
+            .when_some(self.cell_edit_error.clone(), |panel, err| {
+                panel.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .bg(cx.theme().danger)
+                        .text_size(px(11.))
+                        .text_color(cx.theme().danger_foreground)
+                        .child(format!("⚠ {err}")),
+                )
+            })
             .child(
                 div().flex_1().w_full().p_2().overflow_hidden().child(
                     Editor::new(&self.inspector_editor)
@@ -12233,68 +12554,392 @@ impl OpenGripWorkspace {
             )
     }
 
+    fn render_calendar_date_picker(
+        &self,
+        include_time: bool,
+        for_inspector: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let year = self.date_picker_year;
+        let month = self.date_picker_month;
+        let (month_name, first_wd, days_in_month) = calendar_month_grid(year, month);
+        let time_str = self.date_picker_time.clone();
+
+        let mut weeks = v_flex().gap_0p5();
+        // Weekday header
+        weeks = weeks.child(
+            h_flex().gap_0p5().children(
+                ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+                    .into_iter()
+                    .map(|wd| {
+                        div()
+                            .w(px(26.))
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(wd)
+                    }),
+            ),
+        );
+
+        let mut day_cursor = 1u32;
+        for week in 0..6 {
+            if day_cursor > days_in_month {
+                break;
+            }
+            let mut row = h_flex().gap_0p5();
+            for col in 0..7u32 {
+                if (week == 0 && col < first_wd) || day_cursor > days_in_month {
+                    row = row.child(div().w(px(26.)).h(px(22.)));
+                } else {
+                    let d = day_cursor;
+                    day_cursor += 1;
+                    let t_for_day = time_str.clone();
+                    row = row.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "cal-{}-{year}-{month}-{d}",
+                                if for_inspector { "insp" } else { "inl" }
+                            )))
+                            .w(px(26.))
+                            .h(px(22.))
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(cx.theme().primary)
+                                    .text_color(cx.theme().primary_foreground)
+                            })
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                let formatted = if include_time {
+                                    format!("{year:04}-{month:02}-{d:02} {t_for_day}")
+                                } else {
+                                    format!("{year:04}-{month:02}-{d:02}")
+                                };
+                                ws.apply_picked_date_value(formatted, for_inspector, window, cx);
+                            }))
+                            .child(format!("{d}")),
+                    );
+                }
+            }
+            weeks = weeks.child(row);
+        }
+
+        let solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        v_flex()
+            .w(px(206.))
+            .p_2()
+            .gap_1p5()
+            .rounded_md()
+            .bg(solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "cal-prev-{}",
+                            if for_inspector { "insp" } else { "inl" }
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("◀")
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.date_picker_month <= 1 {
+                                ws.date_picker_month = 12;
+                                ws.date_picker_year -= 1;
+                            } else {
+                                ws.date_picker_month -= 1;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child(format!("{month_name} {year}")),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "cal-next-{}",
+                            if for_inspector { "insp" } else { "inl" }
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("▶")
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.date_picker_month >= 12 {
+                                ws.date_picker_month = 1;
+                                ws.date_picker_year += 1;
+                            } else {
+                                ws.date_picker_month += 1;
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(weeks)
+            .when(include_time, |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .pt_1()
+                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Time:"),
+                        )
+                        .children(["00:00:00", "12:00:00", "23:59:59"].into_iter().map(|t| {
+                            let is_sel = self.date_picker_time == t;
+                            Button::new(SharedString::from(format!(
+                                "cal-t-{}-{}",
+                                if for_inspector { "insp" } else { "inl" },
+                                t
+                            )))
+                            .xsmall()
+                            .with_variant(if is_sel {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .label(&t[..5])
+                            .on_click(cx.listener(
+                                move |ws, _, _, cx| {
+                                    ws.date_picker_time = t.to_string();
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
+            })
+    }
+
     fn render_inline_cell_editor_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cell_label = self
+        let spec = self.selected_cell_column_spec();
+        let (col_label, data_type, nullable, kind) = spec
+            .map(|(n, dt, nu, k)| (n, dt, nu, k))
+            .unwrap_or_else(|| {
+                (
+                    "Cell".to_string(),
+                    "text".to_string(),
+                    true,
+                    ColumnInputKind::Text { max_len: None },
+                )
+            });
+        let row_prefix = self
             .active_tab()
             .selected_cell
-            .and_then(|(r, c)| {
-                self.active_tab()
-                    .active_result()
-                    .and_then(|res| res.columns.get(c))
-                    .map(|col| format!("Row {} · {}", r + 1, col.name))
-            })
-            .unwrap_or_else(|| "Inline Edit".to_string());
+            .map(|(r, _)| format!("Row {} · ", r + 1))
+            .unwrap_or_default();
+        let current_len = self.inline_edit_input.read(cx).value().chars().count();
 
-        h_flex()
+        v_flex()
             .w_full()
-            .px_2p5()
-            .py_1p5()
-            .gap_2()
-            .items_center()
-            .bg(cx.theme().primary.opacity(0.10))
+            .bg(cx.theme().primary.opacity(0.08))
             .border_b_1()
             .border_color(cx.theme().primary.opacity(0.45))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().primary)
-                    .child(format!("✎ {cell_label}")),
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().primary)
+                                    .child(format!("✎ {row_prefix}{col_label}")),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().secondary)
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if nullable {
+                                        data_type.clone()
+                                    } else {
+                                        format!("{data_type} · NOT NULL")
+                                    }),
+                            ),
+                    )
+                    .child(match kind {
+                        ColumnInputKind::Boolean => h_flex()
+                            .flex_1()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("inline-bool-true")
+                                    .primary()
+                                    .xsmall()
+                                    .label("✓ true")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.stage_direct_typed_cell_value(
+                                            CellValue::Bool(true),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("inline-bool-false")
+                                    .secondary()
+                                    .xsmall()
+                                    .label("✕ false")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.stage_direct_typed_cell_value(
+                                            CellValue::Bool(false),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .into_any_element(),
+                        ColumnInputKind::Date | ColumnInputKind::DateTime => h_flex()
+                            .flex_1()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.inline_edit_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("inline-date-picker-btn")
+                                    .secondary()
+                                    .xsmall()
+                                    .label("📅 Calendar")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.date_picker_open = !ws.date_picker_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                        ColumnInputKind::Text {
+                            max_len: Some(limit),
+                        } => h_flex()
+                            .flex_1()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.inline_edit_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if current_len > limit {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(format!("{current_len}/{limit}")),
+                            )
+                            .into_any_element(),
+                        _ => div()
+                            .flex_1()
+                            .child(Input::new(&self.inline_edit_input).xsmall())
+                            .into_any_element(),
+                    })
+                    .when(kind != ColumnInputKind::Boolean, |row| {
+                        row.child(
+                            Button::new("inline-edit-stage")
+                                .primary()
+                                .xsmall()
+                                .label("Stage (↵)")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.commit_inline_cell_edit(false, window, cx);
+                                })),
+                        )
+                    })
+                    .when(nullable, |row| {
+                        row.child(
+                            Button::new("inline-edit-null")
+                                .secondary()
+                                .xsmall()
+                                .label("Set NULL")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.commit_inline_cell_edit(true, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("inline-edit-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Esc")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.inline_edit_active = false;
+                                ws.cell_edit_error = None;
+                                ws.date_picker_open = false;
+                                ws.results_focus_handle.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.inline_edit_input).xsmall()),
+            .when(
+                self.date_picker_open
+                    && matches!(kind, ColumnInputKind::Date | ColumnInputKind::DateTime),
+                |col| {
+                    col.child(
+                        div()
+                            .px_2p5()
+                            .pb_2()
+                            .child(self.render_calendar_date_picker(
+                                kind == ColumnInputKind::DateTime,
+                                false,
+                                cx,
+                            )),
+                    )
+                },
             )
-            .child(
-                Button::new("inline-edit-stage")
-                    .primary()
-                    .xsmall()
-                    .label("Stage (↵)")
-                    .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.commit_inline_cell_edit(false, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("inline-edit-null")
-                    .secondary()
-                    .xsmall()
-                    .label("Set NULL")
-                    .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.commit_inline_cell_edit(true, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("inline-edit-cancel")
-                    .ghost()
-                    .xsmall()
-                    .label("Esc")
-                    .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.inline_edit_active = false;
-                        ws.results_focus_handle.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
+            .when_some(self.cell_edit_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py_1()
+                        .bg(cx.theme().danger)
+                        .text_xs()
+                        .text_color(cx.theme().danger_foreground)
+                        .child(format!("⚠ {err}")),
+                )
+            })
     }
 
     fn render_params_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {

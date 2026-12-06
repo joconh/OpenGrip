@@ -1,4 +1,5 @@
 use crate::{CellValue, EngineKind};
+use chrono::{Datelike as _, NaiveDate, NaiveDateTime, NaiveTime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -124,6 +125,252 @@ pub fn parse_cell_input(raw: &str, original: &CellValue) -> CellValue {
             CellValue::Text(Arc::from(raw))
         }
     }
+}
+
+/// High-level input kind inferred from a SQL column's declared data type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnInputKind {
+    Boolean,
+    Integer { min: i64, max: i64 },
+    Float,
+    Date,
+    DateTime,
+    Time,
+    Json,
+    Uuid,
+    Text { max_len: Option<usize> },
+}
+
+fn parse_paren_length(lower: &str) -> Option<usize> {
+    let start = lower.find('(')?;
+    let rest = &lower[start + 1..];
+    let end = rest.find(|c| c == ')' || c == ',')?;
+    rest[..end].trim().parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+pub fn classify_column_type(data_type: &str) -> ColumnInputKind {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower
+        .split('(')
+        .next()
+        .unwrap_or(&lower)
+        .trim()
+        .trim_end_matches(" unsigned")
+        .trim();
+
+    if matches!(base, "bool" | "boolean" | "bit") {
+        return ColumnInputKind::Boolean;
+    }
+    if matches!(base, "smallint" | "int2" | "smallserial") {
+        return ColumnInputKind::Integer {
+            min: i16::MIN as i64,
+            max: i16::MAX as i64,
+        };
+    }
+    if matches!(base, "int" | "int4" | "integer" | "serial" | "mediumint") {
+        return ColumnInputKind::Integer {
+            min: i32::MIN as i64,
+            max: i32::MAX as i64,
+        };
+    }
+    if matches!(
+        base,
+        "bigint"
+            | "int8"
+            | "bigserial"
+            | "tinyint"
+            | "int64"
+            | "uint64"
+            | "uint32"
+            | "uint16"
+            | "uint8"
+    ) {
+        return ColumnInputKind::Integer {
+            min: i64::MIN,
+            max: i64::MAX,
+        };
+    }
+    if matches!(
+        base,
+        "numeric"
+            | "decimal"
+            | "real"
+            | "float"
+            | "float4"
+            | "float8"
+            | "double"
+            | "double precision"
+            | "money"
+            | "number"
+            | "binary_float"
+            | "binary_double"
+    ) {
+        return ColumnInputKind::Float;
+    }
+    if base.contains("timestamp")
+        || base == "datetime"
+        || base == "datetime2"
+        || base == "smalldatetime"
+    {
+        return ColumnInputKind::DateTime;
+    }
+    if base == "date" {
+        return ColumnInputKind::Date;
+    }
+    if base == "time" || base.starts_with("time ") {
+        return ColumnInputKind::Time;
+    }
+    if matches!(base, "json" | "jsonb") {
+        return ColumnInputKind::Json;
+    }
+    if base == "uuid" || base == "uniqueidentifier" {
+        return ColumnInputKind::Uuid;
+    }
+    if base.contains("char") || base.contains("varchar") {
+        return ColumnInputKind::Text {
+            max_len: parse_paren_length(&lower),
+        };
+    }
+    ColumnInputKind::Text { max_len: None }
+}
+
+/// Strictly validate and parse user input against a column's declared SQL type and nullability.
+pub fn validate_and_parse_cell_input(
+    raw: &str,
+    data_type: &str,
+    nullable: bool,
+    col_name: &str,
+    original: &CellValue,
+) -> Result<CellValue, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        if !nullable {
+            return Err(format!("Column '{col_name}' is NOT NULL"));
+        }
+        return Ok(CellValue::Null);
+    }
+
+    let kind = classify_column_type(data_type);
+    match kind {
+        ColumnInputKind::Boolean => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" => Ok(CellValue::Bool(true)),
+            "false" | "f" | "0" | "no" => Ok(CellValue::Bool(false)),
+            _ => Err(format!(
+                "Invalid boolean for '{col_name}': choose true or false"
+            )),
+        },
+        ColumnInputKind::Integer { min, max } => {
+            let v = trimmed.parse::<i64>().map_err(|_| {
+                format!("Invalid integer for '{col_name}': '{trimmed}' is not a whole number")
+            })?;
+            if v < min || v > max {
+                return Err(format!(
+                    "Integer out of range for '{col_name}' ({data_type}): must be between {min} and {max}"
+                ));
+            }
+            Ok(CellValue::Int(v))
+        }
+        ColumnInputKind::Float => {
+            let v = trimmed.parse::<f64>().map_err(|_| {
+                format!("Invalid number for '{col_name}': '{trimmed}' is not numeric")
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "Invalid number for '{col_name}': value must be finite"
+                ));
+            }
+            if matches!(original, CellValue::Decimal(_))
+                || data_type.to_ascii_lowercase().contains("numeric")
+                || data_type.to_ascii_lowercase().contains("decimal")
+            {
+                Ok(CellValue::Decimal(Arc::from(trimmed)))
+            } else {
+                Ok(CellValue::Float(v))
+            }
+        }
+        ColumnInputKind::Date => {
+            NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+                format!("Invalid date for '{col_name}': expected YYYY-MM-DD (e.g. 2026-05-14)")
+            })?;
+            Ok(CellValue::Timestamp(Arc::from(trimmed)))
+        }
+        ColumnInputKind::DateTime => {
+            let valid = chrono::DateTime::parse_from_rfc3339(trimmed).is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+                || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M").is_ok()
+                || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok();
+            if !valid {
+                return Err(format!(
+                    "Invalid timestamp for '{col_name}': expected YYYY-MM-DD HH:MM:SS"
+                ));
+            }
+            Ok(CellValue::Timestamp(Arc::from(trimmed)))
+        }
+        ColumnInputKind::Time => {
+            let valid = NaiveTime::parse_from_str(trimmed, "%H:%M:%S").is_ok()
+                || NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f").is_ok()
+                || NaiveTime::parse_from_str(trimmed, "%H:%M").is_ok();
+            if !valid {
+                return Err(format!("Invalid time for '{col_name}': expected HH:MM:SS"));
+            }
+            Ok(CellValue::Timestamp(Arc::from(trimmed)))
+        }
+        ColumnInputKind::Json => {
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .map_err(|e| format!("Invalid JSON for '{col_name}': {e}"))?;
+            Ok(CellValue::Json(Arc::from(trimmed)))
+        }
+        ColumnInputKind::Uuid => {
+            uuid::Uuid::parse_str(trimmed).map_err(|_| {
+                format!("Invalid UUID for '{col_name}': expected standard 8-4-4-4-12 hex format")
+            })?;
+            Ok(CellValue::Uuid(Arc::from(trimmed)))
+        }
+        ColumnInputKind::Text { max_len } => {
+            if let Some(limit) = max_len {
+                let len = raw.chars().count();
+                if len > limit {
+                    return Err(format!(
+                        "Text too long for '{col_name}' ({data_type}): {len} / {limit} characters"
+                    ));
+                }
+            }
+            Ok(parse_cell_input(raw, original))
+        }
+    }
+}
+
+/// Return `(month_name, first_weekday_mon0, days_in_month)` for rendering a calendar picker.
+pub fn calendar_month_grid(year: i32, month: u32) -> (&'static str, u32, u32) {
+    let month = month.clamp(1, 12);
+    let name = match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        _ => "December",
+    };
+    let first = NaiveDate::from_ymd_opt(year, month, 1)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    let next_month = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .unwrap_or(first);
+    let days = (next_month - first).num_days().max(28) as u32;
+    let first_wd = first.weekday().num_days_from_monday();
+    (name, first_wd, days)
 }
 
 /// Build a paginated table-viewer query with optional `WHERE` and `ORDER BY` clauses.
@@ -422,5 +669,53 @@ mod tests {
             q,
             "SELECT * FROM \"public\".\"projects\" WHERE status = 'active' ORDER BY p99_latency_ms ASC LIMIT 50 OFFSET 100;"
         );
+    }
+
+    #[test]
+    fn validates_typed_cell_inputs_and_varchar_lengths() {
+        assert_eq!(
+            classify_column_type("character varying(50)"),
+            ColumnInputKind::Text { max_len: Some(50) }
+        );
+        assert_eq!(classify_column_type("boolean"), ColumnInputKind::Boolean);
+        assert_eq!(classify_column_type("date"), ColumnInputKind::Date);
+        assert_eq!(
+            classify_column_type("timestamptz"),
+            ColumnInputKind::DateTime
+        );
+
+        assert!(
+            validate_and_parse_cell_input("abc", "integer", true, "age", &CellValue::Int(10))
+                .is_err()
+        );
+        assert_eq!(
+            validate_and_parse_cell_input("42", "integer", false, "age", &CellValue::Int(10))
+                .unwrap(),
+            CellValue::Int(42)
+        );
+        assert!(
+            validate_and_parse_cell_input(
+                "abcdef",
+                "varchar(5)",
+                true,
+                "code",
+                &CellValue::Text(Arc::from(""))
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_parse_cell_input("2026-02-31", "date", true, "dob", &CellValue::Null)
+                .is_err()
+        );
+        assert!(
+            validate_and_parse_cell_input("2026-02-28", "date", true, "dob", &CellValue::Null)
+                .is_ok()
+        );
+        assert!(
+            validate_and_parse_cell_input("NULL", "text", false, "name", &CellValue::Null).is_err()
+        );
+        let (name, _wd, days) = calendar_month_grid(2024, 2);
+        assert_eq!(name, "February");
+        assert_eq!(days, 29);
     }
 }
