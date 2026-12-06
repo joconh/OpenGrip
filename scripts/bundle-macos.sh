@@ -64,7 +64,101 @@ if [[ -f "$ICON_SVG" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   BASE_PNG=""
   if command -v rsvg-convert >/dev/null 2>&1; then
     rsvg-convert -w 1024 -h 1024 "$ICON_SVG" -o "$TMP_ICON_DIR/icon_1024.png" && BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
-  elif command -v qlmanage >/dev/null 2>&1; then
+  elif command -v swift >/dev/null 2>&1; then
+    cat > "$TMP_ICON_DIR/render_svg.swift" <<'SWIFT'
+import Cocoa
+import WebKit
+
+let args = CommandLine.arguments
+guard args.count >= 3 else { exit(1) }
+let svgURL = URL(fileURLWithPath: args[1])
+let outURL = URL(fileURLWithPath: args[2])
+let canvasSize = NSSize(width: 1024, height: 1024)
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+
+final class SvgRenderer: NSObject, WKNavigationDelegate {
+    let webView: WKWebView
+    let outURL: URL
+
+    init(outURL: URL) {
+        self.outURL = outURL
+        let config = WKWebViewConfiguration()
+        self.webView = WKWebView(frame: NSRect(origin: .zero, size: canvasSize), configuration: config)
+        super.init()
+        self.webView.setValue(false, forKey: "drawsBackground")
+        self.webView.navigationDelegate = self
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = NSRect(origin: .zero, size: canvasSize)
+        snapConfig.snapshotWidth = 1024
+        webView.takeSnapshot(with: snapConfig) { image, error in
+            guard let image = image,
+                  let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let target = NSBitmapImageRep(
+                      bitmapDataPlanes: nil,
+                      pixelsWide: 1024,
+                      pixelsHigh: 1024,
+                      bitsPerSample: 8,
+                      samplesPerPixel: 4,
+                      hasAlpha: true,
+                      isPlanar: false,
+                      colorSpaceName: .deviceRGB,
+                      bytesPerRow: 0,
+                      bitsPerPixel: 0
+                  ) else {
+                fputs("Failed to snapshot SVG: \(String(describing: error))\n", stderr)
+                exit(1)
+            }
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: target) {
+                NSGraphicsContext.current = ctx
+                ctx.imageInterpolation = .high
+                NSColor.clear.setFill()
+                NSRect(origin: .zero, size: canvasSize).fill()
+                rep.draw(in: NSRect(origin: .zero, size: canvasSize))
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            guard let png = target.representation(using: .png, properties: [:]) else {
+                exit(1)
+            }
+            do {
+                try png.write(to: self.outURL)
+                exit(0)
+            } catch {
+                fputs("Failed to write PNG: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+}
+
+guard let svgText = try? String(contentsOf: svgURL, encoding: .utf8) else { exit(1) }
+let html = """
+<!doctype html>
+<html>
+<head><style>
+html, body { margin: 0; padding: 0; width: 1024px; height: 1024px; background: transparent; overflow: hidden; }
+svg { width: 1024px; height: 1024px; display: block; }
+</style></head>
+<body>\(svgText)</body>
+</html>
+"""
+let renderer = SvgRenderer(outURL: outURL)
+renderer.webView.loadHTMLString(html, baseURL: svgURL.deletingLastPathComponent())
+app.run()
+SWIFT
+    swift "$TMP_ICON_DIR/render_svg.swift" "$ICON_SVG" "$TMP_ICON_DIR/icon_1024.png" >/dev/null 2>&1 || true
+    if [[ -f "$TMP_ICON_DIR/icon_1024.png" ]]; then
+      BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
+    fi
+  fi
+
+  if [[ -z "$BASE_PNG" ]] && command -v qlmanage >/dev/null 2>&1; then
     qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ICON_SVG" >/dev/null 2>&1 || true
     if [[ -f "$TMP_ICON_DIR/icon.svg.png" ]]; then
       BASE_PNG="$TMP_ICON_DIR/icon.svg.png"

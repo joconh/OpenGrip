@@ -386,7 +386,7 @@ pub struct OpenGripWorkspace {
     ai_endpoint_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
     ai_key_input: Entity<InputState>,
-    show_ai_modal: bool,
+    show_ai_sidebar: bool,
     ai_prompt_input: Entity<InputState>,
     ai_response: String,
     ai_loading: bool,
@@ -1057,7 +1057,7 @@ impl OpenGripWorkspace {
             ai_endpoint_input,
             ai_model_input,
             ai_key_input,
-            show_ai_modal: false,
+            show_ai_sidebar: false,
             ai_prompt_input,
             ai_response: String::new(),
             ai_loading: false,
@@ -1967,7 +1967,7 @@ impl OpenGripWorkspace {
                 self.open_sessions_modal(cx);
             }
             PaletteAction::OpenAiAssistant => {
-                self.show_ai_modal = true;
+                self.show_ai_sidebar = true;
                 self.ai_error = None;
                 cx.notify();
             }
@@ -5490,14 +5490,17 @@ impl OpenGripWorkspace {
                         jb_rail_btn(
                             "rail-ai",
                             UiIcon::AiSpark,
-                            self.show_ai_modal,
+                            self.show_ai_sidebar,
                             "AI SQL Assistant",
                             None,
                             cx,
                         )
-                        .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.show_ai_modal = !ws.show_ai_modal;
+                        .on_click(cx.listener(|ws, _, window, cx| {
+                            ws.show_ai_sidebar = !ws.show_ai_sidebar;
                             ws.ai_error = None;
+                            if ws.show_ai_sidebar {
+                                ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
+                            }
                             cx.notify();
                         })),
                     )
@@ -6914,10 +6917,11 @@ impl OpenGripWorkspace {
                                                     Button::new("settings-open-ai-modal")
                                                         .ghost()
                                                         .xsmall()
-                                                        .label("Open AI Assistant →")
-                                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                                        .label("Open AI Sidebar →")
+                                                        .on_click(cx.listener(|ws, _, window, cx| {
                                                             ws.show_settings_modal = false;
-                                                            ws.show_ai_modal = true;
+                                                            ws.show_ai_sidebar = true;
+                                                            ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
                                                             cx.notify();
                                                         })),
                                                 ),
@@ -16064,77 +16068,106 @@ impl OpenGripWorkspace {
         .detach();
     }
 
-    fn render_ai_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ai_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let extracted_sql = if self.ai_response.is_empty() {
             String::new()
         } else {
             extract_sql_from_reply(&self.ai_response)
         };
         let sql_for_insert = extracted_sql.clone();
+        let sql_for_copy = extracted_sql.clone();
 
-        let card = v_flex()
-            .id("ai-modal-card")
-            .w(px(680.))
-            .max_h(px(580.))
-            .rounded_lg()
-            .bg(cx.theme().popover)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_lg()
-            .overflow_hidden()
-            .on_click(|_, _, cx| cx.stop_propagation())
+        v_flex()
+            .id("ai-assistant-sidebar")
+            .size_full()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().sidebar_border)
+            // 32px DataGrip Tool Window Header
             .child(
                 h_flex()
                     .w_full()
-                    .px_4()
-                    .py_3()
+                    .h(px(32.))
+                    .px_2p5()
                     .justify_between()
                     .items_center()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().sidebar_border)
                     .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .child("AI SQL Assistant (Opt-In · Schema-Only Context)"),
-                            )
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(render_ui_icon(UiIcon::AiSpark, 13., cx.theme().primary))
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("AI Assistant"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().secondary)
+                                    .text_size(px(9.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Sends table & column metadata only — never table rows. Zero telemetry."),
+                                    .child("Schema-Only"),
                             ),
                     )
                     .child(
-                        Button::new("ai-close-btn")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_ai_modal = false;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                jb_icon_btn(
+                                    "ai-sidebar-settings-btn",
+                                    UiIcon::Settings,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Configure AI Endpoint & API Key",
+                                    Some("⌘,"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.show_settings_modal = true;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Button::new("ai-close-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_ai_sidebar = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
+            // Compact Provider & Model Controls
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_2p5()
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .when(!self.ai_enabled, |col| {
                         col.child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .p_2p5()
+                                .p_2()
+                                .gap_1p5()
                                 .rounded_md()
-                                .bg(cx.theme().sidebar)
+                                .bg(cx.theme().background)
                                 .border_1()
                                 .border_color(cx.theme().border)
-                                .justify_between()
-                                .items_center()
                                 .child(
                                     div()
                                         .text_xs()
@@ -16157,7 +16190,8 @@ impl OpenGripWorkspace {
                     })
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .w_full()
+                            .gap_1()
                             .items_center()
                             .child(
                                 Button::new("ai-modal-prov-ollama")
@@ -16167,7 +16201,7 @@ impl OpenGripWorkspace {
                                     } else {
                                         ButtonVariant::Secondary
                                     })
-                                    .label("Local Ollama")
+                                    .label("Ollama")
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.set_ai_provider(AiProvider::Ollama, window, cx);
                                     })),
@@ -16175,23 +16209,34 @@ impl OpenGripWorkspace {
                             .child(
                                 Button::new("ai-modal-prov-openai")
                                     .xsmall()
-                                    .with_variant(if self.ai_provider == AiProvider::OpenAiCompatible {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    })
-                                    .label("OpenAI-Compatible")
+                                    .with_variant(
+                                        if self.ai_provider == AiProvider::OpenAiCompatible {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        },
+                                    )
+                                    .label("OpenAI-Compat")
                                     .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.set_ai_provider(AiProvider::OpenAiCompatible, window, cx);
+                                        ws.set_ai_provider(
+                                            AiProvider::OpenAiCompatible,
+                                            window,
+                                            cx,
+                                        );
                                     })),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.ai_model_input).small()),
                             ),
                     )
-                    .child(Input::new(&self.ai_prompt_input).small())
+                    .child(Input::new(&self.ai_model_input).xsmall()),
+            )
+            // Scrollable Response Area
+            .child(
+                v_flex()
+                    .id("ai-sidebar-scroll")
+                    .flex_1()
+                    .w_full()
+                    .p_2p5()
+                    .gap_2()
+                    .overflow_y_scroll()
                     .when_some(self.ai_error.clone(), |col, err| {
                         col.child(
                             div()
@@ -16203,68 +16248,175 @@ impl OpenGripWorkspace {
                                 .child(err),
                         )
                     })
-                    .when(!self.ai_response.is_empty(), |col| {
+                    .when(self.ai_loading, |col| {
                         col.child(
-                            div()
-                                .id("ai-response-box")
-                                .w_full()
-                                .max_h(px(220.))
-                                .p_3()
+                            h_flex()
+                                .p_2p5()
+                                .gap_1p5()
+                                .items_center()
                                 .rounded_md()
-                                .bg(cx.theme().sidebar)
+                                .bg(cx.theme().background)
                                 .border_1()
                                 .border_color(cx.theme().border)
-                                .overflow_y_scroll()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(self.ai_response.clone()),
+                                .child(render_ui_icon(UiIcon::AiSpark, 12., cx.theme().primary))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Generating SQL from schema context..."),
+                                ),
+                        )
+                    })
+                    .when(self.ai_response.is_empty() && !self.ai_loading, |col| {
+                        col.child(
+                            v_flex()
+                                .p_3()
+                                .gap_1p5()
+                                .rounded_md()
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child("Ask in natural language"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Sends table & column metadata only — never table rows. Zero telemetry."),
+                                )
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "Context: {} · {} schema(s) attached",
+                                            self.active_engine().display_name(),
+                                            self.schemas.len()
+                                        )),
+                                ),
+                        )
+                    })
+                    .when(!self.ai_response.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .rounded_md()
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("ai-response-box")
+                                        .w_full()
+                                        .p_2p5()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .child(self.ai_response.clone()),
+                                )
+                                .when(!extracted_sql.is_empty(), |card| {
+                                    card.child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .justify_between()
+                                            .bg(cx.theme().sidebar)
+                                            .border_t_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("ai-insert-sql-btn")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Insert into Console")
+                                                            .on_click(cx.listener(
+                                                                move |ws, _, window, cx| {
+                                                                    ws.open_sql_in_new_tab(
+                                                                        "ai_query.sql",
+                                                                        sql_for_insert.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("ai-copy-sql-btn")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .label("Copy SQL")
+                                                            .on_click(cx.listener(
+                                                                move |ws, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            sql_for_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                    ws.status_notice = Some(
+                                                                        "Copied AI SQL to clipboard"
+                                                                            .into(),
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("ai-clear-resp-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Clear")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.ai_response.clear();
+                                                        ws.ai_error = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                }),
                         )
                     }),
             )
+            // Bottom Prompt Composer
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .px_4()
-                    .py_3()
-                    .justify_between()
-                    .items_center()
-                    .bg(cx.theme().status_bar)
+                    .p_2p5()
+                    .gap_1p5()
+                    .bg(cx.theme().background)
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Engine: {} · {} schema(s) attached",
-                                self.active_engine().display_name(),
-                                self.schemas.len()
-                            )),
-                    )
+                    .child(Input::new(&self.ai_prompt_input).small())
                     .child(
                         h_flex()
-                            .gap_2()
-                            .when(!extracted_sql.is_empty(), |row| {
-                                row.child(
-                                    Button::new("ai-insert-sql-btn")
-                                        .secondary()
-                                        .small()
-                                        .label("Insert into Console")
-                                        .on_click(cx.listener(move |ws, _, window, cx| {
-                                            ws.show_ai_modal = false;
-                                            ws.open_sql_in_new_tab(
-                                                "ai_query.sql",
-                                                sql_for_insert.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · {} schema(s)",
+                                        self.active_engine().display_name(),
+                                        self.schemas.len()
+                                    )),
+                            )
                             .child(
                                 Button::new("ai-generate-btn")
                                     .primary()
-                                    .small()
+                                    .xsmall()
                                     .label(if self.ai_loading {
                                         "Generating..."
                                     } else {
@@ -16277,21 +16429,7 @@ impl OpenGripWorkspace {
                                     })),
                             ),
                     ),
-            );
-
-        div()
-            .id("ai-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(cx.theme().overlay)
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|ws, _, _, cx| {
-                ws.show_ai_modal = false;
-                cx.notify();
-            }))
-            .child(card)
+            )
     }
 }
 
@@ -16434,9 +16572,12 @@ impl Render for OpenGripWorkspace {
             .on_action(cx.listener(|ws, _: &OpenSessionMonitor, _, cx| {
                 ws.open_sessions_modal(cx);
             }))
-            .on_action(cx.listener(|ws, _: &OpenAiAssistant, _, cx| {
-                ws.show_ai_modal = true;
+            .on_action(cx.listener(|ws, _: &OpenAiAssistant, window, cx| {
+                ws.show_ai_sidebar = !ws.show_ai_sidebar;
                 ws.ai_error = None;
+                if ws.show_ai_sidebar {
+                    ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|ws, _: &OpenDbSearch, window, cx| {
@@ -16487,9 +16628,6 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_sessions_modal {
                     ws.show_sessions_modal = false;
-                    cx.notify();
-                } else if ws.show_ai_modal {
-                    ws.show_ai_modal = false;
                     cx.notify();
                 } else if ws.show_prod_confirm_modal {
                     ws.show_prod_confirm_modal = false;
@@ -16614,7 +16752,7 @@ impl Render for OpenGripWorkspace {
                                 .into_any_element()
                         };
 
-                        if self.show_sidebar {
+                        let center_with_left: AnyElement = if self.show_sidebar {
                             h_resizable("main-horizontal-split")
                                 .child(
                                     resizable_panel()
@@ -16626,6 +16764,20 @@ impl Render for OpenGripWorkspace {
                                 .into_any_element()
                         } else {
                             editor_results
+                        };
+
+                        if self.show_ai_sidebar {
+                            h_resizable("main-ai-right-split")
+                                .child(resizable_panel().child(center_with_left))
+                                .child(
+                                    resizable_panel()
+                                        .size(px(340.))
+                                        .size_range(px(260.)..px(560.))
+                                        .child(self.render_ai_sidebar(cx)),
+                                )
+                                .into_any_element()
+                        } else {
+                            center_with_left
                         }
                     })),
             )
@@ -16686,9 +16838,6 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_sessions_modal, |this| {
                 this.child(self.render_sessions_modal(cx))
-            })
-            .when(self.show_ai_modal, |this| {
-                this.child(self.render_ai_modal(cx))
             })
             .when_some(self.confirm_delete_connection, |this, conn_id| {
                 this.child(self.render_delete_connection_confirm_modal(conn_id, cx))

@@ -109,7 +109,7 @@ fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Import Data Wizard...", OpenImportWizard),
                 MenuItem::separator(),
                 MenuItem::action("Live Session Monitor...", OpenSessionMonitor),
-                MenuItem::action("AI SQL Assistant...", OpenAiAssistant),
+                MenuItem::action("Toggle AI SQL Assistant", OpenAiAssistant),
             ],
             disabled: false,
         },
