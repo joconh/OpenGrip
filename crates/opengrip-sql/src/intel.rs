@@ -1812,29 +1812,55 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
         let leading_ws = stmt_slice.len() - stmt_slice.trim_start().len();
         let stmt_abs_start = range.start + leading_ws;
 
-        // 1. Syntax check with sqlparser
-        if let Err(err) = Parser::parse_sql(dialect.as_ref(), trimmed) {
-            let err_msg = err.to_string();
-            let (base_line, base_col) = byte_to_line_col(sql, stmt_abs_start);
-            let (err_line, err_col) = extract_parser_line_col(&err_msg)
-                .map(|(l, c)| {
-                    if l == 0 {
-                        (base_line, base_col + c)
-                    } else {
-                        (base_line + l, c)
-                    }
-                })
-                .unwrap_or((base_line, base_col));
-
-            diags.push(SqlDiagnostic {
-                start_line: err_line,
-                start_col: err_col,
-                end_line: err_line,
-                end_col: err_col + 6,
-                severity: DiagSeverity::Error,
-                message: err_msg,
-            });
+        // Non-SQL engines (Redis commands, MongoDB JSON/shell queries) are not SQL syntax.
+        if matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
             continue;
+        }
+
+        // 1. Syntax check with sqlparser (skipping valid engine-specific procedural blocks
+        //    such as PostgreSQL `DO $$ ... $$` that sqlparser-rs does not parse).
+        if let Err(err) = Parser::parse_sql(dialect.as_ref(), trimmed) {
+            match check_dialect_procedural_statement(trimmed, engine) {
+                ProceduralCheck::Valid => {
+                    // Valid engine-specific block (e.g. PostgreSQL DO $$ ... $$); skip false-positive diagnostics.
+                    continue;
+                }
+                ProceduralCheck::SyntaxError(custom_msg) => {
+                    let (base_line, base_col) = byte_to_line_col(sql, stmt_abs_start);
+                    diags.push(SqlDiagnostic {
+                        start_line: base_line,
+                        start_col: base_col,
+                        end_line: base_line,
+                        end_col: base_col + 6,
+                        severity: DiagSeverity::Error,
+                        message: custom_msg,
+                    });
+                    continue;
+                }
+                ProceduralCheck::NotProcedural => {
+                    let err_msg = err.to_string();
+                    let (base_line, base_col) = byte_to_line_col(sql, stmt_abs_start);
+                    let (err_line, err_col) = extract_parser_line_col(&err_msg)
+                        .map(|(l, c)| {
+                            if l == 0 {
+                                (base_line, base_col + c)
+                            } else {
+                                (base_line + l, c)
+                            }
+                        })
+                        .unwrap_or((base_line, base_col));
+
+                    diags.push(SqlDiagnostic {
+                        start_line: err_line,
+                        start_col: err_col,
+                        end_line: err_line,
+                        end_col: err_col + 6,
+                        severity: DiagSeverity::Error,
+                        message: err_msg,
+                    });
+                    continue;
+                }
+            }
         }
 
         // 2. Safety warnings
@@ -1883,6 +1909,140 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
     }
 
     diags
+}
+
+enum ProceduralCheck {
+    Valid,
+    SyntaxError(String),
+    NotProcedural,
+}
+
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => s = &rest[end + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn first_word_upper(s: &str) -> (&str, &str) {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    (&s[..end], &s[end..])
+}
+
+/// Validate that the first dollar-quoted tag (`$$` or `$tag$`) in `s` has a matching closing tag.
+fn validate_dollar_quoted_block(s: &str) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'$' {
+                let tag = &s[i..=j];
+                let after_open = &s[j + 1..];
+                if after_open.contains(tag) {
+                    return Ok(());
+                } else {
+                    return Err(format!(
+                        "Unclosed dollar-quoted block: missing closing {tag}"
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_dialect_procedural_statement(trimmed: &str, engine: EngineKind) -> ProceduralCheck {
+    let body = strip_leading_sql_comments(trimmed);
+    if body.is_empty() {
+        return ProceduralCheck::Valid;
+    }
+    let (kw_raw, rest) = first_word_upper(body);
+    let kw = kw_raw.to_ascii_uppercase();
+
+    match engine {
+        EngineKind::Postgres => {
+            if kw == "DO" {
+                let rest_trim = rest.trim_start();
+                if rest_trim.starts_with('$')
+                    || rest_trim.starts_with('\'')
+                    || rest_trim.to_ascii_uppercase().starts_with("LANGUAGE")
+                {
+                    return match validate_dollar_quoted_block(rest_trim) {
+                        Ok(()) => ProceduralCheck::Valid,
+                        Err(msg) => ProceduralCheck::SyntaxError(msg),
+                    };
+                }
+            }
+            if matches!(
+                kw.as_str(),
+                "LISTEN"
+                    | "UNLISTEN"
+                    | "NOTIFY"
+                    | "REINDEX"
+                    | "CLUSTER"
+                    | "RESET"
+                    | "DISCARD"
+                    | "SECURITY"
+                    | "LOCK"
+                    | "REFRESH"
+            ) {
+                return ProceduralCheck::Valid;
+            }
+            if kw == "CREATE" || kw == "ALTER" {
+                let upper = body.to_ascii_uppercase();
+                if upper.contains("FUNCTION")
+                    || upper.contains("PROCEDURE")
+                    || upper.contains("TRIGGER")
+                    || upper.contains("POLICY")
+                    || upper.contains("EXTENSION")
+                    || upper.contains("DOMAIN")
+                    || upper.contains("DEFAULT PRIVILEGES")
+                {
+                    return match validate_dollar_quoted_block(body) {
+                        Ok(()) => ProceduralCheck::Valid,
+                        Err(msg) => ProceduralCheck::SyntaxError(msg),
+                    };
+                }
+            }
+            ProceduralCheck::NotProcedural
+        }
+        EngineKind::Oracle => {
+            if matches!(kw.as_str(), "DECLARE" | "BEGIN") {
+                return ProceduralCheck::Valid;
+            }
+            if kw == "CREATE" {
+                let upper = body.to_ascii_uppercase();
+                if upper.contains("PACKAGE")
+                    || upper.contains("FUNCTION")
+                    || upper.contains("PROCEDURE")
+                    || upper.contains("TRIGGER")
+                {
+                    return ProceduralCheck::Valid;
+                }
+            }
+            ProceduralCheck::NotProcedural
+        }
+        _ => ProceduralCheck::NotProcedural,
+    }
 }
 
 fn byte_to_line_col(text: &str, byte_idx: usize) -> (u32, u32) {
@@ -2501,5 +2661,42 @@ mod tests {
         assert_eq!(folds.len(), 1);
         assert_eq!(folds[0].start_line, 1);
         assert_eq!(folds[0].end_line, 4);
+    }
+
+    #[test]
+    fn diagnoses_postgres_do_blocks_without_false_syntax_errors() {
+        let schemas = sample_schemas();
+        let do_loop = r#"
+DO $$
+BEGIN
+  FOR i IN 1..15 LOOP
+    RAISE NOTICE 'Iteration % at %', i, clock_timestamp();
+    PERFORM pg_sleep(1);  -- sleeps 1 second
+  END LOOP;
+END;
+$$;
+"#;
+        let diags = diagnose_sql(do_loop, EngineKind::Postgres, &schemas);
+        assert!(
+            diags.is_empty(),
+            "Expected no diagnostics for valid Postgres DO block, got: {diags:?}"
+        );
+
+        let named_tag = "-- leading comment\nDO $body$ BEGIN RAISE NOTICE 'ok'; END; $body$;";
+        let diags_named = diagnose_sql(named_tag, EngineKind::Postgres, &schemas);
+        assert!(diags_named.is_empty());
+
+        let unclosed = "DO $$\nBEGIN\n  RAISE NOTICE 'missing end tag';";
+        let diags_unclosed = diagnose_sql(unclosed, EngineKind::Postgres, &schemas);
+        assert_eq!(diags_unclosed.len(), 1);
+        assert!(
+            diags_unclosed[0]
+                .message
+                .contains("Unclosed dollar-quoted block")
+        );
+
+        let genuinely_bad = "SELECT FROM;";
+        let diags_bad = diagnose_sql(genuinely_bad, EngineKind::Postgres, &schemas);
+        assert!(!diags_bad.is_empty());
     }
 }
