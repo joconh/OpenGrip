@@ -190,3 +190,33 @@ pub fn jb_loader_pill(
                 .child(label.into()),
         )
 }
+
+/// Authentic macOS traffic-light red close button (`12×12` circle `#FF5F57` with `#E0443E` ring
+/// and crisp dark `×` glyph on hover, matching native macOS sheets and dialogs).
+pub fn macos_dialog_close_btn(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .group("macos-close-dot")
+        .w(px(12.))
+        .h(px(12.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .bg(rgb(0xff5f57))
+        .border_1()
+        .border_color(rgb(0xe0443e))
+        .hover(|s| s.bg(rgb(0xff3b30)))
+        .active(|s| s.bg(rgb(0xd93025)))
+        .child(
+            div()
+                .text_size(px(9.))
+                .line_height(px(9.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(0., 0., 0., 0.))
+                .group_hover("macos-close-dot", |s| s.text_color(rgb(0x4d0000)))
+                .child("×"),
+        )
+}

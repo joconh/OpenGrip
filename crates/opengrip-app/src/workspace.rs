@@ -18,6 +18,7 @@ use crate::themes::{
 };
 use crate::ui_chrome::{
     JbTooltip, jb_hairline_v, jb_icon_btn, jb_loader_pill, jb_rail_btn, jb_tab_divider,
+    macos_dialog_close_btn,
 };
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -6543,10 +6544,21 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
+                    .gap_3()
                     .items_center()
-                    .justify_between()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(macos_dialog_close_btn("close-connect-modal").on_click(cx.listener(
+                        |ws, _, _, cx| {
+                            ws.show_connect_modal = false;
+                            ws.connect_engine_dropdown_open = false;
+                            ws.editing_connection_id = None;
+                            ws.connect_error = None;
+                            ws.connect_test_result = None;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -6567,20 +6579,6 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Configure target engine, TLS/SSH options, and test connectivity before saving"),
                             ),
-                    )
-                    .child(
-                        Button::new("close-connect-modal")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_connect_modal = false;
-                                ws.connect_engine_dropdown_open = false;
-                                ws.editing_connection_id = None;
-                                ws.connect_error = None;
-                                ws.connect_test_result = None;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -7143,10 +7141,23 @@ impl OpenGripWorkspace {
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
+                        h_flex()
+                            .w_full()
+                            .px_3p5()
+                            .pt_3()
+                            .items_center()
+                            .child(macos_dialog_close_btn("close-about-modal").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.show_about_modal = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
                         v_flex()
                             .w_full()
                             .px_6()
-                            .pt_6()
+                            .pt_3()
                             .pb_4()
                             .gap_3()
                             .items_center()
@@ -8256,17 +8267,24 @@ impl OpenGripWorkspace {
                     .shadow_lg()
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    // JetBrains-style Title Header
+                    // macOS-style Title Header
                     .child(
                         h_flex()
                             .w_full()
                             .h(px(40.))
                             .px_4()
+                            .gap_3()
                             .items_center()
-                            .justify_between()
                             .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(macos_dialog_close_btn("close-settings-modal").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.show_settings_modal = false;
+                                    ws.ollama_dropdown_open_settings = false;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -8295,16 +8313,6 @@ impl OpenGripWorkspace {
                                             .text_color(cx.theme().muted_foreground)
                                             .child("⌘,"),
                                     ),
-                            )
-                            .child(
-                                Button::new("close-settings-modal")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_settings_modal = false;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     // Two-Pane JetBrains Body (Left Category Tree + Right Detail Pane)
@@ -12112,10 +12120,17 @@ impl OpenGripWorkspace {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .items_center()
-                            .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(macos_dialog_close_btn("close-hist-detail").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.history_detail_entry = None;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -12158,16 +12173,6 @@ impl OpenGripWorkspace {
                                                     )),
                                             ),
                                     ),
-                            )
-                            .child(
-                                Button::new("close-hist-detail")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.history_detail_entry = None;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(
@@ -13681,10 +13686,19 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
+                    .gap_3()
                     .items_center()
-                    .justify_between()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(macos_dialog_close_btn("close-params-modal").on_click(cx.listener(
+                        |ws, _, _, cx| {
+                            ws.show_params_modal = false;
+                            ws.pending_param_statements.clear();
+                            ws.param_inputs.clear();
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -13701,18 +13715,6 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Bind parameter values (numbers, NULL, or text auto-quoted)"),
                             ),
-                    )
-                    .child(
-                        Button::new("close-params-modal")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_params_modal = false;
-                                ws.pending_param_statements.clear();
-                                ws.param_inputs.clear();
-                                cx.notify();
-                            })),
                     ),
             )
             .child(v_flex().w_full().p_4().gap_2p5().child(fields))
@@ -14019,10 +14021,17 @@ impl OpenGripWorkspace {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .items_center()
-                            .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(macos_dialog_close_btn("close-export-modal").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.show_export_modal = false;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 v_flex()
                                     .gap_0p5()
@@ -14047,16 +14056,6 @@ impl OpenGripWorkspace {
                                                 )
                                             }),
                                     ),
-                            )
-                            .child(
-                                Button::new("close-export-modal")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_export_modal = false;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(
@@ -14506,16 +14505,28 @@ impl OpenGripWorkspace {
                             .py_3()
                             .items_center()
                             .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!(
-                                        "ER Diagram · {node_count} table(s) · {edge_count} foreign key(s)"
-                                    )),
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(macos_dialog_close_btn("er-close").on_click(
+                                        cx.listener(|ws, _, _, cx| {
+                                            ws.show_er_modal = false;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!(
+                                                "ER Diagram · {node_count} table(s) · {edge_count} foreign key(s)"
+                                            )),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -14578,16 +14589,6 @@ impl OpenGripWorkspace {
                                             .label("Export SVG...")
                                             .on_click(cx.listener(|ws, _, window, cx| {
                                                 ws.export_er_svg(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("er-close")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("×")
-                                            .on_click(cx.listener(|ws, _, _, cx| {
-                                                ws.show_er_modal = false;
-                                                cx.notify();
                                             })),
                                     ),
                             ),
@@ -14679,14 +14680,26 @@ impl OpenGripWorkspace {
                             .py_3()
                             .items_center()
                             .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!("DDL Inspector · {title}")),
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(macos_dialog_close_btn("ddl-close").on_click(
+                                        cx.listener(|ws, _, _, cx| {
+                                            ws.show_ddl_modal = false;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("DDL Inspector · {title}")),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -14721,16 +14734,6 @@ impl OpenGripWorkspace {
                                                     window,
                                                     cx,
                                                 );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("ddl-close")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("×")
-                                            .on_click(cx.listener(|ws, _, _, cx| {
-                                                ws.show_ddl_modal = false;
-                                                cx.notify();
                                             })),
                                     ),
                             ),
@@ -14865,26 +14868,23 @@ impl OpenGripWorkspace {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .items_center()
-                            .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(macos_dialog_close_btn("sdiff-close").on_click(cx.listener(
+                                |ws, _, _, cx| {
+                                    ws.show_schema_diff_modal = false;
+                                    cx.notify();
+                                },
+                            )))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
                                     .child("Schema Diff & Migration Generator"),
-                            )
-                            .child(
-                                Button::new("sdiff-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_schema_diff_modal = false;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(
@@ -15059,26 +15059,23 @@ impl OpenGripWorkspace {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .items_center()
-                            .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(macos_dialog_close_btn("close-diff-modal").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.show_diff_modal = false;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
                                     .child(format!("SQL Diff Preview · {count} pending change(s)")),
-                            )
-                            .child(
-                                Button::new("close-diff-modal")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_diff_modal = false;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(
@@ -15172,26 +15169,23 @@ impl OpenGripWorkspace {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .items_center()
-                            .justify_between()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
+                            .child(macos_dialog_close_btn("close-insert-modal").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.show_insert_modal = false;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
                                     .child(format!("Insert Row into {table_name}")),
-                            )
-                            .child(
-                                Button::new("close-insert-modal")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_insert_modal = false;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(
@@ -17131,10 +17125,17 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
+                    .gap_3()
                     .items_center()
-                    .justify_between()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(macos_dialog_close_btn("close-transfer-modal").on_click(cx.listener(
+                        |ws, _, _, cx| {
+                            ws.show_transfer_modal = false;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -17151,16 +17152,6 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Share connections via JSON or clipboard, or import DataGrip data sources + SQL consoles"),
                             ),
-                    )
-                    .child(
-                        Button::new("close-transfer-modal")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_transfer_modal = false;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -17343,27 +17334,23 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
+                    .gap_3()
                     .items_center()
-                    .justify_between()
                     .bg(tokens.error_bg)
                     .border_b_1()
                     .border_color(tokens.error_border)
+                    .child(macos_dialog_close_btn("close-del-confirm").on_click(cx.listener(
+                        |ws, _, _, cx| {
+                            ws.confirm_delete_connection = None;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.error_title)
                             .child("Delete Connection?"),
-                    )
-                    .child(
-                        Button::new("close-del-confirm")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.confirm_delete_connection = None;
-                                cx.notify();
-                            })),
                     )
             })
             .child(
@@ -17727,10 +17714,19 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
+                    .gap_3()
                     .items_center()
-                    .justify_between()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(
+                        macos_dialog_close_btn("close-data-compare").on_click(cx.listener(
+                            |ws, _, _, cx| {
+                                ws.show_data_compare_modal = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -17747,16 +17743,6 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(summary),
                             ),
-                    )
-                    .child(
-                        Button::new("close-data-compare")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_data_compare_modal = false;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -18112,12 +18098,21 @@ impl OpenGripWorkspace {
             .child(
                 h_flex()
                     .w_full()
-                    .px_3()
+                    .px_3p5()
                     .py_2p5()
-                    .gap_2()
+                    .gap_2p5()
                     .items_center()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(
+                        macos_dialog_close_btn("close-db-search").on_click(cx.listener(
+                            |ws, _, _, cx| {
+                                ws.show_db_search_modal = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -18128,16 +18123,6 @@ impl OpenGripWorkspace {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{match_count} hits")),
-                    )
-                    .child(
-                        Button::new("close-db-search")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_db_search_modal = false;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -18282,26 +18267,25 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
-                    .justify_between()
+                    .gap_3()
                     .items_center()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(
+                        macos_dialog_close_btn("close-table-designer").on_click(cx.listener(
+                            |ws, _, _, cx| {
+                                ws.show_table_designer_modal = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
                             .child("Visual Table Designer (CREATE TABLE)"),
-                    )
-                    .child(
-                        Button::new("close-table-designer")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_table_designer_modal = false;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -18631,26 +18615,23 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
-                    .justify_between()
+                    .gap_3()
                     .items_center()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(macos_dialog_close_btn("close-dump-modal").on_click(cx.listener(
+                        |ws, _, _, cx| {
+                            ws.show_dump_modal = false;
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
                             .child("Database Dump & SQL Restore"),
-                    )
-                    .child(
-                        Button::new("close-dump-modal")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_dump_modal = false;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -18855,26 +18836,25 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
-                    .justify_between()
+                    .gap_3()
                     .items_center()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .child(
+                        macos_dialog_close_btn("close-imp-wiz").on_click(cx.listener(
+                            |ws, _, _, cx| {
+                                ws.show_import_wizard_modal = false;
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
                             .child("Data Import Wizard (CSV / TSV / JSON / JSONL)"),
-                    )
-                    .child(
-                        Button::new("close-imp-wiz")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_import_wizard_modal = false;
-                                cx.notify();
-                            })),
                     ),
             )
             .child(
@@ -19010,9 +18990,20 @@ impl OpenGripWorkspace {
                     .w_full()
                     .px_4()
                     .py_3()
+                    .gap_3()
+                    .items_center()
                     .bg(tokens.error_bg)
                     .border_b_1()
                     .border_color(tokens.error_border)
+                    .child(macos_dialog_close_btn("close-prod-guard").on_click(cx.listener(
+                        |ws, _, window, cx| {
+                            ws.show_prod_confirm_modal = false;
+                            ws.prod_confirm_statements.clear();
+                            ws.prod_confirm_input
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         div()
                             .text_sm()
@@ -19626,47 +19617,47 @@ impl OpenGripWorkspace {
                     .py_3()
                     .justify_between()
                     .items_center()
+                    .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        v_flex()
-                            .gap_0p5()
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(macos_dialog_close_btn("sessions-close-btn").on_click(
+                                cx.listener(|ws, _, _, cx| {
+                                    ws.show_sessions_modal = false;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .child(format!("Live Server Session Monitor · {conn_name}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Inspect active backend queries and terminate stuck sessions"),
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!(
+                                                "Live Server Session Monitor · {conn_name}"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Inspect active backend queries and terminate stuck sessions"),
+                                    ),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Button::new("sessions-refresh-btn")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("↻ Refresh")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.refresh_sessions(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("sessions-close-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("×")
-                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_sessions_modal = false;
-                                        cx.notify();
-                                    })),
-                            ),
+                        Button::new("sessions-refresh-btn")
+                            .secondary()
+                            .xsmall()
+                            .label("↻ Refresh")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.refresh_sessions(cx);
+                            })),
                     ),
             )
             .when_some(self.sessions_error.clone(), |col, err| {
