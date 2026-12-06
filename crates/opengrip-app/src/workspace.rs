@@ -143,6 +143,9 @@ actions!(
         CopyGridSelection,
         SelectAllGrid,
         EditSelectedCell,
+        CopyConnection,
+        PasteConnection,
+        DuplicateConnection,
         Quit
     ]
 );
@@ -169,6 +172,28 @@ enum ConnectFormEngine {
 }
 
 impl ConnectFormEngine {
+    const ALL: &'static [ConnectFormEngine] = &[
+        Self::Postgres,
+        Self::MySql,
+        Self::Oracle,
+        Self::ClickHouse,
+        Self::LibSql,
+        Self::DuckDb,
+        Self::Sqlite,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::MySql => "MySQL / MariaDB",
+            Self::Oracle => "Oracle",
+            Self::ClickHouse => "ClickHouse",
+            Self::LibSql => "LibSQL / Turso",
+            Self::DuckDb => "DuckDB",
+            Self::Sqlite => "SQLite",
+        }
+    }
+
     fn to_engine_kind(self) -> EngineKind {
         match self {
             Self::Postgres => EngineKind::Postgres,
@@ -398,6 +423,9 @@ pub struct OpenGripWorkspace {
     show_settings_modal: bool,
     settings_max_rows_input: Entity<InputState>,
     settings_max_rows_error: Option<String>,
+    sidebar_focus_handle: FocusHandle,
+    copied_connection_template: Option<ConnectionConfig>,
+    connect_engine_dropdown_open: bool,
     results_focus_handle: FocusHandle,
     pending_focus_results: bool,
     theme_preset: ThemePreset,
@@ -1067,6 +1095,9 @@ impl OpenGripWorkspace {
             show_settings_modal: false,
             settings_max_rows_input,
             settings_max_rows_error: None,
+            sidebar_focus_handle: cx.focus_handle(),
+            copied_connection_template: None,
+            connect_engine_dropdown_open: false,
             results_focus_handle: cx.focus_handle(),
             pending_focus_results: false,
             theme_preset,
@@ -4532,7 +4563,146 @@ impl OpenGripWorkspace {
             inp.set_value("", window, cx);
         });
         self.switch_connect_engine(ConnectFormEngine::Postgres, window, cx);
+        self.connect_engine_dropdown_open = false;
         self.show_connect_modal = true;
+        cx.notify();
+    }
+
+    fn copy_connection_template(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            self.status_notice = Some("Built-in Demo SQLite connection cannot be copied".into());
+            cx.notify();
+            return;
+        }
+        let redacted = entry.config.redacted_for_storage();
+        let name = redacted.name.clone();
+        self.copied_connection_template = Some(redacted.clone());
+        if let Ok(json) = serde_json::to_string_pretty(&redacted) {
+            cx.write_to_clipboard(ClipboardItem::new_string(json));
+        }
+        self.status_notice = Some(format!(
+            "Copied '{name}' (password excluded) — press ⌘V in Database Explorer to paste"
+        ));
+        cx.notify();
+    }
+
+    fn paste_connection_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let template = self.copied_connection_template.clone().or_else(|| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .and_then(|txt| serde_json::from_str::<ConnectionConfig>(&txt).ok())
+        });
+        let Some(cfg) = template else {
+            self.status_notice =
+                Some("No copied connection in clipboard (select a connection and press ⌘C)".into());
+            cx.notify();
+            return;
+        };
+        self.open_new_connection_from_template(cfg, true, window, cx);
+    }
+
+    fn open_new_connection_from_template(
+        &mut self,
+        source: ConnectionConfig,
+        append_copy_suffix: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Always strip credentials so passwords are never duplicated/pasted automatically.
+        let mut cfg = source.redacted_for_storage();
+        cfg.id = Uuid::new_v4();
+        if append_copy_suffix && !cfg.name.ends_with(" (Copy)") {
+            cfg.name = format!("{} (Copy)", cfg.name);
+        }
+
+        let engine = match cfg.engine() {
+            EngineKind::Postgres => ConnectFormEngine::Postgres,
+            EngineKind::MySql => ConnectFormEngine::MySql,
+            EngineKind::Oracle => ConnectFormEngine::Oracle,
+            EngineKind::ClickHouse => ConnectFormEngine::ClickHouse,
+            EngineKind::LibSql => ConnectFormEngine::LibSql,
+            EngineKind::DuckDb => ConnectFormEngine::DuckDb,
+            EngineKind::Sqlite => ConnectFormEngine::Sqlite,
+        };
+        let ssl_mode = match &cfg.target {
+            ConnectionTarget::Postgres { ssl_mode, .. }
+            | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
+            _ => SslMode::Prefer,
+        };
+        let uri_str = cfg.redacted_connection_string();
+        let folder_str = cfg.folder.clone().unwrap_or_default();
+
+        self.editing_connection_id = None;
+        self.connect_engine = engine;
+        self.connect_engine_dropdown_open = false;
+        self.connect_read_only = cfg.read_only;
+        self.connect_save = true;
+        self.connect_env = cfg.environment;
+        self.connect_ssl = ssl_mode;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.is_testing_connection = false;
+        self.connect_url_show_secret = false;
+
+        let mut structured = StructuredConnectionFields::from_config(&cfg);
+        structured.password.clear();
+
+        self.connect_syncing_fields = true;
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+        });
+        self.connect_name_input.update(cx, |inp, cx| {
+            inp.set_value(cfg.name.clone(), window, cx);
+        });
+        self.connect_folder_input.update(cx, |inp, cx| {
+            inp.set_value(folder_str, window, cx);
+        });
+        self.apply_structured_fields_to_inputs(&structured, window, cx);
+        self.connect_uri_input.update(cx, |inp, cx| {
+            inp.set_value(uri_str, window, cx);
+        });
+        self.connect_syncing_fields = false;
+
+        if let Some(ssh) = cfg.ssh_tunnel {
+            self.connect_use_ssh = true;
+            let host_port = format!("{}:{}", ssh.host, ssh.port);
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value(host_port, window, cx);
+            });
+            self.connect_ssh_user_input.update(cx, |inp, cx| {
+                inp.set_value(ssh.username, window, cx);
+            });
+            match ssh.auth {
+                SshAuth::Agent => {
+                    self.connect_ssh_use_agent = true;
+                }
+                SshAuth::KeyFile { path, .. } => {
+                    self.connect_ssh_use_agent = false;
+                    self.connect_ssh_key_input.update(cx, |inp, cx| {
+                        inp.set_value(path.display().to_string(), window, cx);
+                    });
+                }
+                SshAuth::Password(_) => {
+                    self.connect_ssh_use_agent = false;
+                }
+            }
+        } else {
+            self.connect_use_ssh = false;
+            self.connect_ssh_use_agent = false;
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+
+        self.show_connect_modal = true;
+        self.connect_name_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        self.status_notice = Some(
+            "Pre-filled New Connection from copied template (password intentionally blank)".into(),
+        );
         cx.notify();
     }
 
@@ -4629,6 +4799,7 @@ impl OpenGripWorkspace {
             });
         }
 
+        self.connect_engine_dropdown_open = false;
         self.show_connect_modal = true;
         cx.notify();
     }
@@ -5563,48 +5734,118 @@ impl OpenGripWorkspace {
             ConnectFormEngine::Sqlite => "SQLite File Path",
         };
 
-        let engine_btn = |id: &'static str,
-                          label: &'static str,
-                          eng: ConnectFormEngine,
-                          cx: &mut Context<Self>| {
+        let mut engine_menu = v_flex()
+            .id("connect-engine-menu")
+            .absolute()
+            .top(px(34.))
+            .left_0()
+            .w(px(230.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for &eng in ConnectFormEngine::ALL {
             let is_selected = self.connect_engine == eng;
-            h_flex()
-                .id(id)
-                .px_2()
-                .py_1()
-                .gap_1p5()
-                .items_center()
-                .rounded_md()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if is_selected {
-                    cx.theme().primary
-                } else {
-                    cx.theme().border
-                })
-                .bg(if is_selected {
-                    cx.theme().sidebar_accent
-                } else {
-                    cx.theme().secondary
-                })
-                .hover(|s| s.bg(cx.theme().list_hover))
-                .on_click(cx.listener(move |ws, _, window, cx| {
-                    ws.connect_test_result = None;
-                    ws.switch_connect_engine(eng, window, cx);
-                }))
-                .child(render_engine_icon(eng.to_engine_kind(), 14.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if is_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(cx.theme().foreground)
-                        .child(label),
-                )
-        };
+            engine_menu = engine_menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("pick-eng-{}", eng.label())))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_selected, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.connect_engine_dropdown_open = false;
+                        ws.connect_test_result = None;
+                        ws.switch_connect_engine(eng, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(render_engine_icon(eng.to_engine_kind(), 15.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(cx.theme().foreground)
+                                    .child(eng.label()),
+                            ),
+                    )
+                    .when(is_selected, |row| {
+                        row.child(div().text_xs().text_color(cx.theme().primary).child("✓"))
+                    }),
+            );
+        }
+
+        let engine_dropdown = div()
+            .relative()
+            .child(
+                h_flex()
+                    .id("connect-engine-dropdown-trigger")
+                    .w(px(230.))
+                    .h(px(30.))
+                    .px_2p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(if self.connect_engine_dropdown_open {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.connect_engine_dropdown_open = !ws.connect_engine_dropdown_open;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(render_engine_icon(
+                                self.connect_engine.to_engine_kind(),
+                                15.,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.connect_engine.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if self.connect_engine_dropdown_open {
+                                "▴"
+                            } else {
+                                "▾"
+                            }),
+                    ),
+            )
+            .when(self.connect_engine_dropdown_open, |el| {
+                el.child(engine_menu)
+            });
 
         let mut card = v_flex()
             .id("connect-modal-card")
@@ -5614,8 +5855,13 @@ impl OpenGripWorkspace {
             .border_1()
             .border_color(cx.theme().border)
             .shadow_lg()
-            .overflow_hidden()
-            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|ws, _, _, cx| {
+                if ws.connect_engine_dropdown_open {
+                    ws.connect_engine_dropdown_open = false;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -5653,6 +5899,7 @@ impl OpenGripWorkspace {
                             .label("×")
                             .on_click(cx.listener(|ws, _, _, cx| {
                                 ws.show_connect_modal = false;
+                                ws.connect_engine_dropdown_open = false;
                                 ws.editing_connection_id = None;
                                 ws.connect_error = None;
                                 ws.connect_test_result = None;
@@ -5673,50 +5920,16 @@ impl OpenGripWorkspace {
                             .gap_2()
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .items_center()
-                                    .child(engine_btn(
-                                        "pick-pg",
-                                        "PostgreSQL",
-                                        ConnectFormEngine::Postgres,
-                                        cx,
-                                    ))
-                                    .child(engine_btn(
-                                        "pick-mysql",
-                                        "MySQL",
-                                        ConnectFormEngine::MySql,
-                                        cx,
-                                    ))
-                                    .child(engine_btn(
-                                        "pick-oracle",
-                                        "Oracle",
-                                        ConnectFormEngine::Oracle,
-                                        cx,
-                                    ))
-                                    .child(engine_btn(
-                                        "pick-ch",
-                                        "ClickHouse",
-                                        ConnectFormEngine::ClickHouse,
-                                        cx,
-                                    ))
-                                    .child(engine_btn(
-                                        "pick-libsql",
-                                        "LibSQL",
-                                        ConnectFormEngine::LibSql,
-                                        cx,
-                                    ))
-                                    .child(engine_btn(
-                                        "pick-duck",
-                                        "DuckDB",
-                                        ConnectFormEngine::DuckDb,
-                                        cx,
-                                    ))
-                                    .child(engine_btn(
-                                        "pick-sqlite",
-                                        "SQLite",
-                                        ConnectFormEngine::Sqlite,
-                                        cx,
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Database Engine"),
+                                    )
+                                    .child(engine_dropdown),
                             )
                             .child(
                                 Button::new("cycle-env")
@@ -7180,6 +7393,7 @@ impl OpenGripWorkspace {
         }
 
         if !is_demo {
+            let entry_cfg_for_dup = entry.config.clone();
             menu = menu
                 .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
                 .child(
@@ -7203,6 +7417,100 @@ impl OpenGripWorkspace {
                                 .child("✎ Edit Connection..."),
                         ),
                 )
+                .child(
+                    h_flex()
+                        .id("ctx-duplicate")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.conn_context_menu = None;
+                            ws.open_new_connection_from_template(
+                                entry_cfg_for_dup.clone(),
+                                true,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⧉ Duplicate Connection..."),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘D"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("ctx-copy-conn")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.copy_connection_template(conn_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⎘ Copy Connection"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘C"),
+                        ),
+                );
+        }
+
+        if self.copied_connection_template.is_some() {
+            menu = menu.child(
+                h_flex()
+                    .id("ctx-paste-conn")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.conn_context_menu = None;
+                        ws.paste_connection_template(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("📋 Paste as New Connection..."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("⌘V"),
+                    ),
+            );
+        }
+
+        if !is_demo {
+            menu = menu
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
                 .child(
                     h_flex()
                         .id("ctx-delete")
@@ -8013,6 +8321,7 @@ impl OpenGripWorkspace {
                     .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.sidebar_focus_handle.focus(window, cx);
                         if is_active && is_connected {
                             if !ws.expanded_tables.remove(&collapsed_key_toggle) {
                                 ws.expanded_tables.insert(collapsed_key_toggle.clone());
@@ -8091,6 +8400,22 @@ impl OpenGripWorkspace {
 
         v_flex()
             .size_full()
+            .key_context("DatabaseExplorer")
+            .track_focus(&self.sidebar_focus_handle)
+            .on_action(cx.listener(|ws, _: &CopyConnection, _, cx| {
+                ws.copy_connection_template(ws.active_connection_id, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &PasteConnection, window, cx| {
+                ws.paste_connection_template(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &DuplicateConnection, window, cx| {
+                if let Some(entry) = ws.active_entry().filter(|e| !e.is_demo).cloned() {
+                    ws.open_new_connection_from_template(entry.config, true, window, cx);
+                } else {
+                    ws.status_notice = Some("Select a saved connection to duplicate".to_string());
+                    cx.notify();
+                }
+            }))
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
@@ -16755,6 +17080,9 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_settings_modal {
                     ws.show_settings_modal = false;
+                    cx.notify();
+                } else if ws.connect_engine_dropdown_open {
+                    ws.connect_engine_dropdown_open = false;
                     cx.notify();
                 } else if ws.show_connect_modal {
                     ws.show_connect_modal = false;

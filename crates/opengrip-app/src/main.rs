@@ -19,14 +19,15 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
-    CancelQuery, CloseTab, CopyGridSelection, DismissOverlay, EditSelectedCell, ExpandSelectStar,
-    ExplainQuery, ExtractCte, FormatSql, HideApp, HideOtherApps, MinimizeWindow, NewTab, OpenAbout,
-    OpenAiAssistant, OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram,
-    OpenGripWorkspace, OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings,
-    OpenTableDesigner, OpenTransfer, PaletteConfirm, PaletteDown, PaletteUp, QualifyColumns, Quit,
-    RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid, ShowAllApps, ToggleChartView,
-    ToggleConnect, ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar,
-    ToggleTranspose, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
+    CancelQuery, CloseTab, CopyConnection, CopyGridSelection, DismissOverlay, DuplicateConnection,
+    EditSelectedCell, ExpandSelectStar, ExplainQuery, ExtractCte, FormatSql, HideApp,
+    HideOtherApps, MinimizeWindow, NewTab, OpenAbout, OpenAiAssistant, OpenDataCompare,
+    OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace, OpenImportWizard,
+    OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner, OpenTransfer,
+    PaletteConfirm, PaletteDown, PaletteUp, PasteConnection, QualifyColumns, Quit, RefreshSchema,
+    RunQuery, RunScript, SaveScript, SelectAllGrid, ShowAllApps, ToggleChartView, ToggleConnect,
+    ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTranspose,
+    WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
 };
 
 fn build_app_menus() -> Vec<Menu> {
@@ -227,6 +228,9 @@ fn main() {
                 KeyBinding::new("cmd-c", CopyGridSelection, Some("ResultsGrid")),
                 KeyBinding::new("cmd-a", SelectAllGrid, Some("ResultsGrid")),
                 KeyBinding::new("enter", EditSelectedCell, Some("ResultsGrid")),
+                KeyBinding::new("cmd-c", CopyConnection, Some("DatabaseExplorer")),
+                KeyBinding::new("cmd-v", PasteConnection, Some("DatabaseExplorer")),
+                KeyBinding::new("cmd-d", DuplicateConnection, Some("DatabaseExplorer")),
                 KeyBinding::new("cmd-h", HideApp, None),
                 KeyBinding::new("cmd-alt-h", HideOtherApps, None),
                 KeyBinding::new("cmd-m", MinimizeWindow, None),
