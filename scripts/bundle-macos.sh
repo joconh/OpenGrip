@@ -215,9 +215,12 @@ if [[ "$CREATE_DMG" -eq 1 ]] && command -v hdiutil >/dev/null 2>&1; then
   cp -R "$APP_BUNDLE" "$STAGE_DIR/"
   ln -s /Applications "$STAGE_DIR/Applications"
   rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
+  STAGE_MB="$(du -sm "$STAGE_DIR" | awk '{print $1}')"
+  DMG_SIZE_MB=$((STAGE_MB + 32))
   hdiutil create \
     -volname "${APP_NAME} ${VERSION}" \
     -srcfolder "$STAGE_DIR" \
+    -size "${DMG_SIZE_MB}m" \
     -ov \
     -format UDZO \
     "$DMG_PATH" >/dev/null
