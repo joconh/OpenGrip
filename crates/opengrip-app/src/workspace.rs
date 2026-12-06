@@ -97,10 +97,25 @@ actions!(
         RunScript,
         ExplainQuery,
         FormatSql,
+        ExpandSelectStar,
+        QualifyColumns,
+        ExtractCte,
         CancelQuery,
         TogglePalette,
         ToggleConnect,
         ToggleSidebar,
+        ToggleResultsLayout,
+        ToggleChartView,
+        ToggleTranspose,
+        OpenTransfer,
+        OpenErDiagram,
+        OpenSchemaDiff,
+        OpenDataCompare,
+        OpenTableDesigner,
+        OpenDumpRestore,
+        OpenImportWizard,
+        OpenSessionMonitor,
+        OpenAiAssistant,
         OpenDbSearch,
         OpenSettings,
         NewTab,
@@ -1230,7 +1245,7 @@ impl OpenGripWorkspace {
             .replace_consoles_for_connection(conn_id, &consoles);
     }
 
-    fn persist_all_consoles(&self, cx: &App) {
+    pub(crate) fn persist_all_consoles(&self, cx: &App) {
         for entry in &self.connections {
             self.persist_consoles_for_connection(entry.config.id, cx);
         }
@@ -4043,9 +4058,12 @@ impl OpenGripWorkspace {
                         ws.reload_history(cx);
                     }
                     Err(err) => {
+                        let err_msg = format!("Connection failed: {err}");
                         ws.active_tab_mut().last_error =
                             Some(format!("Failed to connect to {name}: {err}"));
                         ws.status_notice = Some(format!("Connection failed ({name})"));
+                        ws.open_edit_connection_modal(id, window, cx);
+                        ws.connect_error = Some(err_msg);
                     }
                 }
                 cx.notify();
@@ -15306,6 +15324,15 @@ impl Render for OpenGripWorkspace {
             .on_action(
                 cx.listener(|ws, _: &FormatSql, window, cx| ws.format_active_sql(window, cx)),
             )
+            .on_action(cx.listener(|ws, _: &ExpandSelectStar, window, cx| {
+                ws.refactor_expand_select_star(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &QualifyColumns, window, cx| {
+                ws.refactor_qualify_columns(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ExtractCte, window, cx| {
+                ws.refactor_extract_cte(window, cx);
+            }))
             .on_action(cx.listener(|ws, _: &CancelQuery, _, cx| ws.cancel_active_query(cx)))
             .on_action(cx.listener(|ws, _: &TogglePalette, window, cx| {
                 if ws.show_palette {
@@ -15329,6 +15356,52 @@ impl Render for OpenGripWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
                 ws.show_sidebar = !ws.show_sidebar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleResultsLayout, _, cx| {
+                ws.toggle_results_layout(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleChartView, _, cx| {
+                ws.show_chart_view = !ws.show_chart_view;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleTranspose, _, cx| {
+                ws.toggle_transpose_active_grid(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenTransfer, _, cx| {
+                ws.open_transfer_modal(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenErDiagram, _, cx| {
+                ws.show_er_modal = true;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenSchemaDiff, _, cx| {
+                ws.open_schema_diff_modal(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenDataCompare, _, cx| {
+                ws.open_data_compare_modal(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenTableDesigner, _, cx| {
+                ws.show_table_designer_modal = true;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenDumpRestore, _, cx| {
+                ws.dump_tools = detect_native_dump_tools();
+                ws.dump_status = None;
+                ws.show_dump_modal = true;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenImportWizard, _, cx| {
+                ws.import_wizard_status = None;
+                ws.show_import_wizard_modal = true;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenSessionMonitor, _, cx| {
+                ws.open_sessions_modal(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenAiAssistant, _, cx| {
+                ws.show_ai_modal = true;
+                ws.ai_error = None;
                 cx.notify();
             }))
             .on_action(cx.listener(|ws, _: &OpenDbSearch, window, cx| {

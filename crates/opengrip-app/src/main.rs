@@ -18,11 +18,110 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
-    CancelQuery, CloseTab, CopyGridSelection, DismissOverlay, EditSelectedCell, ExplainQuery,
-    FormatSql, NewTab, OpenDbSearch, OpenGripWorkspace, OpenSettings, PaletteConfirm, PaletteDown,
-    PaletteUp, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid, ToggleConnect,
-    TogglePalette, ToggleSidebar,
+    CancelQuery, CloseTab, CopyGridSelection, DismissOverlay, EditSelectedCell, ExpandSelectStar,
+    ExplainQuery, ExtractCte, FormatSql, NewTab, OpenAiAssistant, OpenDataCompare, OpenDbSearch,
+    OpenDumpRestore, OpenErDiagram, OpenGripWorkspace, OpenImportWizard, OpenSchemaDiff,
+    OpenSessionMonitor, OpenSettings, OpenTableDesigner, OpenTransfer, PaletteConfirm, PaletteDown,
+    PaletteUp, QualifyColumns, Quit, RefreshSchema, RunQuery, RunScript, SaveScript, SelectAllGrid,
+    ToggleChartView, ToggleConnect, TogglePalette, ToggleResultsLayout, ToggleSidebar,
+    ToggleTranspose,
 };
+
+fn build_app_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "OpenGrip".into(),
+            items: vec![
+                MenuItem::action("Settings...", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit OpenGrip", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New SQL Console", NewTab),
+                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::separator(),
+                MenuItem::action("New Connection...", ToggleConnect),
+                MenuItem::action("Import / Export Connections...", OpenTransfer),
+                MenuItem::separator(),
+                MenuItem::action("Save SQL Script", SaveScript),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", gpui_kit::component::input::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", gpui_kit::component::input::Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", gpui_kit::component::input::Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", gpui_kit::component::input::Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", gpui_kit::component::input::Paste, OsAction::Paste),
+                MenuItem::os_action(
+                    "Select All",
+                    gpui_kit::component::input::SelectAll,
+                    OsAction::SelectAll,
+                ),
+                MenuItem::separator(),
+                MenuItem::action("Format SQL", FormatSql),
+                MenuItem::action("Expand SELECT *", ExpandSelectStar),
+                MenuItem::action("Qualify Columns", QualifyColumns),
+                MenuItem::action("Extract Subquery to CTE", ExtractCte),
+                MenuItem::separator(),
+                MenuItem::action("Find in Database...", OpenDbSearch),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Query".into(),
+            items: vec![
+                MenuItem::action("Run Statement", RunQuery),
+                MenuItem::action("Run Full Script", RunScript),
+                MenuItem::action("Explain Query Plan", ExplainQuery),
+                MenuItem::action("Stop Running Query", CancelQuery),
+                MenuItem::separator(),
+                MenuItem::action("Refresh Schema", RefreshSchema),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Tools".into(),
+            items: vec![
+                MenuItem::action("Visual Table Designer...", OpenTableDesigner),
+                MenuItem::action("ER Diagram...", OpenErDiagram),
+                MenuItem::action("Schema Diff...", OpenSchemaDiff),
+                MenuItem::action("Data Compare...", OpenDataCompare),
+                MenuItem::separator(),
+                MenuItem::action("Database Dump & Restore...", OpenDumpRestore),
+                MenuItem::action("Import Data Wizard...", OpenImportWizard),
+                MenuItem::separator(),
+                MenuItem::action("Live Session Monitor...", OpenSessionMonitor),
+                MenuItem::action("AI SQL Assistant...", OpenAiAssistant),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Command Palette...", TogglePalette),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action(
+                    "Toggle Results Layout (Bottom / Right)",
+                    ToggleResultsLayout,
+                ),
+                MenuItem::action("Toggle GPU Charts View", ToggleChartView),
+                MenuItem::action("Toggle Transpose Grid", ToggleTranspose),
+            ],
+            disabled: false,
+        },
+    ]
+}
 
 fn configure_sql_editor(cx: &mut App) {
     let sql_config = LanguageConfig::default()
@@ -90,7 +189,14 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
 
+            cx.set_menus(build_app_menus());
             cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
             let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
             let options = WindowOptions {
@@ -105,7 +211,13 @@ fn main() {
 
             let startup_paths = cli_paths.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| OpenGripWorkspace::new(startup_paths, window, cx))
+                let workspace = cx.new(|cx| OpenGripWorkspace::new(startup_paths, window, cx));
+                let ws_for_close = workspace.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    ws_for_close.read(cx).persist_all_consoles(cx);
+                    true
+                });
+                workspace
             })
             .expect("Failed to open OpenGrip window");
 
