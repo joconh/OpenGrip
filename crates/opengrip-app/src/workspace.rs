@@ -7097,72 +7097,128 @@ impl OpenGripWorkspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut conn_list = v_flex().w_full().gap_0p5();
-        for entry in &self.connections {
-            let id = entry.config.id;
-            let is_active = id == self.active_connection_id;
-            let is_connected = entry.driver.is_some();
-            let engine = entry.config.engine();
-            let label = match &entry.config.folder {
-                Some(folder) => format!("{folder} / {}", entry.config.name),
-                None => entry.config.name.clone(),
-            };
+        let tokens = DataGripTokens::for_theme(cx);
 
-            conn_list = conn_list.child(
-                div()
-                    .id(SharedString::from(format!("conn-{id}")))
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.switch_connection(id, window, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                            ws.conn_context_menu = Some((id, ev.position));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .child(
+        if self.left_tool_window == LeftToolWindow::Files {
+            let mut scripts_list = v_flex().w_full().gap_0p5();
+            if self.saved_scripts.is_empty() {
+                scripts_list = scripts_list.child(
+                    div()
+                        .px_2()
+                        .py_3()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No .sql files in folder. Press ⌘S to save a script."),
+                );
+            } else {
+                for script in &self.saved_scripts {
+                    let path = script.path.clone();
+                    let is_open = self.active_tab().file_path.as_ref() == Some(&path);
+                    scripts_list = scripts_list.child(
                         h_flex()
+                            .id(SharedString::from(format!("script-{}", script.name)))
                             .w_full()
-                            .justify_between()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded_md()
                             .items_center()
                             .gap_1p5()
+                            .cursor_pointer()
+                            .when(is_open, |el| el.bg(cx.theme().sidebar_accent))
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.open_script_tab(path.clone(), window, cx);
+                            }))
+                            .child(render_ui_icon(UiIcon::SqlFile, 13., cx.theme().info))
                             .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .child(render_engine_icon(engine, 15.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if is_active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(label),
-                                    ),
-                            )
-                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
-                                if is_connected {
-                                    cx.theme().success
-                                } else {
-                                    cx.theme().muted_foreground
-                                },
-                            )),
-                    ),
-            );
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(script.name.clone()),
+                            ),
+                    );
+                }
+            }
+
+            return v_flex()
+                .size_full()
+                .bg(cx.theme().sidebar)
+                .border_r_1()
+                .border_color(cx.theme().sidebar_border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(32.))
+                        .px_2p5()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child("Files"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_0p5()
+                                .items_center()
+                                .child(
+                                    jb_icon_btn(
+                                        "files-new-tab",
+                                        UiIcon::Plus,
+                                        13.,
+                                        false,
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.new_console_tab(window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    jb_icon_btn(
+                                        "choose-scripts-dir",
+                                        UiIcon::Files,
+                                        13.,
+                                        false,
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.choose_scripts_folder(window, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(self.scripts_dir.display().to_string()),
+                )
+                .child(
+                    v_flex()
+                        .id("scripts-scroll")
+                        .flex_1()
+                        .w_full()
+                        .px_1p5()
+                        .pb_2()
+                        .overflow_y_scroll()
+                        .child(scripts_list),
+                );
         }
 
         let schema_filter = self
@@ -7171,7 +7227,7 @@ impl OpenGripWorkspace {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let mut schema_tree = v_flex().w_full().gap_1p5();
+        let mut schema_tree = v_flex().w_full().gap_0p5();
         if self.schemas.is_empty() {
             schema_tree = schema_tree.child(
                 div()
@@ -7768,45 +7824,113 @@ impl OpenGripWorkspace {
             schema_tree = db_tree;
         }
 
-        let mut scripts_list = v_flex().w_full().gap_0p5();
-        if self.saved_scripts.is_empty() {
-            scripts_list = scripts_list.child(
+        // Single unified DataGrip Database Explorer tree: Connections -> Databases -> Schemas -> Objects
+        let mut unified_tree = v_flex().w_full().gap_0p5();
+        let mut active_subtree_opt = Some(schema_tree);
+        let filtering = !schema_filter.is_empty();
+
+        for entry in &self.connections {
+            let id = entry.config.id;
+            let is_active = id == self.active_connection_id;
+            let is_connected = entry.driver.is_some();
+            let engine = entry.config.engine();
+            let label = match &entry.config.folder {
+                Some(folder) => format!("{folder} / {}", entry.config.name),
+                None => entry.config.name.clone(),
+            };
+            let collapsed_key = format!("conn-collapsed:{id}");
+            let is_expanded = is_active
+                && is_connected
+                && (filtering || !self.expanded_tables.contains(&collapsed_key));
+            let collapsed_key_toggle = collapsed_key.clone();
+
+            let mut conn_node = v_flex().w_full().gap_0p5().child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Press ⌘S to save a .sql script"),
+                    .id(SharedString::from(format!("conn-{id}")))
+                    .w_full()
+                    .h(px(24.))
+                    .px_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        if is_active && is_connected {
+                            if !ws.expanded_tables.remove(&collapsed_key_toggle) {
+                                ws.expanded_tables.insert(collapsed_key_toggle.clone());
+                            }
+                            cx.notify();
+                        } else {
+                            ws.expanded_tables.remove(&collapsed_key_toggle);
+                            ws.switch_connection(id, window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                            ws.conn_context_menu = Some((id, ev.position));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px(10.))
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if is_expanded { "▾" } else { "▸" }),
+                                    )
+                                    .child(render_engine_icon(engine, 14.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(label),
+                                    ),
+                            )
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
+                                if is_connected {
+                                    tokens.run_green
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.35)
+                                },
+                            )),
+                    ),
             );
-        } else {
-            for script in &self.saved_scripts {
-                let path = script.path.clone();
-                let is_open = self.active_tab().file_path.as_ref() == Some(&path);
-                scripts_list = scripts_list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("script-{}", script.name)))
-                        .w_full()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .items_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .when(is_open, |el| el.bg(cx.theme().sidebar_accent))
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.open_script_tab(path.clone(), window, cx);
-                        }))
-                        .child(div().text_xs().text_color(cx.theme().info).child("SQL"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .truncate()
-                                .child(script.name.clone()),
-                        ),
-                );
+
+            if is_expanded {
+                if let Some(sub) = active_subtree_opt.take() {
+                    conn_node = conn_node.child(
+                        div()
+                            .w_full()
+                            .ml_2p5()
+                            .pl_1p5()
+                            .border_l_1()
+                            .border_color(tokens.tree_guide)
+                            .child(sub),
+                    );
+                }
             }
+            unified_tree = unified_tree.child(conn_node);
         }
 
         v_flex()
@@ -7814,57 +7938,95 @@ impl OpenGripWorkspace {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .p_2()
-            .gap_2p5()
             .overflow_hidden()
             .child(
-                v_flex()
+                h_flex()
                     .w_full()
-                    .gap_1()
+                    .h(px(32.))
+                    .px_2p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Database Explorer"),
+                    )
                     .child(
                         h_flex()
-                            .w_full()
-                            .px_2()
+                            .gap_0p5()
                             .items_center()
-                            .justify_between()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("CONNECTIONS"),
+                                jb_icon_btn(
+                                    "new-connection-btn",
+                                    UiIcon::Plus,
+                                    13.,
+                                    false,
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.open_new_connection_modal(window, cx);
+                                    },
+                                )),
                             )
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("transfer-connections-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("⇅")
-                                            .on_click(cx.listener(|ws, _, _, cx| {
-                                                ws.open_transfer_modal(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("new-connection-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("+ New")
-                                            .on_click(cx.listener(|ws, _, window, cx| {
-                                                ws.open_new_connection_modal(window, cx);
-                                            })),
-                                    ),
+                                jb_icon_btn(
+                                    "db-explorer-refresh",
+                                    UiIcon::Refresh,
+                                    13.,
+                                    false,
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, _, cx| {
+                                        ws.refresh_schema(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "transfer-connections-btn",
+                                    UiIcon::Transfer,
+                                    13.,
+                                    false,
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, _, cx| {
+                                        ws.open_transfer_modal(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "db-explorer-collapse",
+                                    UiIcon::CollapseAll,
+                                    13.,
+                                    false,
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, _, cx| {
+                                        ws.expanded_tables.clear();
+                                        cx.notify();
+                                    },
+                                )),
                             ),
-                    )
-                    .child(conn_list),
+                    ),
             )
-            .child(div().w_full().h(px(1.)).bg(cx.theme().sidebar_border))
             .child(
                 div()
                     .w_full()
-                    .px_1()
+                    .px_2()
+                    .py_1p5()
                     .child(Input::new(&self.schema_filter_input).xsmall()),
             )
             .child(
@@ -7872,45 +8034,10 @@ impl OpenGripWorkspace {
                     .id("schema-scroll")
                     .flex_1()
                     .w_full()
+                    .px_1p5()
+                    .pb_2()
                     .overflow_y_scroll()
-                    .child(schema_tree),
-            )
-            .child(div().w_full().h(px(1.)).bg(cx.theme().sidebar_border))
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_h(px(155.))
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_2()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("SCRIPTS (.sql)"),
-                            )
-                            .child(
-                                Button::new("choose-scripts-dir")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Folder...")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.choose_scripts_folder(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .id("scripts-scroll")
-                            .w_full()
-                            .overflow_y_scroll()
-                            .child(scripts_list),
-                    ),
+                    .child(unified_tree),
             )
     }
 
