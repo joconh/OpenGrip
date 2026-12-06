@@ -1908,24 +1908,30 @@ impl OpenGripWorkspace {
                 self.dialog_window_state = DialogWindowState::Opening(kind);
                 let entity = cx.entity();
                 cx.defer(move |cx| {
-                    entity.update(cx, |ws, cx| {
-                        ws.spawn_native_dialog_window(kind, cx);
-                    });
+                    Self::spawn_native_dialog_window(entity, kind, cx);
                 });
             }
         }
     }
 
-    fn spawn_native_dialog_window(&mut self, kind: NativeDialogKind, cx: &mut Context<Self>) {
-        if self.active_dialog_kind() != Some(kind) {
-            if matches!(self.dialog_window_state, DialogWindowState::Opening(k) if k == kind) {
-                self.dialog_window_state = DialogWindowState::Closed;
+    fn spawn_native_dialog_window(workspace: Entity<Self>, kind: NativeDialogKind, cx: &mut App) {
+        let spec = {
+            let ws = workspace.read(cx);
+            if ws.active_dialog_kind() != Some(kind) {
+                None
+            } else {
+                Some(ws.native_dialog_spec(kind))
             }
+        };
+        let Some((title, win_size, resizable)) = spec else {
+            workspace.update(cx, |ws, _| {
+                if matches!(ws.dialog_window_state, DialogWindowState::Opening(k) if k == kind) {
+                    ws.dialog_window_state = DialogWindowState::Closed;
+                }
+            });
             return;
-        }
+        };
 
-        let (title, win_size, resizable) = self.native_dialog_spec(kind);
-        let workspace = cx.entity();
         let bounds = Bounds::centered(None, win_size, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1943,24 +1949,29 @@ impl OpenGripWorkspace {
             ..Default::default()
         };
 
+        let ws_for_window = workspace.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
-            let ws_for_close = workspace.clone();
+            let ws_for_close = ws_for_window.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 ws_for_close.update(cx, |ws, cx| {
                     ws.close_native_dialog(kind, Some(window), cx);
                 });
                 true
             });
-            cx.new(|cx| NativeDialogWindow::new(kind, workspace, window, cx))
+            cx.new(|cx| NativeDialogWindow::new(kind, ws_for_window, window, cx))
         }) {
             Ok((handle, _)) => {
-                self.dialog_window_state = DialogWindowState::Open(kind, handle);
-                cx.notify();
+                workspace.update(cx, |ws, cx| {
+                    ws.dialog_window_state = DialogWindowState::Open(kind, handle);
+                    cx.notify();
+                });
             }
             Err(err) => {
                 tracing::error!("Failed to open native dialog window {kind:?}: {err}");
-                self.dialog_window_state = DialogWindowState::Closed;
-                self.close_native_dialog(kind, None, cx);
+                workspace.update(cx, |ws, cx| {
+                    ws.dialog_window_state = DialogWindowState::Closed;
+                    ws.close_native_dialog(kind, None, cx);
+                });
             }
         }
     }
