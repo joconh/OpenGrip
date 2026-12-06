@@ -294,6 +294,8 @@ pub struct OpenGripWorkspace {
     active_database: Option<String>,
     database_dropdown_pos: Option<Point<Pixels>>,
     is_switching_database: bool,
+    switching_database_name: Option<String>,
+    is_loading_schema: bool,
     connecting_connection_id: Option<Uuid>,
     hidden_schemas_by_conn: HashMap<Uuid, HashSet<String>>,
     sql_lsp: Rc<SqlLspProvider>,
@@ -1038,6 +1040,8 @@ impl OpenGripWorkspace {
             active_database: None,
             database_dropdown_pos: None,
             is_switching_database: false,
+            switching_database_name: None,
+            is_loading_schema: false,
             connecting_connection_id: None,
             hidden_schemas_by_conn: HashMap::new(),
             sql_lsp,
@@ -3445,6 +3449,8 @@ impl OpenGripWorkspace {
             return;
         };
         let target_id = self.active_connection_id;
+        self.is_loading_schema = true;
+        cx.notify();
         let rx = runtime::spawn_db(async move {
             let schemas_res = driver.load_schema().await;
             let databases = driver.list_databases().await.unwrap_or_default();
@@ -3454,12 +3460,19 @@ impl OpenGripWorkspace {
 
         cx.spawn(async move |this, cx| {
             let Ok((outcome, databases, current_db)) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.active_connection_id == target_id {
+                        ws.is_loading_schema = false;
+                        cx.notify();
+                    }
+                });
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
                 if ws.active_connection_id != target_id {
                     return;
                 }
+                ws.is_loading_schema = false;
                 ws.databases = databases;
                 ws.active_database = current_db;
                 if let Some(ref db_name) = ws.active_database {
@@ -3522,6 +3535,7 @@ impl OpenGripWorkspace {
         let target_id = self.active_connection_id;
         let db_name = database.clone();
         self.is_switching_database = true;
+        self.switching_database_name = Some(db_name.clone());
         self.status_notice = Some(format!("Switching database to '{db_name}'..."));
         cx.notify();
 
@@ -3535,10 +3549,16 @@ impl OpenGripWorkspace {
 
         cx.spawn(async move |this, cx| {
             let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_switching_database = false;
+                    ws.switching_database_name = None;
+                    cx.notify();
+                });
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
                 ws.is_switching_database = false;
+                ws.switching_database_name = None;
                 if ws.active_connection_id != target_id {
                     return;
                 }
@@ -4488,6 +4508,9 @@ impl OpenGripWorkspace {
             self.active_schema = None;
             self.schema_dropdown_pos = None;
             self.databases.clear();
+            self.is_loading_schema = false;
+            self.is_switching_database = false;
+            self.switching_database_name = None;
             self.active_database = None;
             self.database_dropdown_pos = None;
             if let Ok(mut guard) = self.shared_schemas.write() {
@@ -9339,7 +9362,31 @@ impl OpenGripWorkspace {
                         ),
                 );
 
-                if db_expanded {
+                let is_switching_this_db =
+                    self.switching_database_name.as_deref() == Some(db_name.as_str());
+                let is_loading_this_db =
+                    is_switching_this_db || (is_active_db && self.is_loading_schema);
+
+                if is_loading_this_db {
+                    db_block = db_block.child(
+                        div()
+                            .w_full()
+                            .ml_2p5()
+                            .pl_2()
+                            .py_1()
+                            .border_l_1()
+                            .border_color(tokens.tree_guide)
+                            .child(jb_loader_pill(
+                                SharedString::from(format!("db-sub-loader-{db_name}")),
+                                if is_switching_this_db {
+                                    "Switching database…"
+                                } else {
+                                    "Loading schemas…"
+                                },
+                                cx,
+                            )),
+                    );
+                } else if db_expanded {
                     if let Some(tree) = active_tree_opt.take() {
                         db_block = db_block.child(div().w_full().pl_2().child(tree));
                     }
@@ -9368,6 +9415,11 @@ impl OpenGripWorkspace {
                 && is_connected
                 && (filtering || !self.expanded_tables.contains(&collapsed_key));
             let collapsed_key_toggle = collapsed_key.clone();
+
+            let is_connecting_this = self.connecting_connection_id == Some(id);
+            let is_loading_dbs_under_conn =
+                is_active && is_connected && self.is_loading_schema && self.databases.is_empty();
+            let show_conn_expanded = is_expanded || is_connecting_this || is_loading_dbs_under_conn;
 
             let mut conn_node = v_flex().w_full().gap_0p5().child(
                 div()
@@ -9413,7 +9465,7 @@ impl OpenGripWorkspace {
                                     .items_center()
                                     .overflow_hidden()
                                     .child(render_tree_chevron(
-                                        is_expanded,
+                                        show_conn_expanded,
                                         cx.theme().muted_foreground,
                                     ))
                                     .child(render_engine_icon(engine, 14.))
@@ -9430,30 +9482,36 @@ impl OpenGripWorkspace {
                                             .child(label),
                                     ),
                             )
-                            .child(if self.connecting_connection_id == Some(id) {
-                                jb_loader_pill(
-                                    SharedString::from(format!("row-conn-loader-{id}")),
-                                    "Connecting",
-                                    cx,
-                                )
-                                .into_any_element()
-                            } else {
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(if is_connected {
-                                        tokens.run_green
-                                    } else {
-                                        cx.theme().muted_foreground.opacity(0.35)
-                                    })
-                                    .into_any_element()
-                            }),
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
+                                if is_connected {
+                                    tokens.run_green
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.35)
+                                },
+                            )),
                     ),
             );
 
-            if is_expanded {
+            if is_connecting_this || is_loading_dbs_under_conn {
+                conn_node = conn_node.child(
+                    div()
+                        .w_full()
+                        .ml_2p5()
+                        .pl_1p5()
+                        .py_1()
+                        .border_l_1()
+                        .border_color(tokens.tree_guide)
+                        .child(jb_loader_pill(
+                            SharedString::from(format!("conn-sub-loader-{id}")),
+                            if is_connecting_this {
+                                "Connecting…"
+                            } else {
+                                "Loading databases…"
+                            },
+                            cx,
+                        )),
+                );
+            } else if is_expanded {
                 if let Some(sub) = active_subtree_opt.take() {
                     conn_node = conn_node.child(
                         div()
@@ -9589,18 +9647,6 @@ impl OpenGripWorkspace {
                     .py_1p5()
                     .child(Input::new(&self.schema_filter_input).xsmall()),
             )
-            .when(self.is_connecting || self.is_switching_database, |col| {
-                let msg = if self.is_switching_database {
-                    "Switching database..."
-                } else {
-                    "Connecting to database..."
-                };
-                col.child(div().w_full().px_2().pb_1p5().child(jb_loader_pill(
-                    "sidebar-switch-loader",
-                    msg,
-                    cx,
-                )))
-            })
             .child(
                 v_flex()
                     .id("schema-scroll")
