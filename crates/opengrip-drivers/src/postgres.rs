@@ -4,7 +4,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
     DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo,
-    SchemaInfo, SequenceInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident,
+    SchemaInfo, SequenceInfo, SessionInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident,
 };
 use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
@@ -579,6 +579,55 @@ impl DatabaseDriver for PostgresDriver {
             _ => None,
         };
         Ok(ddl.unwrap_or_else(|| format!("-- DDL unavailable for {upper} {schema}.{name}")))
+    }
+
+    async fn load_sessions(&self) -> Result<Vec<SessionInfo>, DbError> {
+        let rows = self
+            .client
+            .query(
+                "SELECT pid::text,
+                        COALESCE(usename, ''),
+                        COALESCE(datname, ''),
+                        COALESCE(state, 'unknown'),
+                        COALESCE(EXTRACT(EPOCH FROM (clock_timestamp() - query_start))::bigint::text || 's', '0s'),
+                        COALESCE(LEFT(query, 240), '')
+                 FROM pg_stat_activity
+                 WHERE pid <> pg_backend_pid()
+                 ORDER BY query_start DESC NULLS LAST
+                 LIMIT 100",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| SessionInfo {
+                pid: r.get(0),
+                user: r.get(1),
+                database: r.get(2),
+                state: r.get(3),
+                duration: r.get(4),
+                query: r.get(5),
+            })
+            .collect())
+    }
+
+    async fn kill_session(&self, pid: &str) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(format!(
+                "pg_terminate_backend({pid})"
+            )));
+        }
+        let pid_num: i32 = pid
+            .trim()
+            .parse()
+            .map_err(|_| DbError::InvalidConfig(format!("Invalid PostgreSQL PID: {pid}")))?;
+        self.client
+            .query_one("SELECT pg_terminate_backend($1)", &[&pid_num])
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
     }
 
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {

@@ -2,6 +2,49 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.12.0] - Milestone P3 (Beyond DataGrip)
+
+### Added
+- **Instant GPU Charts on Query Results**: Toggle `📊 Chart` in the Results toolbar to visualize numeric result columns as Bar, Horizontal Bar, Line, or Scatter charts with column switching and one-click `.svg` export.
+- **Live Server Session & Lock Monitor**: Inspect active backend sessions across PostgreSQL (`pg_stat_activity`), MySQL (`SHOW FULL PROCESSLIST`), Oracle (`V$SESSION`), and ClickHouse (`system.processes`) with live refresh and one-click session termination (`Kill`).
+- **Custom External Themes**: Load custom JSON color themes from `~/Library/Application Support/OpenGrip/themes/`, export the active theme as starter JSON, and reload in Settings (`⌘,`).
+- **Custom Data Extractor Templates**: Define custom Header / Row / Footer export templates (`{{col_name}}`, `{{0}}`, `{{_row}}`) inside the Export/Download modal with live preview, clipboard copy, and file save.
+- **Vim Mode Toggle**: Persistable Vim mode toggle in Settings with interactive `-- VIM INSERT --` / `-- VIM NORMAL --` status indicator.
+- **Opt-In Local / BYO-Key AI SQL Assistant**: Strictly disabled by default with zero telemetry; sends schema-only metadata (never table rows) to local Ollama or OpenAI-compatible endpoints and inserts generated SQL into a console tab.
+- **Footprint Benchmark Script**: Added `scripts/bench-startup.sh` for reproducible binary size & RSS measurements.
+
+## [0.11.0] - Milestone P2 (Engines, Designers & Dump/Restore)
+
+### Added
+- **Pure-Rust LibSQL / Turso Driver**: Hrana v2 HTTP/HTTPS pipeline driver with Bearer token support, Keychain secret storage, schema introspection, and vector SVG badge.
+- **Visual Table Designer**: Interactive `CREATE TABLE` builder (columns, types, PK, NOT NULL, defaults) with live DDL preview and one-click execution.
+- **Database Dump & SQL Restore**: Pure-Rust multi-table schema + data `.sql` dump exporter, transactional `.sql` restore, and native CLI dump tool detection (`pg_dump`, `pg_restore`, `mysqldump`, `sqlite3`).
+- **Multi-Format Data Import Wizard**: Import `.csv`, `.tsv`, `.json`, and `.jsonl` files with inferred `CREATE TABLE` DDL and atomic transactional bulk inserts.
+- **Production Destructive Confirmation Guard**: Requires typing the exact connection name before running destructive statements on `PROD`-tagged connections.
+- **Interactive ER Diagram Pan & Zoom**: Zoom (`50%–160%`) and pan/reset controls on the ER Diagram canvas.
+
+## [0.10.0] - Milestone P1 (SQL Intelligence & Workbench Ergonomics)
+
+### Added
+- **Transpose Grid Mode (`⇄`) & Column Freeze/Hide**: Pivot wide tables, freeze columns (Right-click header), hide columns (Shift+Right-click header), and restore hidden columns.
+- **Flexible Workbench Layouts**: Dock results Bottom (`⬓`) or Right (`◫`), toggle sidebar (`⌘B`), and open side-by-side Split SQL Editors.
+- **Clickable Statement Run Pills**: Run individual statements (`▶1`, `▶2`, ...) directly in multi-statement consoles.
+- **AST SQL Refactorings**: Expand `SELECT *` to schema columns, Qualify column names with aliases, and Extract subqueries into CTEs (`WITH ...`).
+- **Selective Schema Visibility**: Checkboxes inside the top-bar Schemas dropdown to filter visible schemas.
+- **Row-Level Data Compare**: Compare two result sets row-by-row and generate transactional `INSERT`/`UPDATE`/`DELETE` sync SQL.
+- **Find in Database (`⌘⇧F`) & Keymap Presets**: Instant fuzzy search across all schemas/tables/columns/routines, plus `macOS Native` / `DataGrip` keymap presets in Settings.
+
+## [0.9.0] - Milestone P0 (Daily-Driver Parity)
+
+### Added
+- **Direct Inline Grid Cell Editing**: Press `Enter` in the Results grid to stage cell edits inline (with `Set NULL` and `Esc`).
+- **Crisp Vector Object Icons & Live Schema Filter**: Distinct SVG icons for Tables, Views, Columns, Keys, Indexes, Triggers, Routines, and Sequences, plus instant sidebar filtering.
+- **Selection Aggregate Status Bar**: Automatic `Count`, `Non-null`, `Distinct`, `Sum`, `Avg`, `Min`, and `Max` for multi-cell selections.
+- **Font Size & Row Density Controls**: Persisted SQL editor font size, grid font size, and Compact/Comfortable density in Settings.
+- **Query Parameters (`:name`, `$1`, `?`)**: Interactive parameter binding modal remembering recent values.
+- **Full Object DDL Viewer & SQL Live Templates**: Inspect DDL for Views, Indexes, Triggers, Routines, and Sequences; snippet expansion (`sel`, `selc`, `selw`, `ins`, `upd`, `del`, `cte`, `crt`, `idx`).
+- **DataGrip Username Import Fix & Delete Connection Confirmation Modal**: Merges usernames from sibling `dataSources.local.xml` and prompts for confirmation before deleting connections.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added

@@ -636,6 +636,62 @@ impl QueryResult {
         }
     }
 
+    /// Render rows using a user-defined extractor template (`{{col_name}}`, `{{0}}`, `{{_row}}`).
+    pub fn render_custom_template(
+        &self,
+        selection: Option<&CellSelection>,
+        header: &str,
+        row_template: &str,
+        footer: &str,
+        max_rows: Option<usize>,
+    ) -> String {
+        if self.columns.is_empty() || self.rows.is_empty() {
+            return String::new();
+        }
+        let mut row_indices: Vec<usize> = match selection {
+            Some(sel) if !sel.is_empty() => {
+                let (rs, _) = sel.sorted_rows_and_cols();
+                rs.into_iter().filter(|&r| r < self.rows.len()).collect()
+            }
+            _ => (0..self.rows.len()).collect(),
+        };
+        if let Some(limit) = max_rows {
+            row_indices.truncate(limit);
+        }
+        if row_indices.is_empty() {
+            return String::new();
+        }
+
+        let mut out = String::new();
+        if !header.is_empty() {
+            out.push_str(header);
+            if !header.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+
+        for (out_idx, &r) in row_indices.iter().enumerate() {
+            let row = &self.rows[r];
+            let mut rendered = row_template.replace("{{_row}}", &(out_idx + 1).to_string());
+            for (c_idx, col) in self.columns.iter().enumerate() {
+                let val_str = row.get(c_idx).map(|v| v.display_text()).unwrap_or_default();
+                let by_name = format!("{{{{{}}}}}", col.name);
+                let by_idx = format!("{{{{{c_idx}}}}}");
+                rendered = rendered.replace(&by_name, &val_str);
+                rendered = rendered.replace(&by_idx, &val_str);
+            }
+            out.push_str(&rendered);
+            if !rendered.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+
+        if !footer.is_empty() {
+            out.push_str(footer);
+        }
+        out
+    }
+
     /// Export all rows as newline-delimited JSON (JSONL).
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
@@ -1003,5 +1059,17 @@ mod tests {
             },
         );
         assert!(upd.contains("UPDATE \"public\".\"users\" SET \"email\" = 'a@example.com', \"role\" = 'admin' WHERE \"id\" = 1;"));
+
+        // Custom extractor template with named & positional placeholders
+        let custom = res.render_custom_template(
+            None,
+            "<ul>",
+            "  <li>#{{_row}} {{id}}: {{email}} ({{2}})</li>",
+            "</ul>",
+            None,
+        );
+        assert!(custom.starts_with("<ul>\n"));
+        assert!(custom.contains("<li>#1 1: a@example.com (admin)</li>"));
+        assert!(custom.ends_with("</ul>"));
     }
 }

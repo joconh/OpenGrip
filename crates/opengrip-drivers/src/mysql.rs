@@ -4,8 +4,8 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SslMode,
-    TableInfo, TableKind, TriggerInfo, quote_ident_for,
+    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SessionInfo,
+    SslMode, TableInfo, TableKind, TriggerInfo, quote_ident_for,
 };
 use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
@@ -532,6 +532,64 @@ impl DatabaseDriver for MySqlDriver {
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         Ok(total)
+    }
+
+    async fn load_sessions(&self) -> Result<Vec<SessionInfo>, DbError> {
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let rows: Vec<Row> = conn
+            .query("SHOW FULL PROCESSLIST")
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let pid = row
+                .get_opt::<u64, _>(0)
+                .and_then(|r| r.ok())
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let user: String = row.get_opt(1).and_then(|r| r.ok()).unwrap_or_default();
+            let database: String = row.get_opt(3).and_then(|r| r.ok()).unwrap_or_default();
+            let cmd: String = row.get_opt(4).and_then(|r| r.ok()).unwrap_or_default();
+            let time_s = row
+                .get_opt::<i64, _>(5)
+                .and_then(|r| r.ok())
+                .map(|t| format!("{t}s"))
+                .unwrap_or_else(|| "0s".to_string());
+            let state: String = row.get_opt(6).and_then(|r| r.ok()).unwrap_or(cmd);
+            let query: String = row.get_opt(7).and_then(|r| r.ok()).unwrap_or_default();
+            sessions.push(SessionInfo {
+                pid,
+                user,
+                database,
+                state,
+                duration: time_s,
+                query: query.chars().take(240).collect(),
+            });
+        }
+        Ok(sessions)
+    }
+
+    async fn kill_session(&self, pid: &str) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(format!("KILL {pid}")));
+        }
+        let pid_num: u64 = pid
+            .trim()
+            .parse()
+            .map_err(|_| DbError::InvalidConfig(format!("Invalid MySQL process ID: {pid}")))?;
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        conn.query_drop(format!("KILL {pid_num}"))
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(())
     }
 }
 

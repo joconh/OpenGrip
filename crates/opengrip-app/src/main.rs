@@ -1,4 +1,6 @@
+mod ai;
 mod assets;
+mod charts;
 mod fuzzy;
 mod palette;
 mod results_table;
@@ -94,7 +96,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("OpenGrip 0.11")),
+                    title: Some(SharedString::from("OpenGrip 0.12")),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),

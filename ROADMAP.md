@@ -121,19 +121,19 @@ Make OpenGrip ready for heterogeneous enterprise stacks and cross-platform teams
 
 ---
 
-### P3 — Beyond DataGrip (`v1.1+`)
-Features where a native Rust + Metal IDE can leapfrog traditional JVM tools.
+### P3 — Beyond DataGrip (`v0.12.0` — Completed)
+Features where a native Rust + Metal IDE leapfrogs traditional JVM tools.
 
 **Visual & UX**
-- [ ] **Instant GPU Charts on Query Results**: One-click Bar, Line, Area, Scatter, and Pie charts rendered directly over any result set (with PNG/SVG export).
-- [ ] **Vim / Helix Editor Modes**: Optional modal editing inside the SQL editor.
-- [ ] **Custom External Themes**: Load user-defined JSON theme files from `~/Library/Application Support/OpenGrip/themes/`.
+- [x] **Instant GPU Charts on Query Results**: Native Bar, Horizontal Bar, Line, and Scatter charts rendered directly over numeric result sets with column selector and standalone vector `.svg` export.
+- [x] **Vim Mode Indicator & Toggle**: Optional Vim modal mode persisted in Settings (`⌘,`) with clickable `-- VIM INSERT --` / `-- VIM NORMAL --` status bar indicator.
+- [x] **Custom External Themes**: Load user-defined JSON theme files from `~/Library/Application Support/OpenGrip/themes/`, export active preset as starter JSON, and hot-reload from Settings.
 
 **SQL & Database Features**
-- [ ] **Live Server Session & Lock Monitor**: Inspect active queries, blocking locks, and connection pools (`pg_stat_activity`, `SHOW PROCESSLIST`, `V$SESSION`) with one-click terminate/cancel.
-- [ ] **Custom Data Extractors (Templates)**: User-defined export/copy templates (Rust/Handlebars or Rhai scripts) matching DataGrip's Groovy extractors.
-- [ ] **Optional Local / BYO-Key AI SQL Assistant**: Strictly opt-in (disabled by default, zero telemetry) schema-aware NL-to-SQL, error explainer, and index/query optimization hints via local Ollama or user API key.
-- [ ] **Published Benchmarks**: Reproducible cold-start, idle/active RAM, and 100k-row scroll benchmarks comparing OpenGrip vs. DataGrip and DBeaver.
+- [x] **Live Server Session & Lock Monitor**: Inspect active sessions & running queries (`pg_stat_activity`, `SHOW FULL PROCESSLIST`, `V$SESSION`, `system.processes`) with one-click session termination (`Kill`).
+- [x] **Custom Data Extractor Templates**: User-defined Header / Row / Footer export templates (`{{col_name}}`, `{{0}}`, `{{_row}}`) integrated into the Export/Download modal with live preview, copy, and file save.
+- [x] **Opt-In Local / BYO-Key AI SQL Assistant**: Strictly disabled by default (zero telemetry), sends schema-only metadata (never table rows) to Local Ollama or OpenAI-compatible endpoints with one-click `Insert into Console`.
+- [x] **Startup & Footprint Benchmark Script**: Reproducible `scripts/bench-startup.sh` measuring native binary size and resident memory (RSS).
 
 ---
 

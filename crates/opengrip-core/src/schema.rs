@@ -103,3 +103,14 @@ pub struct SchemaInfo {
     #[serde(default)]
     pub sequences: Vec<SequenceInfo>,
 }
+
+/// Active database server session / process entry for the live Session Monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub pid: String,
+    pub user: String,
+    pub database: String,
+    pub state: String,
+    pub duration: String,
+    pub query: String,
+}

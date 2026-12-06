@@ -52,6 +52,10 @@ pub enum PaletteAction {
     ToggleSidebar,
     ToggleResultsLayout,
     ToggleTranspose,
+    ToggleChartView,
+    ToggleVimMode,
+    OpenSessionMonitor,
+    OpenAiAssistant,
     InspectTableDdl,
     OpenTableDesigner,
     OpenDumpRestore,
@@ -211,6 +215,36 @@ pub fn build_palette_items(
         subtitle: "Pivot rows and columns for wide tables".to_string(),
         shortcut: None,
         action: PaletteAction::ToggleTranspose,
+    });
+    candidates.push(PaletteItem {
+        category: "VISUAL",
+        title: "Toggle GPU Charts View (Bar / Line / Scatter)".to_string(),
+        subtitle: "Visualize numeric query results as interactive charts & export SVG".to_string(),
+        shortcut: None,
+        action: PaletteAction::ToggleChartView,
+    });
+    candidates.push(PaletteItem {
+        category: "SERVER",
+        title: "Live Server Session & Lock Monitor".to_string(),
+        subtitle:
+            "Inspect active database sessions (pg_stat_activity / PROCESSLIST) and kill queries"
+                .to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenSessionMonitor,
+    });
+    candidates.push(PaletteItem {
+        category: "AI",
+        title: "AI SQL Assistant (Opt-In Local Ollama / BYO Key)".to_string(),
+        subtitle: "Generate or optimize SQL using schema-only context (zero telemetry)".to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenAiAssistant,
+    });
+    candidates.push(PaletteItem {
+        category: "EDITOR",
+        title: "Toggle Vim Mode Indicator".to_string(),
+        subtitle: "Enable/disable Vim modal status indicator in editor & settings".to_string(),
+        shortcut: None,
+        action: PaletteAction::ToggleVimMode,
     });
     candidates.push(PaletteItem {
         category: "ACTION",

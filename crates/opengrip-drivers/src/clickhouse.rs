@@ -8,7 +8,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind, quote_ident_for,
+    EngineKind, QueryResult, SchemaInfo, SessionInfo, TableInfo, TableKind, quote_ident_for,
 };
 use opengrip_sql::analyze_sql;
 use serde::Deserialize;
@@ -341,6 +341,39 @@ impl DatabaseDriver for ClickHouseDriver {
             self.send_sql(sql).await?;
         }
         Ok(statements.len() as u64)
+    }
+
+    async fn load_sessions(&self) -> Result<Vec<SessionInfo>, DbError> {
+        let sql = "SELECT query_id, user, current_database, \
+                   if(is_cancelled, 'cancelled', 'running') AS state, \
+                   concat(toString(round(elapsed, 1)), 's') AS duration, \
+                   substring(query, 1, 240) AS query \
+                   FROM system.processes \
+                   ORDER BY elapsed DESC LIMIT 100 FORMAT JSONCompact";
+        let resp: ChJsonCompact = serde_json::from_str(&self.send_sql(sql).await?)
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(resp
+            .data
+            .into_iter()
+            .map(|r| SessionInfo {
+                pid: r.first().map(json_as_string).unwrap_or_default(),
+                user: r.get(1).map(json_as_string).unwrap_or_default(),
+                database: r.get(2).map(json_as_string).unwrap_or_default(),
+                state: r.get(3).map(json_as_string).unwrap_or_default(),
+                duration: r.get(4).map(json_as_string).unwrap_or_default(),
+                query: r.get(5).map(json_as_string).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn kill_session(&self, pid: &str) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(format!("KILL QUERY {pid}")));
+        }
+        let escaped = pid.replace('\'', "''");
+        let sql = format!("KILL QUERY WHERE query_id = '{escaped}' SYNC");
+        self.send_sql(&sql).await?;
+        Ok(())
     }
 }
 

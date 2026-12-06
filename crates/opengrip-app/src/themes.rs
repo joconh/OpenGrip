@@ -1,5 +1,7 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
@@ -154,14 +156,159 @@ impl ThemePreset {
     }
 }
 
+/// User-defined external theme loaded from `~/Library/Application Support/OpenGrip/themes/*.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomThemeDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub light: bool,
+    pub background: String,
+    pub sidebar: String,
+    pub title_bar: String,
+    pub border: String,
+    pub primary: String,
+    pub info: String,
+    pub warning: String,
+    pub success: String,
+    pub danger: String,
+}
+
+impl CustomThemeDef {
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        let [bg, sb, pri, suc] = preset.preview_swatches();
+        Self {
+            id: format!("custom-{}", preset.id()),
+            name: format!("{} (Custom)", preset.label()),
+            light: preset == ThemePreset::OpenGripLight,
+            background: format!("#{bg:06x}"),
+            sidebar: format!("#{sb:06x}"),
+            title_bar: format!("#{sb:06x}"),
+            border: if preset == ThemePreset::OpenGripLight {
+                "#d1d5db".to_string()
+            } else {
+                "#313646".to_string()
+            },
+            primary: format!("#{pri:06x}"),
+            info: "#38bdf8".to_string(),
+            warning: "#f59e0b".to_string(),
+            success: format!("#{suc:06x}"),
+            danger: "#ef4444".to_string(),
+        }
+    }
+
+    pub fn apply(&self, window: Option<&mut Window>, cx: &mut App) {
+        let base_mode = if self.light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        Theme::change(base_mode, window, cx);
+        let theme = Theme::global_mut(cx);
+        if let Some(c) = parse_hex_rgb(&self.background) {
+            theme.colors.background = rgb(c).into();
+            theme.colors.tab_active = rgb(c).into();
+            theme.colors.table = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.sidebar) {
+            theme.colors.sidebar = rgb(c).into();
+            theme.colors.tab_bar = rgb(c).into();
+            theme.colors.popover = rgb(c).into();
+            theme.colors.table_head = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.title_bar) {
+            theme.colors.title_bar = rgb(c).into();
+            theme.colors.status_bar = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.border) {
+            theme.colors.border = rgb(c).into();
+            theme.colors.sidebar_border = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.primary) {
+            theme.colors.primary = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.info) {
+            theme.colors.info = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.warning) {
+            theme.colors.warning = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.success) {
+            theme.colors.success = rgb(c).into();
+        }
+        if let Some(c) = parse_hex_rgb(&self.danger) {
+            theme.colors.danger = rgb(c).into();
+        }
+        cx.refresh_windows();
+    }
+}
+
+pub fn parse_hex_rgb(hex: &str) -> Option<u32> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        u32::from_str_radix(s, 16).ok()
+    } else {
+        None
+    }
+}
+
+pub fn custom_themes_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("OpenGrip")
+            .join("themes")
+    } else {
+        PathBuf::from(".opengrip-themes")
+    }
+}
+
+pub fn load_custom_themes() -> Vec<CustomThemeDef> {
+    let dir = custom_themes_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(def) = serde_json::from_str::<CustomThemeDef>(&raw)
+        {
+            out.push(def);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn export_preset_theme_json(preset: ThemePreset) -> anyhow::Result<PathBuf> {
+    let dir = custom_themes_dir();
+    std::fs::create_dir_all(&dir)?;
+    let def = CustomThemeDef::from_preset(preset);
+    let path = dir.join(format!("{}.json", def.id));
+    let json = serde_json::to_string_pretty(&def)?;
+    std::fs::write(&path, json)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ThemePreset;
+    use super::{CustomThemeDef, ThemePreset, parse_hex_rgb};
 
     #[test]
     fn roundtrips_all_theme_preset_ids() {
         for &preset in ThemePreset::ALL {
             assert_eq!(ThemePreset::from_id(preset.id()), preset);
         }
+        assert_eq!(parse_hex_rgb("#3b82f6"), Some(0x3b82f6));
+        let def = CustomThemeDef::from_preset(ThemePreset::TokyoNight);
+        let raw = serde_json::to_string(&def).unwrap();
+        let parsed: CustomThemeDef = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.id, def.id);
     }
 }

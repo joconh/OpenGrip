@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
     EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SequenceInfo,
-    TableInfo, TableKind, TriggerInfo, quote_ident,
+    SessionInfo, TableInfo, TableKind, TriggerInfo, quote_ident,
 };
 use opengrip_sql::analyze_sql;
 use oracledb::{Config as OracleConfig, Connection as OracleConnection, Row as OracleRow};
@@ -583,6 +583,72 @@ impl DatabaseDriver for OracleDriver {
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
                 Ok(total)
             }
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn load_sessions(&self) -> Result<Vec<SessionInfo>, DbError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+            let sql = "SELECT TO_CHAR(s.SID) || ',' || TO_CHAR(s.SERIAL#), \
+                       NVL(s.USERNAME, 'SYSTEM'), \
+                       NVL(s.SCHEMANAME, ''), \
+                       NVL(s.STATUS, ''), \
+                       TO_CHAR(NVL(s.LAST_CALL_ET, 0)) || 's', \
+                       NVL(SUBSTR(q.SQL_TEXT, 1, 240), NVL(s.PROGRAM, '')) \
+                       FROM V$SESSION s LEFT JOIN V$SQL q ON s.SQL_ID = q.SQL_ID \
+                       WHERE s.TYPE = 'USER' FETCH FIRST 100 ROWS ONLY";
+            let cursor = guard
+                .query(sql, &[])
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let mut out = Vec::new();
+            for row_res in cursor {
+                if let Ok(row) = row_res {
+                    out.push(SessionInfo {
+                        pid: row.get::<String>(0).unwrap_or_default(),
+                        user: row.get::<String>(1).unwrap_or_default(),
+                        database: row.get::<String>(2).unwrap_or_default(),
+                        state: row.get::<String>(3).unwrap_or_default(),
+                        duration: row.get::<String>(4).unwrap_or_default(),
+                        query: row.get::<String>(5).unwrap_or_default(),
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn kill_session(&self, pid: &str) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(format!(
+                "ALTER SYSTEM KILL SESSION '{pid}'"
+            )));
+        }
+        let cleaned: String = pid
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == ',')
+            .collect();
+        if !cleaned.contains(',') {
+            return Err(DbError::InvalidConfig(format!(
+                "Oracle session ID must be SID,SERIAL# (got '{pid}')"
+            )));
+        }
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+            let sql = format!("ALTER SYSTEM KILL SESSION '{cleaned}' IMMEDIATE");
+            guard
+                .execute(&sql, &[])
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            Ok(())
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?

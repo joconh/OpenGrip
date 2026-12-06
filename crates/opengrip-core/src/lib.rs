@@ -19,7 +19,7 @@ pub use io::{
     csv_to_insert_statements, parse_csv,
 };
 pub use schema::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, RoutineInfo, SchemaInfo, SequenceInfo, TableInfo,
-    TableKind, TriggerInfo,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, RoutineInfo, SchemaInfo, SequenceInfo, SessionInfo,
+    TableInfo, TableKind, TriggerInfo,
 };
 pub use value::{CellValue, ColumnMeta, QueryResult};

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="OpenGrip"
 BIN_NAME="opengrip"
-VERSION="${OPENGRIP_VERSION:-0.8.0}"
+VERSION="${OPENGRIP_VERSION:-0.12.0}"
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
   ARCH_LABEL="arm64"

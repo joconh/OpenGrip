@@ -1,4 +1,4 @@
-use crate::{EngineKind, QueryResult, SchemaInfo};
+use crate::{EngineKind, QueryResult, SchemaInfo, SessionInfo};
 use async_trait::async_trait;
 use std::sync::Arc;
 use thiserror::Error;
@@ -102,6 +102,19 @@ pub trait DatabaseDriver: Send + Sync {
             "-- DDL inspection for {kind} {schema}.{name} is not available on {}",
             self.engine().display_name()
         ))
+    }
+
+    /// List active server sessions / running queries (supported on server engines like PostgreSQL, MySQL, Oracle, ClickHouse).
+    async fn load_sessions(&self) -> Result<Vec<SessionInfo>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// Terminate an active server session / query by PID or query ID.
+    async fn kill_session(&self, _pid: &str) -> Result<(), DbError> {
+        Err(DbError::QueryFailed(format!(
+            "Killing server sessions is not supported on {}",
+            self.engine().display_name()
+        )))
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {

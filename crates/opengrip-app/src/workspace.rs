@@ -1,11 +1,15 @@
+use crate::ai::{AiProvider, AiRequestConfig, extract_sql_from_reply, generate_sql_with_ai};
 use crate::assets::{SchemaObjectIcon, render_engine_icon, render_object_icon};
+use crate::charts::{ChartKind, build_chart_svg, extract_chart_series, render_chart_canvas};
 use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
 use crate::sql_lsp::{SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
 use crate::tabs::{
     OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
 };
-use crate::themes::ThemePreset;
+use crate::themes::{
+    CustomThemeDef, ThemePreset, custom_themes_dir, export_preset_theme_json, load_custom_themes,
+};
 use crate::visuals::render_explain_plan;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -18,9 +22,9 @@ use gpui_kit::*;
 use opengrip_core::{
     CellEdit, CellSelectionStats, CellValue, ConnectionConfig, ConnectionTarget, CsvDelimiter,
     DataExtractorFormat, DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions, ForeignKeyInfo,
-    SchemaInfo, SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo,
-    TableKind, build_table_query, csv_to_insert_statements, parse_cell_input, qualified_table,
-    quote_ident_for, sql_literal,
+    SchemaInfo, SessionInfo, SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields,
+    TableInfo, TableKind, build_table_query, csv_to_insert_statements, parse_cell_input,
+    qualified_table, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
     DataDiff, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff, analyze_sql, bind_query_params,
@@ -53,6 +57,14 @@ const GRID_FONT_SIZE_KEY: &str = "grid_font_size";
 const COMPACT_ROWS_KEY: &str = "compact_rows";
 const RESULTS_ON_RIGHT_KEY: &str = "results_on_right";
 const KEYMAP_PRESET_KEY: &str = "keymap_preset";
+const VIM_MODE_KEY: &str = "vim_mode";
+const AI_ENABLED_KEY: &str = "ai_enabled";
+const AI_PROVIDER_KEY: &str = "ai_provider";
+const AI_ENDPOINT_KEY: &str = "ai_endpoint";
+const AI_MODEL_KEY: &str = "ai_model";
+const CUSTOM_TPL_HEADER_KEY: &str = "custom_tpl_header";
+const CUSTOM_TPL_ROW_KEY: &str = "custom_tpl_row";
+const CUSTOM_TPL_FOOTER_KEY: &str = "custom_tpl_footer";
 
 const DEMO_INITIAL_SQL: &str = r#"-- Welcome to OpenGrip v0.4!
 -- Click ▶ on any table in the left Schema Explorer to filter, paginate, and inline-edit rows.
@@ -313,6 +325,33 @@ pub struct OpenGripWorkspace {
     prod_confirm_warnings: Vec<String>,
     prod_confirm_input: Entity<InputState>,
 
+    // P3: GPU Charts, Live Session Monitor, Custom Themes, Custom Extractor Templates, Vim Mode & Opt-In AI
+    show_chart_view: bool,
+    chart_kind: ChartKind,
+    chart_y_col: Option<usize>,
+    vim_mode: bool,
+    vim_insert: bool,
+    custom_themes: Vec<CustomThemeDef>,
+    active_custom_theme_id: Option<String>,
+    show_sessions_modal: bool,
+    sessions_list: Vec<SessionInfo>,
+    sessions_loading: bool,
+    sessions_error: Option<String>,
+    export_use_custom_template: bool,
+    export_tpl_header: Entity<InputState>,
+    export_tpl_row: Entity<InputState>,
+    export_tpl_footer: Entity<InputState>,
+    ai_enabled: bool,
+    ai_provider: AiProvider,
+    ai_endpoint_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_key_input: Entity<InputState>,
+    show_ai_modal: bool,
+    ai_prompt_input: Entity<InputState>,
+    ai_response: String,
+    ai_loading: bool,
+    ai_error: Option<String>,
+
     // Settings Dialog & Persisted Preferences
     show_settings_modal: bool,
     settings_max_rows_input: Entity<InputState>,
@@ -388,6 +427,50 @@ impl OpenGripWorkspace {
             .ok()
             .flatten()
             .unwrap_or_else(|| "macos".to_string());
+        let vim_mode = store
+            .get_setting(VIM_MODE_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let ai_enabled = store
+            .get_setting(AI_ENABLED_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let ai_provider = store
+            .get_setting(AI_PROVIDER_KEY)
+            .ok()
+            .flatten()
+            .map(|v| AiProvider::from_id(&v))
+            .unwrap_or(AiProvider::Ollama);
+        let ai_endpoint_val = store
+            .get_setting(AI_ENDPOINT_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ai_provider.default_endpoint().to_string());
+        let ai_model_val = store
+            .get_setting(AI_MODEL_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ai_provider.default_model().to_string());
+        let custom_tpl_header_val = store
+            .get_setting(CUSTOM_TPL_HEADER_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let custom_tpl_row_val = store
+            .get_setting(CUSTOM_TPL_ROW_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "- #{{_row}}: {{0}} | {{1}}".to_string());
+        let custom_tpl_footer_val = store
+            .get_setting(CUSTOM_TPL_FOOTER_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let custom_themes = load_custom_themes();
 
         let scripts_dir = store
             .get_setting(SCRIPTS_DIR_SETTING_KEY)
@@ -551,6 +634,40 @@ impl OpenGripWorkspace {
         });
         let prod_confirm_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type exact connection name to confirm")
+        });
+        let export_tpl_header = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional header (e.g. <ul>)")
+                .default_value(custom_tpl_header_val)
+        });
+        let export_tpl_row = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Row template using {{col_name}} or {{0}}")
+                .default_value(custom_tpl_row_val)
+        });
+        let export_tpl_footer = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional footer (e.g. </ul>)")
+                .default_value(custom_tpl_footer_val)
+        });
+        let ai_endpoint_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://localhost:11434/api/generate")
+                .default_value(ai_endpoint_val)
+        });
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("qwen2.5-coder:7b")
+                .default_value(ai_model_val)
+        });
+        let ai_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional API key (leave empty for local Ollama)")
+        });
+        let ai_prompt_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "Describe the SQL query you want (e.g. Top 10 orgs by monthly_requests)",
+            )
         });
 
         let connect_name_input = cx.new(|cx| {
@@ -869,6 +986,31 @@ impl OpenGripWorkspace {
             prod_confirm_statements: Vec::new(),
             prod_confirm_warnings: Vec::new(),
             prod_confirm_input,
+            show_chart_view: false,
+            chart_kind: ChartKind::Bar,
+            chart_y_col: None,
+            vim_mode,
+            vim_insert: true,
+            custom_themes,
+            active_custom_theme_id: None,
+            show_sessions_modal: false,
+            sessions_list: Vec::new(),
+            sessions_loading: false,
+            sessions_error: None,
+            export_use_custom_template: false,
+            export_tpl_header,
+            export_tpl_row,
+            export_tpl_footer,
+            ai_enabled,
+            ai_provider,
+            ai_endpoint_input,
+            ai_model_input,
+            ai_key_input,
+            show_ai_modal: false,
+            ai_prompt_input,
+            ai_response: String::new(),
+            ai_loading: false,
+            ai_error: None,
             show_settings_modal: false,
             settings_max_rows_input,
             settings_max_rows_error: None,
@@ -1751,6 +1893,21 @@ impl OpenGripWorkspace {
             }
             PaletteAction::ToggleResultsLayout => self.toggle_results_layout(cx),
             PaletteAction::ToggleTranspose => self.toggle_transpose_active_grid(cx),
+            PaletteAction::ToggleChartView => {
+                self.show_chart_view = !self.show_chart_view;
+                cx.notify();
+            }
+            PaletteAction::ToggleVimMode => {
+                self.toggle_vim_mode(cx);
+            }
+            PaletteAction::OpenSessionMonitor => {
+                self.open_sessions_modal(cx);
+            }
+            PaletteAction::OpenAiAssistant => {
+                self.show_ai_modal = true;
+                self.ai_error = None;
+                cx.notify();
+            }
             PaletteAction::InspectTableDdl => {
                 if let Some(tbl) = self
                     .active_tab()
@@ -4667,13 +4824,29 @@ impl OpenGripWorkspace {
     }
 
     fn refresh_export_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let opts = self.build_export_options(
-            self.export_format,
-            self.export_include_headers,
-            self.export_delimiter,
-            Some(25),
-        );
-        let preview = {
+        let preview = if self.export_use_custom_template {
+            let hdr = self.export_tpl_header.read(cx).value().to_string();
+            let row = self.export_tpl_row.read(cx).value().to_string();
+            let ftr = self.export_tpl_footer.read(cx).value().to_string();
+            let _ = self.store.set_setting(CUSTOM_TPL_HEADER_KEY, &hdr);
+            let _ = self.store.set_setting(CUSTOM_TPL_ROW_KEY, &row);
+            let _ = self.store.set_setting(CUSTOM_TPL_FOOTER_KEY, &ftr);
+            let table = self.active_tab().table_state.read(cx);
+            let del = table.delegate();
+            let sel = if self.export_selected_only && !del.selection().is_empty() {
+                Some(del.selection())
+            } else {
+                None
+            };
+            del.current_result()
+                .render_custom_template(sel, &hdr, &row, &ftr, Some(25))
+        } else {
+            let opts = self.build_export_options(
+                self.export_format,
+                self.export_include_headers,
+                self.export_delimiter,
+                Some(25),
+            );
             let table = self.active_tab().table_state.read(cx);
             let del = table.delegate();
             let sel = if self.export_selected_only && !del.selection().is_empty() {
@@ -4683,7 +4856,11 @@ impl OpenGripWorkspace {
             };
             del.current_result().extract_formatted(sel, &opts)
         };
-        let lang = self.export_format.preview_language();
+        let lang = if self.export_use_custom_template {
+            "text"
+        } else {
+            self.export_format.preview_language()
+        };
         self.export_preview_editor.update(cx, |ed, cx| {
             ed.set_highlighter(lang, cx);
             ed.set_value(preview, window, cx);
@@ -4691,12 +4868,6 @@ impl OpenGripWorkspace {
     }
 
     fn build_full_export_payload(&self, cx: &App) -> (String, usize) {
-        let opts = self.build_export_options(
-            self.export_format,
-            self.export_include_headers,
-            self.export_delimiter,
-            None,
-        );
         let table = self.active_tab().table_state.read(cx);
         let del = table.delegate();
         let res = del.current_result();
@@ -4709,6 +4880,21 @@ impl OpenGripWorkspace {
             Some(s) => s.sorted_rows_and_cols().0.len(),
             None => res.rows.len(),
         };
+        if self.export_use_custom_template {
+            let hdr = self.export_tpl_header.read(cx).value().to_string();
+            let row = self.export_tpl_row.read(cx).value().to_string();
+            let ftr = self.export_tpl_footer.read(cx).value().to_string();
+            return (
+                res.render_custom_template(sel, &hdr, &row, &ftr, None),
+                row_count,
+            );
+        }
+        let opts = self.build_export_options(
+            self.export_format,
+            self.export_include_headers,
+            self.export_delimiter,
+            None,
+        );
         (res.extract_formatted(sel, &opts), row_count)
     }
 
@@ -4769,6 +4955,7 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.theme_preset = preset;
+        self.active_custom_theme_id = None;
         preset.apply(Some(window), cx);
         let _ = self.store.set_setting(THEME_SETTING_KEY, preset.id());
         self.status_notice = Some(format!("Theme switched to {}", preset.label()));
@@ -6100,9 +6287,209 @@ impl OpenGripWorkspace {
                                                             .on_click(cx.listener(|ws, _, _, cx| {
                                                                 ws.set_keymap_preset("datagrip", cx);
                                                             })),
+                                                    )
+                                                    .child(
+                                                        Button::new("settings-vim-toggle")
+                                                            .xsmall()
+                                                            .with_variant(if self.vim_mode {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            })
+                                                            .label(if self.vim_mode {
+                                                                "Vim: ON"
+                                                            } else {
+                                                                "Vim: OFF"
+                                                            })
+                                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                                ws.toggle_vim_mode(cx);
+                                                            })),
                                                     ),
                                             ),
                                     ),
+                            )
+                            .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "CUSTOM EXTERNAL THEMES ({})",
+                                                        self.custom_themes.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("export-theme-json")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .label("Export Active JSON")
+                                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                                ws.export_active_theme_to_disk(cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("reload-custom-themes")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .label("↻ Reload")
+                                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                                ws.reload_custom_themes_from_disk(cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "Drop *.json files in {}",
+                                                custom_themes_dir().display()
+                                            )),
+                                    )
+                                    .when(!self.custom_themes.is_empty(), |col| {
+                                        let mut row = h_flex().flex_wrap().gap_1p5();
+                                        for theme_def in self.custom_themes.clone() {
+                                            let active = self.active_custom_theme_id.as_deref()
+                                                == Some(theme_def.id.as_str());
+                                            let tid = theme_def.id.clone();
+                                            let tname = theme_def.name.clone();
+                                            row = row.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "custom-theme-{tid}"
+                                                )))
+                                                .xsmall()
+                                                .with_variant(if active {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                })
+                                                .label(tname)
+                                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                                    ws.apply_custom_theme(
+                                                        theme_def.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                            );
+                                        }
+                                        col.child(row)
+                                    }),
+                            )
+                            .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("OPT-IN AI SQL ASSISTANT (OFF BY DEFAULT · ZERO TELEMETRY)"),
+                                            )
+                                            .child(
+                                                Button::new("settings-ai-toggle")
+                                                    .xsmall()
+                                                    .with_variant(if self.ai_enabled {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .label(if self.ai_enabled {
+                                                        "Enabled"
+                                                    } else {
+                                                        "Disabled"
+                                                    })
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.ai_enabled = !ws.ai_enabled;
+                                                        let _ = ws.store.set_setting(
+                                                            AI_ENABLED_KEY,
+                                                            if ws.ai_enabled { "true" } else { "false" },
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(self.ai_enabled, |col| {
+                                        col.child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("ai-prov-ollama")
+                                                        .xsmall()
+                                                        .with_variant(if self.ai_provider == AiProvider::Ollama {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        })
+                                                        .label(AiProvider::Ollama.label())
+                                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                                            ws.set_ai_provider(AiProvider::Ollama, window, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("ai-prov-openai")
+                                                        .xsmall()
+                                                        .with_variant(if self.ai_provider == AiProvider::OpenAiCompatible {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        })
+                                                        .label(AiProvider::OpenAiCompatible.label())
+                                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                                            ws.set_ai_provider(AiProvider::OpenAiCompatible, window, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("settings-open-ai-modal")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Open AI Assistant →")
+                                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                                            ws.show_settings_modal = false;
+                                                            ws.show_ai_modal = true;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(&self.ai_endpoint_input).small()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(160.))
+                                                        .child(Input::new(&self.ai_model_input).small()),
+                                                ),
+                                        )
+                                        .child(Input::new(&self.ai_key_input).small())
+                                    }),
                             ),
                     )
                     .child(
@@ -8289,6 +8676,102 @@ impl OpenGripWorkspace {
                                         }),
                                 )
                                 .into_any_element()
+                        } else if self.show_chart_view {
+                            if let Some(series) = extract_chart_series(res, self.chart_y_col, 40) {
+                                let mut kind_bar = h_flex().gap_1().items_center();
+                                for &kind in ChartKind::ALL {
+                                    let active = self.chart_kind == kind;
+                                    kind_bar =
+                                        kind_bar.child(
+                                            Button::new(SharedString::from(format!(
+                                                "chart-kind-{}",
+                                                kind.label()
+                                            )))
+                                            .xsmall()
+                                            .with_variant(if active {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label(kind.label())
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                ws.chart_kind = kind;
+                                                cx.notify();
+                                            })),
+                                        );
+                                }
+                                let mut y_bar = h_flex().gap_1().items_center();
+                                for (col_ix, col_name) in series.numeric_columns.iter().take(6) {
+                                    let ci = *col_ix;
+                                    let active = series.y_col_ix == ci;
+                                    y_bar = y_bar.child(
+                                        Button::new(SharedString::from(format!("chart-y-{ci}")))
+                                            .xsmall()
+                                            .with_variant(if active {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Ghost
+                                            })
+                                            .label(col_name.clone())
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                ws.chart_y_col = Some(ci);
+                                                cx.notify();
+                                            })),
+                                    );
+                                }
+                                v_flex()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_3()
+                                            .py_1p5()
+                                            .justify_between()
+                                            .items_center()
+                                            .bg(cx.theme().sidebar)
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(kind_bar)
+                                                    .child(
+                                                        div()
+                                                            .w(px(1.))
+                                                            .h(px(14.))
+                                                            .bg(cx.theme().border),
+                                                    )
+                                                    .child(y_bar),
+                                            )
+                                            .child(
+                                                Button::new("chart-export-svg")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("↓ Export SVG")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.export_active_chart_svg(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex_1().w_full().overflow_hidden().child(
+                                            render_chart_canvas(&series, self.chart_kind, cx),
+                                        ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("No numeric columns found in this result set to plot a chart.")
+                                    .into_any_element()
+                            }
                         } else {
                             let mut dt =
                                 DataTable::new(&tab.table_state).stripe(true).bordered(true);
@@ -8528,6 +9011,24 @@ impl OpenGripWorkspace {
                                         .label("↓ Download")
                                         .on_click(cx.listener(|ws, _, window, cx| {
                                             ws.open_export_modal(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("res-chart-toggle-btn")
+                                        .xsmall()
+                                        .with_variant(if self.show_chart_view {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Ghost
+                                        })
+                                        .label(if self.show_chart_view {
+                                            "▤ Table"
+                                        } else {
+                                            "📊 Chart"
+                                        })
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.show_chart_view = !ws.show_chart_view;
+                                            cx.notify();
                                         })),
                                 )
                                 .child(div().w(px(1.)).h(px(14.)).bg(cx.theme().border))
@@ -9059,7 +9560,7 @@ impl OpenGripWorkspace {
 
         let mut format_pills = h_flex().flex_wrap().gap_1p5().items_center();
         for &fmt in DataExtractorFormat::ALL {
-            let is_active = self.export_format == fmt;
+            let is_active = !self.export_use_custom_template && self.export_format == fmt;
             format_pills = format_pills.child(
                 Button::new(SharedString::from(format!("exp-fmt-{}", fmt.id())))
                     .xsmall()
@@ -9070,12 +9571,28 @@ impl OpenGripWorkspace {
                     })
                     .label(fmt.label())
                     .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.export_use_custom_template = false;
                         ws.export_format = fmt;
                         ws.refresh_export_preview(window, cx);
                         cx.notify();
                     })),
             );
         }
+        format_pills = format_pills.child(
+            Button::new("exp-fmt-custom-template")
+                .xsmall()
+                .with_variant(if self.export_use_custom_template {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .label("Custom Template")
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.export_use_custom_template = true;
+                    ws.refresh_export_preview(window, cx);
+                    cx.notify();
+                })),
+        );
 
         let mut delim_pills = h_flex().gap_1().items_center();
         for &delim in CsvDelimiter::ALL {
@@ -9182,6 +9699,53 @@ impl OpenGripWorkspace {
                                     )
                                     .child(format_pills),
                             )
+                            .when(self.export_use_custom_template, |col| {
+                                col.child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .w(px(160.))
+                                                        .child(Input::new(&self.export_tpl_header).small()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(&self.export_tpl_row).small()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(140.))
+                                                        .child(Input::new(&self.export_tpl_footer).small()),
+                                                )
+                                                .child(
+                                                    Button::new("exp-tpl-refresh")
+                                                        .secondary()
+                                                        .small()
+                                                        .label("Preview")
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.refresh_export_preview(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Placeholders: {{col_name}}, {{0}}, {{1}}, {{_row}}"),
+                                        ),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .w_full()
@@ -10455,10 +11019,42 @@ impl OpenGripWorkspace {
                     ),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(notice),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .when(self.vim_mode, |row| {
+                        row.child(
+                            div()
+                                .id("status-vim-pill")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(if self.vim_insert {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().warning
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().primary_foreground)
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.vim_insert = !ws.vim_insert;
+                                    cx.notify();
+                                }))
+                                .child(if self.vim_insert {
+                                    "-- VIM INSERT --"
+                                } else {
+                                    "-- VIM NORMAL --"
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(notice),
+                    ),
             )
     }
     fn render_sidebar_table_node(
@@ -13565,6 +14161,655 @@ impl OpenGripWorkspace {
             }))
             .child(card)
     }
+
+    // =========================================================================
+    // P3 (v0.12.0): Vim Mode, Custom Themes, Charts SVG, Session Monitor & AI
+    // =========================================================================
+
+    fn toggle_vim_mode(&mut self, cx: &mut Context<Self>) {
+        self.vim_mode = !self.vim_mode;
+        self.vim_insert = true;
+        let _ = self
+            .store
+            .set_setting(VIM_MODE_KEY, if self.vim_mode { "true" } else { "false" });
+        self.status_notice = Some(if self.vim_mode {
+            "Vim mode enabled (click status pill to switch INSERT/NORMAL)".to_string()
+        } else {
+            "Vim mode disabled".to_string()
+        });
+        cx.notify();
+    }
+
+    fn apply_custom_theme(
+        &mut self,
+        def: CustomThemeDef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        def.apply(Some(window), cx);
+        self.active_custom_theme_id = Some(def.id.clone());
+        self.status_notice = Some(format!("Applied custom theme '{}'", def.name));
+        cx.notify();
+    }
+
+    fn export_active_theme_to_disk(&mut self, cx: &mut Context<Self>) {
+        match export_preset_theme_json(self.theme_preset) {
+            Ok(path) => {
+                self.custom_themes = load_custom_themes();
+                self.status_notice = Some(format!("Exported theme JSON to {}", path.display()));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Theme export failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn reload_custom_themes_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.custom_themes = load_custom_themes();
+        self.status_notice = Some(format!(
+            "Loaded {} custom theme(s) from {}",
+            self.custom_themes.len(),
+            custom_themes_dir().display()
+        ));
+        cx.notify();
+    }
+
+    fn set_ai_provider(
+        &mut self,
+        provider: AiProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_provider = provider;
+        let ep = provider.default_endpoint().to_string();
+        let model = provider.default_model().to_string();
+        let _ = self.store.set_setting(AI_PROVIDER_KEY, provider.id());
+        let _ = self.store.set_setting(AI_ENDPOINT_KEY, &ep);
+        let _ = self.store.set_setting(AI_MODEL_KEY, &model);
+        self.ai_endpoint_input
+            .update(cx, |i, cx| i.set_value(ep, window, cx));
+        self.ai_model_input
+            .update(cx, |i, cx| i.set_value(model, window, cx));
+        cx.notify();
+    }
+
+    fn export_active_chart_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(res) = self.active_tab().active_result() else {
+            return;
+        };
+        let Some(series) = extract_chart_series(res, self.chart_y_col, 40) else {
+            self.status_notice = Some("No numeric chart data to export".into());
+            cx.notify();
+            return;
+        };
+        let svg = build_chart_svg(&series, self.chart_kind);
+        let suggested = format!("{}_chart.svg", series.y_col_name);
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let res = std::fs::write(&path, svg);
+            let _ = this.update(cx, |ws, cx| {
+                ws.status_notice = Some(match res {
+                    Ok(()) => format!("Exported chart SVG to {}", path.display()),
+                    Err(e) => format!("SVG export failed: {e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_sessions_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_sessions_modal = true;
+        self.refresh_sessions(cx);
+    }
+
+    fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let Some(driver) = self.active_driver() else {
+            self.sessions_error = Some("Connect to a database first.".to_string());
+            self.sessions_loading = false;
+            cx.notify();
+            return;
+        };
+        self.sessions_loading = true;
+        self.sessions_error = None;
+        cx.notify();
+
+        let task = runtime::runtime().spawn(async move { driver.load_sessions().await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.sessions_loading = false;
+                match res {
+                    Ok(Ok(list)) => {
+                        ws.sessions_list = list;
+                        ws.sessions_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        ws.sessions_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        ws.sessions_error = Some(format!("Session task failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn kill_server_session(&mut self, pid: String, cx: &mut Context<Self>) {
+        let Some(driver) = self.active_driver() else {
+            return;
+        };
+        let pid_clone = pid.clone();
+        let task = runtime::runtime().spawn(async move { driver.kill_session(&pid_clone).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(Ok(())) => {
+                    ws.status_notice = Some(format!("Terminated session PID {pid}"));
+                    ws.refresh_sessions(cx);
+                }
+                Ok(Err(err)) => {
+                    ws.sessions_error = Some(err.to_string());
+                    cx.notify();
+                }
+                Err(err) => {
+                    ws.sessions_error = Some(format!("Kill session failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_sessions_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let conn_name = self
+            .active_entry()
+            .map(|e| format!("{} ({})", e.config.name, e.config.engine().display_name()))
+            .unwrap_or_else(|| "Active Connection".to_string());
+
+        let mut rows_col = v_flex().w_full().gap_1();
+        if self.sessions_loading {
+            rows_col = rows_col.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Loading active server sessions..."),
+            );
+        } else if self.sessions_list.is_empty() {
+            rows_col = rows_col.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No active remote sessions reported (embedded engines SQLite/DuckDB/LibSQL do not expose server process lists)."),
+            );
+        } else {
+            for s in &self.sessions_list {
+                let pid_kill = s.pid.clone();
+                rows_col = rows_col.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_0p5()
+                                .overflow_hidden()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().primary)
+                                                .child(format!("PID {}", s.pid)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!("{}@{}", s.user, s.database)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(cx.theme().secondary)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("{} · {}", s.state, s.duration)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(if s.query.trim().is_empty() {
+                                            "<idle>".to_string()
+                                        } else {
+                                            s.query.clone()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("kill-sess-{}", s.pid)))
+                                .danger()
+                                .xsmall()
+                                .label("Kill")
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    ws.kill_server_session(pid_kill.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        let card = v_flex()
+            .id("sessions-modal-card")
+            .w(px(740.))
+            .max_h(px(540.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("Live Server Session Monitor · {conn_name}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Inspect active backend queries and terminate stuck sessions"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("sessions-refresh-btn")
+                                    .secondary()
+                                    .xsmall()
+                                    .label("↻ Refresh")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.refresh_sessions(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sessions-close-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_sessions_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(self.sessions_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .mx_4()
+                        .mt_2()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().danger)
+                        .text_xs()
+                        .text_color(cx.theme().danger_foreground)
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .id("sessions-scroll-list")
+                    .flex_1()
+                    .p_3()
+                    .overflow_y_scroll()
+                    .child(rows_col),
+            );
+
+        div()
+            .id("sessions-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_sessions_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
+
+    fn run_ai_sql_request(&mut self, cx: &mut Context<Self>) {
+        if !self.ai_enabled {
+            self.ai_error = Some(
+                "AI Assistant is disabled by default. Enable it first in Settings (⌘,) or below."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let prompt = self.ai_prompt_input.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            self.ai_error = Some("Enter a question or SQL task first.".to_string());
+            cx.notify();
+            return;
+        }
+
+        let endpoint = self.ai_endpoint_input.read(cx).value().trim().to_string();
+        let model = self.ai_model_input.read(cx).value().trim().to_string();
+        let api_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let _ = self.store.set_setting(AI_ENDPOINT_KEY, &endpoint);
+        let _ = self.store.set_setting(AI_MODEL_KEY, &model);
+
+        let cfg = AiRequestConfig {
+            provider: self.ai_provider,
+            endpoint,
+            model,
+            api_key: (!api_key.is_empty()).then_some(api_key),
+        };
+        let engine = self.active_engine();
+        let schemas = self.schemas.clone();
+        let current_sql = self.active_tab().editor_state.read(cx).value().to_string();
+
+        self.ai_loading = true;
+        self.ai_error = None;
+        cx.notify();
+
+        let task = runtime::runtime().spawn(async move {
+            generate_sql_with_ai(&cfg, engine, &schemas, &current_sql, &prompt).await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.ai_loading = false;
+                match res {
+                    Ok(Ok(reply)) => {
+                        ws.ai_response = reply;
+                        ws.ai_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        ws.ai_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        ws.ai_error = Some(format!("AI request task failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_ai_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let extracted_sql = if self.ai_response.is_empty() {
+            String::new()
+        } else {
+            extract_sql_from_reply(&self.ai_response)
+        };
+        let sql_for_insert = extracted_sql.clone();
+
+        let card = v_flex()
+            .id("ai-modal-card")
+            .w(px(680.))
+            .max_h(px(580.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("AI SQL Assistant (Opt-In · Schema-Only Context)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Sends table & column metadata only — never table rows. Zero telemetry."),
+                            ),
+                    )
+                    .child(
+                        Button::new("ai-close-btn")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_ai_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .when(!self.ai_enabled, |col| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("AI Assistant is strictly opt-in and currently OFF."),
+                                )
+                                .child(
+                                    Button::new("ai-modal-enable-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Enable Opt-In AI")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.ai_enabled = true;
+                                            let _ = ws.store.set_setting(AI_ENABLED_KEY, "true");
+                                            ws.ai_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("ai-modal-prov-ollama")
+                                    .xsmall()
+                                    .with_variant(if self.ai_provider == AiProvider::Ollama {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Local Ollama")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.set_ai_provider(AiProvider::Ollama, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-modal-prov-openai")
+                                    .xsmall()
+                                    .with_variant(if self.ai_provider == AiProvider::OpenAiCompatible {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("OpenAI-Compatible")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.set_ai_provider(AiProvider::OpenAiCompatible, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.ai_model_input).small()),
+                            ),
+                    )
+                    .child(Input::new(&self.ai_prompt_input).small())
+                    .when_some(self.ai_error.clone(), |col, err| {
+                        col.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .bg(cx.theme().danger)
+                                .text_xs()
+                                .text_color(cx.theme().danger_foreground)
+                                .child(err),
+                        )
+                    })
+                    .when(!self.ai_response.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .id("ai-response-box")
+                                .w_full()
+                                .max_h(px(220.))
+                                .p_3()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .overflow_y_scroll()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(self.ai_response.clone()),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().status_bar)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Engine: {} · {} schema(s) attached",
+                                self.active_engine().display_name(),
+                                self.schemas.len()
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .when(!extracted_sql.is_empty(), |row| {
+                                row.child(
+                                    Button::new("ai-insert-sql-btn")
+                                        .secondary()
+                                        .small()
+                                        .label("Insert into Console")
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            ws.show_ai_modal = false;
+                                            ws.open_sql_in_new_tab(
+                                                "ai_query.sql",
+                                                sql_for_insert.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("ai-generate-btn")
+                                    .primary()
+                                    .small()
+                                    .label(if self.ai_loading {
+                                        "Generating..."
+                                    } else {
+                                        "Generate SQL"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        if !ws.ai_loading {
+                                            ws.run_ai_sql_request(cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
+
+        div()
+            .id("ai-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_ai_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
 }
 
 impl Focusable for OpenGripWorkspace {
@@ -13685,6 +14930,12 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.confirm_delete_connection.is_some() {
                     ws.confirm_delete_connection = None;
+                    cx.notify();
+                } else if ws.show_sessions_modal {
+                    ws.show_sessions_modal = false;
+                    cx.notify();
+                } else if ws.show_ai_modal {
+                    ws.show_ai_modal = false;
                     cx.notify();
                 } else if ws.show_prod_confirm_modal {
                     ws.show_prod_confirm_modal = false;
@@ -13864,6 +15115,12 @@ impl Render for OpenGripWorkspace {
             })
             .when(self.show_prod_confirm_modal, |this| {
                 this.child(self.render_prod_confirm_modal(cx))
+            })
+            .when(self.show_sessions_modal, |this| {
+                this.child(self.render_sessions_modal(cx))
+            })
+            .when(self.show_ai_modal, |this| {
+                this.child(self.render_ai_modal(cx))
             })
             .when_some(self.confirm_delete_connection, |this, conn_id| {
                 this.child(self.render_delete_connection_confirm_modal(conn_id, cx))
