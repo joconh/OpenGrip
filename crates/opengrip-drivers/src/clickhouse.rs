@@ -13,7 +13,7 @@ use opengrip_core::{
 use opengrip_sql::analyze_sql;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 type HttpClient = Client<
@@ -25,7 +25,7 @@ pub struct ClickHouseDriver {
     label: String,
     read_only: bool,
     endpoint: String,
-    database: String,
+    database: RwLock<String>,
     user: String,
     password: String,
     client: HttpClient,
@@ -72,15 +72,22 @@ impl ClickHouseDriver {
             label: config.name.clone(),
             read_only: config.read_only,
             endpoint: url.trim_end_matches('/').to_string(),
-            database: database.clone(),
+            database: RwLock::new(database.clone()),
             user: user.clone(),
             password: password.clone(),
             client,
         })
     }
 
+    fn current_database(&self) -> String {
+        self.database
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "default".to_string())
+    }
+
     async fn send_sql(&self, sql: &str) -> Result<String, DbError> {
-        let uri = format!("{}/?database={}", self.endpoint, self.database);
+        let uri = format!("{}/?database={}", self.endpoint, self.current_database());
         let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(&uri)
@@ -153,7 +160,7 @@ impl DatabaseDriver for ClickHouseDriver {
     }
 
     async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
-        let db = self.database.replace('\'', "''");
+        let db = self.current_database().replace('\'', "''");
         let tbl_res = self
             .query_json_compact(&format!(
                 "SELECT database, name, engine, total_rows
@@ -223,14 +230,32 @@ impl DatabaseDriver for ClickHouseDriver {
                 kind,
                 columns,
                 foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+                triggers: Vec::new(),
                 row_estimate,
             });
         }
 
         Ok(schemas
             .into_iter()
-            .map(|(name, tables)| SchemaInfo { name, tables })
+            .map(|(name, tables)| SchemaInfo {
+                name,
+                tables,
+                routines: Vec::new(),
+                sequences: Vec::new(),
+            })
             .collect())
+    }
+
+    async fn set_active_schema(&self, schema: &str) -> Result<(), DbError> {
+        let trimmed = schema.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if let Ok(mut guard) = self.database.write() {
+            *guard = trimmed.to_string();
+        }
+        Ok(())
     }
 
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {

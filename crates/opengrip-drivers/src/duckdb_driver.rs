@@ -3,7 +3,8 @@ use duckdb::types::ValueRef;
 use duckdb::{AccessMode, Config, Connection};
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind, quote_ident,
+    EngineKind, IndexInfo, QueryResult, SchemaInfo, SequenceInfo, TableInfo, TableKind,
+    quote_ident,
 };
 use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
@@ -140,6 +141,53 @@ impl DatabaseDriver for DuckDbDriver {
                     });
             }
 
+            let mut idxs_by_table: BTreeMap<(String, String), Vec<IndexInfo>> = BTreeMap::new();
+            if let Ok(mut idx_stmt) = guard.prepare(
+                "SELECT schema_name, table_name, index_name, is_unique, is_primary
+                 FROM duckdb_indexes()
+                 ORDER BY schema_name, table_name, index_name",
+            ) {
+                if let Ok(rows) = idx_stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3).unwrap_or(false),
+                        row.get::<_, bool>(4).unwrap_or(false),
+                    ))
+                }) {
+                    for (schema, table, name, is_unique, is_primary) in rows.flatten() {
+                        idxs_by_table
+                            .entry((schema, table))
+                            .or_default()
+                            .push(IndexInfo {
+                                name,
+                                columns: Vec::new(),
+                                is_unique,
+                                is_primary,
+                            });
+                    }
+                }
+            }
+
+            let mut seqs_by_schema: BTreeMap<String, Vec<SequenceInfo>> = BTreeMap::new();
+            if let Ok(mut seq_stmt) = guard.prepare(
+                "SELECT schema_name, sequence_name
+                 FROM duckdb_sequences()
+                 ORDER BY schema_name, sequence_name",
+            ) {
+                if let Ok(rows) = seq_stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for (schema, name) in rows.flatten() {
+                        seqs_by_schema
+                            .entry(schema)
+                            .or_default()
+                            .push(SequenceInfo { name });
+                    }
+                }
+            }
+
             let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
             for (schema, name, table_type) in tbl_entries {
                 let kind = if table_type.to_uppercase().contains("VIEW") {
@@ -150,20 +198,50 @@ impl DatabaseDriver for DuckDbDriver {
                 let columns = cols_by_table
                     .remove(&(schema.clone(), name.clone()))
                     .unwrap_or_default();
+                let indexes = idxs_by_table
+                    .remove(&(schema.clone(), name.clone()))
+                    .unwrap_or_default();
                 schemas.entry(schema.clone()).or_default().push(TableInfo {
                     schema,
                     name,
                     kind,
                     columns,
                     foreign_keys: Vec::new(),
+                    indexes,
+                    triggers: Vec::new(),
                     row_estimate: None,
                 });
             }
 
             Ok(schemas
                 .into_iter()
-                .map(|(name, tables)| SchemaInfo { name, tables })
+                .map(|(name, tables)| SchemaInfo {
+                    routines: Vec::new(),
+                    sequences: seqs_by_schema.remove(&name).unwrap_or_default(),
+                    name,
+                    tables,
+                })
                 .collect())
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn set_active_schema(&self, schema: &str) -> Result<(), DbError> {
+        let trimmed = schema.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let escaped = trimmed.replace('\'', "''");
+        let sql = format!("SET schema = '{escaped}';");
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("DuckDB mutex poisoned".to_string()))?;
+            guard
+                .execute_batch(&sql)
+                .map_err(|e| DbError::QueryFailed(e.to_string()))
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?

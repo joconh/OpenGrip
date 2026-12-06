@@ -329,6 +329,8 @@ mod tests {
                         default_value: None,
                     }],
                     foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
                     row_estimate: Some(3),
                 },
                 TableInfo {
@@ -357,9 +359,13 @@ mod tests {
                         target_table: "organizations".to_string(),
                         target_column: "id".to_string(),
                     }],
+                    indexes: vec![],
+                    triggers: vec![],
                     row_estimate: Some(6),
                 },
             ],
+            routines: vec![],
+            sequences: vec![],
         }];
 
         let diagram = ErDiagram::from_schemas(&schemas);

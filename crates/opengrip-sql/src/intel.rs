@@ -11,6 +11,7 @@ pub enum CompletionKind {
     Schema,
     Cte,
     JoinSnippet,
+    InsertSnippet,
     Keyword,
     Function,
 }
@@ -437,12 +438,24 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
         let mut items = Vec::new();
 
         // 1. Check schema match (`public.`)
+        let is_insert_into_dot = {
+            let before_qual = tokenize_sql(&left_before_dot[..qual_start]);
+            before_qual
+                .last()
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("INTO"))
+        };
         if let Some(schema) = schemas
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(qualifier))
         {
             for tbl in &schema.tables {
                 if matches_prefix(&tbl.name, &prefix_lower) {
+                    if is_insert_into_dot
+                        && tbl.kind == opengrip_core::TableKind::Table
+                        && !tbl.columns.is_empty()
+                    {
+                        items.push(build_insert_table_snippet(tbl));
+                    }
                     items.push(SqlCompletion {
                         label: tbl.name.clone(),
                         insert_text: tbl.name.clone(),
@@ -453,7 +466,7 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
                         },
                         detail: format!("{} ({} cols)", tbl.kind.badge(), tbl.columns.len()),
                         documentation: Some(table_hover_markdown(tbl)),
-                        sort_priority: 0,
+                        sort_priority: 1,
                     });
                 }
             }
@@ -503,6 +516,93 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
 
     let mut items = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+
+    // 0. DataGrip-style INSERT INTO full-fields completions
+    if let Some(insert_ctx) = detect_insert_context(&toks_before, schemas) {
+        match insert_ctx {
+            InsertContext::AfterInto => {
+                for schema in schemas {
+                    for tbl in &schema.tables {
+                        if tbl.kind == opengrip_core::TableKind::Table
+                            && !tbl.columns.is_empty()
+                            && matches_prefix(&tbl.name, &prefix_lower)
+                        {
+                            let snippet = build_insert_table_snippet(tbl);
+                            if seen
+                                .insert(format!("insert:{}", tbl.qualified_name().to_lowercase()))
+                            {
+                                items.push(snippet);
+                            }
+                        }
+                    }
+                }
+            }
+            InsertContext::AfterTable(tbl) => {
+                if !tbl.columns.is_empty() {
+                    let cols_csv = join_col_names(&tbl.columns);
+                    let vals_csv = join_col_placeholders(&tbl.columns);
+                    let snippet = format!("({cols_csv}) VALUES ({vals_csv})");
+                    if matches_prefix(&snippet, &prefix_lower) || prefix_lower.is_empty() {
+                        items.push(SqlCompletion {
+                            label: format!("({cols_csv}) VALUES (...)"),
+                            insert_text: snippet,
+                            kind: CompletionKind::InsertSnippet,
+                            detail: format!("INSERT all {} fields", tbl.columns.len()),
+                            documentation: Some(table_hover_markdown(tbl)),
+                            sort_priority: 0,
+                        });
+                    }
+                }
+            }
+            InsertContext::InColumnList { table, used_cols } => {
+                let remaining: Vec<&opengrip_core::ColumnInfo> = table
+                    .columns
+                    .iter()
+                    .filter(|c| !used_cols.contains(&c.name.to_ascii_lowercase()))
+                    .collect();
+
+                if !remaining.is_empty() && prefix_lower.is_empty() {
+                    let rem_names: Vec<&str> = remaining.iter().map(|c| c.name.as_str()).collect();
+                    let all_vals = join_col_placeholders(&table.columns);
+                    let snippet = format!("{}) VALUES ({all_vals})", rem_names.join(", "));
+                    items.push(SqlCompletion {
+                        label: format!("{}) VALUES (...)", rem_names.join(", ")),
+                        insert_text: snippet,
+                        kind: CompletionKind::InsertSnippet,
+                        detail: format!("Complete all {} remaining fields", remaining.len()),
+                        documentation: Some(table_hover_markdown(table)),
+                        sort_priority: 0,
+                    });
+                }
+
+                for col in remaining {
+                    if matches_prefix(&col.name, &prefix_lower)
+                        && seen.insert(col.name.to_lowercase())
+                    {
+                        items.push(SqlCompletion {
+                            label: col.name.clone(),
+                            insert_text: col.name.clone(),
+                            kind: CompletionKind::Column,
+                            detail: format_column_detail(table, col),
+                            documentation: Some(column_hover_markdown(table, col)),
+                            sort_priority: 0,
+                        });
+                    }
+                }
+
+                items.sort_by(|a, b| {
+                    a.sort_priority
+                        .cmp(&b.sort_priority)
+                        .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+                });
+                items.truncate(40);
+                return CompletionResult {
+                    replace_start: word_start,
+                    items,
+                };
+            }
+        }
+    }
 
     // 1. Automatic Foreign-Key JOIN ON suggestions
     if prev_kw == "ON"
@@ -670,6 +770,145 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
     CompletionResult {
         replace_start: word_start,
         items,
+    }
+}
+
+enum InsertContext<'a> {
+    AfterInto,
+    AfterTable(&'a TableInfo),
+    InColumnList {
+        table: &'a TableInfo,
+        used_cols: HashSet<String>,
+    },
+}
+
+fn detect_insert_context<'a>(
+    toks_before: &[Tok<'_>],
+    schemas: &'a [SchemaInfo],
+) -> Option<InsertContext<'a>> {
+    // Scan backwards from the end of tokens before cursor to find the most recent INSERT
+    // within the current statement (stopping at ';').
+    let stmt_start = toks_before
+        .iter()
+        .rposition(|t| t.text == ";")
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let toks = &toks_before[stmt_start..];
+    if toks.is_empty() {
+        return None;
+    }
+
+    let insert_idx = toks
+        .iter()
+        .position(|t| t.text.eq_ignore_ascii_case("INSERT"))?;
+    let into_idx = toks[insert_idx + 1..]
+        .iter()
+        .position(|t| t.text.eq_ignore_ascii_case("INTO"))
+        .map(|rel| insert_idx + 1 + rel)?;
+
+    let after_into = &toks[into_idx + 1..];
+    if after_into.is_empty() {
+        return Some(InsertContext::AfterInto);
+    }
+
+    // Parse optional schema.table right after INTO
+    let (schema_hint, table_name, next_idx) = if after_into.len() >= 3 && after_into[1].text == "."
+    {
+        (
+            Some(unquote(after_into[0].text)),
+            unquote(after_into[2].text),
+            3usize,
+        )
+    } else {
+        (None, unquote(after_into[0].text), 1usize)
+    };
+
+    let table = find_table(schemas, schema_hint, table_name)?;
+    let rest = &after_into[next_idx..];
+
+    if rest.is_empty() {
+        return Some(InsertContext::AfterTable(table));
+    }
+
+    if rest[0].text == "(" {
+        // Check if closing ')' has not occurred yet
+        let mut depth = 0i32;
+        let mut used_cols = HashSet::new();
+        for tok in rest {
+            if tok.text == "(" {
+                depth += 1;
+            } else if tok.text == ")" {
+                depth -= 1;
+                if depth <= 0 {
+                    return None;
+                }
+            } else if depth == 1 && tok.text != "," {
+                used_cols.insert(unquote(tok.text).to_ascii_lowercase());
+            }
+        }
+        if depth == 1 {
+            return Some(InsertContext::InColumnList { table, used_cols });
+        }
+    }
+
+    None
+}
+
+fn join_col_names(columns: &[opengrip_core::ColumnInfo]) -> String {
+    columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn placeholder_for_column(col: &opengrip_core::ColumnInfo) -> &'static str {
+    let dt = col.data_type.to_ascii_uppercase();
+    if dt.contains("BOOL") {
+        "false"
+    } else if dt.contains("INT")
+        || dt.contains("SERIAL")
+        || dt.contains("NUM")
+        || dt.contains("DEC")
+        || dt.contains("FLOAT")
+        || dt.contains("DOUBLE")
+        || dt.contains("REAL")
+    {
+        "0"
+    } else if dt.contains("CHAR")
+        || dt.contains("TEXT")
+        || dt.contains("STR")
+        || dt.contains("CLOB")
+        || dt.contains("UUID")
+        || dt.contains("DATE")
+        || dt.contains("TIME")
+    {
+        "''"
+    } else if col.nullable {
+        "NULL"
+    } else {
+        "''"
+    }
+}
+
+fn join_col_placeholders(columns: &[opengrip_core::ColumnInfo]) -> String {
+    columns
+        .iter()
+        .map(placeholder_for_column)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_insert_table_snippet(tbl: &TableInfo) -> SqlCompletion {
+    let cols_csv = join_col_names(&tbl.columns);
+    let vals_csv = join_col_placeholders(&tbl.columns);
+    SqlCompletion {
+        label: format!("{} ({cols_csv}) VALUES (...)", tbl.name),
+        insert_text: format!("{} ({cols_csv}) VALUES ({vals_csv})", tbl.name),
+        kind: CompletionKind::InsertSnippet,
+        detail: format!("INSERT snippet ({} fields)", tbl.columns.len()),
+        documentation: Some(table_hover_markdown(tbl)),
+        sort_priority: 0,
     }
 }
 
@@ -1032,6 +1271,8 @@ mod tests {
                         },
                     ],
                     foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
                     row_estimate: Some(3),
                 },
                 TableInfo {
@@ -1067,9 +1308,13 @@ mod tests {
                         target_table: "organizations".to_string(),
                         target_column: "id".to_string(),
                     }],
+                    indexes: vec![],
+                    triggers: vec![],
                     row_estimate: Some(6),
                 },
             ],
+            routines: vec![],
+            sequences: vec![],
         }]
     }
 
@@ -1095,6 +1340,45 @@ mod tests {
                 .any(|i| i.kind == CompletionKind::JoinSnippet
                     && i.label.contains("o.id = p.org_id"))
         );
+    }
+
+    #[test]
+    fn suggests_insert_with_all_fields_and_remaining_columns() {
+        let schemas = sample_schemas();
+
+        // 1. After `INSERT INTO `
+        let sql1 = "INSERT INTO pro";
+        let res1 = complete_sql(sql1, sql1.len(), &schemas);
+        assert!(res1.items.iter().any(|i| {
+            i.kind == CompletionKind::InsertSnippet
+                && i.insert_text == "projects (id, org_id, slug) VALUES (0, 0, '')"
+        }));
+
+        // 2. Right after `INSERT INTO projects `
+        let sql2 = "INSERT INTO projects ";
+        let res2 = complete_sql(sql2, sql2.len(), &schemas);
+        assert_eq!(res2.items[0].kind, CompletionKind::InsertSnippet);
+        assert_eq!(
+            res2.items[0].insert_text,
+            "(id, org_id, slug) VALUES (0, 0, '')"
+        );
+
+        // 3. Inside column list `INSERT INTO projects (id, `
+        let sql3 = "INSERT INTO projects (id, ";
+        let res3 = complete_sql(sql3, sql3.len(), &schemas);
+        assert!(res3.items.iter().any(|i| {
+            i.kind == CompletionKind::InsertSnippet
+                && i.insert_text == "org_id, slug) VALUES (0, 0, '')"
+        }));
+        let col_labels: Vec<&str> = res3
+            .items
+            .iter()
+            .filter(|i| i.kind == CompletionKind::Column)
+            .map(|i| i.label.as_str())
+            .collect();
+        assert!(col_labels.contains(&"org_id"));
+        assert!(col_labels.contains(&"slug"));
+        assert!(!col_labels.contains(&"id"));
     }
 
     #[test]

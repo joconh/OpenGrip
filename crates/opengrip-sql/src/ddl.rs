@@ -307,6 +307,8 @@ mod tests {
                         mk_col("avatar_url", "TEXT", false),
                     ],
                     foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
                     row_estimate: None,
                 },
                 TableInfo {
@@ -315,9 +317,13 @@ mod tests {
                     kind: TableKind::Table,
                     columns: vec![mk_col("id", "BIGINT", true)],
                     foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
                     row_estimate: None,
                 },
             ],
+            routines: vec![],
+            sequences: vec![],
         }];
 
         let current = vec![SchemaInfo {
@@ -331,8 +337,12 @@ mod tests {
                     mk_col("email", "TEXT", false),
                 ],
                 foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
                 row_estimate: None,
             }],
+            routines: vec![],
+            sequences: vec![],
         }];
 
         let diff = diff_schemas(&desired, &current, EngineKind::Postgres);

@@ -35,6 +35,35 @@ pub struct ForeignKeyInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub is_unique: bool,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerInfo {
+    pub name: String,
+    pub timing: String,
+    pub event: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineInfo {
+    pub name: String,
+    /// `"FUNCTION"` or `"PROCEDURE"`
+    pub kind: String,
+    pub return_type: Option<String>,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceInfo {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableInfo {
     pub schema: String,
     pub name: String,
@@ -42,6 +71,10 @@ pub struct TableInfo {
     pub columns: Vec<ColumnInfo>,
     #[serde(default)]
     pub foreign_keys: Vec<ForeignKeyInfo>,
+    #[serde(default)]
+    pub indexes: Vec<IndexInfo>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerInfo>,
     pub row_estimate: Option<i64>,
 }
 
@@ -65,4 +98,8 @@ impl TableInfo {
 pub struct SchemaInfo {
     pub name: String,
     pub tables: Vec<TableInfo>,
+    #[serde(default)]
+    pub routines: Vec<RoutineInfo>,
+    #[serde(default)]
+    pub sequences: Vec<SequenceInfo>,
 }

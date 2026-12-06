@@ -86,6 +86,11 @@ pub trait DatabaseDriver: Send + Sync {
         )))
     }
 
+    /// Switch the session's active/default schema (`SET search_path`, `USE`, `ALTER SESSION`, etc.).
+    async fn set_active_schema(&self, _schema: &str) -> Result<(), DbError> {
+        Ok(())
+    }
+
     fn cancel_handle(&self) -> Option<CancelHandle> {
         None
     }

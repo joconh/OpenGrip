@@ -2,7 +2,8 @@ use crate::ssh::SshTunnel;
 use async_trait::async_trait;
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, TableInfo, TableKind, quote_ident,
+    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SequenceInfo,
+    TableInfo, TableKind, TriggerInfo, quote_ident,
 };
 use opengrip_sql::analyze_sql;
 use oracledb::{Config as OracleConfig, Connection as OracleConnection, Row as OracleRow};
@@ -226,17 +227,119 @@ impl DatabaseDriver for OracleDriver {
                 });
             }
 
+            // Indexes
+            let mut idxs_by_table: BTreeMap<String, Vec<IndexInfo>> = BTreeMap::new();
+            if let Ok(idx_cursor) = guard.query(
+                "SELECT i.table_name, i.index_name, i.uniqueness, c.column_name
+                 FROM user_indexes i
+                 JOIN user_ind_columns c ON i.index_name = c.index_name
+                 ORDER BY i.table_name, i.index_name, c.column_position",
+                &[],
+            ) {
+                for row_res in idx_cursor {
+                    if let Ok(row) = row_res {
+                        if let (Ok(tbl), Ok(idx_name), Ok(uniq), Ok(col)) = (
+                            row.get::<String>(0),
+                            row.get::<String>(1),
+                            row.get::<String>(2),
+                            row.get::<String>(3),
+                        ) {
+                            let entry = idxs_by_table.entry(tbl).or_default();
+                            if let Some(existing) = entry.iter_mut().find(|ix| ix.name == idx_name)
+                            {
+                                existing.columns.push(col);
+                            } else {
+                                entry.push(IndexInfo {
+                                    is_primary: idx_name.to_ascii_uppercase().contains("PK"),
+                                    is_unique: uniq.eq_ignore_ascii_case("UNIQUE"),
+                                    name: idx_name,
+                                    columns: vec![col],
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Triggers
+            let mut trgs_by_table: BTreeMap<String, Vec<TriggerInfo>> = BTreeMap::new();
+            if let Ok(trg_cursor) = guard.query(
+                "SELECT table_name, trigger_name, trigger_type, triggering_event
+                 FROM user_triggers
+                 ORDER BY table_name, trigger_name",
+                &[],
+            ) {
+                for row_res in trg_cursor {
+                    if let Ok(row) = row_res {
+                        if let (Ok(tbl), Ok(name), Ok(timing), Ok(event)) = (
+                            row.get::<String>(0),
+                            row.get::<String>(1),
+                            row.get::<String>(2),
+                            row.get::<String>(3),
+                        ) {
+                            trgs_by_table.entry(tbl).or_default().push(TriggerInfo {
+                                name,
+                                timing,
+                                event,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Functions & Procedures
+            let mut routines: Vec<RoutineInfo> = Vec::new();
+            if let Ok(r_cursor) = guard.query(
+                "SELECT object_name, object_type
+                 FROM user_objects
+                 WHERE object_type IN ('FUNCTION', 'PROCEDURE')
+                 ORDER BY object_type, object_name",
+                &[],
+            ) {
+                for row_res in r_cursor {
+                    if let Ok(row) = row_res {
+                        if let (Ok(name), Ok(kind)) = (row.get::<String>(0), row.get::<String>(1)) {
+                            routines.push(RoutineInfo {
+                                name,
+                                kind,
+                                return_type: None,
+                                arguments: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Sequences
+            let mut sequences: Vec<SequenceInfo> = Vec::new();
+            if let Ok(seq_cursor) = guard.query(
+                "SELECT sequence_name FROM user_sequences ORDER BY sequence_name",
+                &[],
+            ) {
+                for row_res in seq_cursor {
+                    if let Ok(row) = row_res {
+                        if let Ok(name) = row.get::<String>(0) {
+                            sequences.push(SequenceInfo { name });
+                        }
+                    }
+                }
+            }
+
             let tables: Vec<TableInfo> = objects
                 .into_iter()
                 .map(|(name, kind, row_estimate)| {
                     let columns = cols_by_table.remove(&name).unwrap_or_default();
                     let foreign_keys = fks_by_table.remove(&name).unwrap_or_default();
+                    let indexes = idxs_by_table.remove(&name).unwrap_or_default();
+                    let triggers = trgs_by_table.remove(&name).unwrap_or_default();
                     TableInfo {
                         schema: owner.clone(),
                         name,
                         kind,
                         columns,
                         foreign_keys,
+                        indexes,
+                        triggers,
                         row_estimate,
                     }
                 })
@@ -245,7 +348,32 @@ impl DatabaseDriver for OracleDriver {
             Ok(vec![SchemaInfo {
                 name: owner,
                 tables,
+                routines,
+                sequences,
             }])
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn set_active_schema(&self, schema: &str) -> Result<(), DbError> {
+        let trimmed = schema.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "ALTER SESSION SET CURRENT_SCHEMA = {}",
+            quote_ident(trimmed)
+        );
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+            guard
+                .execute(&sql, &[])
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            Ok(())
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?

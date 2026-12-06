@@ -228,6 +228,44 @@ impl CellSelection {
         }
     }
 
+    pub fn select_row(&mut self, row: usize, col_count: usize, additive: bool) {
+        if !additive {
+            self.cells.clear();
+        }
+        for c in 0..col_count {
+            self.cells.insert((row, c));
+        }
+        if col_count > 0 {
+            self.anchor = Some((row, 0));
+        }
+    }
+
+    pub fn toggle_row(&mut self, row: usize, col_count: usize) {
+        let already_full = col_count > 0 && (0..col_count).all(|c| self.cells.contains(&(row, c)));
+        for c in 0..col_count {
+            if already_full {
+                self.cells.remove(&(row, c));
+            } else {
+                self.cells.insert((row, c));
+            }
+        }
+        if col_count > 0 {
+            self.anchor = Some((row, 0));
+        }
+    }
+
+    pub fn select_row_range(&mut self, row: usize, col_count: usize) {
+        let r0 = self.anchor.map(|(r, _)| r).unwrap_or(row);
+        self.anchor = Some((r0, 0));
+        self.cells.clear();
+        let (r_min, r_max) = if r0 <= row { (r0, row) } else { (row, r0) };
+        for r in r_min..=r_max {
+            for c in 0..col_count {
+                self.cells.insert((r, c));
+            }
+        }
+    }
+
     pub fn select_all(&mut self, row_count: usize, col_count: usize) {
         self.cells.clear();
         for r in 0..row_count {

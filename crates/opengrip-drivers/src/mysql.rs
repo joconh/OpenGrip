@@ -4,12 +4,12 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, SslMode, TableInfo, TableKind,
-    quote_ident_for,
+    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SslMode,
+    TableInfo, TableKind, TriggerInfo, quote_ident_for,
 };
 use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -17,6 +17,7 @@ pub struct MySqlDriver {
     label: String,
     read_only: bool,
     database: String,
+    active_schema: RwLock<Option<String>>,
     pool: Pool,
     tx_conn: Arc<AsyncMutex<Option<Conn>>>,
     _ssh_tunnel: Option<SshTunnel>,
@@ -76,6 +77,7 @@ impl MySqlDriver {
             label: config.name.clone(),
             read_only: config.read_only,
             database: database.clone(),
+            active_schema: RwLock::new((!database.is_empty()).then(|| database.clone())),
             pool,
             tx_conn: Arc::new(AsyncMutex::new(None)),
             _ssh_tunnel: ssh_tunnel,
@@ -180,6 +182,88 @@ impl DatabaseDriver for MySqlDriver {
                 });
         }
 
+        let idx_rows: Vec<(String, String, String, i64, String)> = conn
+            .query(format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+                 FROM information_schema.statistics
+                 WHERE {db_filter}
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+            ))
+            .await
+            .unwrap_or_default();
+
+        let mut idxs_by_table: BTreeMap<(String, String), Vec<IndexInfo>> = BTreeMap::new();
+        for (schema, table, idx_name, non_unique, col_name) in idx_rows {
+            let entry = idxs_by_table.entry((schema, table)).or_default();
+            if let Some(existing) = entry.iter_mut().find(|ix| ix.name == idx_name) {
+                existing.columns.push(col_name);
+            } else {
+                entry.push(IndexInfo {
+                    is_primary: idx_name.eq_ignore_ascii_case("PRIMARY"),
+                    is_unique: non_unique == 0,
+                    name: idx_name,
+                    columns: vec![col_name],
+                });
+            }
+        }
+
+        let trg_filter = if self.database.is_empty() {
+            "TRIGGER_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
+                .to_string()
+        } else {
+            format!("TRIGGER_SCHEMA = '{}'", self.database.replace('\'', "''"))
+        };
+        let trg_rows: Vec<(String, String, String, String, String)> = conn
+            .query(format!(
+                "SELECT TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION
+                 FROM information_schema.triggers
+                 WHERE {trg_filter}
+                 ORDER BY TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME"
+            ))
+            .await
+            .unwrap_or_default();
+
+        let mut trgs_by_table: BTreeMap<(String, String), Vec<TriggerInfo>> = BTreeMap::new();
+        for (schema, table, name, timing, event) in trg_rows {
+            trgs_by_table
+                .entry((schema, table))
+                .or_default()
+                .push(TriggerInfo {
+                    name,
+                    timing,
+                    event,
+                });
+        }
+
+        let routine_filter = if self.database.is_empty() {
+            "ROUTINE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
+                .to_string()
+        } else {
+            format!("ROUTINE_SCHEMA = '{}'", self.database.replace('\'', "''"))
+        };
+        let routine_rows: Vec<(String, String, String, Option<String>)> = conn
+            .query(format!(
+                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER
+                 FROM information_schema.routines
+                 WHERE {routine_filter}
+                 ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME"
+            ))
+            .await
+            .unwrap_or_default();
+
+        let mut routines_by_schema: BTreeMap<String, Vec<RoutineInfo>> = BTreeMap::new();
+        for (schema, name, kind, return_type) in routine_rows {
+            routines_by_schema
+                .entry(schema)
+                .or_default()
+                .push(RoutineInfo {
+                    name,
+                    kind,
+                    return_type,
+                    arguments: String::new(),
+                });
+        }
+
         let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
         for (schema, name, table_type, row_estimate) in table_rows {
             let kind = if table_type.to_uppercase().contains("VIEW") {
@@ -193,6 +277,12 @@ impl DatabaseDriver for MySqlDriver {
             let foreign_keys = fks_by_table
                 .remove(&(schema.clone(), name.clone()))
                 .unwrap_or_default();
+            let indexes = idxs_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            let triggers = trgs_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
 
             schemas.entry(schema.clone()).or_default().push(TableInfo {
                 schema,
@@ -200,14 +290,53 @@ impl DatabaseDriver for MySqlDriver {
                 kind,
                 columns,
                 foreign_keys,
+                indexes,
+                triggers,
                 row_estimate,
             });
         }
 
+        for schema_name in routines_by_schema.keys().cloned().collect::<Vec<_>>() {
+            schemas.entry(schema_name).or_default();
+        }
+
         Ok(schemas
             .into_iter()
-            .map(|(name, tables)| SchemaInfo { name, tables })
+            .map(|(name, tables)| SchemaInfo {
+                routines: routines_by_schema.remove(&name).unwrap_or_default(),
+                sequences: Vec::new(),
+                name,
+                tables,
+            })
             .collect())
+    }
+
+    async fn set_active_schema(&self, schema: &str) -> Result<(), DbError> {
+        let trimmed = schema.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let use_sql = format!("USE {}", quote_ident_for(trimmed, EngineKind::MySql));
+        let mut tx_guard = self.tx_conn.lock().await;
+        if let Some(conn) = tx_guard.as_mut() {
+            conn.query_drop(&use_sql)
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        } else {
+            drop(tx_guard);
+            let mut conn = self
+                .pool
+                .get_conn()
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            conn.query_drop(&use_sql)
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        }
+        if let Ok(mut guard) = self.active_schema.write() {
+            *guard = Some(trimmed.to_string());
+        }
+        Ok(())
     }
 
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
@@ -235,6 +364,15 @@ impl DatabaseDriver for MySqlDriver {
             .get_conn()
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let active_schema = self
+            .active_schema
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(schema) = active_schema {
+            let use_sql = format!("USE {}", quote_ident_for(&schema, EngineKind::MySql));
+            let _ = conn.query_drop(&use_sql).await;
+        }
         run_mysql_query(&mut conn, trimmed, max_rows, start).await
     }
 

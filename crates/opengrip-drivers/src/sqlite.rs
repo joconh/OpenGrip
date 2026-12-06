@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
-    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, TableInfo,
-    TableKind,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, SchemaInfo,
+    SequenceInfo, TableInfo, TableKind, TriggerInfo,
 };
 use opengrip_sql::analyze_sql;
 use rusqlite::types::ValueRef;
@@ -183,6 +183,73 @@ impl DatabaseDriver for SqliteDriver {
                     Vec::new()
                 };
 
+                let indexes: Vec<IndexInfo> = if kind == TableKind::Table {
+                    guard
+                        .prepare(&format!("PRAGMA index_list({quoted})"))
+                        .and_then(|mut idx_stmt| {
+                            let idx_rows: Vec<(String, i64, String)> = idx_stmt
+                                .query_map([], |row| {
+                                    Ok((
+                                        row.get::<_, String>(1)?,
+                                        row.get::<_, i64>(2)?,
+                                        row.get::<_, String>(3).unwrap_or_default(),
+                                    ))
+                                })?
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let mut out = Vec::with_capacity(idx_rows.len());
+                            for (idx_name, unique_flag, origin) in idx_rows {
+                                let idx_q = quote_sqlite_ident(&idx_name);
+                                let idx_cols: Vec<String> = guard
+                                    .prepare(&format!("PRAGMA index_info({idx_q})"))
+                                    .and_then(|mut col_s| {
+                                        let mapped = col_s.query_map([], |r| {
+                                            Ok(r.get::<_, Option<String>>(2)?.unwrap_or_default())
+                                        })?;
+                                        mapped.collect::<Result<Vec<_>, _>>()
+                                    })
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|c| !c.is_empty())
+                                    .collect();
+                                out.push(IndexInfo {
+                                    name: idx_name,
+                                    columns: idx_cols,
+                                    is_unique: unique_flag != 0,
+                                    is_primary: origin.eq_ignore_ascii_case("pk"),
+                                });
+                            }
+                            Ok(out)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let triggers: Vec<TriggerInfo> = if kind == TableKind::Table {
+                    guard
+                        .prepare(
+                            "SELECT name, COALESCE(sql, '') FROM sqlite_master
+                             WHERE type = 'trigger' AND tbl_name = ?1
+                             ORDER BY name ASC",
+                        )
+                        .and_then(|mut trg_stmt| {
+                            let mapped = trg_stmt.query_map([&name], |row| {
+                                let tname: String = row.get(0)?;
+                                let tsql: String = row.get(1)?;
+                                let (timing, event) = parse_sqlite_trigger_meta(&tsql);
+                                Ok(TriggerInfo {
+                                    name: tname,
+                                    timing,
+                                    event,
+                                })
+                            })?;
+                            mapped.collect::<Result<Vec<_>, _>>()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
                 let row_estimate = if kind == TableKind::Table {
                     guard
                         .query_row(&format!("SELECT COUNT(*) FROM {quoted}"), [], |r| {
@@ -199,13 +266,29 @@ impl DatabaseDriver for SqliteDriver {
                     kind,
                     columns,
                     foreign_keys,
+                    indexes,
+                    triggers,
                     row_estimate,
                 });
             }
 
+            let sequences: Vec<SequenceInfo> = guard
+                .prepare("SELECT name FROM sqlite_sequence ORDER BY name ASC")
+                .and_then(|mut s| {
+                    let mapped = s.query_map([], |row| {
+                        Ok(SequenceInfo {
+                            name: row.get::<_, String>(0)?,
+                        })
+                    })?;
+                    mapped.collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+
             Ok(vec![SchemaInfo {
                 name: "main".to_string(),
                 tables,
+                routines: Vec::new(),
+                sequences,
             }])
         })
         .await
@@ -503,7 +586,36 @@ INSERT INTO deployments (id, project_id, version, region, deployed_by, duration_
     (5, 3, 'v0.1.1', 'us-west-2', 4, 14.0, 0, '2026-12-05T11:15:00Z'),
     (6, 3, 'v0.1.2', 'us-west-2', 3, 11.4, 1, '2026-12-05T11:45:00Z'),
     (7, 5, 'v4.2.0', 'eu-north-1', 5, 19.6, 1, '2026-12-05T16:00:00Z');
+
+CREATE INDEX idx_users_org_id ON users(org_id);
+CREATE INDEX idx_projects_org_status ON projects(org_id, status);
+CREATE INDEX idx_deployments_project_time ON deployments(project_id, deployed_at);
+
+CREATE TRIGGER trg_deployments_audit
+AFTER INSERT ON deployments
+BEGIN
+    SELECT 1;
+END;
 "#;
+
+fn parse_sqlite_trigger_meta(sql: &str) -> (String, String) {
+    let upper = sql.to_ascii_uppercase();
+    let timing = if upper.contains("INSTEAD OF") {
+        "INSTEAD OF"
+    } else if upper.contains("BEFORE") {
+        "BEFORE"
+    } else {
+        "AFTER"
+    };
+    let event = if upper.contains(" DELETE ") || upper.contains(" DELETE\n") {
+        "DELETE"
+    } else if upper.contains(" UPDATE ") || upper.contains(" UPDATE\n") {
+        "UPDATE"
+    } else {
+        "INSERT"
+    };
+    (timing.to_string(), event.to_string())
+}
 
 #[cfg(test)]
 mod tests {
@@ -516,6 +628,23 @@ mod tests {
 
         let schemas = driver.load_schema().await.unwrap();
         assert_eq!(schemas.len(), 1);
+        let users = schemas[0]
+            .tables
+            .iter()
+            .find(|t| t.name == "users")
+            .unwrap();
+        assert!(users.indexes.iter().any(|ix| ix.name == "idx_users_org_id"));
+        let deployments = schemas[0]
+            .tables
+            .iter()
+            .find(|t| t.name == "deployments")
+            .unwrap();
+        assert!(
+            deployments
+                .triggers
+                .iter()
+                .any(|trg| trg.name == "trg_deployments_audit")
+        );
         assert!(schemas[0].tables.iter().any(|t| t.name == "projects"));
         assert!(
             schemas[0]

@@ -16,8 +16,8 @@ use gpui_kit::*;
 use opengrip_core::{
     CellEdit, CellValue, ConnectionConfig, ConnectionTarget, CsvDelimiter, DataExtractorFormat,
     DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions, ForeignKeyInfo, SchemaInfo, SshAuth,
-    SshTunnelConfig, SslMode, TableInfo, build_table_query, csv_to_insert_statements,
-    parse_cell_input, qualified_table, quote_ident_for, sql_literal,
+    SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind, build_table_query,
+    csv_to_insert_statements, parse_cell_input, qualified_table, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
     ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
@@ -25,8 +25,9 @@ use opengrip_sql::{
     parse_explain_result, split_statements, statement_at_offset,
 };
 use opengrip_storage::{
-    NewHistoryEntry, QueryHistoryEntry, SavedConsole, SavedScript, WorkspaceStore,
-    default_scripts_dir, list_scripts, read_script, write_script,
+    DetectedDataGripDir, NewHistoryEntry, QueryHistoryEntry, SavedConsole, SavedScript,
+    WorkspaceStore, default_scripts_dir, detect_datagrip_dirs, export_connections_json,
+    import_connections_json, import_from_datagrip_path, list_scripts, read_script, write_script,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -136,6 +137,8 @@ pub struct OpenGripWorkspace {
     active_connection_id: Uuid,
     schemas: Vec<SchemaInfo>,
     shared_schemas: SharedSchemas,
+    active_schema: Option<String>,
+    schema_dropdown_pos: Option<Point<Pixels>>,
     sql_lsp: Rc<SqlLspProvider>,
     expanded_tables: HashSet<String>,
     selected_table: Option<String>,
@@ -201,7 +204,13 @@ pub struct OpenGripWorkspace {
     connect_ssh_use_agent: bool,
     connect_name_input: Entity<InputState>,
     connect_folder_input: Entity<InputState>,
+    connect_host_input: Entity<InputState>,
+    connect_port_input: Entity<InputState>,
+    connect_db_input: Entity<InputState>,
+    connect_user_input: Entity<InputState>,
+    connect_password_input: Entity<InputState>,
     connect_uri_input: Entity<InputState>,
+    connect_syncing_fields: bool,
     connect_ssh_host_input: Entity<InputState>,
     connect_ssh_user_input: Entity<InputState>,
     connect_ssh_key_input: Entity<InputState>,
@@ -209,6 +218,11 @@ pub struct OpenGripWorkspace {
     connect_test_result: Option<Result<String, String>>,
     is_testing_connection: bool,
     is_connecting: bool,
+
+    // Connections Import / Export & DataGrip Importer Modal
+    show_transfer_modal: bool,
+    transfer_status: Option<Result<String, String>>,
+    detected_datagrip_dirs: Vec<DetectedDataGripDir>,
 
     // Right-click Context Menu for Sidebar Connections
     conn_context_menu: Option<(Uuid, Point<Pixels>)>,
@@ -396,6 +410,28 @@ impl OpenGripWorkspace {
         });
         let connect_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Folder (optional)"));
+        let connect_host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("localhost")
+                .default_value("localhost")
+        });
+        let connect_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("5432")
+                .default_value("5432")
+        });
+        let connect_db_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("postgres")
+                .default_value("postgres")
+        });
+        let connect_user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("postgres")
+                .default_value("postgres")
+        });
+        let connect_password_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Password (saved in Keychain)"));
         let connect_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("postgres://user:pass@localhost:5432/postgres?sslmode=prefer")
@@ -440,6 +476,61 @@ impl OpenGripWorkspace {
             },
         );
 
+        let host_sub = cx.subscribe_in(
+            &connect_host_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.sync_url_from_structured_fields(window, cx);
+                }
+            },
+        );
+        let port_sub = cx.subscribe_in(
+            &connect_port_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.sync_url_from_structured_fields(window, cx);
+                }
+            },
+        );
+        let db_sub = cx.subscribe_in(
+            &connect_db_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.sync_url_from_structured_fields(window, cx);
+                }
+            },
+        );
+        let user_sub = cx.subscribe_in(
+            &connect_user_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.sync_url_from_structured_fields(window, cx);
+                }
+            },
+        );
+        let pass_sub = cx.subscribe_in(
+            &connect_password_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.sync_url_from_structured_fields(window, cx);
+                }
+            },
+        );
+        let uri_sub = cx.subscribe_in(
+            &connect_uri_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    ws.sync_structured_fields_from_url(window, cx);
+                }
+            },
+        );
+
         let saved_count = connections.len().saturating_sub(1);
         let init_notice = if saved_count > 0 {
             format!("Ready — Demo SQLite · {saved_count} saved connection(s) · ⌘K Palette")
@@ -454,6 +545,8 @@ impl OpenGripWorkspace {
             active_connection_id: demo_id,
             schemas: Vec::new(),
             shared_schemas,
+            active_schema: None,
+            schema_dropdown_pos: None,
             sql_lsp,
             expanded_tables: HashSet::new(),
             selected_table: None,
@@ -503,7 +596,13 @@ impl OpenGripWorkspace {
             connect_ssh_use_agent: false,
             connect_name_input,
             connect_folder_input,
+            connect_host_input,
+            connect_port_input,
+            connect_db_input,
+            connect_user_input,
+            connect_password_input,
             connect_uri_input,
+            connect_syncing_fields: false,
             connect_ssh_host_input,
             connect_ssh_user_input,
             connect_ssh_key_input,
@@ -511,6 +610,9 @@ impl OpenGripWorkspace {
             connect_test_result: None,
             is_testing_connection: false,
             is_connecting: false,
+            show_transfer_modal: false,
+            transfer_status: None,
+            detected_datagrip_dirs: Vec::new(),
             conn_context_menu: None,
             copy_format,
             copy_include_headers: true,
@@ -524,7 +626,10 @@ impl OpenGripWorkspace {
             show_settings_modal: false,
             theme_preset,
             max_rows,
-            _subscriptions: vec![hist_sub, pal_sub, insp_sub],
+            _subscriptions: vec![
+                hist_sub, pal_sub, insp_sub, host_sub, port_sub, db_sub, user_sub, pass_sub,
+                uri_sub,
+            ],
         };
 
         for idx in 0..workspace.tabs.len() {
@@ -975,7 +1080,7 @@ impl OpenGripWorkspace {
         &mut self,
         tab_id: Uuid,
         row_ix: usize,
-        col_ix: usize,
+        visual_col_ix: usize,
         open_drawer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -983,6 +1088,26 @@ impl OpenGripWorkspace {
         let Some(idx) = self.tab_idx_by_id(tab_id) else {
             return;
         };
+        if visual_col_ix == 0 {
+            // Clicked the `#` row-number gutter: track the row for row-level actions (e.g. Delete Row)
+            // without opening the cell inspector.
+            let has_cols = !self.tabs[idx]
+                .table_state
+                .read(cx)
+                .delegate()
+                .current_result()
+                .columns
+                .is_empty();
+            if has_cols {
+                self.tabs[idx].selected_cell = Some((row_ix, 0));
+                if idx == self.active_tab_idx && self.show_inspector {
+                    self.load_selected_cell_into_inspector(window, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let col_ix = visual_col_ix - 1;
         self.tabs[idx].selected_cell = Some((row_ix, col_ix));
         if idx == self.active_tab_idx {
             if open_drawer {
@@ -1200,6 +1325,7 @@ impl OpenGripWorkspace {
             PaletteAction::OpenDiffPreview => self.open_diff_modal(window, cx),
             PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
             PaletteAction::OpenExportDialog => self.open_export_modal(window, cx),
+            PaletteAction::OpenTransferConnections => self.open_transfer_modal(cx),
             PaletteAction::CopySelection => self.copy_selection_formatted(cx),
             PaletteAction::ExportFile(fmt) => self.export_results_to_file(fmt, window, cx),
             PaletteAction::ImportCsv => self.import_csv_into_active_table(window, cx),
@@ -2188,10 +2314,30 @@ impl OpenGripWorkspace {
                 }
                 match outcome {
                     Ok(schemas) => {
-                        if let Ok(mut guard) = ws.shared_schemas.write() {
-                            *guard = schemas.clone();
-                        }
                         ws.schemas = schemas;
+                        // Keep current active_schema if it still exists; otherwise pick "public" or first schema.
+                        let still_valid = ws.active_schema.as_ref().is_some_and(|cur| {
+                            ws.schemas.iter().any(|s| s.name.eq_ignore_ascii_case(cur))
+                        });
+                        if !still_valid {
+                            ws.active_schema = ws
+                                .schemas
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case("public"))
+                                .or_else(|| ws.schemas.first())
+                                .map(|s| s.name.clone());
+                        }
+                        // Auto-expand the active (or first) schema and its Tables folder so tables show immediately.
+                        if let Some(focus_schema) = ws
+                            .active_schema
+                            .clone()
+                            .or_else(|| ws.schemas.first().map(|s| s.name.clone()))
+                        {
+                            ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                            ws.expanded_tables
+                                .insert(format!("folder:{focus_schema}:tables"));
+                        }
+                        ws.sync_shared_schemas();
                         let active_id = ws.active_tab().id;
                         ws.refresh_tab_diagnostics(active_id, cx);
                     }
@@ -2203,6 +2349,85 @@ impl OpenGripWorkspace {
             });
         })
         .detach();
+    }
+
+    fn sync_shared_schemas(&self) {
+        let mut ordered = self.schemas.clone();
+        if let Some(ref active) = self.active_schema {
+            if let Some(pos) = ordered
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(active))
+            {
+                if pos > 0 {
+                    let chosen = ordered.remove(pos);
+                    ordered.insert(0, chosen);
+                }
+            }
+        }
+        if let Ok(mut guard) = self.shared_schemas.write() {
+            *guard = ordered;
+        }
+    }
+
+    fn select_active_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
+        self.schema_dropdown_pos = None;
+        self.active_schema = schema.clone();
+        self.sync_shared_schemas();
+
+        if let Some(ref name) = schema {
+            self.expanded_tables.insert(format!("schema:{name}"));
+            self.expanded_tables.insert(format!("folder:{name}:tables"));
+        } else {
+            for s in &self.schemas {
+                self.expanded_tables.insert(format!("schema:{}", s.name));
+                self.expanded_tables
+                    .insert(format!("folder:{}:tables", s.name));
+            }
+        }
+
+        let active_id = self.active_tab().id;
+        self.refresh_tab_diagnostics(active_id, cx);
+
+        if let Some(schema_name) = schema {
+            if let Some(driver) = self.active_driver() {
+                let target_conn = self.active_connection_id;
+                let schema_for_db = schema_name.clone();
+                let rx =
+                    runtime::spawn_db(
+                        async move { driver.set_active_schema(&schema_for_db).await },
+                    );
+                self.status_notice = Some(format!("Switching active schema to {schema_name}..."));
+                cx.spawn(async move |this, cx| {
+                    let Ok(res) = rx.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.active_connection_id != target_conn {
+                            return;
+                        }
+                        match res {
+                            Ok(()) => {
+                                ws.status_notice = Some(format!(
+                                    "Active schema set to '{schema_name}' (session + autocomplete)"
+                                ));
+                            }
+                            Err(err) => {
+                                ws.status_notice = Some(format!(
+                                    "Schema focus set to '{schema_name}' (session switch note: {err})"
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else {
+                self.status_notice = Some(format!("Schema focus set to '{schema_name}'"));
+            }
+        } else {
+            self.status_notice = Some("Showing all schemas in explorer".to_string());
+        }
+        cx.notify();
     }
 
     fn run_active_tab_smart(&mut self, cx: &mut Context<Self>) {
@@ -2589,6 +2814,8 @@ impl OpenGripWorkspace {
             self.active_connection_id = id;
             self.ensure_active_tab_for_connection(id, window, cx);
             self.schemas.clear();
+            self.active_schema = None;
+            self.schema_dropdown_pos = None;
             self.expanded_tables.clear();
             self.selected_table = None;
             self.status_notice = Some(format!("Switched to {}", entry.config.name));
@@ -2646,6 +2873,8 @@ impl OpenGripWorkspace {
 
         if self.active_connection_id == id {
             self.schemas.clear();
+            self.active_schema = None;
+            self.schema_dropdown_pos = None;
             if let Ok(mut guard) = self.shared_schemas.write() {
                 guard.clear();
             }
@@ -2741,6 +2970,71 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    fn apply_structured_fields_to_inputs(
+        &mut self,
+        fields: &StructuredConnectionFields,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_host_input.update(cx, |inp, cx| {
+            inp.set_value(fields.host.clone(), window, cx);
+        });
+        self.connect_port_input.update(cx, |inp, cx| {
+            inp.set_value(fields.port.clone(), window, cx);
+        });
+        self.connect_db_input.update(cx, |inp, cx| {
+            inp.set_value(fields.database.clone(), window, cx);
+        });
+        self.connect_user_input.update(cx, |inp, cx| {
+            inp.set_value(fields.user.clone(), window, cx);
+        });
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_value(fields.password.clone(), window, cx);
+        });
+    }
+
+    fn sync_url_from_structured_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connect_syncing_fields {
+            return;
+        }
+        let eng = self.connect_engine.to_engine_kind();
+        if eng.is_file_based() {
+            return;
+        }
+        let existing_url = self.connect_uri_input.read(cx).value().to_string();
+        let use_https = existing_url.trim().starts_with("https://");
+        let fields = StructuredConnectionFields {
+            host: self.connect_host_input.read(cx).value().to_string(),
+            port: self.connect_port_input.read(cx).value().to_string(),
+            database: self.connect_db_input.read(cx).value().to_string(),
+            user: self.connect_user_input.read(cx).value().to_string(),
+            password: self.connect_password_input.read(cx).value().to_string(),
+            use_https,
+        };
+        let new_url = fields.to_url(eng);
+        self.connect_syncing_fields = true;
+        self.connect_uri_input.update(cx, |inp, cx| {
+            inp.set_value(new_url, window, cx);
+        });
+        self.connect_syncing_fields = false;
+    }
+
+    fn sync_structured_fields_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connect_syncing_fields {
+            return;
+        }
+        let eng = self.connect_engine.to_engine_kind();
+        if eng.is_file_based() {
+            return;
+        }
+        let url = self.connect_uri_input.read(cx).value().to_string();
+        if let Some(fields) = StructuredConnectionFields::from_url(eng, &url) {
+            self.connect_syncing_fields = true;
+            self.apply_structured_fields_to_inputs(&fields, window, cx);
+            self.connect_syncing_fields = false;
+        }
+    }
+
     fn switch_connect_engine(
         &mut self,
         engine: ConnectFormEngine,
@@ -2749,33 +3043,36 @@ impl OpenGripWorkspace {
     ) {
         self.connect_engine = engine;
         self.connect_error = None;
+        self.connect_syncing_fields = true;
+        let kind = engine.to_engine_kind();
+        let defaults = StructuredConnectionFields::defaults_for(kind);
+        self.apply_structured_fields_to_inputs(&defaults, window, cx);
         match engine {
             ConnectFormEngine::Postgres => {
                 self.connect_name_input.update(cx, |inp, cx| {
                     inp.set_value("Local Postgres", window, cx);
                 });
+                let url = defaults.to_url(kind);
                 self.connect_uri_input.update(cx, |inp, cx| {
-                    inp.set_value("postgres://postgres@localhost:5432/postgres", window, cx);
+                    inp.set_value(url, window, cx);
                 });
             }
             ConnectFormEngine::MySql => {
                 self.connect_name_input.update(cx, |inp, cx| {
                     inp.set_value("Local MySQL", window, cx);
                 });
+                let url = defaults.to_url(kind);
                 self.connect_uri_input.update(cx, |inp, cx| {
-                    inp.set_value("mysql://root@localhost:3306/mysql", window, cx);
+                    inp.set_value(url, window, cx);
                 });
             }
             ConnectFormEngine::Oracle => {
                 self.connect_name_input.update(cx, |inp, cx| {
                     inp.set_value("Local Oracle", window, cx);
                 });
+                let url = defaults.to_url(kind);
                 self.connect_uri_input.update(cx, |inp, cx| {
-                    inp.set_value(
-                        "oracle://system:password@localhost:1521/FREEPDB1",
-                        window,
-                        cx,
-                    );
+                    inp.set_value(url, window, cx);
                 });
             }
             ConnectFormEngine::ClickHouse => {
@@ -2783,8 +3080,9 @@ impl OpenGripWorkspace {
                 self.connect_name_input.update(cx, |inp, cx| {
                     inp.set_value("Local ClickHouse", window, cx);
                 });
+                let url = defaults.to_url(kind);
                 self.connect_uri_input.update(cx, |inp, cx| {
-                    inp.set_value("http://default:@localhost:8123/default", window, cx);
+                    inp.set_value(url, window, cx);
                 });
             }
             ConnectFormEngine::DuckDb => {
@@ -2806,6 +3104,7 @@ impl OpenGripWorkspace {
                 });
             }
         }
+        self.connect_syncing_fields = false;
         cx.notify();
     }
 
@@ -3069,15 +3368,19 @@ impl OpenGripWorkspace {
         self.connect_test_result = None;
         self.is_testing_connection = false;
 
+        let structured = StructuredConnectionFields::from_config(&cfg);
+        self.connect_syncing_fields = true;
         self.connect_name_input.update(cx, |inp, cx| {
             inp.set_value(cfg.name.clone(), window, cx);
         });
         self.connect_folder_input.update(cx, |inp, cx| {
             inp.set_value(folder_str, window, cx);
         });
+        self.apply_structured_fields_to_inputs(&structured, window, cx);
         self.connect_uri_input.update(cx, |inp, cx| {
             inp.set_value(uri_str, window, cx);
         });
+        self.connect_syncing_fields = false;
 
         if let Some(ssh) = cfg.ssh_tunnel {
             self.connect_use_ssh = true;
@@ -3639,6 +3942,11 @@ impl OpenGripWorkspace {
             .unwrap_or(EnvironmentTag::Local);
         let is_read_only = active.is_some_and(|e| e.config.read_only);
         let has_ssh = active.is_some_and(|e| e.config.ssh_tunnel.is_some());
+        let schema_label = self
+            .active_schema
+            .clone()
+            .unwrap_or_else(|| "All Schemas".to_string());
+        let has_schemas = !self.schemas.is_empty();
         let supports_tx = active
             .and_then(|e| e.driver.as_ref())
             .is_some_and(|d| d.supports_transactions());
@@ -3697,6 +4005,57 @@ impl OpenGripWorkspace {
                             .text_color(cx.theme().muted_foreground)
                             .child(active_name),
                     )
+                    .when(has_schemas, |this| {
+                        this.child(
+                            h_flex()
+                                .id("toolbar-schema-dropdown")
+                                .gap_1()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(if self.schema_dropdown_pos.is_some() {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().border
+                                })
+                                .bg(cx.theme().secondary)
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                        if ws.schema_dropdown_pos.is_some() {
+                                            ws.schema_dropdown_pos = None;
+                                        } else {
+                                            ws.schema_dropdown_pos = Some(ev.position);
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("schema:"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(schema_label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("▾"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .px_1p5()
@@ -3866,13 +4225,12 @@ impl OpenGripWorkspace {
             self.connect_engine,
             ConnectFormEngine::Sqlite | ConnectFormEngine::DuckDb
         );
+        let db_field_label = self.connect_engine.to_engine_kind().database_field_label();
         let uri_label = match self.connect_engine {
-            ConnectFormEngine::Postgres => "PostgreSQL URI (supports ?sslmode=...)",
-            ConnectFormEngine::MySql => "MySQL / MariaDB URI (mysql://user:pass@host:3306/db)",
-            ConnectFormEngine::Oracle => "Oracle URI (oracle://user:pass@host:1521/service_name)",
-            ConnectFormEngine::ClickHouse => {
-                "ClickHouse HTTP(S) URL (http://user:pass@host:8123/db)"
-            }
+            ConnectFormEngine::Postgres => "URL (live-synced — supports ?sslmode=...)",
+            ConnectFormEngine::MySql => "URL (live-synced — mysql://user:pass@host:3306/db)",
+            ConnectFormEngine::Oracle => "URL (live-synced — oracle://user:pass@host:1521/service)",
+            ConnectFormEngine::ClickHouse => "URL (live-synced — http(s)://user:pass@host:8123/db)",
             ConnectFormEngine::DuckDb => {
                 "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)"
             }
@@ -4068,6 +4426,78 @@ impl OpenGripWorkspace {
                                     .child(Input::new(&self.connect_folder_input).small()),
                             ),
                     )
+                    .when(!is_file_engine, |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Host"),
+                                        )
+                                        .child(Input::new(&self.connect_host_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(110.))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Port"),
+                                        )
+                                        .child(Input::new(&self.connect_port_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(db_field_label),
+                                        )
+                                        .child(Input::new(&self.connect_db_input).small()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("User"),
+                                        )
+                                        .child(Input::new(&self.connect_user_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Password"),
+                                        )
+                                        .child(Input::new(&self.connect_password_input).small()),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .w_full()
@@ -4907,173 +5337,390 @@ impl OpenGripWorkspace {
                     .py_2()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No tables found in this database."),
+                    .child("No database objects found."),
             );
         } else {
-            for schema in &self.schemas {
-                let mut table_rows = v_flex().w_full().gap_0p5();
-                for table in &schema.tables {
-                    let qname = table.qualified_name();
-                    let expanded = self.expanded_tables.contains(&qname);
-                    let selected = self.selected_table.as_deref() == Some(qname.as_str());
-                    let table_for_preview = table.clone();
-                    let table_for_dblclick = table.clone();
-                    let table_for_ddl = table.clone();
-                    let qname_for_toggle = qname.clone();
+            // Focus on active_schema when chosen in the top bar (or show all schemas when "All Schemas" is selected)
+            let visible_schemas: Vec<&SchemaInfo> = match &self.active_schema {
+                Some(active) if self.schemas.len() > 1 => {
+                    let matched: Vec<&SchemaInfo> = self
+                        .schemas
+                        .iter()
+                        .filter(|s| s.name.eq_ignore_ascii_case(active))
+                        .collect();
+                    if matched.is_empty() {
+                        self.schemas.iter().collect()
+                    } else {
+                        matched
+                    }
+                }
+                _ => self.schemas.iter().collect(),
+            };
 
-                    let row_meta = table
-                        .row_estimate
-                        .map(|n| format!("{n}"))
-                        .unwrap_or_else(|| table.kind.badge().to_string());
+            for schema in visible_schemas {
+                let schema_key = format!("schema:{}", schema.name);
+                let schema_expanded = self.expanded_tables.contains(&schema_key);
+                let schema_key_toggle = schema_key.clone();
 
-                    let mut table_block = v_flex().w_full().child(
+                let tables: Vec<&TableInfo> = schema
+                    .tables
+                    .iter()
+                    .filter(|t| t.kind == TableKind::Table)
+                    .collect();
+                let views: Vec<&TableInfo> = schema
+                    .tables
+                    .iter()
+                    .filter(|t| t.kind != TableKind::Table)
+                    .collect();
+
+                let mut schema_block = v_flex().w_full().gap_0p5().child(
+                    h_flex()
+                        .id(SharedString::from(format!("schema-hdr-{}", schema.name)))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            if !ws.expanded_tables.remove(&schema_key_toggle) {
+                                ws.expanded_tables.insert(schema_key_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if schema_expanded { "▾" } else { "▸" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(schema.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{} obj",
+                                    schema.tables.len()
+                                        + schema.routines.len()
+                                        + schema.sequences.len()
+                                )),
+                        ),
+                );
+
+                if schema_expanded {
+                    let mut folder_list = v_flex().w_full().pl_2().gap_0p5();
+
+                    // 1. Tables folder
+                    let tables_folder_key = format!("folder:{}:tables", schema.name);
+                    let tables_expanded = self.expanded_tables.contains(&tables_folder_key);
+                    let tables_key_toggle = tables_folder_key.clone();
+                    let mut tables_folder = v_flex().w_full().child(
                         h_flex()
-                            .id(SharedString::from(format!("tbl-{qname}")))
+                            .id(SharedString::from(format!("fld-tbl-{}", schema.name)))
                             .w_full()
-                            .px_2()
-                            .py_1()
+                            .px_1p5()
+                            .py_0p5()
                             .rounded_md()
                             .items_center()
                             .justify_between()
-                            .gap_1()
                             .cursor_pointer()
-                            .when(selected, |el| el.bg(cx.theme().sidebar_accent))
                             .hover(|s| s.bg(cx.theme().list_hover))
-                            .on_click(cx.listener(move |ws, ev: &ClickEvent, _, cx| {
-                                if ev.click_count() >= 2 {
-                                    ws.quick_select_table_into_result(&table_for_dblclick, cx);
-                                } else {
-                                    if !ws.expanded_tables.remove(&qname_for_toggle) {
-                                        ws.expanded_tables.insert(qname_for_toggle.clone());
-                                    }
-                                    cx.notify();
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if !ws.expanded_tables.remove(&tables_key_toggle) {
+                                    ws.expanded_tables.insert(tables_key_toggle.clone());
                                 }
+                                cx.notify();
                             }))
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .gap_1()
                                     .items_center()
-                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(if expanded { "▾" } else { "▸" }),
+                                            .child(if tables_expanded { "▾" } else { "▸" }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(table.name.clone()),
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Tables"),
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(row_meta),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("ddl-{qname}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("DDL")
-                                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                                ws.open_ddl_modal(
-                                                    table_for_ddl.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("preview-{qname}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("▶")
-                                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                                ws.preview_table(&table_for_preview, window, cx);
-                                            })),
-                                    ),
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{}", tables.len())),
                             ),
                     );
+                    if tables_expanded {
+                        let mut rows = v_flex().w_full().pl_2().gap_0p5();
+                        for table in tables {
+                            rows = rows.child(self.render_sidebar_table_node(table, cx));
+                        }
+                        tables_folder = tables_folder.child(rows);
+                    }
+                    folder_list = folder_list.child(tables_folder);
 
-                    if expanded {
-                        let mut cols_list = v_flex().w_full().pl_5().pr_2().py_0p5().gap_0p5();
-                        for col in &table.columns {
-                            let is_fk = table.foreign_key_for_column(&col.name).is_some();
-                            cols_list = cols_list.child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .overflow_hidden()
-                                            .when(col.is_primary_key, |this| {
-                                                this.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(cx.theme().warning)
-                                                        .child("PK"),
-                                                )
-                                            })
-                                            .when(is_fk, |this| {
-                                                this.child(
+                    // 2. Views folder (if any views / materialized views)
+                    if !views.is_empty() {
+                        let views_folder_key = format!("folder:{}:views", schema.name);
+                        let views_expanded = self.expanded_tables.contains(&views_folder_key);
+                        let views_key_toggle = views_folder_key.clone();
+                        let mut views_folder = v_flex().w_full().child(
+                            h_flex()
+                                .id(SharedString::from(format!("fld-view-{}", schema.name)))
+                                .w_full()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    if !ws.expanded_tables.remove(&views_key_toggle) {
+                                        ws.expanded_tables.insert(views_key_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(if views_expanded { "▾" } else { "▸" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Views"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{}", views.len())),
+                                ),
+                        );
+                        if views_expanded {
+                            let mut rows = v_flex().w_full().pl_2().gap_0p5();
+                            for view in views {
+                                rows = rows.child(self.render_sidebar_table_node(view, cx));
+                            }
+                            views_folder = views_folder.child(rows);
+                        }
+                        folder_list = folder_list.child(views_folder);
+                    }
+
+                    // 3. Functions & Procedures folder
+                    if !schema.routines.is_empty() {
+                        let r_key = format!("folder:{}:routines", schema.name);
+                        let r_expanded = self.expanded_tables.contains(&r_key);
+                        let r_toggle = r_key.clone();
+                        let mut r_folder = v_flex().w_full().child(
+                            h_flex()
+                                .id(SharedString::from(format!("fld-rout-{}", schema.name)))
+                                .w_full()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    if !ws.expanded_tables.remove(&r_toggle) {
+                                        ws.expanded_tables.insert(r_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(if r_expanded { "▾" } else { "▸" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Routines"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{}", schema.routines.len())),
+                                ),
+                        );
+                        if r_expanded {
+                            let mut list = v_flex().w_full().pl_4().pr_1().gap_0p5();
+                            for r in &schema.routines {
+                                let badge = if r.kind.eq_ignore_ascii_case("PROCEDURE") {
+                                    "PROC"
+                                } else {
+                                    "FN"
+                                };
+                                let ret = r.return_type.clone().unwrap_or_default();
+                                list = list.child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_1()
+                                        .py_0p5()
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(cx.theme().info)
-                                                        .child("FK"),
+                                                        .child(badge),
                                                 )
-                                            })
-                                            .child(
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{}({})",
+                                                            r.name, r.arguments
+                                                        )),
+                                                ),
+                                        )
+                                        .when(!ret.is_empty(), |row| {
+                                            row.child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(cx.theme().foreground)
+                                                    .text_color(cx.theme().muted_foreground)
                                                     .truncate()
-                                                    .child(col.name.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(col.data_type.to_lowercase()),
-                                    ),
-                            );
+                                                    .child(ret),
+                                            )
+                                        }),
+                                );
+                            }
+                            r_folder = r_folder.child(list);
                         }
-                        table_block = table_block.child(cols_list);
+                        folder_list = folder_list.child(r_folder);
                     }
 
-                    table_rows = table_rows.child(table_block);
+                    // 4. Sequences folder
+                    if !schema.sequences.is_empty() {
+                        let s_key = format!("folder:{}:sequences", schema.name);
+                        let s_expanded = self.expanded_tables.contains(&s_key);
+                        let s_toggle = s_key.clone();
+                        let mut s_folder = v_flex().w_full().child(
+                            h_flex()
+                                .id(SharedString::from(format!("fld-seq-{}", schema.name)))
+                                .w_full()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    if !ws.expanded_tables.remove(&s_toggle) {
+                                        ws.expanded_tables.insert(s_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(if s_expanded { "▾" } else { "▸" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Sequences"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{}", schema.sequences.len())),
+                                ),
+                        );
+                        if s_expanded {
+                            let mut list = v_flex().w_full().pl_4().pr_1().gap_0p5();
+                            for seq in &schema.sequences {
+                                list = list.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .items_center()
+                                        .py_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().warning)
+                                                .child("SEQ"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(seq.name.clone()),
+                                        ),
+                                );
+                            }
+                            s_folder = s_folder.child(list);
+                        }
+                        folder_list = folder_list.child(s_folder);
+                    }
+
+                    schema_block = schema_block.child(folder_list);
                 }
 
-                schema_tree = schema_tree.child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(
-                            div()
-                                .px_2()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("SCHEMA · {}", schema.name)),
-                        )
-                        .child(table_rows),
-                );
+                schema_tree = schema_tree.child(schema_block);
             }
         }
 
@@ -5144,13 +5791,27 @@ impl OpenGripWorkspace {
                                     .child("CONNECTIONS"),
                             )
                             .child(
-                                Button::new("new-connection-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("+ New")
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.open_new_connection_modal(window, cx);
-                                    })),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("transfer-connections-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("⇅")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.open_transfer_modal(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("new-connection-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("+ New")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.open_new_connection_modal(window, cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .child(conn_list),
@@ -8024,6 +8685,1236 @@ impl OpenGripWorkspace {
                     .child(notice),
             )
     }
+    fn render_sidebar_table_node(
+        &self,
+        table: &TableInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let qname = table.qualified_name();
+        let node_key = format!("tbl:{qname}");
+        let cols_key = format!("tbl:{qname}:cols");
+        let keys_key = format!("tbl:{qname}:keys");
+        let idx_key = format!("tbl:{qname}:idx");
+        let trg_key = format!("tbl:{qname}:trg");
+
+        let expanded = self.expanded_tables.contains(&node_key);
+        let selected = self.selected_table.as_deref() == Some(qname.as_str());
+        let table_for_preview = table.clone();
+        let table_for_dblclick = table.clone();
+        let table_for_ddl = table.clone();
+        let node_key_toggle = node_key.clone();
+        let cols_key_auto = cols_key.clone();
+
+        let row_meta = table
+            .row_estimate
+            .map(|n| format!("{n}"))
+            .unwrap_or_else(|| table.kind.badge().to_string());
+
+        let mut table_block = v_flex().w_full().child(
+            h_flex()
+                .id(SharedString::from(format!("tbl-{qname}")))
+                .w_full()
+                .px_1p5()
+                .py_1()
+                .rounded_md()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .cursor_pointer()
+                .when(selected, |el| el.bg(cx.theme().sidebar_accent))
+                .hover(|s| s.bg(cx.theme().list_hover))
+                .on_click(cx.listener(move |ws, ev: &ClickEvent, _, cx| {
+                    if ev.click_count() >= 2 {
+                        ws.quick_select_table_into_result(&table_for_dblclick, cx);
+                    } else {
+                        if !ws.expanded_tables.remove(&node_key_toggle) {
+                            ws.expanded_tables.insert(node_key_toggle.clone());
+                            ws.expanded_tables.insert(cols_key_auto.clone());
+                        }
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if expanded { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(table.name.clone()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(row_meta),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("ddl-{qname}")))
+                                .ghost()
+                                .xsmall()
+                                .label("DDL")
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.open_ddl_modal(table_for_ddl.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("preview-{qname}")))
+                                .ghost()
+                                .xsmall()
+                                .label("▶")
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.preview_table(&table_for_preview, window, cx);
+                                })),
+                        ),
+                ),
+        );
+
+        if expanded {
+            let mut sub = v_flex().w_full().pl_3().pr_1().py_0p5().gap_0p5();
+
+            // Subfolder 1: Columns
+            let cols_expanded = self.expanded_tables.contains(&cols_key);
+            let cols_toggle = cols_key.clone();
+            let mut cols_group = v_flex().w_full().child(
+                h_flex()
+                    .id(SharedString::from(format!("sub-cols-{qname}")))
+                    .w_full()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        if !ws.expanded_tables.remove(&cols_toggle) {
+                            ws.expanded_tables.insert(cols_toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if cols_expanded { "▾" } else { "▸" }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Columns"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{}", table.columns.len())),
+                    ),
+            );
+            if cols_expanded {
+                let mut cols_list = v_flex().w_full().pl_3().gap_0p5();
+                for col in &table.columns {
+                    let is_fk = table.foreign_key_for_column(&col.name).is_some();
+                    cols_list = cols_list.child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .when(col.is_primary_key, |this| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().warning)
+                                                .child("PK"),
+                                        )
+                                    })
+                                    .when(is_fk, |this| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().info)
+                                                .child("FK"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(col.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(col.data_type.to_lowercase()),
+                            ),
+                    );
+                }
+                cols_group = cols_group.child(cols_list);
+            }
+            sub = sub.child(cols_group);
+
+            // Subfolder 2: Keys (Primary + Foreign Keys)
+            let pk_cols: Vec<&str> = table
+                .columns
+                .iter()
+                .filter(|c| c.is_primary_key)
+                .map(|c| c.name.as_str())
+                .collect();
+            let key_count = usize::from(!pk_cols.is_empty()) + table.foreign_keys.len();
+            if key_count > 0 {
+                let keys_expanded = self.expanded_tables.contains(&keys_key);
+                let keys_toggle = keys_key.clone();
+                let mut keys_group = v_flex().w_full().child(
+                    h_flex()
+                        .id(SharedString::from(format!("sub-keys-{qname}")))
+                        .w_full()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            if !ws.expanded_tables.remove(&keys_toggle) {
+                                ws.expanded_tables.insert(keys_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if keys_expanded { "▾" } else { "▸" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Keys"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{key_count}")),
+                        ),
+                );
+                if keys_expanded {
+                    let mut list = v_flex().w_full().pl_3().gap_0p5();
+                    if !pk_cols.is_empty() {
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().warning)
+                                        .child("PK"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(format!("({})", pk_cols.join(", "))),
+                                ),
+                        );
+                    }
+                    for fk in &table.foreign_keys {
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().info)
+                                        .child("FK"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} → {}.{}",
+                                            fk.column, fk.target_table, fk.target_column
+                                        )),
+                                ),
+                        );
+                    }
+                    keys_group = keys_group.child(list);
+                }
+                sub = sub.child(keys_group);
+            }
+
+            // Subfolder 3: Indexes
+            if !table.indexes.is_empty() {
+                let idx_expanded = self.expanded_tables.contains(&idx_key);
+                let idx_toggle = idx_key.clone();
+                let mut idx_group = v_flex().w_full().child(
+                    h_flex()
+                        .id(SharedString::from(format!("sub-idx-{qname}")))
+                        .w_full()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            if !ws.expanded_tables.remove(&idx_toggle) {
+                                ws.expanded_tables.insert(idx_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if idx_expanded { "▾" } else { "▸" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Indexes"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{}", table.indexes.len())),
+                        ),
+                );
+                if idx_expanded {
+                    let mut list = v_flex().w_full().pl_3().gap_0p5();
+                    for ix in &table.indexes {
+                        let badge = if ix.is_primary {
+                            "PK"
+                        } else if ix.is_unique {
+                            "UQ"
+                        } else {
+                            "IX"
+                        };
+                        let cols_str = if ix.columns.is_empty() {
+                            String::new()
+                        } else {
+                            format!("({})", ix.columns.join(", "))
+                        };
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if ix.is_primary {
+                                                    cx.theme().warning
+                                                } else if ix.is_unique {
+                                                    cx.theme().success
+                                                } else {
+                                                    cx.theme().info
+                                                })
+                                                .child(badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(ix.name.clone()),
+                                        ),
+                                )
+                                .when(!cols_str.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(cols_str),
+                                    )
+                                }),
+                        );
+                    }
+                    idx_group = idx_group.child(list);
+                }
+                sub = sub.child(idx_group);
+            }
+
+            // Subfolder 4: Triggers
+            if !table.triggers.is_empty() {
+                let trg_expanded = self.expanded_tables.contains(&trg_key);
+                let trg_toggle = trg_key.clone();
+                let mut trg_group = v_flex().w_full().child(
+                    h_flex()
+                        .id(SharedString::from(format!("sub-trg-{qname}")))
+                        .w_full()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            if !ws.expanded_tables.remove(&trg_toggle) {
+                                ws.expanded_tables.insert(trg_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if trg_expanded { "▾" } else { "▸" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Triggers"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{}", table.triggers.len())),
+                        ),
+                );
+                if trg_expanded {
+                    let mut list = v_flex().w_full().pl_3().gap_0p5();
+                    for trg in &table.triggers {
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cx.theme().warning)
+                                                .child("TRG"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(trg.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(format!("{} {}", trg.timing, trg.event)),
+                                ),
+                        );
+                    }
+                    trg_group = trg_group.child(list);
+                }
+                sub = sub.child(trg_group);
+            }
+
+            table_block = table_block.child(sub);
+        }
+
+        table_block
+    }
+
+    fn render_schema_dropdown(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_w = px(250.);
+        let menu_left = pos.x.max(px(12.));
+        let menu_top = (pos.y + px(14.)).max(px(44.));
+
+        let all_selected = self.active_schema.is_none();
+        let mut menu = v_flex()
+            .id("schema-dropdown-card")
+            .absolute()
+            .left(menu_left)
+            .top(menu_top)
+            .w(menu_w)
+            .max_h(px(360.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("ACTIVE SCHEMA (SESSION + EXPLORER)"),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("schema-opt-all")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(all_selected, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.select_active_schema(None, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if all_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(cx.theme().foreground)
+                            .child(format!("All Schemas ({})", self.schemas.len())),
+                    )
+                    .when(all_selected, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().primary)
+                                .child("✓"),
+                        )
+                    }),
+            );
+
+        for schema in &self.schemas {
+            let name = schema.name.clone();
+            let is_active = self
+                .active_schema
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&name));
+            let obj_summary = format!(
+                "{} tbl",
+                schema
+                    .tables
+                    .iter()
+                    .filter(|t| t.kind == TableKind::Table)
+                    .count()
+            );
+            let name_for_click = name.clone();
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("schema-opt-{name}")))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.select_active_schema(Some(name_for_click.clone()), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(name),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(obj_summary),
+                            )
+                            .when(is_active, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().primary)
+                                        .child("✓"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        div()
+            .id("schema-dropdown-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.schema_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.schema_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    fn open_transfer_modal(&mut self, cx: &mut Context<Self>) {
+        self.detected_datagrip_dirs = detect_datagrip_dirs();
+        self.transfer_status = None;
+        self.show_transfer_modal = true;
+        cx.notify();
+    }
+
+    fn exportable_connections(&self) -> Vec<ConnectionConfig> {
+        self.connections
+            .iter()
+            .filter(|e| !e.is_demo)
+            .map(|e| e.config.clone())
+            .collect()
+    }
+
+    fn export_connections_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let configs = self.exportable_connections();
+        if configs.is_empty() {
+            self.transfer_status = Some(Err("No saved connections to export yet.".to_string()));
+            cx.notify();
+            return;
+        }
+        let json = match export_connections_json(&configs) {
+            Ok(j) => j,
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("Export failed: {err}")));
+                cx.notify();
+                return;
+            }
+        };
+        let count = configs.len();
+        let default_dir = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Desktop"))
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.scripts_dir.clone());
+        let rx = cx.prompt_for_new_path(&default_dir, Some("opengrip-connections.json"));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_res = std::fs::write(&path, &json);
+            let _ = this.update(cx, |ws, cx| {
+                match write_res {
+                    Ok(()) => {
+                        let msg = format!(
+                            "Exported {count} connection(s) (passwords redacted) to {}",
+                            path.display()
+                        );
+                        ws.transfer_status = Some(Ok(msg.clone()));
+                        ws.status_notice = Some(msg);
+                    }
+                    Err(err) => {
+                        ws.transfer_status =
+                            Some(Err(format!("Failed to write export file: {err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_connections_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let configs = self.exportable_connections();
+        if configs.is_empty() {
+            self.transfer_status = Some(Err("No saved connections to copy yet.".to_string()));
+            cx.notify();
+            return;
+        }
+        match export_connections_json(&configs) {
+            Ok(json) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                let msg = format!(
+                    "Copied {} connection(s) as JSON to clipboard (passwords redacted)",
+                    configs.len()
+                );
+                self.transfer_status = Some(Ok(msg.clone()));
+                self.status_notice = Some(msg);
+            }
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("Export failed: {err}")));
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_imported_connections(
+        &mut self,
+        imported: Vec<ConnectionConfig>,
+        imported_consoles: Vec<SavedConsole>,
+        source_label: &str,
+        skipped: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut added_conns = 0usize;
+        for cfg in imported {
+            if let Err(err) = self.store.save_connection(&cfg) {
+                tracing::warn!("Failed to persist imported connection {}: {err}", cfg.name);
+            }
+            self.connections.push(ConnectionEntry {
+                config: cfg,
+                driver: None,
+                is_demo: false,
+                auto_commit: true,
+                in_transaction: false,
+                uncommitted_changes: 0,
+            });
+            added_conns += 1;
+        }
+
+        let mut added_consoles = 0usize;
+        for console in imported_consoles {
+            if let Err(err) = self.store.save_console(&console) {
+                tracing::warn!(
+                    "Failed to persist imported console {}: {err}",
+                    console.title
+                );
+            }
+            let mut tab = QueryTab::new(
+                console.title.clone(),
+                TabKind::Console,
+                console.connection_id,
+                console.sql,
+                console.file_path,
+                None,
+                self.sql_lsp.clone(),
+                window,
+                cx,
+            );
+            tab.id = console.id;
+            if console.is_active || !self.active_tab_by_conn.contains_key(&console.connection_id) {
+                self.active_tab_by_conn
+                    .insert(console.connection_id, tab.id);
+            }
+            self.tabs.push(tab);
+            let new_idx = self.tabs.len() - 1;
+            self.subscribe_tab_events(new_idx, window, cx);
+            added_consoles += 1;
+        }
+
+        let skip_note = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(" · skipped {}", skipped.len())
+        };
+        let console_note = if added_consoles > 0 {
+            format!(" and {added_consoles} console(s)")
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "Imported {added_conns} connection(s){console_note} from {source_label}{skip_note}"
+        );
+        self.transfer_status = Some(Ok(msg.clone()));
+        self.status_notice = Some(msg);
+        cx.notify();
+    }
+
+    fn import_connections_from_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select OpenGrip Connections JSON".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read_res = std::fs::read_to_string(&path);
+            let _ = this.update_in(cx, |ws, window, cx| match read_res {
+                Ok(raw) => {
+                    let existing: HashSet<Uuid> =
+                        ws.connections.iter().map(|c| c.config.id).collect();
+                    match import_connections_json(&raw, &existing) {
+                        Ok(list) => {
+                            let label = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "JSON file".to_string());
+                            ws.apply_imported_connections(
+                                list,
+                                Vec::new(),
+                                &label,
+                                &[],
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            ws.transfer_status = Some(Err(format!("Import failed: {err}")));
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    ws.transfer_status = Some(Err(format!("Failed to read file: {err}")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn import_connections_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.transfer_status = Some(Err("Clipboard does not contain text JSON.".to_string()));
+            cx.notify();
+            return;
+        };
+        let existing: HashSet<Uuid> = self.connections.iter().map(|c| c.config.id).collect();
+        match import_connections_json(&raw, &existing) {
+            Ok(list) => {
+                self.apply_imported_connections(list, Vec::new(), "clipboard", &[], window, cx);
+            }
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("Clipboard import failed: {err}")));
+                cx.notify();
+            }
+        }
+    }
+
+    fn import_datagrip_from_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match import_from_datagrip_path(&path) {
+            Ok(res) => {
+                if res.connections.is_empty() && res.consoles.is_empty() {
+                    let detail = if res.skipped.is_empty() {
+                        "No supported connections found in dataSources.xml.".to_string()
+                    } else {
+                        format!(
+                            "No supported connections imported (skipped: {})",
+                            res.skipped.join("; ")
+                        )
+                    };
+                    self.transfer_status = Some(Err(detail));
+                    cx.notify();
+                    return;
+                }
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "DataGrip".to_string());
+                self.apply_imported_connections(
+                    res.connections,
+                    res.consoles,
+                    &format!("DataGrip ({label})"),
+                    &res.skipped,
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("DataGrip import failed: {err}")));
+                cx.notify();
+            }
+        }
+    }
+
+    fn browse_and_import_datagrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select DataGrip dataSources.xml or DataGrip Config Folder".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.import_datagrip_from_path(path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn render_transfer_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let exportable_count = self.exportable_connections().len();
+
+        let mut dg_list = v_flex().w_full().gap_1p5();
+        if self.detected_datagrip_dirs.is_empty() {
+            dg_list = dg_list.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No local JetBrains DataGrip config directories auto-detected — browse for dataSources.xml or a DataGrip folder below."),
+            );
+        } else {
+            for detected in &self.detected_datagrip_dirs {
+                let path_for_import = detected.path.clone();
+                let meta = format!(
+                    "{} dataSources.xml{}",
+                    detected.data_sources_count,
+                    if detected.consoles_dir_exists {
+                        " · consoles folder found"
+                    } else {
+                        ""
+                    }
+                );
+                dg_list = dg_list.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(detected.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(meta),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("imp-dg-{}", detected.label)))
+                                .primary()
+                                .xsmall()
+                                .label("Import")
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.import_datagrip_from_path(
+                                        path_for_import.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+            }
+        }
+
+        let card = v_flex()
+            .id("transfer-modal-card")
+            .w(px(620.))
+            .rounded_lg()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Import / Export Connections & DataGrip Migration"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Share connections via JSON or clipboard, or import DataGrip data sources + SQL consoles"),
+                            ),
+                    )
+                    .child(
+                        Button::new("close-transfer-modal")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_transfer_modal = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3p5()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "Export Saved Connections ({exportable_count})"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Passwords and SSH secrets are always redacted and never exported."),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("export-conns-file")
+                                            .secondary()
+                                            .small()
+                                            .label("Export to JSON File...")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.export_connections_to_file(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("export-conns-clip")
+                                            .secondary()
+                                            .small()
+                                            .label("Copy JSON to Clipboard")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.copy_connections_to_clipboard(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Import Connections (OpenGrip JSON)"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("import-conns-file")
+                                            .secondary()
+                                            .small()
+                                            .label("Import from JSON File...")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.import_connections_from_file(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("import-conns-clip")
+                                            .secondary()
+                                            .small()
+                                            .label("Import from Clipboard")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.import_connections_from_clipboard(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Import from JetBrains DataGrip (Connections + Consoles)"),
+                            )
+                            .child(dg_list)
+                            .child(
+                                h_flex().gap_2().child(
+                                    Button::new("browse-datagrip")
+                                        .primary()
+                                        .small()
+                                        .label("Choose dataSources.xml or DataGrip Folder...")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.browse_and_import_datagrip(window, cx);
+                                        })),
+                                ),
+                            ),
+                    )
+                    .when_some(self.transfer_status.clone(), |this, status| {
+                        let (bg, fg, msg) = match status {
+                            Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
+                            Err(e) => (cx.theme().danger.opacity(0.15), cx.theme().danger, e),
+                        };
+                        this.child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(bg)
+                                .text_xs()
+                                .text_color(fg)
+                                .child(msg),
+                        )
+                    }),
+            );
+
+        div()
+            .id("transfer-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(cx.theme().overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_transfer_modal = false;
+                cx.notify();
+            }))
+            .child(card)
+    }
 }
 
 impl Focusable for OpenGripWorkspace {
@@ -8083,11 +9974,17 @@ impl Render for OpenGripWorkspace {
             }))
             .on_action(cx.listener(|ws, _: &RefreshSchema, _, cx| ws.refresh_schema(cx)))
             .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
-                if ws.copy_format_menu_pos.is_some() {
+                if ws.schema_dropdown_pos.is_some() {
+                    ws.schema_dropdown_pos = None;
+                    cx.notify();
+                } else if ws.copy_format_menu_pos.is_some() {
                     ws.copy_format_menu_pos = None;
                     cx.notify();
                 } else if ws.conn_context_menu.is_some() {
                     ws.conn_context_menu = None;
+                    cx.notify();
+                } else if ws.show_transfer_modal {
+                    ws.show_transfer_modal = false;
                     cx.notify();
                 } else if ws.show_export_modal {
                     ws.show_export_modal = false;
@@ -8205,11 +10102,17 @@ impl Render for OpenGripWorkspace {
             .when(self.show_export_modal, |this| {
                 this.child(self.render_export_modal(cx))
             })
+            .when(self.show_transfer_modal, |this| {
+                this.child(self.render_transfer_modal(cx))
+            })
             .when_some(self.conn_context_menu, |this, (conn_id, pos)| {
                 this.child(self.render_connection_context_menu(conn_id, pos, cx))
             })
             .when_some(self.copy_format_menu_pos, |this, pos| {
                 this.child(self.render_copy_format_menu(pos, cx))
+            })
+            .when_some(self.schema_dropdown_pos, |this, pos| {
+                this.child(self.render_schema_dropdown(pos, cx))
             })
     }
 }

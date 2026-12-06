@@ -57,7 +57,9 @@ impl CompletionProvider for SqlLspProvider {
                     CompletionKind::View => CompletionItemKind::INTERFACE,
                     CompletionKind::Schema => CompletionItemKind::MODULE,
                     CompletionKind::Cte => CompletionItemKind::STRUCT,
-                    CompletionKind::JoinSnippet => CompletionItemKind::SNIPPET,
+                    CompletionKind::JoinSnippet | CompletionKind::InsertSnippet => {
+                        CompletionItemKind::SNIPPET
+                    }
                     CompletionKind::Function => CompletionItemKind::FUNCTION,
                     CompletionKind::Keyword => CompletionItemKind::KEYWORD,
                 };
@@ -88,6 +90,8 @@ impl CompletionProvider for SqlLspProvider {
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         new_text == "."
             || new_text == " "
+            || new_text == "("
+            || new_text == ","
             || new_text
                 .chars()
                 .next()

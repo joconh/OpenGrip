@@ -54,6 +54,7 @@ pub enum PaletteAction {
     OpenDiffPreview,
     OpenInsertRow,
     OpenExportDialog,
+    OpenTransferConnections,
     CopySelection,
     ExportFile(ExportFormat),
     ImportCsv,
@@ -205,6 +206,14 @@ pub fn build_palette_items(
         subtitle: "Save current tab to a .sql file".to_string(),
         shortcut: Some("⌘S"),
         action: PaletteAction::SaveScript,
+    });
+    candidates.push(PaletteItem {
+        category: "IMPORT",
+        title: "Import / Export Connections (JSON & DataGrip)".to_string(),
+        subtitle: "Export/import connections via file or clipboard, or import from DataGrip"
+            .to_string(),
+        shortcut: None,
+        action: PaletteAction::OpenTransferConnections,
     });
     candidates.push(PaletteItem {
         category: "ACTION",

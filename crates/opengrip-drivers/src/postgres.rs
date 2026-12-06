@@ -3,8 +3,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
-    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, SslMode,
-    TableInfo, TableKind,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo,
+    SchemaInfo, SequenceInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident,
 };
 use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
@@ -305,6 +305,122 @@ impl DatabaseDriver for PostgresDriver {
                 });
         }
 
+        let idx_rows = self
+            .client
+            .query(
+                "SELECT n.nspname, t.relname, ic.relname, i.indisunique, i.indisprimary, a.attname
+                 FROM pg_index i
+                 JOIN pg_class t ON t.oid = i.indrelid
+                 JOIN pg_class ic ON ic.oid = i.indexrelid
+                 JOIN pg_namespace n ON n.oid = t.relnamespace
+                 JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
+                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+                 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY n.nspname, t.relname, ic.relname, k.ord",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut idxs_by_table: BTreeMap<(String, String), Vec<IndexInfo>> = BTreeMap::new();
+        for row in idx_rows {
+            let schema: String = row.get(0);
+            let table: String = row.get(1);
+            let idx_name: String = row.get(2);
+            let is_unique: bool = row.get(3);
+            let is_primary: bool = row.get(4);
+            let col_name: String = row.get(5);
+            let entry = idxs_by_table.entry((schema, table)).or_default();
+            if let Some(existing) = entry.iter_mut().find(|ix| ix.name == idx_name) {
+                existing.columns.push(col_name);
+            } else {
+                entry.push(IndexInfo {
+                    name: idx_name,
+                    columns: vec![col_name],
+                    is_unique,
+                    is_primary,
+                });
+            }
+        }
+
+        let trg_rows = self
+            .client
+            .query(
+                "SELECT trigger_schema, event_object_table, trigger_name, action_timing, event_manipulation
+                 FROM information_schema.triggers
+                 WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY trigger_schema, event_object_table, trigger_name",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut trgs_by_table: BTreeMap<(String, String), Vec<TriggerInfo>> = BTreeMap::new();
+        for row in trg_rows {
+            let schema: String = row.get(0);
+            let table: String = row.get(1);
+            trgs_by_table
+                .entry((schema, table))
+                .or_default()
+                .push(TriggerInfo {
+                    name: row.get(2),
+                    timing: row.get(3),
+                    event: row.get(4),
+                });
+        }
+
+        let routine_rows = self
+            .client
+            .query(
+                "SELECT n.nspname, p.proname,
+                        CASE WHEN p.prokind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
+                        pg_catalog.pg_get_function_result(p.oid),
+                        pg_catalog.pg_get_function_identity_arguments(p.oid)
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                   AND p.prokind IN ('f', 'p')
+                 ORDER BY n.nspname, p.proname",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut routines_by_schema: BTreeMap<String, Vec<RoutineInfo>> = BTreeMap::new();
+        for row in routine_rows {
+            let schema: String = row.get(0);
+            routines_by_schema
+                .entry(schema)
+                .or_default()
+                .push(RoutineInfo {
+                    name: row.get(1),
+                    kind: row.get(2),
+                    return_type: row.get(3),
+                    arguments: row.get(4),
+                });
+        }
+
+        let seq_rows = self
+            .client
+            .query(
+                "SELECT sequence_schema, sequence_name
+                 FROM information_schema.sequences
+                 WHERE sequence_schema NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY sequence_schema, sequence_name",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut seqs_by_schema: BTreeMap<String, Vec<SequenceInfo>> = BTreeMap::new();
+        for row in seq_rows {
+            let schema: String = row.get(0);
+            seqs_by_schema
+                .entry(schema)
+                .or_default()
+                .push(SequenceInfo { name: row.get(1) });
+        }
+
         let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
         for row in tables_rows {
             let schema: String = row.get(0);
@@ -321,6 +437,12 @@ impl DatabaseDriver for PostgresDriver {
             let foreign_keys = fks_by_table
                 .remove(&(schema.clone(), name.clone()))
                 .unwrap_or_default();
+            let indexes = idxs_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            let triggers = trgs_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
 
             schemas.entry(schema.clone()).or_default().push(TableInfo {
                 schema,
@@ -328,14 +450,40 @@ impl DatabaseDriver for PostgresDriver {
                 kind,
                 columns,
                 foreign_keys,
+                indexes,
+                triggers,
                 row_estimate: None,
             });
         }
 
+        for schema_name in routines_by_schema
+            .keys()
+            .chain(seqs_by_schema.keys())
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            schemas.entry(schema_name).or_default();
+        }
+
         Ok(schemas
             .into_iter()
-            .map(|(name, tables)| SchemaInfo { name, tables })
+            .map(|(name, tables)| SchemaInfo {
+                routines: routines_by_schema.remove(&name).unwrap_or_default(),
+                sequences: seqs_by_schema.remove(&name).unwrap_or_default(),
+                name,
+                tables,
+            })
             .collect())
+    }
+
+    async fn set_active_schema(&self, schema: &str) -> Result<(), DbError> {
+        let trimmed = schema.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let sql = format!("SET search_path TO {}", quote_ident(trimmed));
+        self.client.batch_execute(&sql).await.map_err(map_pg_err)?;
+        Ok(())
     }
 
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {

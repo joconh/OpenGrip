@@ -34,6 +34,214 @@ impl EngineKind {
             Self::Oracle => "Oracle",
         }
     }
+
+    pub fn is_file_based(&self) -> bool {
+        matches!(self, Self::Sqlite | Self::DuckDb)
+    }
+
+    pub fn default_port(&self) -> Option<u16> {
+        match self {
+            Self::Postgres => Some(5432),
+            Self::MySql => Some(3306),
+            Self::ClickHouse => Some(8123),
+            Self::Oracle => Some(1521),
+            Self::Sqlite | Self::DuckDb => None,
+        }
+    }
+
+    pub fn database_field_label(&self) -> &'static str {
+        match self {
+            Self::Oracle => "Service / SID",
+            _ => "Database",
+        }
+    }
+}
+
+/// Structured connection fields used by the DataGrip-style Add/Edit Connection dialog
+/// to keep Host / Port / Database / User / Password two-way synced with the URL field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredConnectionFields {
+    pub host: String,
+    pub port: String,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+    pub use_https: bool,
+}
+
+impl StructuredConnectionFields {
+    pub fn defaults_for(engine: EngineKind) -> Self {
+        match engine {
+            EngineKind::Postgres => Self {
+                host: "localhost".to_string(),
+                port: "5432".to_string(),
+                database: "postgres".to_string(),
+                user: whoami_default(),
+                password: String::new(),
+                use_https: false,
+            },
+            EngineKind::MySql => Self {
+                host: "localhost".to_string(),
+                port: "3306".to_string(),
+                database: "mysql".to_string(),
+                user: "root".to_string(),
+                password: String::new(),
+                use_https: false,
+            },
+            EngineKind::ClickHouse => Self {
+                host: "localhost".to_string(),
+                port: "8123".to_string(),
+                database: "default".to_string(),
+                user: "default".to_string(),
+                password: String::new(),
+                use_https: false,
+            },
+            EngineKind::Oracle => Self {
+                host: "localhost".to_string(),
+                port: "1521".to_string(),
+                database: "FREEPDB1".to_string(),
+                user: "system".to_string(),
+                password: String::new(),
+                use_https: false,
+            },
+            EngineKind::Sqlite | EngineKind::DuckDb => Self {
+                host: String::new(),
+                port: String::new(),
+                database: String::new(),
+                user: String::new(),
+                password: String::new(),
+                use_https: false,
+            },
+        }
+    }
+
+    pub fn from_config(cfg: &ConnectionConfig) -> Self {
+        match &cfg.target {
+            ConnectionTarget::Postgres {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            }
+            | ConnectionTarget::MySql {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } => Self {
+                host: host.clone(),
+                port: port.to_string(),
+                database: database.clone(),
+                user: user.clone(),
+                password: password.clone(),
+                use_https: false,
+            },
+            ConnectionTarget::Oracle {
+                host,
+                port,
+                service,
+                user,
+                password,
+            } => Self {
+                host: host.clone(),
+                port: port.to_string(),
+                database: service.clone(),
+                user: user.clone(),
+                password: password.clone(),
+                use_https: false,
+            },
+            ConnectionTarget::ClickHouse {
+                url,
+                database,
+                user,
+                password,
+            } => {
+                let (use_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+                    (true, r)
+                } else if let Some(r) = url.strip_prefix("http://") {
+                    (false, r)
+                } else {
+                    (false, url.as_str())
+                };
+                let rest = rest.trim_end_matches('/');
+                let (host, port) = match rest.rsplit_once(':') {
+                    Some((h, p)) => (h.to_string(), p.to_string()),
+                    None => (
+                        rest.to_string(),
+                        if use_https { "8443" } else { "8123" }.to_string(),
+                    ),
+                };
+                Self {
+                    host,
+                    port,
+                    database: database.clone(),
+                    user: user.clone(),
+                    password: password.clone(),
+                    use_https,
+                }
+            }
+            ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {
+                Self::defaults_for(cfg.engine())
+            }
+        }
+    }
+
+    pub fn from_url(engine: EngineKind, url: &str) -> Option<Self> {
+        let cfg = match engine {
+            EngineKind::Postgres => ConnectionConfig::from_postgres_uri("_", url).ok()?,
+            EngineKind::MySql => ConnectionConfig::from_mysql_uri("_", url).ok()?,
+            EngineKind::ClickHouse => ConnectionConfig::from_clickhouse_url("_", url).ok()?,
+            EngineKind::Oracle => ConnectionConfig::from_oracle_uri("_", url).ok()?,
+            EngineKind::Sqlite | EngineKind::DuckDb => return None,
+        };
+        Some(Self::from_config(&cfg))
+    }
+
+    pub fn to_url(&self, engine: EngineKind) -> String {
+        let host = if self.host.trim().is_empty() {
+            "localhost"
+        } else {
+            self.host.trim()
+        };
+        let port = if self.port.trim().is_empty() {
+            engine
+                .default_port()
+                .map(|p| p.to_string())
+                .unwrap_or_default()
+        } else {
+            self.port.trim().to_string()
+        };
+        let db = self.database.trim();
+        let user = self.user.trim();
+        let password = &self.password;
+        let auth = match (user.is_empty(), password.is_empty()) {
+            (true, _) => String::new(),
+            (false, true) => format!("{user}@"),
+            (false, false) => format!("{user}:{password}@"),
+        };
+        let scheme = match engine {
+            EngineKind::Postgres => "postgres",
+            EngineKind::MySql => "mysql",
+            EngineKind::Oracle => "oracle",
+            EngineKind::ClickHouse => {
+                if self.use_https {
+                    "https"
+                } else {
+                    "http"
+                }
+            }
+            EngineKind::Sqlite | EngineKind::DuckDb => return String::new(),
+        };
+        if db.is_empty() {
+            format!("{scheme}://{auth}{host}:{port}")
+        } else {
+            format!("{scheme}://{auth}{host}:{port}/{db}")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
