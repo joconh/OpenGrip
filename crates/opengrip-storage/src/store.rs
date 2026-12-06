@@ -39,7 +39,32 @@ CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS saved_consoles (
+    id TEXT PRIMARY KEY,
+    connection_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    sql TEXT NOT NULL,
+    file_path TEXT,
+    position INTEGER NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_consoles_conn
+    ON saved_consoles (connection_id, position ASC);
 "#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedConsole {
+    pub id: Uuid,
+    pub connection_id: Uuid,
+    pub title: String,
+    pub sql: String,
+    pub file_path: Option<PathBuf>,
+    pub position: usize,
+    pub is_active: bool,
+}
 
 pub struct WorkspaceStore {
     conn: Mutex<Connection>,
@@ -175,6 +200,10 @@ impl WorkspaceStore {
         )?;
         guard.execute(
             "DELETE FROM query_history WHERE connection_id = ?1",
+            params![id.to_string()],
+        )?;
+        guard.execute(
+            "DELETE FROM saved_consoles WHERE connection_id = ?1",
             params![id.to_string()],
         )?;
         let _ = self.secrets.delete_secret(&db_secret_account(id));
@@ -346,6 +375,128 @@ impl WorkspaceStore {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn save_console(&self, console: &SavedConsole) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        let now = Utc::now().to_rfc3339();
+        let file_path = console
+            .file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        guard.execute(
+            "INSERT INTO saved_consoles (id, connection_id, title, sql, file_path, position, is_active, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                connection_id = excluded.connection_id,
+                title = excluded.title,
+                sql = excluded.sql,
+                file_path = excluded.file_path,
+                position = excluded.position,
+                is_active = excluded.is_active,
+                updated_at = excluded.updated_at",
+            params![
+                console.id.to_string(),
+                console.connection_id.to_string(),
+                console.title,
+                console.sql,
+                file_path,
+                console.position as i64,
+                i64::from(console.is_active),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_consoles_for_connection(
+        &self,
+        connection_id: Uuid,
+        consoles: &[SavedConsole],
+    ) -> Result<()> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        let tx = guard.transaction()?;
+        tx.execute(
+            "DELETE FROM saved_consoles WHERE connection_id = ?1",
+            params![connection_id.to_string()],
+        )?;
+        let now = Utc::now().to_rfc3339();
+        for console in consoles {
+            let file_path = console
+                .file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            tx.execute(
+                "INSERT INTO saved_consoles (id, connection_id, title, sql, file_path, position, is_active, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    console.id.to_string(),
+                    console.connection_id.to_string(),
+                    console.title,
+                    console.sql,
+                    file_path,
+                    console.position as i64,
+                    i64::from(console.is_active),
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_consoles(&self, connection_id: Option<Uuid>) -> Result<Vec<SavedConsole>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SavedConsole> {
+            let id_str: String = row.get(0)?;
+            let conn_str: String = row.get(1)?;
+            let file_path_opt: Option<String> = row.get(4)?;
+            Ok(SavedConsole {
+                id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                connection_id: Uuid::parse_str(&conn_str).unwrap_or_else(|_| Uuid::nil()),
+                title: row.get(2)?,
+                sql: row.get(3)?,
+                file_path: file_path_opt.map(PathBuf::from),
+                position: row.get::<_, i64>(5)?.max(0) as usize,
+                is_active: row.get::<_, i64>(6)? != 0,
+            })
+        };
+
+        let mut results = Vec::new();
+        if let Some(cid) = connection_id {
+            let mut stmt = guard.prepare(
+                "SELECT id, connection_id, title, sql, file_path, position, is_active
+                 FROM saved_consoles
+                 WHERE connection_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map(params![cid.to_string()], map_row)?;
+            for row in rows {
+                results.push(row?);
+            }
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT id, connection_id, title, sql, file_path, position, is_active
+                 FROM saved_consoles
+                 ORDER BY connection_id ASC, position ASC",
+            )?;
+            let rows = stmt.query_map([], map_row)?;
+            for row in rows {
+                results.push(row?);
+            }
+        }
+
+        Ok(results)
     }
 
     fn hydrate_secrets(&self, cfg: &mut ConnectionConfig) -> Result<()> {
@@ -521,5 +672,76 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.list_history(Some(conn_b), None, 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn persists_and_restores_consoles_per_connection() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let tab_1 = Uuid::new_v4();
+        let tab_2 = Uuid::new_v4();
+        let tab_b = Uuid::new_v4();
+
+        store
+            .replace_consoles_for_connection(
+                conn_a,
+                &[
+                    SavedConsole {
+                        id: tab_1,
+                        connection_id: conn_a,
+                        title: "console-1.sql".to_string(),
+                        sql: "SELECT 1;".to_string(),
+                        file_path: None,
+                        position: 0,
+                        is_active: false,
+                    },
+                    SavedConsole {
+                        id: tab_2,
+                        connection_id: conn_a,
+                        title: "console-2.sql".to_string(),
+                        sql: "SELECT * FROM users;".to_string(),
+                        file_path: None,
+                        position: 1,
+                        is_active: true,
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .save_console(&SavedConsole {
+                id: tab_b,
+                connection_id: conn_b,
+                title: "console-1.sql".to_string(),
+                sql: "SELECT * FROM orders;".to_string(),
+                file_path: None,
+                position: 0,
+                is_active: true,
+            })
+            .unwrap();
+
+        let loaded_a = store.list_consoles(Some(conn_a)).unwrap();
+        assert_eq!(loaded_a.len(), 2);
+        assert_eq!(loaded_a[0].sql, "SELECT 1;");
+        assert_eq!(loaded_a[1].sql, "SELECT * FROM users;");
+        assert!(loaded_a[1].is_active);
+
+        let loaded_b = store.list_consoles(Some(conn_b)).unwrap();
+        assert_eq!(loaded_b.len(), 1);
+        assert_eq!(loaded_b[0].sql, "SELECT * FROM orders;");
+
+        store
+            .save_console(&SavedConsole {
+                id: tab_2,
+                connection_id: conn_a,
+                title: "console-2.sql".to_string(),
+                sql: "SELECT id FROM users;".to_string(),
+                file_path: None,
+                position: 1,
+                is_active: true,
+            })
+            .unwrap();
+        let updated_a = store.list_consoles(Some(conn_a)).unwrap();
+        assert_eq!(updated_a[1].sql, "SELECT id FROM users;");
     }
 }

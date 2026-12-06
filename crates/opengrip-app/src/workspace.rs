@@ -24,8 +24,8 @@ use opengrip_sql::{
     parse_explain_result, split_statements, statement_at_offset,
 };
 use opengrip_storage::{
-    NewHistoryEntry, QueryHistoryEntry, SavedScript, WorkspaceStore, default_scripts_dir,
-    list_scripts, read_script, write_script,
+    NewHistoryEntry, QueryHistoryEntry, SavedConsole, SavedScript, WorkspaceStore,
+    default_scripts_dir, list_scripts, read_script, write_script,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -291,17 +291,63 @@ impl OpenGripWorkspace {
         let shared_schemas: SharedSchemas = Arc::new(RwLock::new(Vec::new()));
         let sql_lsp = Rc::new(SqlLspProvider::new(Arc::clone(&shared_schemas)));
 
-        let first_tab = QueryTab::new(
-            "console-1.sql",
-            TabKind::Console,
-            demo_id,
-            DEMO_INITIAL_SQL,
-            None,
-            None,
-            sql_lsp.clone(),
-            window,
-            cx,
-        );
+        let valid_conn_ids: HashSet<Uuid> = connections.iter().map(|c| c.config.id).collect();
+        let saved_consoles = store.list_consoles(None).unwrap_or_default();
+
+        let mut tabs: Vec<QueryTab> = Vec::new();
+        let mut active_tab_by_conn: HashMap<Uuid, Uuid> = HashMap::new();
+        let mut next_console_by_conn: HashMap<Uuid, usize> = HashMap::new();
+
+        for saved in saved_consoles {
+            if !valid_conn_ids.contains(&saved.connection_id) {
+                continue;
+            }
+            let mut tab = QueryTab::new(
+                saved.title.clone(),
+                TabKind::Console,
+                saved.connection_id,
+                saved.sql,
+                saved.file_path,
+                None,
+                sql_lsp.clone(),
+                window,
+                cx,
+            );
+            tab.id = saved.id;
+            if saved.is_active || !active_tab_by_conn.contains_key(&saved.connection_id) {
+                active_tab_by_conn.insert(saved.connection_id, tab.id);
+            }
+            if let Some(num) = parse_console_number(&saved.title) {
+                let next_entry = next_console_by_conn.entry(saved.connection_id).or_insert(1);
+                if num + 1 > *next_entry {
+                    *next_entry = num + 1;
+                }
+            }
+            tabs.push(tab);
+        }
+
+        let demo_has_console = tabs.iter().any(|t| t.connection_id == demo_id);
+        if !demo_has_console {
+            let first_tab = QueryTab::new(
+                "console-1.sql",
+                TabKind::Console,
+                demo_id,
+                DEMO_INITIAL_SQL,
+                None,
+                None,
+                sql_lsp.clone(),
+                window,
+                cx,
+            );
+            active_tab_by_conn.insert(demo_id, first_tab.id);
+            next_console_by_conn.insert(demo_id, 2);
+            tabs.insert(0, first_tab);
+        }
+
+        let active_tab_idx = active_tab_by_conn
+            .get(&demo_id)
+            .and_then(|tid| tabs.iter().position(|t| t.id == *tid))
+            .unwrap_or(0);
 
         let history_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter history for this connection...")
@@ -386,12 +432,6 @@ impl OpenGripWorkspace {
             "Ready — Demo SQLite active · Click ▶ on a table to filter & edit rows".to_string()
         };
 
-        let first_tab_id = first_tab.id;
-        let mut active_tab_by_conn = HashMap::new();
-        active_tab_by_conn.insert(demo_id, first_tab_id);
-        let mut next_console_by_conn = HashMap::new();
-        next_console_by_conn.insert(demo_id, 2);
-
         let mut workspace = Self {
             focus_handle: cx.focus_handle(),
             store,
@@ -404,8 +444,8 @@ impl OpenGripWorkspace {
             selected_table: None,
             scripts_dir,
             saved_scripts,
-            tabs: vec![first_tab],
-            active_tab_idx: 0,
+            tabs,
+            active_tab_idx,
             active_tab_by_conn,
             next_console_by_conn,
             status_notice: Some(init_notice),
@@ -472,7 +512,12 @@ impl OpenGripWorkspace {
             _subscriptions: vec![hist_sub, pal_sub, insp_sub],
         };
 
-        workspace.subscribe_tab_events(0, window, cx);
+        for idx in 0..workspace.tabs.len() {
+            workspace.subscribe_tab_events(idx, window, cx);
+        }
+        if !demo_has_console {
+            workspace.persist_consoles_for_connection(demo_id, cx);
+        }
         workspace.refresh_schema(cx);
         if startup_paths.is_empty() {
             workspace.run_active_tab_smart(cx);
@@ -499,6 +544,7 @@ impl OpenGripWorkspace {
         let editor_sub = cx.subscribe(&editor_state, move |ws, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 ws.refresh_tab_diagnostics(tab_id, cx);
+                ws.persist_single_console(tab_id, cx);
             }
         });
         let table_sub = cx.subscribe_in(
@@ -561,6 +607,7 @@ impl OpenGripWorkspace {
             ed.set_value(formatted, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
         self.status_notice = Some("Formatted SQL query".to_string());
         cx.notify();
     }
@@ -590,7 +637,63 @@ impl OpenGripWorkspace {
         self.active_tab_idx = new_idx;
         self.active_tab_by_conn.insert(conn_id, tab_id);
         self.subscribe_tab_events(new_idx, window, cx);
+        self.persist_consoles_for_connection(conn_id, cx);
         cx.notify();
+    }
+
+    fn persist_single_console(&self, tab_id: Uuid, cx: &App) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.kind != TabKind::Console {
+            return;
+        }
+        let conn_id = tab.connection_id;
+        let position = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == conn_id && t.kind == TabKind::Console)
+            .position(|t| t.id == tab_id)
+            .unwrap_or(0);
+        let is_active = self.active_tab_by_conn.get(&conn_id) == Some(&tab_id);
+        let sql = tab.editor_state.read(cx).value().to_string();
+        let _ = self.store.save_console(&SavedConsole {
+            id: tab.id,
+            connection_id: conn_id,
+            title: tab.title.clone(),
+            sql,
+            file_path: tab.file_path.clone(),
+            position,
+            is_active,
+        });
+    }
+
+    fn persist_consoles_for_connection(&self, conn_id: Uuid, cx: &App) {
+        let active_id = self.active_tab_by_conn.get(&conn_id).copied();
+        let consoles: Vec<SavedConsole> = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == conn_id && t.kind == TabKind::Console)
+            .enumerate()
+            .map(|(position, tab)| SavedConsole {
+                id: tab.id,
+                connection_id: conn_id,
+                title: tab.title.clone(),
+                sql: tab.editor_state.read(cx).value().to_string(),
+                file_path: tab.file_path.clone(),
+                position,
+                is_active: active_id == Some(tab.id),
+            })
+            .collect();
+        let _ = self
+            .store
+            .replace_consoles_for_connection(conn_id, &consoles);
+    }
+
+    fn persist_all_consoles(&self, cx: &App) {
+        for entry in &self.connections {
+            self.persist_consoles_for_connection(entry.config.id, cx);
+        }
     }
 
     fn explain_active_query(&mut self, cx: &mut Context<Self>) {
@@ -1152,6 +1255,7 @@ impl OpenGripWorkspace {
         self.active_tab_idx = new_idx;
         self.active_tab_by_conn.insert(conn_id, tab_id);
         self.subscribe_tab_events(new_idx, window, cx);
+        self.persist_consoles_for_connection(conn_id, cx);
     }
 
     fn new_console_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1174,6 +1278,7 @@ impl OpenGripWorkspace {
         self.active_tab_idx = new_idx;
         self.active_tab_by_conn.insert(conn_id, tab_id);
         self.subscribe_tab_events(new_idx, window, cx);
+        self.persist_consoles_for_connection(conn_id, cx);
         cx.notify();
     }
 
@@ -1212,6 +1317,7 @@ impl OpenGripWorkspace {
         } else if self.active_tab_idx >= self.tabs.len() {
             self.active_tab_idx = self.tabs.len().saturating_sub(1);
         }
+        self.persist_consoles_for_connection(tab_conn, cx);
         cx.notify();
     }
 
@@ -1223,6 +1329,7 @@ impl OpenGripWorkspace {
         let tab_conn = self.tabs[idx].connection_id;
         let tab_id = self.tabs[idx].id;
         self.active_tab_by_conn.insert(tab_conn, tab_id);
+        self.persist_consoles_for_connection(tab_conn, cx);
         if tab_conn != self.active_connection_id {
             self.active_connection_id = tab_conn;
             self.refresh_schema(cx);
@@ -1268,6 +1375,7 @@ impl OpenGripWorkspace {
                 self.active_tab_idx = new_idx;
                 self.active_tab_by_conn.insert(conn_id, tab_id);
                 self.subscribe_tab_events(new_idx, window, cx);
+                self.persist_consoles_for_connection(conn_id, cx);
                 self.status_notice = Some(format!("Opened {}", path.display()));
                 cx.notify();
             }
@@ -1315,6 +1423,7 @@ impl OpenGripWorkspace {
                             .unwrap_or_else(|| "script.sql".to_string());
                         ws.tabs[idx].title = name;
                         ws.tabs[idx].file_path = Some(path.clone());
+                        ws.persist_single_console(tab_id, cx);
                     }
                     ws.status_notice = Some(format!("Saved {}", path.display()));
                     ws.reload_scripts(cx);
@@ -7955,7 +8064,10 @@ impl Render for OpenGripWorkspace {
             .on_action(cx.listener(|ws, _: &SelectAllGrid, _, cx| {
                 ws.select_all_grid_cells(cx);
             }))
-            .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_action(cx.listener(|ws, _: &Quit, _, cx| {
+                ws.persist_all_consoles(cx);
+                cx.quit();
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_toolbar(cx))
@@ -8017,4 +8129,11 @@ impl Render for OpenGripWorkspace {
                 this.child(self.render_copy_format_menu(pos, cx))
             })
     }
+}
+
+fn parse_console_number(title: &str) -> Option<usize> {
+    title
+        .strip_prefix("console-")
+        .and_then(|s| s.strip_suffix(".sql"))
+        .and_then(|n| n.parse::<usize>().ok())
 }

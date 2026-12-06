@@ -197,10 +197,12 @@ pub struct ConnectionConfig {
     pub environment: EnvironmentTag,
 }
 
+pub const DEMO_CONNECTION_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0001);
+
 impl ConnectionConfig {
     pub fn demo_sqlite() -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id: DEMO_CONNECTION_ID,
             name: "OpenGrip Demo (SQLite)".to_string(),
             folder: None,
             target: ConnectionTarget::Sqlite {
