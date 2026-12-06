@@ -247,6 +247,36 @@ impl DatabaseDriver for DuckDbDriver {
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
 
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let conn = Arc::clone(&self.conn);
+        let s = schema.to_string();
+        let n = name.to_string();
+        let k = kind.to_ascii_uppercase();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("DuckDB mutex poisoned".to_string()))?;
+            let query = match k.as_str() {
+                "VIEW" => "SELECT sql FROM duckdb_views() WHERE schema_name = ?1 AND view_name = ?2",
+                "INDEX" => "SELECT sql FROM duckdb_indexes() WHERE schema_name = ?1 AND index_name = ?2",
+                "SEQUENCE" => "SELECT sql FROM duckdb_sequences() WHERE schema_name = ?1 AND sequence_name = ?2",
+                _ => return Ok(format!("-- DDL unavailable for {k} {s}.{n}")),
+            };
+            let ddl: Option<String> = guard
+                .query_row(query, [&s, &n], |r| r.get::<_, Option<String>>(0))
+                .ok()
+                .flatten();
+            Ok(ddl.unwrap_or_else(|| format!("-- No DDL found for {k} {s}.{n}")))
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {

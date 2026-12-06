@@ -66,20 +66,20 @@ Balanced across **Visual & UX polish** and **SQL / Database Power Features**.
 
 ---
 
-### P0 — Daily-Driver Parity (`v0.9`, Next Up)
+### P0 — Daily-Driver Parity (`v0.9.0`, Completed)
 Close the highest-friction gaps noticed in everyday DataGrip use.
 
 **Visual & UX**
-- [ ] **Direct Inline Grid Cell Editing**: Press `Enter` or type directly in a selected Results cell to edit in place (with inline `NULL` toggle and boolean checkbox/dropdown), keeping Cell Inspector for multi-line text/JSON/BLOBs.
-- [ ] **Sidebar Vector Iconography & Live Filter Box**: Crisp SVG icons for schemas, tables, views, columns, `PK`, `FK`, indexes, triggers, routines, and sequences + a live filter input at the top of the Schema Explorer to narrow objects as you type.
-- [ ] **Selection Aggregate Status Bar**: When 2+ cells are selected in Results, display live `Count`, `Distinct`, `Sum`, `Avg`, `Min`, and `Max` in the Results footer (just like DataGrip).
-- [ ] **Font & Density Settings**: Configurable SQL editor font size, grid font size, and compact/comfortable row height in Settings (`⌘,`).
+- [x] **Direct Inline Grid Cell Editing**: Press `Enter` or type directly in a selected Results cell to edit in place (with inline `NULL` toggle and boolean checkbox/dropdown), keeping Cell Inspector for multi-line text/JSON/BLOBs.
+- [x] **Sidebar Vector Iconography & Live Filter Box**: Crisp SVG icons for schemas, tables, views, columns, `PK`, `FK`, indexes, triggers, routines, and sequences + a live filter input at the top of the Schema Explorer to narrow objects as you type.
+- [x] **Selection Aggregate Status Bar**: When 2+ cells are selected in Results, display live `Count`, `Distinct`, `Sum`, `Avg`, `Min`, and `Max` in the Results footer (just like DataGrip).
+- [x] **Font & Density Settings**: Configurable SQL editor font size, grid font size, and compact/comfortable row height in Settings (`⌘,`).
 
 **SQL & Database Features**
-- [ ] **Query Parameters Dialog (`:name`, `$1`, `?`)**: Detect unbound parameters in SQL before execution, prompt with a clean modal (remembering previous values per query), and bind/substitute safely.
-- [ ] **Filter & Sort Bar on Console `SELECT` Results**: Allow quick `WHERE` / `ORDER BY` filtering directly on editable Console query result tabs (not only `TableViewer` tabs).
-- [ ] **Full Object DDL Viewer**: Inspect DDL / source code for **Views**, **Indexes**, **Triggers**, **Functions / Procedures**, and **Sequences** on click or right-click in the Schema Explorer (with `Copy DDL` and `Open in Console`).
-- [ ] **SQL Live Templates**: Built-in expandable SQL snippets (`sel`, `selc`, `ins`, `upd`, `del`, `cte`, `crt`) integrated into autocomplete.
+- [x] **Query Parameters Dialog (`:name`, `$1`, `?`)**: Detect unbound parameters in SQL before execution, prompt with a clean modal (remembering previous values per query), and bind/substitute safely.
+- [x] **Filter & Sort Bar on Console `SELECT` Results**: Allow quick `WHERE` / `ORDER BY` filtering directly on editable Console query result tabs (not only `TableViewer` tabs).
+- [x] **Full Object DDL Viewer**: Inspect DDL / source code for **Views**, **Indexes**, **Triggers**, **Functions / Procedures**, and **Sequences** on click or right-click in the Schema Explorer (with `Copy DDL` and `Open in Console`).
+- [x] **SQL Live Templates**: Built-in expandable SQL snippets (`sel`, `selc`, `ins`, `upd`, `del`, `cte`, `crt`) integrated into autocomplete.
 
 ---
 

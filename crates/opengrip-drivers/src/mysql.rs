@@ -339,6 +339,50 @@ impl DatabaseDriver for MySqlDriver {
         Ok(())
     }
 
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let upper = kind.to_ascii_uppercase();
+        let qobj = if schema.is_empty() {
+            quote_ident_for(name, EngineKind::MySql)
+        } else {
+            format!(
+                "{}.{}",
+                quote_ident_for(schema, EngineKind::MySql),
+                quote_ident_for(name, EngineKind::MySql)
+            )
+        };
+        let show_sql = match upper.as_str() {
+            "VIEW" => format!("SHOW CREATE VIEW {qobj}"),
+            "TRIGGER" => format!("SHOW CREATE TRIGGER {qobj}"),
+            "FUNCTION" => format!("SHOW CREATE FUNCTION {qobj}"),
+            "PROCEDURE" => format!("SHOW CREATE PROCEDURE {qobj}"),
+            _ => {
+                return Ok(format!(
+                    "-- Use table DDL inspector for {upper} {schema}.{name}"
+                ));
+            }
+        };
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let rows: Vec<Row> = conn.query(&show_sql).await.unwrap_or_default();
+        if let Some(row) = rows.first() {
+            let col_idx = if upper == "VIEW" { 1 } else { 2 };
+            if let Some(ddl) = row.get::<String, usize>(col_idx) {
+                return Ok(format!("{ddl};"));
+            }
+        }
+        Ok(format!(
+            "-- Could not retrieve DDL for {upper} {schema}.{name}"
+        ))
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {

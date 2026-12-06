@@ -91,6 +91,19 @@ pub trait DatabaseDriver: Send + Sync {
         Ok(())
     }
 
+    /// Retrieve DDL / source definition for any database object (`VIEW`, `INDEX`, `TRIGGER`, `FUNCTION`, `PROCEDURE`, `SEQUENCE`).
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        Ok(format!(
+            "-- DDL inspection for {kind} {schema}.{name} is not available on {}",
+            self.engine().display_name()
+        ))
+    }
+
     fn cancel_handle(&self) -> Option<CancelHandle> {
         None
     }

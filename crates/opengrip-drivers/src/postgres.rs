@@ -486,6 +486,101 @@ impl DatabaseDriver for PostgresDriver {
         Ok(())
     }
 
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let upper = kind.to_ascii_uppercase();
+        let ddl: Option<String> = match upper.as_str() {
+            "VIEW" | "MATERIALIZED VIEW" => self
+                .client
+                .query_opt(
+                    "SELECT pg_get_viewdef(c.oid, true)
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2",
+                    &[&schema, &name],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| {
+                    let body: String = r.get(0);
+                    format!(
+                        "CREATE OR REPLACE VIEW {}.{} AS\n{body}",
+                        quote_ident(schema),
+                        quote_ident(name)
+                    )
+                }),
+            "INDEX" => self
+                .client
+                .query_opt(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
+                    &[&schema, &name],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| format!("{};", r.get::<_, String>(0))),
+            "TRIGGER" => self
+                .client
+                .query_opt(
+                    "SELECT pg_get_triggerdef(t.oid, true)
+                     FROM pg_trigger t
+                     JOIN pg_class c ON c.oid = t.tgrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = $1 AND t.tgname = $2
+                     LIMIT 1",
+                    &[&schema, &name],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| format!("{};", r.get::<_, String>(0))),
+            "FUNCTION" | "PROCEDURE" => self
+                .client
+                .query_opt(
+                    "SELECT pg_get_functiondef(p.oid)
+                     FROM pg_proc p
+                     JOIN pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname = $1 AND p.proname = $2
+                     LIMIT 1",
+                    &[&schema, &name],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get::<_, String>(0)),
+            "SEQUENCE" => self
+                .client
+                .query_opt(
+                    "SELECT data_type, start_value, increment, minimum_value, maximum_value
+                     FROM information_schema.sequences
+                     WHERE sequence_schema = $1 AND sequence_name = $2",
+                    &[&schema, &name],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| {
+                    let dt: String = r.get(0);
+                    let start: String = r.get(1);
+                    let inc: String = r.get(2);
+                    let min_v: String = r.get(3);
+                    let max_v: String = r.get(4);
+                    format!(
+                        "CREATE SEQUENCE {}.{} AS {dt}\n    START WITH {start}\n    INCREMENT BY {inc}\n    MINVALUE {min_v}\n    MAXVALUE {max_v};",
+                        quote_ident(schema),
+                        quote_ident(name)
+                    )
+                }),
+            _ => None,
+        };
+        Ok(ddl.unwrap_or_else(|| format!("-- DDL unavailable for {upper} {schema}.{name}")))
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {

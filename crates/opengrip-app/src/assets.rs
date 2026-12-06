@@ -33,6 +33,52 @@ const ORACLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
   <path d="M7.5 6.5h9a5.5 5.5 0 0 1 0 11h-9a5.5 5.5 0 0 1 0-11zm0 2.7a2.8 2.8 0 0 0 0 5.6h9a2.8 2.8 0 0 0 0-5.6h-9z"/>
 </svg>"#;
 
+// Crisp monochrome Schema Explorer object icons (DataGrip-style)
+const OBJ_SCHEMA_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M8 2C4.7 2 2 3.1 2 4.5v7C2 12.9 4.7 14 8 14s6-1.1 6-2.5v-7C14 3.1 11.3 2 8 2zm0 1.4c2.6 0 4.6.7 4.6 1.1S10.6 5.6 8 5.6 3.4 4.9 3.4 4.5 5.4 3.4 8 3.4zM3.4 6.4c1.2.6 2.8.9 4.6.9s3.4-.3 4.6-.9v2c0 .4-2 1.1-4.6 1.1S3.4 8.8 3.4 8.4v-2zm0 3.3c1.2.6 2.8.9 4.6.9s3.4-.3 4.6-.9v1.8c0 .4-2 1.1-4.6 1.1s-4.6-.7-4.6-1.1V9.7z"/>
+</svg>"#;
+
+const OBJ_FOLDER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.1c.4 0 .8.2 1.1.5l.8 1H13A1.5 1.5 0 0 1 14.5 5v7A1.5 1.5 0 0 1 13 13.5H3A1.5 1.5 0 0 1 1.5 12v-8.5z"/>
+</svg>"#;
+
+const OBJ_TABLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3zm1.4 3v2.5h3.9V6H3.4zm5.3 0v2.5h3.9V6H8.7zm-5.3 3.8v2.8h3.9V9.8H3.4zm5.3 0v2.8h3.9V9.8H8.7z"/>
+</svg>"#;
+
+const OBJ_VIEW_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M8 3.2C4.4 3.2 1.6 6 1 8c.6 2 3.4 4.8 7 4.8s6.4-2.8 7-4.8c-.6-2-3.4-4.8-7-4.8zm0 7.6A2.8 2.8 0 1 1 8 5.2a2.8 2.8 0 0 1 0 5.6zm0-4.3a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z"/>
+</svg>"#;
+
+const OBJ_COLUMN_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <rect x="3" y="2.5" width="10" height="2.4" rx="0.6"/>
+  <rect x="3" y="6.8" width="10" height="2.4" rx="0.6"/>
+  <rect x="3" y="11.1" width="10" height="2.4" rx="0.6"/>
+</svg>"#;
+
+const OBJ_KEY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M5.5 2.5a3.5 3.5 0 1 0 2.9 5.5l1.3 1.3h1.5v1.5h1.5v1.7H14v-2.6l-4.5-4.5A3.5 3.5 0 0 0 5.5 2.5zm0 2a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z"/>
+</svg>"#;
+
+const OBJ_INDEX_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M9.5 1.5L3.5 9h4l-1 5.5L12.5 7h-4l1-5.5z"/>
+</svg>"#;
+
+const OBJ_TRIGGER_SVG: &[u8] =
+    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M8 2a6 6 0 1 0 6 6h-1.6A4.4 4.4 0 1 1 8 3.6V6l3.5-2.8L8 .5V2z"/>
+</svg>"#;
+
+const OBJ_ROUTINE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M5.6 2.5h5.2v1.6H7.2l-.6 3h2.9v1.6H6.3l-.9 4.8H3.7l.9-4.8H2.8V7.1h2.1l.7-4.6zm5.5 5.4l1.4 1.9 1.4-1.9h1.6l-2.2 2.9 2.3 3H14l-1.5-2-1.5 2H9.4l2.3-3-2.2-2.9h1.6z"/>
+</svg>"#;
+
+const OBJ_SEQUENCE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+  <path d="M2.5 4h2.5v8H3.4V5.5H2.5V4zm4.8 0h2.8v1.5H8.9v1.7h1.4v1.5H8.9v1.8h1.5V12H7.3V4zm4.6 0h2.6v8h-1.6V5.5h-1V4z"/>
+</svg>"#;
+
 pub struct OpenGripAssets;
 
 impl AssetSource for OpenGripAssets {
@@ -44,6 +90,16 @@ impl AssetSource for OpenGripAssets {
             "icons/db/duckdb.svg" => Ok(Some(Cow::Borrowed(DUCKDB_SVG))),
             "icons/db/sqlite.svg" => Ok(Some(Cow::Borrowed(SQLITE_SVG))),
             "icons/db/oracle.svg" => Ok(Some(Cow::Borrowed(ORACLE_SVG))),
+            "icons/obj/schema.svg" => Ok(Some(Cow::Borrowed(OBJ_SCHEMA_SVG))),
+            "icons/obj/folder.svg" => Ok(Some(Cow::Borrowed(OBJ_FOLDER_SVG))),
+            "icons/obj/table.svg" => Ok(Some(Cow::Borrowed(OBJ_TABLE_SVG))),
+            "icons/obj/view.svg" => Ok(Some(Cow::Borrowed(OBJ_VIEW_SVG))),
+            "icons/obj/column.svg" => Ok(Some(Cow::Borrowed(OBJ_COLUMN_SVG))),
+            "icons/obj/key.svg" => Ok(Some(Cow::Borrowed(OBJ_KEY_SVG))),
+            "icons/obj/index.svg" => Ok(Some(Cow::Borrowed(OBJ_INDEX_SVG))),
+            "icons/obj/trigger.svg" => Ok(Some(Cow::Borrowed(OBJ_TRIGGER_SVG))),
+            "icons/obj/routine.svg" => Ok(Some(Cow::Borrowed(OBJ_ROUTINE_SVG))),
+            "icons/obj/sequence.svg" => Ok(Some(Cow::Borrowed(OBJ_SEQUENCE_SVG))),
             _ => gpui_kit::assets::Assets.load(path),
         }
     }
@@ -51,6 +107,45 @@ impl AssetSource for OpenGripAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit::assets::Assets.list(path)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaObjectIcon {
+    Schema,
+    Folder,
+    Table,
+    View,
+    Column,
+    Key,
+    Index,
+    Trigger,
+    Routine,
+    Sequence,
+}
+
+impl SchemaObjectIcon {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Schema => "icons/obj/schema.svg",
+            Self::Folder => "icons/obj/folder.svg",
+            Self::Table => "icons/obj/table.svg",
+            Self::View => "icons/obj/view.svg",
+            Self::Column => "icons/obj/column.svg",
+            Self::Key => "icons/obj/key.svg",
+            Self::Index => "icons/obj/index.svg",
+            Self::Trigger => "icons/obj/trigger.svg",
+            Self::Routine => "icons/obj/routine.svg",
+            Self::Sequence => "icons/obj/sequence.svg",
+        }
+    }
+}
+
+pub fn render_object_icon(icon: SchemaObjectIcon, size_px: f32, color: Hsla) -> impl IntoElement {
+    svg()
+        .path(icon.path())
+        .size(px(size_px))
+        .text_color(color)
+        .flex_shrink_0()
 }
 
 pub fn engine_icon_path(engine: EngineKind) -> &'static str {

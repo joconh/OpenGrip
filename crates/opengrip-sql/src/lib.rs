@@ -3,6 +3,7 @@ pub mod er;
 pub mod explain;
 pub mod formatter;
 pub mod intel;
+pub mod params;
 
 pub use ddl::{DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql, generate_table_ddl};
 pub use er::{ErDiagram, ErEdge, ErNode};
@@ -12,6 +13,7 @@ pub use intel::{
     CompletionKind, CompletionResult, DiagSeverity, SqlCompletion, SqlDiagnostic, SqlHover,
     complete_sql, diagnose_sql, hover_sql,
 };
+pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
 
 use opengrip_core::EngineKind;
 use sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};

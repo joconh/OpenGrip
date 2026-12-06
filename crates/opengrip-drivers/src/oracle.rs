@@ -379,6 +379,40 @@ impl DatabaseDriver for OracleDriver {
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
 
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let conn = Arc::clone(&self.conn);
+        let obj_type = kind.to_ascii_uppercase();
+        let obj_name = name.to_string();
+        let obj_schema = schema.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+            let sql = format!(
+                "SELECT DBMS_METADATA.GET_DDL('{}', '{}') FROM dual",
+                obj_type.replace('\'', "''"),
+                obj_name.replace('\'', "''")
+            );
+            let ddl = guard
+                .query(&sql, &[])
+                .ok()
+                .and_then(|mut cur| cur.next().and_then(|r| r.ok()))
+                .and_then(|row| row.get::<String>(0).ok());
+            Ok(ddl.unwrap_or_else(|| {
+                format!(
+                    "-- DDL unavailable via DBMS_METADATA for {obj_type} {obj_schema}.{obj_name}"
+                )
+            }))
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {

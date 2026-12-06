@@ -110,6 +110,50 @@ const SQL_KEYWORDS: &[&str] = &[
     "DESC",
 ];
 
+const SQL_LIVE_TEMPLATES: &[(&str, &str, &str)] = &[
+    ("sel", "SELECT * FROM ", "Live template: SELECT * FROM ..."),
+    (
+        "selc",
+        "SELECT COUNT(*) FROM ",
+        "Live template: SELECT COUNT(*) FROM ...",
+    ),
+    (
+        "selw",
+        "SELECT *\nFROM \nWHERE  = \nLIMIT 500;",
+        "Live template: SELECT ... WHERE ... LIMIT 500",
+    ),
+    (
+        "ins",
+        "INSERT INTO  ()\nVALUES ();",
+        "Live template: INSERT INTO ... VALUES (...)",
+    ),
+    (
+        "upd",
+        "UPDATE \nSET  = \nWHERE id = ;",
+        "Live template: UPDATE ... SET ... WHERE ...",
+    ),
+    (
+        "del",
+        "DELETE FROM \nWHERE id = ;",
+        "Live template: DELETE FROM ... WHERE ...",
+    ),
+    (
+        "cte",
+        "WITH cte_name AS (\n    SELECT *\n    FROM \n)\nSELECT *\nFROM cte_name;",
+        "Live template: WITH Common Table Expression",
+    ),
+    (
+        "crt",
+        "CREATE TABLE  (\n    id BIGSERIAL PRIMARY KEY,\n    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\n);",
+        "Live template: CREATE TABLE skeleton",
+    ),
+    (
+        "idx",
+        "CREATE INDEX idx_ ON  ();",
+        "Live template: CREATE INDEX",
+    ),
+];
+
 const SQL_FUNCTIONS: &[(&str, &str)] = &[
     ("COUNT(*)", "Aggregate row count"),
     ("SUM()", "Sum of numeric values"),
@@ -730,6 +774,22 @@ pub fn complete_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Co
                         sort_priority: 2,
                     });
                 }
+            }
+        }
+    }
+
+    // 3b. SQL Live Templates (DataGrip-style abbreviations like `sel`, `cte`, `upd`, `crt`)
+    if !prefix_lower.is_empty() && !expecting_table {
+        for &(abbrev, body, desc) in SQL_LIVE_TEMPLATES {
+            if matches_prefix(abbrev, &prefix_lower) && seen.insert(format!("tpl:{abbrev}")) {
+                items.push(SqlCompletion {
+                    label: format!("{abbrev}  →  {}", body.lines().next().unwrap_or(body)),
+                    insert_text: body.to_string(),
+                    kind: CompletionKind::InsertSnippet,
+                    detail: desc.to_string(),
+                    documentation: Some(format!("```sql\n{body}\n```")),
+                    sort_priority: 2,
+                });
             }
         }
     }

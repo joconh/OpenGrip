@@ -297,6 +297,101 @@ impl CellSelection {
     }
 }
 
+/// Live aggregate statistics for selected cells in a Results grid (like DataGrip's status bar).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellSelectionStats {
+    pub total_cells: usize,
+    pub non_null_count: usize,
+    pub distinct_count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl CellSelectionStats {
+    pub fn compute(result: &QueryResult, selection: &CellSelection) -> Option<Self> {
+        if selection.cell_count() < 2 {
+            return None;
+        }
+        let mut total_cells = 0usize;
+        let mut non_null_count = 0usize;
+        let mut distinct = HashSet::new();
+        let mut numeric_count = 0usize;
+        let mut sum = 0.0f64;
+        let mut min: Option<f64> = None;
+        let mut max: Option<f64> = None;
+
+        for &(r, c) in &selection.cells {
+            let Some(cell) = result.rows.get(r).and_then(|row| row.get(c)) else {
+                continue;
+            };
+            total_cells += 1;
+            if !matches!(cell, CellValue::Null) {
+                non_null_count += 1;
+                distinct.insert(cell.display_text());
+            }
+            let num = match cell {
+                CellValue::Int(v) => Some(*v as f64),
+                CellValue::Float(v) if v.is_finite() => Some(*v),
+                CellValue::Decimal(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+                _ => None,
+            };
+            if let Some(v) = num {
+                numeric_count += 1;
+                sum += v;
+                min = Some(min.map_or(v, |cur| cur.min(v)));
+                max = Some(max.map_or(v, |cur| cur.max(v)));
+            }
+        }
+
+        if total_cells < 2 {
+            return None;
+        }
+        let avg = (numeric_count > 0).then_some(sum / (numeric_count as f64));
+        Some(Self {
+            total_cells,
+            non_null_count,
+            distinct_count: distinct.len(),
+            numeric_count,
+            sum,
+            avg,
+            min,
+            max,
+        })
+    }
+
+    pub fn format_bar(&self) -> String {
+        let mut parts = vec![
+            format!("Count: {}", self.total_cells),
+            format!("Non-null: {}", self.non_null_count),
+            format!("Distinct: {}", self.distinct_count),
+        ];
+        if self.numeric_count > 0 {
+            parts.push(format!("Sum: {}", fmt_stat_num(self.sum)));
+            if let Some(avg) = self.avg {
+                parts.push(format!("Avg: {}", fmt_stat_num(avg)));
+            }
+            if let Some(min) = self.min {
+                parts.push(format!("Min: {}", fmt_stat_num(min)));
+            }
+            if let Some(max) = self.max {
+                parts.push(format!("Max: {}", fmt_stat_num(max)));
+            }
+        }
+        parts.join("  ·  ")
+    }
+}
+
+fn fmt_stat_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 impl QueryResult {
     /// Extract all rows or a multi-row/multi-column `CellSelection` into any DataGrip-style format.
     pub fn extract_formatted(

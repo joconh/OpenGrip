@@ -295,6 +295,49 @@ impl DatabaseDriver for SqliteDriver {
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
 
+    async fn load_object_ddl(
+        &self,
+        _schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let conn = Arc::clone(&self.conn);
+        let obj_name = name.to_string();
+        let obj_kind = kind.to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Mutex poisoned".to_string()))?;
+            if obj_kind == "sequence" {
+                let seq: Option<i64> = guard
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                        [&obj_name],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                return Ok(format!(
+                    "-- SQLite AUTOINCREMENT sequence for table `{obj_name}`\n-- Current value: {}",
+                    seq.map(|v| v.to_string())
+                        .unwrap_or_else(|| "0".to_string())
+                ));
+            }
+            let sql_opt: Option<String> = guard
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = ?1 AND lower(type) = ?2",
+                    [&obj_name, &obj_kind],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            Ok(sql_opt.map(|s| format!("{s};")).unwrap_or_else(|| {
+                format!("-- No DDL stored in sqlite_master for {obj_kind} {obj_name}")
+            }))
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
