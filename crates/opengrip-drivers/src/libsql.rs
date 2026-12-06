@@ -218,6 +218,7 @@ fn hrana_result_to_query_result(val: &Value, max_rows: usize, elapsed_ms: u64) -
         rows_affected: None,
         elapsed_ms,
         truncated,
+        messages: Vec::new(),
     }
 }
 

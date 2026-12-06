@@ -360,6 +360,7 @@ impl DatabaseDriver for DuckDbDriver {
                 rows_affected: None,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 truncated,
+                messages: Vec::new(),
             })
         })
         .await

@@ -240,6 +240,7 @@ mod tests {
             rows_affected: None,
             elapsed_ms: 1,
             truncated: false,
+            messages: Vec::new(),
         }
     }
 

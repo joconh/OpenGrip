@@ -562,6 +562,7 @@ mod tests {
             rows_affected: None,
             elapsed_ms: 2,
             truncated: false,
+            messages: Vec::new(),
         };
         let series = extract_chart_series(&res, None, 50).expect("series");
         assert_eq!(series.x_col_name, "region");

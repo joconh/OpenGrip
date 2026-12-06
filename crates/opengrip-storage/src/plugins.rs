@@ -171,6 +171,7 @@ mod tests {
             rows_affected: None,
             elapsed_ms: 1,
             truncated: false,
+            messages: Vec::new(),
         };
         let rendered = render_plugin_template(tpl, "tasks", &res);
         assert!(rendered.contains("# tasks"));

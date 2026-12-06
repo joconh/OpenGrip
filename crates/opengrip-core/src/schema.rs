@@ -225,6 +225,7 @@ pub enum SqlAuditCategory {
     FkNavigation,
     Import,
     Introspection,
+    ServerLog,
 }
 
 impl SqlAuditCategory {
@@ -236,6 +237,7 @@ impl SqlAuditCategory {
             Self::FkNavigation => "FK JUMP",
             Self::Import => "IMPORT",
             Self::Introspection => "META",
+            Self::ServerLog => "LOG",
         }
     }
 }

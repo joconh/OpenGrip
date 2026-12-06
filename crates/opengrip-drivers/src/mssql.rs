@@ -190,6 +190,7 @@ impl DatabaseDriver for MsSqlDriver {
             rows_affected: None,
             elapsed_ms,
             truncated: false,
+            messages: Vec::new(),
         })
     }
 

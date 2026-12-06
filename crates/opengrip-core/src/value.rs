@@ -100,6 +100,9 @@ pub struct QueryResult {
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
     pub truncated: bool,
+    /// Server-emitted console messages / notices (e.g. PostgreSQL `RAISE NOTICE` / `WARNING` / `INFO`).
+    #[serde(default)]
+    pub messages: Vec<String>,
 }
 
 impl QueryResult {
@@ -110,6 +113,7 @@ impl QueryResult {
             rows_affected: None,
             elapsed_ms,
             truncated: false,
+            messages: Vec::new(),
         }
     }
 
@@ -120,7 +124,13 @@ impl QueryResult {
             rows_affected: Some(rows_affected),
             elapsed_ms,
             truncated: false,
+            messages: Vec::new(),
         }
+    }
+
+    pub fn with_messages(mut self, messages: Vec<String>) -> Self {
+        self.messages = messages;
+        self
     }
 
     pub fn to_csv(&self) -> String {
@@ -154,5 +164,18 @@ impl QueryResult {
             })
             .collect();
         serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_result_carries_server_messages() {
+        let res =
+            QueryResult::command_ok(0, 12).with_messages(vec!["[NOTICE] Value: 42".to_string()]);
+        assert_eq!(res.messages, vec!["[NOTICE] Value: 42".to_string()]);
+        assert_eq!(res.rows_affected, Some(0));
     }
 }

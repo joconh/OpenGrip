@@ -10,10 +10,10 @@ use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use tokio_postgres::types::{FromSql, Type};
-use tokio_postgres::{CancelToken, Client, NoTls, Row};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
@@ -32,6 +32,7 @@ struct PgActiveClient {
     client: Arc<Client>,
     cancel_token: CancelToken,
     tls_connector: Option<MakeRustlsConnect>,
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct PostgresDriver {
@@ -60,25 +61,26 @@ async fn open_pg_client(
         pg_cfg.password(&params.password);
     }
 
+    let notices = Arc::new(Mutex::new(Vec::new()));
     let (client, tls_connector) = match params.ssl_mode {
         SslMode::Disable => {
-            let client = connect_plain(&pg_cfg).await?;
+            let client = connect_plain(&pg_cfg, Arc::clone(&notices)).await?;
             (client, None)
         }
         SslMode::Require => {
             let tls = build_rustls_connector()?;
-            let client = connect_tls(&pg_cfg, tls.clone()).await?;
+            let client = connect_tls(&pg_cfg, tls.clone(), Arc::clone(&notices)).await?;
             (client, Some(tls))
         }
         SslMode::Prefer => {
             let tls = build_rustls_connector()?;
-            match connect_tls(&pg_cfg, tls.clone()).await {
+            match connect_tls(&pg_cfg, tls.clone(), Arc::clone(&notices)).await {
                 Ok(client) => (client, Some(tls)),
                 Err(tls_err) => {
                     tracing::info!(
                         "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
                     );
-                    let client = connect_plain(&pg_cfg).await?;
+                    let client = connect_plain(&pg_cfg, Arc::clone(&notices)).await?;
                     (client, None)
                 }
             }
@@ -107,6 +109,7 @@ async fn open_pg_client(
         client: Arc::new(client),
         cancel_token,
         tls_connector,
+        notices,
     })
 }
 
@@ -178,16 +181,55 @@ impl PostgresDriver {
         let guard = self.state.read().expect("Postgres state RwLock poisoned");
         Arc::clone(&guard.client)
     }
+
+    fn drain_notices(&self) -> Vec<String> {
+        let notices_arc = {
+            let guard = self.state.read().expect("Postgres state RwLock poisoned");
+            Arc::clone(&guard.notices)
+        };
+        let mut guard = notices_arc.lock().expect("Postgres notices Mutex poisoned");
+        std::mem::take(&mut *guard)
+    }
 }
 
-async fn connect_plain(pg_cfg: &tokio_postgres::Config) -> Result<Client, DbError> {
-    let (client, connection) = pg_cfg
+fn format_pg_notice(n: &tokio_postgres::error::DbError) -> String {
+    let mut line = format!("[{}] {}", n.severity(), n.message());
+    if let Some(detail) = n.detail() {
+        line.push_str(&format!("\n  DETAIL: {detail}"));
+    }
+    if let Some(hint) = n.hint() {
+        line.push_str(&format!("\n  HINT: {hint}"));
+    }
+    line
+}
+
+async fn connect_plain(
+    pg_cfg: &tokio_postgres::Config,
+    notices: Arc<Mutex<Vec<String>>>,
+) -> Result<Client, DbError> {
+    let (client, mut connection) = pg_cfg
         .connect(NoTls)
         .await
         .map_err(|e| DbError::ConnectionFailed(format_pg_error(&e)))?;
     tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            tracing::warn!("PostgreSQL connection closed: {}", format_pg_error(&err));
+        while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            match msg {
+                Ok(AsyncMessage::Notice(n)) => {
+                    if let Ok(mut buf) = notices.lock() {
+                        buf.push(format_pg_notice(&n));
+                    }
+                }
+                Ok(AsyncMessage::Notification(n)) => {
+                    if let Ok(mut buf) = notices.lock() {
+                        buf.push(format!("[NOTIFY {}] {}", n.channel(), n.payload()));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!("PostgreSQL connection closed: {}", format_pg_error(&err));
+                    break;
+                }
+            }
         }
     });
     Ok(client)
@@ -196,16 +238,33 @@ async fn connect_plain(pg_cfg: &tokio_postgres::Config) -> Result<Client, DbErro
 async fn connect_tls(
     pg_cfg: &tokio_postgres::Config,
     tls: MakeRustlsConnect,
+    notices: Arc<Mutex<Vec<String>>>,
 ) -> Result<Client, DbError> {
-    let (client, connection) = pg_cfg.connect(tls).await.map_err(|e| {
+    let (client, mut connection) = pg_cfg.connect(tls).await.map_err(|e| {
         DbError::ConnectionFailed(format!("TLS connection failed: {}", format_pg_error(&e)))
     })?;
     tokio::spawn(async move {
-        if let Err(err) = connection.await {
-            tracing::warn!(
-                "PostgreSQL TLS connection closed: {}",
-                format_pg_error(&err)
-            );
+        while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            match msg {
+                Ok(AsyncMessage::Notice(n)) => {
+                    if let Ok(mut buf) = notices.lock() {
+                        buf.push(format_pg_notice(&n));
+                    }
+                }
+                Ok(AsyncMessage::Notification(n)) => {
+                    if let Ok(mut buf) = notices.lock() {
+                        buf.push(format!("[NOTIFY {}] {}", n.channel(), n.payload()));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "PostgreSQL TLS connection closed: {}",
+                        format_pg_error(&err)
+                    );
+                    break;
+                }
+            }
         }
     });
     Ok(client)
@@ -878,15 +937,18 @@ impl DatabaseDriver for PostgresDriver {
 
         let start = Instant::now();
         let client = self.active_client();
+        let _ = self.drain_notices();
 
         let stmt = client.prepare(trimmed).await.map_err(map_pg_err)?;
 
         if stmt.columns().is_empty() {
             let affected = client.execute(&stmt, &[]).await.map_err(map_pg_err)?;
-            return Ok(QueryResult::command_ok(
-                affected,
-                start.elapsed().as_millis() as u64,
-            ));
+            tokio::task::yield_now().await;
+            let messages = self.drain_notices();
+            return Ok(
+                QueryResult::command_ok(affected, start.elapsed().as_millis() as u64)
+                    .with_messages(messages),
+            );
         }
 
         let columns: Vec<ColumnMeta> = stmt
@@ -900,6 +962,8 @@ impl DatabaseDriver for PostgresDriver {
             .collect();
 
         let pg_rows = client.query(&stmt, &[]).await.map_err(map_pg_err)?;
+        tokio::task::yield_now().await;
+        let messages = self.drain_notices();
 
         let truncated = pg_rows.len() > max_rows;
         let rows: Vec<Vec<CellValue>> = pg_rows
@@ -918,6 +982,7 @@ impl DatabaseDriver for PostgresDriver {
             rows_affected: None,
             elapsed_ms: start.elapsed().as_millis() as u64,
             truncated,
+            messages,
         })
     }
 

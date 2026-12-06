@@ -367,6 +367,7 @@ impl DatabaseDriver for MongoDbDriver {
                 rows_affected: None,
                 elapsed_ms,
                 truncated: false,
+                messages: Vec::new(),
             });
         }
 
@@ -380,6 +381,7 @@ impl DatabaseDriver for MongoDbDriver {
             rows_affected: None,
             elapsed_ms,
             truncated: false,
+            messages: Vec::new(),
         })
     }
 

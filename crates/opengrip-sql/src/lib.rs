@@ -503,4 +503,20 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn preserves_postgres_do_block_with_raise_notice() {
+        let sql = r#"
+DO $$
+DECLARE v integer := 42;
+BEGIN
+  RAISE NOTICE 'Value: %', v;
+END;
+$$
+"#;
+        let stmts = split_statements(sql);
+        assert_eq!(stmts.len(), 1);
+        assert!(stmts[0].contains("RAISE NOTICE 'Value: %', v;"));
+        assert!(stmts[0].trim_end().ends_with("$$"));
+    }
 }

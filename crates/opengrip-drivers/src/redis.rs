@@ -311,6 +311,7 @@ impl DatabaseDriver for RedisDriver {
                     rows_affected: None,
                     elapsed_ms,
                     truncated: false,
+                    messages: Vec::new(),
                 })
             }
             other => Ok(QueryResult {
@@ -323,6 +324,7 @@ impl DatabaseDriver for RedisDriver {
                 rows_affected: None,
                 elapsed_ms,
                 truncated: false,
+                messages: Vec::new(),
             }),
         }
     }

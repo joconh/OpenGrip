@@ -958,6 +958,7 @@ mod tests {
             rows_affected: None,
             elapsed_ms: 2,
             truncated: false,
+            messages: Vec::new(),
         };
         assert!(res.to_jsonl().contains("\"OpenGrip\""));
         assert!(res.to_markdown().contains("| id | name |"));
@@ -1002,6 +1003,7 @@ mod tests {
             rows_affected: None,
             elapsed_ms: 1,
             truncated: false,
+            messages: Vec::new(),
         };
 
         // Single-column multi-row WHERE uses IN (...)

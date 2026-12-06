@@ -236,6 +236,7 @@ impl DatabaseDriver for BigQueryDriver {
             rows_affected: None,
             elapsed_ms,
             truncated: false,
+            messages: Vec::new(),
         })
     }
 

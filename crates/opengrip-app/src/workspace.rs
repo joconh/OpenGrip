@@ -5433,6 +5433,15 @@ impl OpenGripWorkspace {
                                 Some(qres.rows.len()),
                                 None,
                             );
+                            for msg in &qres.messages {
+                                ws.record_audit_log(
+                                    SqlAuditCategory::ServerLog,
+                                    msg.clone(),
+                                    qres.elapsed_ms,
+                                    None,
+                                    None,
+                                );
+                            }
                             let resolved_table = if tab_is_table_viewer {
                                 existing_table_info.clone()
                             } else if !qres.columns.is_empty() {
@@ -5506,14 +5515,21 @@ impl OpenGripWorkspace {
                             ws.status_notice =
                                 Some(format!("Executed {count} statements in {total_ms} ms"));
                         } else if let Some(res) = ws.tabs[tab_idx].active_result() {
+                            let msg_suffix = if res.messages.is_empty() {
+                                String::new()
+                            } else if res.messages.len() == 1 {
+                                " · 1 server message".to_string()
+                            } else {
+                                format!(" · {} server messages", res.messages.len())
+                            };
                             ws.status_notice = Some(if let Some(affected) = res.rows_affected {
                                 format!(
-                                    "Executed OK — {affected} row(s) affected in {} ms",
+                                    "Executed OK — {affected} row(s) affected in {} ms{msg_suffix}",
                                     res.elapsed_ms
                                 )
                             } else if res.truncated {
                                 format!(
-                                    "Showing {} rows (more pages available) · {} ms",
+                                    "Showing {} rows (more pages available) · {} ms{msg_suffix}",
                                     res.rows.len(),
                                     res.elapsed_ms
                                 )
@@ -14369,25 +14385,113 @@ impl OpenGripWorkspace {
                 } else {
                     let main_grid: AnyElement = if let Some(res) = tab.active_result() {
                         if res.columns.is_empty() {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    res.rows_affected
-                                        .map(|n| {
-                                            format!(
-                                                "Command completed cleanly ({n} rows affected)."
+                            let summary = res
+                                .rows_affected
+                                .map(|n| {
+                                    format!(
+                                        "Command completed cleanly ({n} rows affected · {} ms).",
+                                        res.elapsed_ms
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    format!("Query returned no columns ({} ms).", res.elapsed_ms)
+                                });
+                            if res.messages.is_empty() {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(summary)
+                                    .into_any_element()
+                            } else {
+                                let all_logs = res.messages.join("\n");
+                                let msg_count = res.messages.len();
+                                let mut lines = v_flex().w_full().gap_1();
+                                for (idx, msg) in res.messages.iter().enumerate() {
+                                    let is_warn = msg.starts_with("[WARNING]");
+                                    let line_color = if is_warn {
+                                        cx.theme().warning_foreground
+                                    } else {
+                                        cx.theme().foreground
+                                    };
+                                    lines = lines.child(
+                                        div()
+                                            .id(SharedString::from(format!("srv-msg-{idx}")))
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(line_color)
+                                            .child(msg.clone()),
+                                    );
+                                }
+                                div()
+                                    .id("server-output-scroll")
+                                    .size_full()
+                                    .p_3()
+                                    .overflow_y_scroll()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(cx.theme().sidebar)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(format!(
+                                                                "Server Output ({msg_count} {})",
+                                                                if msg_count == 1 {
+                                                                    "message"
+                                                                } else {
+                                                                    "messages"
+                                                                }
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("copy-server-output")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .label("Copy Log")
+                                                            .on_click(cx.listener(
+                                                                move |ws, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            all_logs.clone(),
+                                                                        ),
+                                                                    );
+                                                                    ws.status_notice = Some(
+                                                                        "Copied server output to clipboard"
+                                                                            .to_string(),
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
                                             )
-                                        })
-                                        .unwrap_or_else(|| {
-                                            "Query returned no columns.".to_string()
-                                        }),
-                                )
-                                .into_any_element()
+                                            .child(lines)
+                                            .child(
+                                                div()
+                                                    .pt_1()
+                                                    .border_t_1()
+                                                    .border_color(cx.theme().border)
+                                                    .text_size(px(11.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(summary),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }
                         } else if self.show_chart_view {
                             if let Some(series) = extract_chart_series(res, self.chart_y_col, 40) {
                                 let mut kind_bar = h_flex().gap_1().items_center();
@@ -14492,12 +14596,68 @@ impl OpenGripWorkspace {
                             } else if !self.compact_rows && self.grid_font_size >= 15.0 {
                                 dt = dt.large();
                             }
-                            div()
-                                .size_full()
+                            let grid_box = div()
+                                .flex_1()
+                                .w_full()
+                                .overflow_hidden()
                                 .key_context("ResultsGrid")
                                 .track_focus(&self.results_focus_handle)
-                                .child(dt)
-                                .into_any_element()
+                                .child(dt);
+                            if res.messages.is_empty() {
+                                grid_box.size_full().into_any_element()
+                            } else {
+                                let all_logs = res.messages.join("\n");
+                                let mut banner_lines = v_flex().flex_1().gap_0p5();
+                                for (idx, msg) in res.messages.iter().enumerate() {
+                                    banner_lines = banner_lines.child(
+                                        div()
+                                            .id(SharedString::from(format!("grid-srv-msg-{idx}")))
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().foreground)
+                                            .child(msg.clone()),
+                                    );
+                                }
+                                v_flex()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .id("grid-server-output-banner")
+                                            .w_full()
+                                            .max_h(px(96.))
+                                            .overflow_y_scroll()
+                                            .px_3()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .items_start()
+                                            .justify_between()
+                                            .bg(cx.theme().sidebar)
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child(banner_lines)
+                                            .child(
+                                                Button::new("copy-grid-server-output")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Copy Log")
+                                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                all_logs.clone(),
+                                                            ),
+                                                        );
+                                                        ws.status_notice = Some(
+                                                            "Copied server output to clipboard"
+                                                                .to_string(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(grid_box)
+                                    .into_any_element()
+                            }
                         }
                     } else {
                         div()

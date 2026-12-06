@@ -259,6 +259,7 @@ impl DatabaseDriver for SnowflakeDriver {
             rows_affected: None,
             elapsed_ms,
             truncated,
+            messages: Vec::new(),
         })
     }
 

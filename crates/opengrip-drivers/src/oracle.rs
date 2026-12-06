@@ -738,6 +738,7 @@ fn collect_cursor(
         rows_affected: None,
         elapsed_ms: start.elapsed().as_millis() as u64,
         truncated,
+        messages: Vec::new(),
     })
 }
 

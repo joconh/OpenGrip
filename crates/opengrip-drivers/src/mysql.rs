@@ -659,6 +659,7 @@ async fn run_mysql_query(
         rows_affected: None,
         elapsed_ms: start.elapsed().as_millis() as u64,
         truncated,
+        messages: Vec::new(),
     })
 }
 
