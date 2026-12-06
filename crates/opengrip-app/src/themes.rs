@@ -118,7 +118,8 @@ impl ThemePreset {
                 theme.colors.info = rgb(0x548af7).into();
                 theme.colors.warning = rgb(0xe0a526).into();
                 theme.colors.success = rgb(0x57965c).into();
-                theme.colors.danger = rgb(0xdb5c5c).into();
+                theme.colors.danger = rgb(0xc94f59).into();
+                theme.colors.danger_foreground = rgb(0xffffff).into();
                 theme.colors.table = rgb(0x1e1f22).into();
                 theme.colors.table_even = rgb(0x212327).into();
                 theme.colors.table_head = rgb(0x2b2d30).into();
@@ -151,6 +152,7 @@ impl ThemePreset {
                 theme.colors.warning = rgb(0xc27d04).into();
                 theme.colors.success = rgb(0x208a3c).into();
                 theme.colors.danger = rgb(0xdb3b4b).into();
+                theme.colors.danger_foreground = rgb(0xffffff).into();
                 theme.colors.table = rgb(0xffffff).into();
                 theme.colors.table_even = rgb(0xfafbfd).into();
                 theme.colors.table_head = rgb(0xf7f8fa).into();
@@ -173,6 +175,7 @@ impl ThemePreset {
                 theme.colors.warning = rgb(0xcc7832).into();
                 theme.colors.success = rgb(0x6a8759).into();
                 theme.colors.danger = rgb(0xc75450).into();
+                theme.colors.danger_foreground = rgb(0xffffff).into();
                 theme.colors.table = rgb(0x2b2b2b).into();
                 theme.colors.table_even = rgb(0x303234).into();
                 theme.colors.table_head = rgb(0x3c3f41).into();
@@ -192,7 +195,8 @@ impl ThemePreset {
                 theme.colors.info = rgb(0x7dcfff).into();
                 theme.colors.warning = rgb(0xe0af68).into();
                 theme.colors.success = rgb(0x9ece6a).into();
-                theme.colors.danger = rgb(0xf7768e).into();
+                theme.colors.danger = rgb(0xe05268).into();
+                theme.colors.danger_foreground = rgb(0xffffff).into();
                 theme.colors.table = rgb(0x1a1b26).into();
                 theme.colors.table_even = rgb(0x1f2232).into();
                 theme.colors.table_head = rgb(0x16161e).into();
@@ -212,7 +216,8 @@ impl ThemePreset {
                 theme.colors.info = rgb(0x89dceb).into();
                 theme.colors.warning = rgb(0xf9e2af).into();
                 theme.colors.success = rgb(0xa6e3a1).into();
-                theme.colors.danger = rgb(0xf38ba8).into();
+                theme.colors.danger = rgb(0xd94e67).into();
+                theme.colors.danger_foreground = rgb(0xffffff).into();
                 theme.colors.table = rgb(0x1e1e2e).into();
                 theme.colors.table_even = rgb(0x232336).into();
                 theme.colors.table_head = rgb(0x181825).into();
@@ -236,6 +241,10 @@ pub struct DataGripTokens {
     pub null_badge_bg: Hsla,
     pub selection_bg: Hsla,
     pub modal_border: Hsla,
+    pub error_bg: Hsla,
+    pub error_border: Hsla,
+    pub error_title: Hsla,
+    pub error_fg: Hsla,
 }
 
 #[allow(dead_code)]
@@ -277,6 +286,26 @@ impl DataGripTokens {
                 rgb(0xd3d5db).into()
             } else {
                 rgb(0x43454a).into()
+            },
+            error_bg: if is_light {
+                rgb(0xfef2f2).into()
+            } else {
+                rgb(0x3a2024).into()
+            },
+            error_border: if is_light {
+                rgb(0xfca5a5).into()
+            } else {
+                rgb(0xd65b65).into()
+            },
+            error_title: if is_light {
+                rgb(0xb91c1c).into()
+            } else {
+                rgb(0xff9aa2).into()
+            },
+            error_fg: if is_light {
+                rgb(0x450a0a).into()
+            } else {
+                rgb(0xf5f6f8).into()
             },
         }
     }
@@ -364,6 +393,7 @@ impl CustomThemeDef {
         }
         if let Some(c) = parse_hex_rgb(&self.danger) {
             theme.colors.danger = rgb(c).into();
+            theme.colors.danger_foreground = rgb(0xffffff).into();
         }
         cx.refresh_windows();
     }

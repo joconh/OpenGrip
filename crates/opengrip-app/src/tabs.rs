@@ -280,6 +280,13 @@ impl QueryTab {
         }
     }
 
+    pub fn set_grid_font_size(&self, size: f32, cx: &mut App) {
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_font_size(size);
+            table.refresh(cx);
+        });
+    }
+
     pub fn active_result(&self) -> Option<&QueryResult> {
         self.results
             .get(self.active_result_idx)

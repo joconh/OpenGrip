@@ -23,6 +23,7 @@ pub struct QueryTableDelegate {
     selection: CellSelection,
     is_dragging: bool,
     is_dragging_rows: bool,
+    font_size: f32,
 }
 
 impl QueryTableDelegate {
@@ -42,6 +43,14 @@ impl QueryTableDelegate {
             selection: CellSelection::default(),
             is_dragging: false,
             is_dragging_rows: false,
+            font_size: 12.0,
+        }
+    }
+
+    pub fn set_font_size(&mut self, size: f32) {
+        self.font_size = size.clamp(10.0, 20.0);
+        if !self.result.columns.is_empty() {
+            self.rebuild_layout();
         }
     }
 
@@ -103,9 +112,10 @@ impl QueryTableDelegate {
     }
 
     fn rebuild_layout(&mut self) {
+        let scale = (self.font_size / 12.0).max(0.85);
         if self.transposed {
             self.visible_data_cols = (0..self.result.columns.len()).collect();
-            self.columns = build_transposed_columns(&self.result, self.row_offset);
+            self.columns = build_transposed_columns(&self.result, self.row_offset, scale);
         } else {
             let mut ordered = Vec::with_capacity(self.result.columns.len());
             for &fc in &self.frozen_cols {
@@ -124,6 +134,7 @@ impl QueryTableDelegate {
                 self.row_offset,
                 &self.visible_data_cols,
                 &self.frozen_cols,
+                scale,
             );
         }
     }
@@ -166,7 +177,7 @@ impl QueryTableDelegate {
     }
 }
 
-fn build_transposed_columns(result: &QueryResult, row_offset: usize) -> Vec<Column> {
+fn build_transposed_columns(result: &QueryResult, row_offset: usize, scale: f32) -> Vec<Column> {
     if result.columns.is_empty() {
         return Vec::new();
     }
@@ -179,11 +190,13 @@ fn build_transposed_columns(result: &QueryResult, row_offset: usize) -> Vec<Colu
         .clamp(10, 32);
     let shown_rows = result.rows.len().min(60);
     let mut cols = Vec::with_capacity(shown_rows + 1);
-    cols.push(Column::new("tr-col-name", "Column").width(px((max_col_name as f32) * 8.5 + 36.0)));
+    cols.push(
+        Column::new("tr-col-name", "Column").width(px((max_col_name as f32) * 8.5 * scale + 36.0)),
+    );
     for r in 0..shown_rows {
         cols.push(
             Column::new(format!("tr-row-{r}"), format!("Row {}", row_offset + r + 1))
-                .width(px(180.0)),
+                .width(px(180.0 * scale)),
         );
     }
     cols
@@ -194,6 +207,7 @@ fn build_columns(
     row_offset: usize,
     visible_cols: &[usize],
     frozen_cols: &[usize],
+    scale: f32,
 ) -> Vec<Column> {
     if result.columns.is_empty() {
         return Vec::new();
@@ -201,7 +215,7 @@ fn build_columns(
 
     let max_row_num = row_offset.saturating_add(result.rows.len()).max(1);
     let row_digits = max_row_num.to_string().len();
-    let gutter_width = px(((row_digits.max(2) as f32) * 8.5 + 24.0).clamp(44.0, 88.0));
+    let gutter_width = px(((row_digits.max(2) as f32) * 8.5 * scale + 24.0).clamp(44.0, 96.0));
     let mut cols = Vec::with_capacity(visible_cols.len() + 1);
     cols.push(Column::new("row-num", "#").width(gutter_width).text_right());
 
@@ -218,7 +232,7 @@ fn build_columns(
             .max()
             .unwrap_or(0);
         let chars = col.name.len().max(max_sample_len).clamp(8, 36);
-        let width = px((chars as f32) * 8.5 + 36.0);
+        let width = px((chars as f32) * 8.5 * scale + 36.0);
 
         let title = if frozen_cols.contains(&ix) {
             format!("📌 {}", col.name)
@@ -330,6 +344,8 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let font_px = px(self.font_size);
+        let badge_px = px((self.font_size - 2.0).max(9.0));
         if self.transposed {
             let label = if col_ix == 0 {
                 "Column".to_string()
@@ -341,7 +357,7 @@ impl TableDelegate for QueryTableDelegate {
                 .items_center()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(font_px)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if col_ix == 0 {
                             cx.theme().primary
@@ -371,7 +387,7 @@ impl TableDelegate for QueryTableDelegate {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(font_px)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().muted_foreground)
                         .child("#"),
@@ -434,7 +450,7 @@ impl TableDelegate for QueryTableDelegate {
             })
             .child(
                 div()
-                    .text_xs()
+                    .text_size(font_px)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if col_fully_selected {
                         cx.theme().primary
@@ -446,7 +462,7 @@ impl TableDelegate for QueryTableDelegate {
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(badge_px)
                     .text_color(cx.theme().muted_foreground)
                     .truncate()
                     .child(meta.type_name.to_lowercase()),
@@ -461,6 +477,8 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let font_px = px(self.font_size);
+        let badge_px = px((self.font_size - 2.0).max(9.0));
         if self.transposed {
             if col_ix == 0 {
                 let col_meta = self.result.columns.get(row_ix);
@@ -475,7 +493,7 @@ impl TableDelegate for QueryTableDelegate {
                     .gap_1()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(font_px)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().foreground)
                             .truncate()
@@ -483,7 +501,7 @@ impl TableDelegate for QueryTableDelegate {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(badge_px)
                             .text_color(cx.theme().muted_foreground)
                             .truncate()
                             .child(ctype),
@@ -499,7 +517,7 @@ impl TableDelegate for QueryTableDelegate {
                 .unwrap_or(&CellValue::Null);
             return div()
                 .w_full()
-                .text_xs()
+                .text_size(font_px)
                 .text_color(if matches!(cell, CellValue::Null) {
                     cx.theme().muted_foreground
                 } else {
@@ -567,7 +585,7 @@ impl TableDelegate for QueryTableDelegate {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(font_px)
                         .text_color(if is_deleted {
                             cx.theme().danger
                         } else if row_selected {
@@ -609,7 +627,7 @@ impl TableDelegate for QueryTableDelegate {
                 .px_1()
                 .rounded_sm()
                 .bg(cx.theme().danger.opacity(0.22))
-                .text_xs()
+                .text_size(font_px)
                 .line_through()
                 .text_color(cx.theme().danger)
                 .truncate()
@@ -620,7 +638,7 @@ impl TableDelegate for QueryTableDelegate {
                 .px_1()
                 .rounded_sm()
                 .bg(cx.theme().warning.opacity(0.22))
-                .text_xs()
+                .text_size(font_px)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(cx.theme().warning)
                 .truncate()
@@ -632,14 +650,14 @@ impl TableDelegate for QueryTableDelegate {
                         .px_1()
                         .rounded_sm()
                         .bg(tokens.null_badge_bg)
-                        .text_size(px(10.))
+                        .text_size(badge_px)
                         .italic()
                         .text_color(cx.theme().muted_foreground)
                         .child("<null>"),
                 ),
                 CellValue::Bool(val) => div()
                     .w_full()
-                    .text_xs()
+                    .text_size(font_px)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if *val {
                         cx.theme().success
@@ -652,19 +670,19 @@ impl TableDelegate for QueryTableDelegate {
                     .w_full()
                     .flex()
                     .justify_end()
-                    .text_xs()
+                    .text_size(font_px)
                     .text_color(cx.theme().info)
                     .truncate()
                     .child(text),
                 CellValue::Json(_) | CellValue::Bytes(_) => div()
                     .w_full()
-                    .text_xs()
+                    .text_size(font_px)
                     .text_color(cx.theme().accent_foreground)
                     .truncate()
                     .child(text),
                 _ => div()
                     .w_full()
-                    .text_xs()
+                    .text_size(font_px)
                     .text_color(cx.theme().foreground)
                     .truncate()
                     .child(text),

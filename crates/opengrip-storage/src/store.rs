@@ -1,4 +1,4 @@
-use crate::history::{NewHistoryEntry, QueryHistoryEntry};
+use crate::history::{AiHistoryEntry, NewAiHistoryEntry, NewHistoryEntry, QueryHistoryEntry};
 use crate::keychain::{
     MemorySecretStore, PasswordStorageBackend, SecretStore, default_secret_store_in_dir,
 };
@@ -55,6 +55,21 @@ CREATE TABLE IF NOT EXISTS saved_consoles (
 
 CREATE INDEX IF NOT EXISTS idx_saved_consoles_conn
     ON saved_consoles (connection_id, position ASC);
+
+CREATE TABLE IF NOT EXISTS ai_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    connection_name TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    response TEXT NOT NULL,
+    extracted_sql TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_history_created_at
+    ON ai_history (created_at DESC, id DESC);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,6 +566,80 @@ impl WorkspaceStore {
         Ok(results)
     }
 
+    pub fn record_ai_history(&self, entry: &NewAiHistoryEntry) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute(
+            "INSERT INTO ai_history
+                (connection_name, engine, provider, model, prompt, response, extracted_sql, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                entry.connection_name,
+                engine_to_str(entry.engine),
+                entry.provider,
+                entry.model,
+                entry.prompt,
+                entry.response,
+                entry.extracted_sql,
+                now,
+            ],
+        )?;
+        Ok(guard.last_insert_rowid())
+    }
+
+    pub fn list_ai_history(&self, limit: usize) -> Result<Vec<AiHistoryEntry>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        let mut stmt = guard.prepare(
+            "SELECT id, connection_name, engine, provider, model, prompt, response, extracted_sql, created_at
+             FROM ai_history
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let engine_str: String = row.get(2)?;
+            Ok(AiHistoryEntry {
+                id: row.get(0)?,
+                connection_name: row.get(1)?,
+                engine: engine_from_str(&engine_str),
+                provider: row.get(3)?,
+                model: row.get(4)?,
+                prompt: row.get(5)?,
+                response: row.get(6)?,
+                extracted_sql: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_ai_history_entry(&self, id: i64) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute("DELETE FROM ai_history WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_ai_history(&self) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute("DELETE FROM ai_history", [])?;
+        Ok(())
+    }
+
     fn hydrate_secrets(&self, cfg: &mut ConnectionConfig) -> Result<()> {
         match &mut cfg.target {
             ConnectionTarget::Postgres { password, .. }
@@ -811,5 +900,45 @@ mod tests {
             .unwrap();
         let updated_a = store.list_consoles(Some(conn_a)).unwrap();
         assert_eq!(updated_a[1].sql, "SELECT id FROM users;");
+    }
+
+    #[test]
+    fn records_lists_and_deletes_ai_history() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let id1 = store
+            .record_ai_history(&NewAiHistoryEntry {
+                connection_name: "Prod PG".to_string(),
+                engine: EngineKind::Postgres,
+                provider: "Local Ollama".to_string(),
+                model: "qwen2.5-coder".to_string(),
+                prompt: "Top 10 users".to_string(),
+                response: "```sql\nSELECT * FROM users LIMIT 10;\n```".to_string(),
+                extracted_sql: "SELECT * FROM users LIMIT 10;".to_string(),
+            })
+            .unwrap();
+        let id2 = store
+            .record_ai_history(&NewAiHistoryEntry {
+                connection_name: "Demo".to_string(),
+                engine: EngineKind::Sqlite,
+                provider: "Local Ollama".to_string(),
+                model: "llama3".to_string(),
+                prompt: "Count orders".to_string(),
+                response: "```sql\nSELECT COUNT(*) FROM orders;\n```".to_string(),
+                extracted_sql: "SELECT COUNT(*) FROM orders;".to_string(),
+            })
+            .unwrap();
+
+        let list = store.list_ai_history(50).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, id2);
+        assert_eq!(list[1].id, id1);
+
+        store.delete_ai_history_entry(id1).unwrap();
+        let after_del = store.list_ai_history(50).unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].id, id2);
+
+        store.clear_ai_history().unwrap();
+        assert!(store.list_ai_history(50).unwrap().is_empty());
     }
 }

@@ -238,6 +238,14 @@ const UI_SAVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
   <path d="M5 2.5v3.5h5.2V2.5M5 13.8V9.2h6v4.6"/>
 </svg>"#;
 
+const UI_CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 4.25L9.75 8L6 11.75"/>
+</svg>"#;
+
+const UI_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4.25 6L8 9.75L11.75 6"/>
+</svg>"#;
+
 pub struct OpenGripAssets;
 
 impl AssetSource for OpenGripAssets {
@@ -296,6 +304,8 @@ impl AssetSource for OpenGripAssets {
             "icons/ui/collapse_all.svg" => Ok(Some(Cow::Borrowed(UI_COLLAPSE_ALL_SVG))),
             "icons/ui/ai_spark.svg" => Ok(Some(Cow::Borrowed(UI_AI_SPARK_SVG))),
             "icons/ui/save.svg" => Ok(Some(Cow::Borrowed(UI_SAVE_SVG))),
+            "icons/ui/chevron_right.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_RIGHT_SVG))),
+            "icons/ui/chevron_down.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_DOWN_SVG))),
             _ => gpui_kit::assets::Assets.load(path),
         }
     }
@@ -382,6 +392,8 @@ pub enum UiIcon {
     CollapseAll,
     AiSpark,
     Save,
+    ChevronRight,
+    ChevronDown,
 }
 
 impl UiIcon {
@@ -422,6 +434,8 @@ impl UiIcon {
         Self::CollapseAll,
         Self::AiSpark,
         Self::Save,
+        Self::ChevronRight,
+        Self::ChevronDown,
     ];
 
     pub fn path(self) -> &'static str {
@@ -461,6 +475,8 @@ impl UiIcon {
             Self::CollapseAll => "icons/ui/collapse_all.svg",
             Self::AiSpark => "icons/ui/ai_spark.svg",
             Self::Save => "icons/ui/save.svg",
+            Self::ChevronRight => "icons/ui/chevron_right.svg",
+            Self::ChevronDown => "icons/ui/chevron_down.svg",
         }
     }
 }
@@ -472,6 +488,23 @@ pub fn render_ui_icon(icon: UiIcon, size_px: f32, color: Hsla) -> impl IntoEleme
         .size(px(size_px))
         .text_color(color)
         .flex_shrink_0()
+}
+
+/// Uniform JetBrains DataGrip New UI expand/collapse tree chevron (`>` / `v`).
+pub fn render_tree_chevron(expanded: bool, color: Hsla) -> impl IntoElement {
+    let icon = if expanded {
+        UiIcon::ChevronDown
+    } else {
+        UiIcon::ChevronRight
+    };
+    div()
+        .w(px(14.))
+        .h(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(render_ui_icon(icon, 12., color))
 }
 
 pub fn engine_icon_path(engine: EngineKind) -> &'static str {

@@ -10,7 +10,7 @@ pub use dump::{
     detect_native_dump_tools, infer_create_table_sql, parse_import_file,
 };
 
-pub use history::{NewHistoryEntry, QueryHistoryEntry};
+pub use history::{AiHistoryEntry, NewAiHistoryEntry, NewHistoryEntry, QueryHistoryEntry};
 pub use keychain::{
     LocalEncryptedVault, MemorySecretStore, PasswordStorageBackend, SecretStore,
     SwitchableSecretStore,
