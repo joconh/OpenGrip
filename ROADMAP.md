@@ -1,148 +1,162 @@
-# OpenGrip Roadmap
+# OpenGrip Roadmap — DataGrip Parity & Beyond
 
-> **Goal:** Build a fast, open-source, 100% Rust alternative to DataGrip—matching its deep SQL intelligence, schema tooling, and safe production workflows while starting in <100 ms and staying under ~50 MB idle RAM on Metal/GPUI.
-
----
-
-## Architecture Principles
-
-1. **Engine-agnostic core (`opengrip-core`)**: Every database speaks a unified async `DatabaseDriver` trait, dynamic `CellValue`, and `CancelHandle`.
-2. **Never freeze the UI**: All network/disk/query I/O runs on a dedicated Tokio runtime; the GPUI render loop stays at 120fps with virtualized grids.
-3. **Production-safe by default**: Read-only toggles, Prod/Staging visual cues, destructive SQL warnings, and transaction SQL diff previews before committing edits.
-4. **Local-first & Git-friendly**: Saved queries are plain `.sql` files; secrets live in OS Keychain, never plaintext JSON.
+> **Goal:** Build a fast, open-source, 100% Rust alternative to JetBrains DataGrip—matching its deep SQL intelligence, schema tooling, and safe production workflows while starting in <100 ms and staying under ~50 MB idle RAM on native Metal/GPUI.
 
 ---
 
-## Phase 0 — Foundation (`v0.1`, Completed)
+## 1. Where OpenGrip Already Stands (`v0.8`)
 
-- [x] Cargo workspace (`opengrip-core`, `opengrip-drivers`, `opengrip-sql`, `opengrip-app`)
-- [x] Unified `DatabaseDriver` trait, dynamic `CellValue`, and query cancellation handles
-- [x] Native **SQLite** (`rusqlite`) + built-in seeded Demo DB on launch
-- [x] Native async **PostgreSQL** (`tokio-postgres`) with raw fallback decoder for exotic column types
-- [x] `sqlparser` destructive query detection (`DELETE`/`UPDATE` without `WHERE`, `DROP`, `TRUNCATE`)
-- [x] Native macOS GPUI desktop UI (`gpui-kit`) with resizable 3-pane layout, Schema Explorer, and virtualized sortable `DataTable`
-- [x] Tree-sitter SQL syntax highlighting (`tree-sitter-sequel`) and SQL bracket/quote auto-closing
-- [x] Clipboard export (CSV / JSON) and Dark/Light themes
+OpenGrip `v0.8` is already a daily-driver SQL IDE for macOS with:
+- **6 native Rust drivers**: PostgreSQL (TLS + SSH), MySQL/MariaDB (TLS + SSH), Oracle Database (pure-Rust `oracledb`, zero Instant Client), SQLite, DuckDB (with instant drag-and-drop `.parquet`/`.csv`/`.json` analytics), and ClickHouse.
+- **DataGrip-style connection management**: Structured `Host` / `Port` / `Database (Service)` / `User` / `Password` fields live-synced two-way with `URL`, `Test Connection`, macOS Keychain secrets, vector SVG engine logos, right-click `Connect` / `Reconnect` / `Disconnect` / `Edit` / `Delete`, redacted JSON export/import (file & clipboard), and **JetBrains DataGrip `dataSources.xml` + SQL consoles importer**.
+- **Per-connection workspaces**: Persisted SQL consoles, per-connection results, per-connection searchable query history, manual vs. auto transaction mode (`Commit` / `Rollback`), and top-bar active **Schemas** dropdown (`SET search_path` / `USE` / `ALTER SESSION` + autocomplete & explorer focus).
+- **Schema Explorer & Visual Tools**: Grouped DataGrip object tree (`Tables`, `Views`, `Routines`, `Sequences`; under tables: `Columns`, `Keys`, `Indexes`, `Triggers`), double-click table to query, `EXPLAIN ANALYZE` flamebars, ER Diagram viewer (Mermaid + SVG export), DDL Inspector, and Schema Diff migration generator.
+- **SQL Intelligence**: Tree-sitter highlighting, context-aware autocomplete (aliases, CTEs, FK `JOIN ON` suggestions, and **`INSERT` full-fields snippets**), hover tooltips, live diagnostics, destructive SQL warnings, and SQL formatter (`⌘⌥L`).
+- **Results Workbench**: Row numbers (`#`), DataGrip-style pagination (`◀ 1–500+ ▶`, configurable open page size defaulting to `500`), unified pinned Result & Explain tabs (`📌`), live History **Running / Stop** workflow with auto-focus on Results when finished, Cell Inspector (`Enter` stage / `Shift+Enter` newline), inline staged edits with atomic transactional SQL Diff Preview (`↑ Apply`), multi-row/column selection (`⌘C` / `⌘A`), 9 Copy Format extractors (`CSV`, `TSV`, `JSON`, `JSONL`, `SQL INSERT`, `WHERE`, `UPDATE`, `Markdown`, `Plain`), and a DataGrip-style Download/Export dialog with live preview.
 
----
-
-## Phase 1 — Persistence, Security & Cloud Connectivity (`v0.2`, Completed)
-
-Make OpenGrip usable for real remote databases every day.
-
-- [x] **Local workspace store** (`opengrip-storage` backed by SQLite in `~/Library/Application Support/OpenGrip/`):
-  - Persist saved connections, folders/groups, color tags (`LOCAL` / `DEV` / `STAGING` / `PROD`), and secret redaction on disk
-  - Persistent query execution history (searchable by SQL text and connection name)
-- [x] **macOS Keychain integration** (`security-framework`) for DB passwords and SSH key passphrases
-- [x] **TLS / SSL for PostgreSQL** (`tokio-postgres-rustls` + `rustls-native-certs`) for Supabase, Neon, RDS, and Cloud SQL (`disable` / `prefer` / `require`)
-- [x] **Built-in SSH tunneling** (`russh`) supporting key files, passwords, and `ssh-agent`
-- [x] Native macOS file picker (GPUI `prompt_for_paths`) and drag-and-drop `.sqlite`/`.db`/`.sql` files onto the window
+### Where OpenGrip Already Beats DataGrip
+| Dimension | JetBrains DataGrip | OpenGrip (`v0.8`) |
+|---|---|---|
+| **Runtime & Memory** | JVM (~1.0–3.0 GB RAM idle/active) | 100% Native Rust + Metal GPUI (~40–80 MB RAM) |
+| **Cold Startup** | ~3–8 seconds + indexing pauses | <150 ms instant launch |
+| **Oracle Setup** | Requires downloading JDBC JAR drivers | Pure-Rust driver built in (zero Instant Client / JARs) |
+| **Local File Analytics** | Requires CSV import wizard into a DB | Drag-and-drop `.parquet` / `.csv` / `.json` directly onto window via embedded DuckDB |
+| **Licensing & Cost** | Commercial subscription | Open-source MIT, zero telemetry |
 
 ---
 
-## Phase 2 — Multi-Tab IDE & Keyboard-First UX (`v0.3`, Completed)
+## 2. Main Differences: DataGrip vs. OpenGrip
 
-Bring the workspace ergonomics up to IDE standards.
+### A. Visual & UX Differences
 
-- [x] **Multi-tab workspace**: multiple SQL console tabs + table-viewer tabs, each showing its bound connection and environment color indicator (`⌘T` new tab, `⌘W` close tab)
-- [x] **Smart query execution**:
-  - Run statement under cursor (`⌘↵`) using `opengrip-sql::statement_at_offset`
-  - Run selected text when a selection exists
-  - Run full script (`⌘⇧↵`) with multi-result tabs (`Result 1`, `Result 2`, ...) and comment/`$$` dollar-quote splitting
-- [x] **Command Palette (`⌘K`)** with fuzzy scoring to jump to any table, view, connection, saved `.sql` script, or IDE command (`↑`/`↓`, `↵`, `Esc`)
-- [x] **Saved SQL scripts** backed by a real folder of `.sql` files (Git-friendly, configurable via native folder picker, `⌘S` save)
-- [x] **Cancel & reconnect UX**: per-tab cancellation (`⌘.`), error-banner reconnect, and one-click `↻ Reconnect` to reset TLS/SSH tunnels
+| Area | DataGrip | OpenGrip (`v0.8`) | Gap Severity |
+|---|---|---|---|
+| **Inline Grid Cell Editing** | Press `Enter` or start typing directly inside any table cell; dropdowns for booleans/enums and inline date pickers | Requires double-click or `✎ Edit` to edit inside the right-hand Cell Inspector drawer | **High (P0)** |
+| **Database Tree Iconography & Search** | Distinct crisp vector icons for every object type (schema, table, view, PK, FK, index, trigger, routine, sequence), inline type-to-filter search box, and `2 of 14` schema visibility selector | Custom SVG logos on connections; text badges (`PK`, `FK`, `IX`, `TRG`, `FN`, `SEQ`) in schema tree; no live filter input in sidebar yet | **High (P0)** |
+| **Results Grid Power Visuals** | Selection aggregate bar (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), **Transpose View** (rows ↔ columns for wide tables), column-header quick filter, freeze/pin columns, and side-by-side split results | Virtualized grid with `#` row numbers, sorting, multi-cell selection, and Inspector drawer — no aggregate bar, transpose mode, or column freeze yet | **High (P0–P1)** |
+| **Editor Gutter & Chrome** | Clickable green `▶` run icons in the editor gutter per statement, collapsible SQL blocks/regions, sticky scroll, and inline parameter hints | Line numbers, syntax highlighting, and squiggly diagnostics — no clickable gutter run icons or code folding yet | **Medium (P1)** |
+| **Window & Pane Docking** | Fully dockable/collapsible tool windows (left/right/bottom), split editor tabs (vertical/horizontal), move results panel to right side for ultrawide monitors | Fixed 3-pane resizable layout (Left Sidebar, Top Editor, Bottom Results) — cannot dock Results on the right or split two editors side-by-side | **Medium (P1)** |
+| **ER Diagram Canvas** | Pan/zoom/drag interactive graph canvas with orthogonal FK routing, zoom minimap, export to PNG/SVG/UML, and inline table editing | Clean scrollable card layout with FK list, Mermaid copy, and static SVG export — no interactive pan/zoom/drag graph layout yet | **Medium (P2)** |
+| **Visual Table / Object Designer** | Full GUI dialog to create/modify tables, columns, PKs, FKs, indexes, and constraints with live DDL preview | Read-only DDL Inspector + quick single-column `ADD COLUMN` helper | **Medium (P2)** |
+| **Keymap & Density Settings** | Searchable custom keybindings editor, configurable editor/grid font family & size, row height density | Fixed keyboard shortcuts and font sizes; Settings currently covers Theme, Scripts Folder, and Page Size | **Medium (P1)** |
 
----
+### B. Feature Differences
 
-## Phase 3 — Data Grid Editing, Filtering & Streaming I/O (`v0.4`, Completed)
-
-Turn the results grid into a full data workbench.
-
-- [x] **Safe inline editing (`ChangeSet`)**:
-  - Double-click cells to inspect & stage edits, insert new rows (`+ Row` JSON modal), or mark rows for deletion
-  - Visual dirty-cell indicators (`●` amber) & deleted-row highlights (red strikethrough) + per-cell revert
-  - **`⌘S` SQL Diff Preview modal** generating grouped `UPDATE` / `INSERT` / `DELETE` statements executed atomically inside a single transaction (automatic rollback on error)
-- [x] **Cell Inspector side drawer**: formatted JSON/JSONB viewer & editor (with Tree-sitter JSON highlighting), multi-line text viewer, hex dump preview for `BYTEA`/`BLOB`, and one-click Copy Cell / Row JSON / Row SQL `INSERT` / Row Markdown
-- [x] **Table Data Filter & Pagination**:
-  - Live `WHERE` filter and server-side `ORDER BY` bar on Table Viewer tabs
-  - Configurable page size (`50` / `200` / `500` / `1000`) + `◀` / `▶` pagination pushed down to SQL `LIMIT`/`OFFSET`
-- [x] **File Import / Export**:
-  - Export query or table results to `.csv`, `.jsonl`, `.sql` (`INSERT` statements), or `.md` (Markdown) via native macOS Save dialog
-  - RFC-4180 CSV import into any writable table inside a single atomic transaction
-
----
-
-## Phase 4 — Schema-Aware SQL Intelligence (`v0.5`, Completed)
-
-The signature DataGrip experience—fast, local, zero-JVM SQL intelligence.
-
-- [x] **Background schema cache & FK symbol index** per connection (tables, views, columns, primary keys, and foreign keys via SQLite `PRAGMA foreign_key_list` & Postgres `pg_constraint`)
-- [x] **Context-aware SQL autocomplete** wired natively into GPUI's `CompletionProvider`:
-  - Resolves table aliases (`p.|`), schema prefixes (`public.|`), CTEs (`WITH ... AS`), and multi-table scopes even while mid-typing
-  - Suggests `JOIN ... ON p.org_id = o.id` automatically from foreign keys
-  - SQL keywords, aggregate/scalar functions, and column metadata (`PK`, `NOT NULL`, `FK→target`)
-- [x] **Inline diagnostics & hover tooltips**:
-  - Live red/yellow squiggly diagnostics (`DiagnosticSet`) for syntax errors, unknown tables/views, and destructive SQL without `WHERE`
-  - Native `HoverProvider` Markdown tooltips showing table schema, row estimates, column types, defaults, and foreign-key targets
-- [x] **SQL Formatter (`⌘⌥L`)** with uppercase keywords and clean clause indentation
-- [x] **Foreign-Key Jump Navigation**: one-click `↗ Jump to target_table.id = val` in the Cell Inspector opens the referenced row in a filtered table tab
+| Area | DataGrip | OpenGrip (`v0.8`) | Gap Severity |
+|---|---|---|---|
+| **Query Parameters (`:id`, `$1`, `?`)** | Automatically detects parameters in SQL and prompts for values before running (remembering recent values) | Not yet implemented — parameters must be hand-replaced in SQL | **High (P0)** |
+| **Results Filtering on Any `SELECT`** | Local/server `WHERE` & `ORDER BY` filter bar available on every editable query result tab | Filter bar currently only appears on `TableViewer` tabs (`▶`), not on arbitrary Console `SELECT` result tabs | **High (P0)** |
+| **Object DDL & Source Viewing** | View & edit DDL/source for Views, Functions, Procedures, Triggers, Indexes, and Sequences | DDL Inspector currently supports Tables only | **High (P0)** |
+| **SQL Live Templates / Snippets** | Expandable templates (`sel`, `ins`, `upd`, `cte`, `crt`, custom user snippets) with tab-stop placeholders | Keyword/table/column/`INSERT` autocomplete, but no custom Live Templates or multi-tab-stop snippets | **High (P0)** |
+| **SQL Refactoring & Quick-Fixes** | Rename table/alias/column safely across query, **Expand `SELECT *`** to column list, Qualify/Unqualify columns, Extract CTE, Convert subquery ↔ JOIN, `Alt+Enter` quick-fixes | SQL formatter (`⌘⌥L`) and diagnostics, no automated AST refactorings or quick-fixes yet | **High (P1)** |
+| **Data Compare (Row-Level Diff)** | Compare two tables or two query results side-by-side, highlight cell-level diffs, and generate sync `INSERT`/`UPDATE`/`DELETE` script | Has Schema Diff (structure/DDL), no row-level Data Compare yet | **Medium (P1)** |
+| **Full-Database Text Search** | Search for any string/value across all tables & columns or search inside all views/functions/triggers DDL | Command Palette searches object names & history, not table contents or routine source code | **Medium (P1)** |
+| **Selective Schema Introspection** | Pick which databases/schemas to introspect (`2 of 40`) to keep huge Postgres/MySQL/Oracle servers fast | Introspects all non-system schemas automatically | **High (P1)** |
+| **Database Engines & Auth** | 30+ engines (SQL Server, MongoDB, Redis, Snowflake, BigQuery, Redshift, Cassandra, etc.) + Kerberos, AWS IAM, Azure AD, mTLS client certs | 6 engines (Postgres, MySQL, Oracle, SQLite, DuckDB, ClickHouse) + TLS + SSH Tunnel | **Medium (P2)** |
+| **Dump / Restore & Import Wizard** | `pg_dump`/`pg_restore`, `mysqldump`, full schema+data SQL dump, Excel (`.xlsx`) / JSON / CSV import wizard with column mapping & type inference | RFC-4180 CSV import into existing table + single-result exports; no DB dump/restore or `.xlsx`/column-mapping import wizard yet | **Medium (P2)** |
+| **Session & Server Monitor** | Live Sessions / Locks / Running Queries monitor (`pg_stat_activity`, `SHOW PROCESSLIST`, `V$SESSION`) with kill-session | Per-tab query Stop in History, no server-wide session/lock monitor | **Low (P3)** |
+| **Charts / Quick Visualization** | Built-in charting directly over query results (Bar, Line, Area, Pie, Scatter) | Tabular grid only | **Low (P3)** |
+| **Cross-Platform & Notarization** | macOS, Windows, Linux (signed/notarized) | macOS only (`v0.8`), unsigned/local `.dmg` packaging | **Medium (P2)** |
 
 ---
 
-## Phase 5 — Multi-Database Engines & Local Analytics (`v0.6`, Completed)
+## 3. Prioritized Roadmap (`P0` → `P3`)
 
-Expand beyond SQLite and PostgreSQL via modular `opengrip-drivers` feature flags.
-
-- [x] **MySQL / MariaDB** (`mysql_async` with `rustls` TLS, SSH tunneling, PK/FK schema introspection, and transactions)
-- [x] **DuckDB** (`duckdb` bundled) — open `.duckdb` / `:memory:` databases and drag-and-drop local **`.parquet`**, **`.csv`**, **`.tsv`**, and **`.json`/`.jsonl`** files onto OpenGrip to query them immediately with SQL
-- [x] **ClickHouse** (pure-Rust HTTP/HTTPS client via `hyper` + `hyper-rustls` with `FORMAT JSONCompact`, Basic Auth, and `system.tables`/`system.columns` introspection)
-- [ ] **SQL Server** (`tiberius`) & **LibSQL / Turso** *(optional future drivers)*
+Balanced across **Visual & UX polish** and **SQL / Database Power Features**.
 
 ---
 
-## Phase 6 — Visual Tools & Schema Management (`v0.7`, Completed)
+### P0 — Daily-Driver Parity (`v0.9`, Next Up)
+Close the highest-friction gaps noticed in everyday DataGrip use.
 
-Advanced DataGrip power features rendered natively on GPU.
+**Visual & UX**
+- [ ] **Direct Inline Grid Cell Editing**: Press `Enter` or type directly in a selected Results cell to edit in place (with inline `NULL` toggle and boolean checkbox/dropdown), keeping Cell Inspector for multi-line text/JSON/BLOBs.
+- [ ] **Sidebar Vector Iconography & Live Filter Box**: Crisp SVG icons for schemas, tables, views, columns, `PK`, `FK`, indexes, triggers, routines, and sequences + a live filter input at the top of the Schema Explorer to narrow objects as you type.
+- [ ] **Selection Aggregate Status Bar**: When 2+ cells are selected in Results, display live `Count`, `Distinct`, `Sum`, `Avg`, `Min`, and `Max` in the Results footer (just like DataGrip).
+- [ ] **Font & Density Settings**: Configurable SQL editor font size, grid font size, and compact/comfortable row height in Settings (`⌘,`).
 
-- [x] **Visual `EXPLAIN ANALYZE` Profiler (`⌘E`)**:
-  - Parses PostgreSQL `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, SQLite `EXPLAIN QUERY PLAN`, and MySQL/DuckDB/ClickHouse `EXPLAIN`
-  - Interactive node tree + proportional GPU flamebars highlighting sequential scans, high buffer reads, and row-estimate drift
-- [x] **Interactive ER Diagram Viewer**:
-  - Auto-layout visual table cards with `PK`/`FK` columns, foreign-key relationship list, and click-to-preview navigation
-  - One-click Copy **Mermaid `erDiagram`** and **Export Vector SVG**
-- [x] **DDL Inspector & Quick Table Designer**:
-  - Reconstructs full `CREATE TABLE` DDL (columns, `NOT NULL`, defaults, `PRIMARY KEY`, `FOREIGN KEY`) with syntax highlighting
-  - Built-in **Add Column** generator previewing `ALTER TABLE ... ADD COLUMN ...` in a SQL console tab
-- [x] **Schema Diff & Migration Generator**: compare any two connected databases and generate a reviewable transactional `BEGIN; ... COMMIT;` migration script (`CREATE TABLE`, `ADD COLUMN`, type `ALTER`, commented safe `DROP`s)
-
----
-
-## Phase 7 — Packaging, Themes & Open-Source Readiness (`v0.8`, Completed; `v1.0` Next)
-
-### Shipped in `v0.8.0`
-- [x] **macOS App Bundle & Distribution**:
-  - `.app` bundle (`packaging/macos/Info.plist`, vector `icon.svg`, `.icns` generation, file-type associations for `.sql`, `.sqlite`, `.sqlite3`, `.db`, `.duckdb`, `.parquet`, `.csv`), CLI file opening (`opengrip <files...>`), optional `codesign`, and `.dmg` + `.sha256` packager (`scripts/bundle-macos.sh`)
-  - Homebrew Cask formula (`packaging/homebrew/opengrip.rb`) & GitHub Actions CI + tagged Release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)
-- [x] **Theme Presets**:
-  - 5 built-in persisted themes (`OpenGrip Dark`, `Darcula`, `Tokyo Night`, `Catppuccin Mocha`, `OpenGrip Light`) switchable from the toolbar and `⌘K` Command Palette
-- [x] **Open-Source Community Readiness**:
-  - MIT `LICENSE`, `CONTRIBUTING.md` (workspace layout, packaging, driver authoring guide), and `CHANGELOG.md`
-
-### Remaining for `v1.0`
-- [ ] **Signed & Notarized macOS Releases**: Apple Developer ID notarization (`notarytool`) in Release CI
-- [ ] **Cross-Platform Desktop**: Linux (Wayland/X11) and Windows builds with OS-native credential stores (`keyring`)
-- [ ] **Power-User Polish**:
-  - Vim motions mode in the SQL editor
-  - User-defined external theme JSON files
-  - Optional BYO-key / local-Ollama natural-language-to-SQL assistant (strictly opt-in, schema-only context, zero telemetry)
-  - Published memory/startup benchmarks vs. DataGrip & DBeaver
+**SQL & Database Features**
+- [ ] **Query Parameters Dialog (`:name`, `$1`, `?`)**: Detect unbound parameters in SQL before execution, prompt with a clean modal (remembering previous values per query), and bind/substitute safely.
+- [ ] **Filter & Sort Bar on Console `SELECT` Results**: Allow quick `WHERE` / `ORDER BY` filtering directly on editable Console query result tabs (not only `TableViewer` tabs).
+- [ ] **Full Object DDL Viewer**: Inspect DDL / source code for **Views**, **Indexes**, **Triggers**, **Functions / Procedures**, and **Sequences** on click or right-click in the Schema Explorer (with `Copy DDL` and `Open in Console`).
+- [ ] **SQL Live Templates**: Built-in expandable SQL snippets (`sel`, `selc`, `ins`, `upd`, `del`, `cte`, `crt`) integrated into autocomplete.
 
 ---
 
-## Suggested Immediate Execution Order
+### P1 — Deep SQL Intelligence & Workbench Power (`v0.10`)
+Match DataGrip's signature SQL refactoring and multi-pane productivity.
 
-1. **`v0.2` Storage + Keychain + TLS + SSH** → lets you point OpenGrip at real local & cloud Postgres databases today.
-2. **`v0.3` Multi-tab consoles + Run statement under cursor + `⌘K` Command Palette** → makes it feel like a real IDE.
-3. **`v0.4` Inline cell editing with SQL Diff Preview + Cell Inspector** → replaces TablePlus/DataGrip for day-to-day data work.
-4. **`v0.5` Schema-aware SQL autocomplete & FK `JOIN` suggestions** → crosses the threshold from "DB viewer" to true DataGrip alternative.
+**Visual & UX**
+- [ ] **Transpose Grid Mode (`Row ↔ Column`)**: One-click toggle in Results toolbar to view wide tables vertically (ideal for inspecting single rows with 40+ columns).
+- [ ] **Flexible Pane Layouts**: Toggle Results pane **Bottom ↔ Right** (for ultrawide screens), collapsible left sidebar (`⌘B`), and **Split Editor** (two SQL consoles side by side).
+- [ ] **Clickable Editor Gutter Run Icons**: Render subtle `▶` icons next to each top-level SQL statement in the editor gutter to run any statement with one click.
+- [ ] **Column Freeze & Quick Column Header Filter**: Right-click any column header to `Freeze Left`, `Hide Column`, `Copy Column Values`, or filter by distinct values.
+
+**SQL & Database Features**
+- [ ] **AST SQL Refactorings & `⌥↵` Quick-Fixes**:
+  - **Expand `SELECT *`** into explicit qualified/unqualified column list
+  - **Safe Rename** of table aliases and CTE names across the query
+  - **Qualify / Unqualify** column references automatically
+  - **Extract Subquery → CTE (`WITH ...`)**
+- [ ] **Selective Schema Visibility Picker**: DataGrip-style schema checklist popover (`3 of 28 schemas`) persisted per connection so enterprise Postgres/MySQL/Oracle databases only introspect chosen schemas.
+- [ ] **Data Compare (Row-Level Diff)**: Compare two tables or two pinned result tabs side-by-side, highlight inserted/deleted/modified cells, and generate a transactional sync script (`INSERT` / `UPDATE` / `DELETE`).
+- [ ] **Find Text in Database & Routine Search**: Search across all views, functions, procedures, and triggers source code—and optionally search text values across selected tables.
+- [ ] **Customizable Keymaps**: View and rebind core shortcuts in Settings (including a DataGrip Keymap preset vs. macOS Native preset).
+
+---
+
+### P2 — Enterprise Engines, Visual Designers & Production `v1.0`
+Make OpenGrip ready for heterogeneous enterprise stacks and cross-platform teams.
+
+**Visual & UX**
+- [ ] **Interactive Pan/Zoom/Drag ER Diagram Canvas**: Real GPU-accelerated graph canvas with draggable table nodes, orthogonal FK edge routing, zoom-to-fit, minimap, and PNG/SVG export.
+- [ ] **Visual Table Designer (`CREATE` / `ALTER TABLE`)**: Full tabbed modal (Columns, Keys, Foreign Keys, Indexes, Triggers) with live generated DDL preview and safe transactional execution.
+- [ ] **Import Mapping Wizard**: Visual column-mapping dialog for importing `.csv`, `.tsv`, `.json`, `.jsonl`, `.parquet`, and `.xlsx` files into new or existing tables with type preview and error handling.
+
+**SQL & Database Features**
+- [ ] **Additional Database Engines**:
+  - **Microsoft SQL Server** (`tiberius`, pure Rust)
+  - **LibSQL / Turso** (HTTP/embedded)
+  - **Redis** & **MongoDB** *(optional feature-flagged NoSQL browsers)*
+  - **Snowflake / BigQuery** *(HTTP/REST SQL drivers)*
+- [ ] **Database Dump & Restore**: Native integration for `pg_dump`/`pg_restore`, `mysqldump`, SQLite online backup, and pure-Rust multi-table SQL schema+data export.
+- [ ] **Enterprise Auth & Networking**: mTLS client certificates, SSH `ProxyJump` / `~/.ssh/config` auto-import, AWS RDS IAM token helper, and Read-Only production confirmation prompts (`Type connection name to run DROP/TRUNCATE`).
+- [ ] **Cross-Platform & Signed Releases**:
+  - Apple Developer ID code-signing & notarization (`notarytool`) in Release CI
+  - Linux (Wayland/X11 + Secret Service) and Windows (Credential Manager) native builds
+
+---
+
+### P3 — Beyond DataGrip (`v1.1+`)
+Features where a native Rust + Metal IDE can leapfrog traditional JVM tools.
+
+**Visual & UX**
+- [ ] **Instant GPU Charts on Query Results**: One-click Bar, Line, Area, Scatter, and Pie charts rendered directly over any result set (with PNG/SVG export).
+- [ ] **Vim / Helix Editor Modes**: Optional modal editing inside the SQL editor.
+- [ ] **Custom External Themes**: Load user-defined JSON theme files from `~/Library/Application Support/OpenGrip/themes/`.
+
+**SQL & Database Features**
+- [ ] **Live Server Session & Lock Monitor**: Inspect active queries, blocking locks, and connection pools (`pg_stat_activity`, `SHOW PROCESSLIST`, `V$SESSION`) with one-click terminate/cancel.
+- [ ] **Custom Data Extractors (Templates)**: User-defined export/copy templates (Rust/Handlebars or Rhai scripts) matching DataGrip's Groovy extractors.
+- [ ] **Optional Local / BYO-Key AI SQL Assistant**: Strictly opt-in (disabled by default, zero telemetry) schema-aware NL-to-SQL, error explainer, and index/query optimization hints via local Ollama or user API key.
+- [ ] **Published Benchmarks**: Reproducible cold-start, idle/active RAM, and 100k-row scroll benchmarks comparing OpenGrip vs. DataGrip and DBeaver.
+
+---
+
+## 4. Completed Milestones (`v0.1` – `v0.8`)
+
+- [x] **Phase 0 (`v0.1`) — Foundation**: Cargo workspace, `DatabaseDriver` trait, SQLite + Demo DB, async Postgres, `sqlparser` safety checks, GPUI 3-pane UI, Tree-sitter SQL highlighting.
+- [x] **Phase 1 (`v0.2`) — Persistence, Security & Cloud**: Local SQLite workspace store, macOS Keychain secrets, Postgres TLS (`rustls`), built-in SSH tunneling (`russh`), file picker & drag-and-drop.
+- [x] **Phase 2 (`v0.3`) — Multi-Tab IDE**: Multi-tab consoles, run statement under cursor (`⌘↵`) / selection / full script (`⌘⇧↵`), `⌘K` Command Palette, saved `.sql` scripts, cancel & reconnect.
+- [x] **Phase 3 (`v0.4`) — Data Grid & I/O**: `ChangeSet` staged edits + atomic transactional SQL Diff Preview, Cell Inspector (JSON/text/hex), Table Viewer filter/pagination, CSV/JSONL/SQL/MD export & CSV import.
+- [x] **Phase 4 (`v0.5`) — Schema-Aware SQL Intelligence**: Background schema/FK cache, context-aware LSP autocomplete (aliases, CTEs, FK `JOIN ON`), inline diagnostics, hover tooltips, SQL formatter (`⌘⌥L`), FK jump navigation.
+- [x] **Phase 5 (`v0.6`) — Multi-Database Engines**: MySQL/MariaDB, bundled DuckDB (drag-and-drop Parquet/CSV/JSON), ClickHouse HTTP/HTTPS.
+- [x] **Phase 6 (`v0.7`) — Visual Tools & Schema Management**: Visual `EXPLAIN ANALYZE` flamebars (`⌘E`), ER Diagram viewer (Mermaid + SVG), DDL Inspector, Schema Diff & migration script generator.
+- [x] **Phase 7 (`v0.8`) — Packaging, Themes & DataGrip Ergonomics**:
+  - [x] macOS `.app` / `.dmg` bundler, Homebrew Cask, CI & Release workflows, 5 persisted themes, Settings modal (`⌘,`)
+  - [x] Pure-Rust **Oracle Database** driver (`oracledb`), vector SVG database logos, double-click table to query
+  - [x] Structured DataGrip connection dialog (`Host`/`Port`/`Database`/`User`/`Password` live-synced with `URL`) + `Test Connection` + right-click connection actions
+  - [x] Manual/Auto transaction toggle + conditional `Commit`/`Rollback`, per-connection persisted consoles/results/history
+  - [x] Unified pinned Result & Explain tabs (`📌`), `#` row numbers, DataGrip `◀ 1–500+ ▶` pagination (open 500-row default in Settings), live History Running/Stop + auto-focus Results
+  - [x] Multi-row/column selection (`⌘C`/`⌘A`), 9 Copy Format extractors, DataGrip-style Download dialog with live preview
+  - [x] Full DataGrip Schema Objects tree (`Tables`, `Views`, `Routines`, `Sequences`, `Columns`, `Keys`, `Indexes`, `Triggers`), top-bar active Schemas dropdown, `INSERT` full-fields autocomplete, DataGrip `dataSources.xml` + consoles importer, and redacted JSON connection export/import
