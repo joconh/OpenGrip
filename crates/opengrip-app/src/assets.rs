@@ -2,6 +2,8 @@ use gpui_kit::*;
 use opengrip_core::EngineKind;
 use std::borrow::Cow;
 
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../packaging/macos/icon.svg");
+
 // Clean minimalist monochrome vector SVGs tinted with each database's signature brand color.
 const POSTGRES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
   <path d="M12 2.5C7.8 2.5 4.8 5.2 4.8 9.2c0 2.5 1.1 4.6 2.8 5.9.5.4.8 1 .8 1.6v2.1c0 1.2.9 2.2 2.1 2.2 1 0 1.8-.7 2-1.7l.4-2.1h1.3c2.7 0 4.8-1.9 5.3-4.6.2-1 .3-2.1.3-3.4 0-4-3-6.7-7.8-6.7zm-2.3 7.6a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2zm5.6 4.7c-.6.4-1.4.6-2.3.6h-1.8l-.6 3.2c-.1.4-.4.6-.7.6-.4 0-.7-.3-.7-.7v-2.4c0-.9-.5-1.8-1.2-2.3-1.2-.9-1.8-2.3-1.8-4.2 0-2.9 2.2-4.8 5.8-4.8 3.5 0 5.5 1.9 5.5 4.8 0 2.4-.8 4.2-2.2 5.2z"/>
@@ -267,6 +269,7 @@ pub struct OpenGripAssets;
 impl AssetSource for OpenGripAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
+            "icons/app_icon.svg" => Ok(Some(Cow::Borrowed(APP_ICON_SVG))),
             "icons/db/postgres.svg" => Ok(Some(Cow::Borrowed(POSTGRES_SVG))),
             "icons/db/mysql.svg" => Ok(Some(Cow::Borrowed(MYSQL_SVG))),
             "icons/db/clickhouse.svg" => Ok(Some(Cow::Borrowed(CLICKHOUSE_SVG))),
@@ -408,6 +411,7 @@ pub enum UiIcon {
 }
 
 impl UiIcon {
+    #[cfg(test)]
     pub const ALL: &'static [UiIcon] = &[
         Self::DatabaseExplorer,
         Self::Files,
@@ -528,6 +532,14 @@ pub fn render_engine_icon(engine: EngineKind, size_px: f32) -> impl IntoElement 
         .flex_shrink_0()
 }
 
+#[allow(dead_code)]
+pub fn render_app_icon(size_px: f32) -> impl IntoElement {
+    svg()
+        .path("icons/app_icon.svg")
+        .size(px(size_px))
+        .flex_shrink_0()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{OpenGripAssets, UiIcon};
@@ -536,6 +548,12 @@ mod tests {
     #[test]
     fn all_ui_icons_resolve_to_valid_svg() {
         let assets = OpenGripAssets;
+        let app_svg = assets
+            .load("icons/app_icon.svg")
+            .expect("app icon load")
+            .expect("app icon present");
+        assert!(std::str::from_utf8(&app_svg).unwrap().contains("<svg"));
+
         for &icon in UiIcon::ALL {
             let bytes = assets
                 .load(icon.path())
