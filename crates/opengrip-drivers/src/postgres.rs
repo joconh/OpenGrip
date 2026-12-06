@@ -800,6 +800,69 @@ impl DatabaseDriver for PostgresDriver {
         Ok(())
     }
 
+    async fn load_locks(&self) -> Result<Vec<opengrip_core::LockInfo>, DbError> {
+        let client = self.active_client();
+        let rows = client
+            .query(
+                "SELECT l.pid::text, \
+                        array_to_string(pg_blocking_pids(l.pid), ', '), \
+                        COALESCE(l.relation::regclass::text, l.locktype), \
+                        l.mode, \
+                        l.granted, \
+                        COALESCE(a.query, '') \
+                 FROM pg_locks l \
+                 LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE l.pid <> pg_backend_pid() \
+                 ORDER BY l.granted ASC, l.pid ASC \
+                 LIMIT 200",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let blocking: String = r.get(1);
+                opengrip_core::LockInfo {
+                    pid: r.get(0),
+                    blocked_by_pid: if blocking.trim().is_empty() {
+                        None
+                    } else {
+                        Some(blocking)
+                    },
+                    relation: r.get(2),
+                    mode: r.get(3),
+                    granted: r.get(4),
+                    query: r.get(5),
+                }
+            })
+            .collect())
+    }
+
+    async fn load_roles(&self) -> Result<Vec<opengrip_core::RoleInfo>, DbError> {
+        let client = self.active_client();
+        let rows = client
+            .query(
+                "SELECT r.rolname, r.rolsuper, r.rolcanlogin, \
+                        COALESCE(ARRAY(SELECT b.rolname FROM pg_auth_members m JOIN pg_roles b ON m.roleid = b.oid WHERE m.member = r.oid), ARRAY[]::text[]) \
+                 FROM pg_roles r \
+                 WHERE r.rolname NOT LIKE 'pg_%' \
+                 ORDER BY r.rolname",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| opengrip_core::RoleInfo {
+                name: r.get(0),
+                is_superuser: r.get(1),
+                can_login: r.get(2),
+                member_of: r.get(3),
+            })
+            .collect())
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {

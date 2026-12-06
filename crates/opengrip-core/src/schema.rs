@@ -135,6 +135,26 @@ pub struct SessionInfo {
     pub query: String,
 }
 
+/// Server lock / blocking-chain entry for the Blocking Locks Monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockInfo {
+    pub pid: String,
+    pub blocked_by_pid: Option<String>,
+    pub relation: String,
+    pub mode: String,
+    pub granted: bool,
+    pub query: String,
+}
+
+/// Database user / role & privilege summary for the Role Manager.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    pub name: String,
+    pub is_superuser: bool,
+    pub can_login: bool,
+    pub member_of: Vec<String>,
+}
+
 /// Incoming (reverse) foreign key pointing at a parent table/column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReverseForeignKeyRef {

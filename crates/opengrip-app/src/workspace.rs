@@ -35,19 +35,20 @@ use gpui_kit::*;
 use opengrip_core::{
     CellEdit, CellSelectionStats, CellValue, ColumnInputKind, ConnectionConfig, ConnectionTarget,
     CsvDelimiter, DataExtractorFormat, DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions,
-    ForeignKeyInfo, ReverseForeignKeyRef, SchemaInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry,
-    SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind,
-    build_table_query, calendar_month_grid, classify_column_type, csv_to_insert_statements,
-    find_referencing_foreign_keys, find_table_in_schemas, qualified_table, quote_ident_for,
-    sql_literal, validate_and_parse_cell_input,
+    ForeignKeyInfo, LockInfo, ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo,
+    SqlAuditCategory, SqlAuditEntry, SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields,
+    TableInfo, TableKind, build_table_query, calendar_month_grid, classify_column_type,
+    csv_to_insert_statements, find_referencing_foreign_keys, find_table_in_schemas,
+    qualified_table, quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
     AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff,
-    ScriptUsage, analyze_sql, bind_query_params, build_explain_sql, compare_query_results,
-    diff_schemas, expand_select_star, extract_single_select_table, extract_subquery_to_cte,
-    find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
-    generate_table_ddl, parse_explain_result, qualify_columns, resolve_definition_at_offset,
-    split_statements, statement_at_offset, unique_param_names, wrap_paginated_select,
+    ScriptUsage, analyze_sql, bind_query_params, build_explain_sql, compare_explain_plans,
+    compare_query_results, diff_schemas, expand_select_star, extract_single_select_table,
+    extract_subquery_to_cte, find_usages_in_sources, format_sql, generate_add_column_sql,
+    generate_alter_table_sql, generate_table_ddl, parse_explain_result, qualify_columns,
+    resolve_definition_at_offset, split_statements, statement_at_offset, unique_param_names,
+    wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, DetectedDataGripDir, NativeDumpTools, NewAiHistoryEntry, NewHistoryEntry,
@@ -275,6 +276,13 @@ enum BottomTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerMonitorTab {
+    Sessions,
+    Locks,
+    Roles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CellInspectorMode {
     Raw,
     Json,
@@ -356,6 +364,7 @@ enum NativeDialogKind {
     ProdConfirm,
     Sessions,
     FindUsages,
+    CopyTable,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -484,6 +493,14 @@ pub struct OpenGripWorkspace {
     usages_results: Vec<ScriptUsage>,
     designer_alter_target: Option<TableInfo>,
     designer_alter_ops: Vec<AlterTableOp>,
+    monitor_tab: ServerMonitorTab,
+    locks_list: Vec<LockInfo>,
+    roles_list: Vec<RoleInfo>,
+    schema_diff_excluded: HashSet<usize>,
+    show_copy_table_modal: bool,
+    copy_table_source: Option<TableInfo>,
+    copy_table_target_conn_idx: usize,
+    copy_table_status: Option<String>,
     inline_edit_active: bool,
     inline_edit_input: Entity<InputState>,
     cell_edit_error: Option<String>,
@@ -1233,6 +1250,14 @@ impl OpenGripWorkspace {
             usages_results: Vec::new(),
             designer_alter_target: None,
             designer_alter_ops: Vec::new(),
+            monitor_tab: ServerMonitorTab::Sessions,
+            locks_list: Vec::new(),
+            roles_list: Vec::new(),
+            schema_diff_excluded: HashSet::new(),
+            show_copy_table_modal: false,
+            copy_table_source: None,
+            copy_table_target_conn_idx: 0,
+            copy_table_status: None,
             inline_edit_active: false,
             inline_edit_input,
             cell_edit_error: None,
@@ -1757,6 +1782,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::Sessions)
         } else if self.show_usages_modal {
             Some(NativeDialogKind::FindUsages)
+        } else if self.show_copy_table_modal {
+            Some(NativeDialogKind::CopyTable)
         } else {
             None
         }
@@ -1893,6 +1920,11 @@ impl OpenGripWorkspace {
                 size(px(640.), px(460.)),
                 true,
             ),
+            NativeDialogKind::CopyTable => (
+                "Copy Table to Another Connection".to_string(),
+                size(px(560.), px(360.)),
+                false,
+            ),
         }
     }
 
@@ -1948,6 +1980,11 @@ impl OpenGripWorkspace {
             }
             NativeDialogKind::Sessions => self.show_sessions_modal = false,
             NativeDialogKind::FindUsages => self.show_usages_modal = false,
+            NativeDialogKind::CopyTable => {
+                self.show_copy_table_modal = false;
+                self.copy_table_source = None;
+                self.copy_table_status = None;
+            }
         }
         if matches!(
             self.dialog_window_state,
@@ -2105,7 +2142,213 @@ impl OpenGripWorkspace {
             NativeDialogKind::ProdConfirm => self.render_prod_confirm_modal(cx).into_any_element(),
             NativeDialogKind::Sessions => self.render_sessions_modal(cx).into_any_element(),
             NativeDialogKind::FindUsages => self.render_usages_modal(cx).into_any_element(),
+            NativeDialogKind::CopyTable => self.render_copy_table_modal(cx).into_any_element(),
         }
+    }
+
+    fn execute_copy_table_to_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(src_tbl) = self.copy_table_source.clone() else {
+            return;
+        };
+        let Some(src_driver) = self.active_driver() else {
+            self.copy_table_status = Some("Source connection is not connected.".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(dst_entry) = self
+            .connections
+            .get(self.copy_table_target_conn_idx)
+            .cloned()
+        else {
+            self.copy_table_status = Some("Select a target connection first.".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(dst_driver) = dst_entry.driver.clone() else {
+            self.copy_table_status = Some(format!(
+                "Connect to target \"{}\" before copying.",
+                dst_entry.config.name
+            ));
+            cx.notify();
+            return;
+        };
+        let dst_engine = dst_driver.engine();
+        let ddl = generate_table_ddl(&src_tbl, dst_engine);
+        let src_schema = src_tbl.schema.clone();
+        let src_name = src_tbl.name.clone();
+        let dst_qtable = qualified_table("", &src_tbl.name, dst_engine);
+        self.copy_table_status = Some(format!(
+            "Copying {} → {}...",
+            src_tbl.qualified_name(),
+            dst_entry.config.name
+        ));
+        cx.notify();
+
+        let task = runtime::runtime().spawn(async move {
+            let data = src_driver
+                .preview_table(&src_schema, &src_name, 5000)
+                .await?;
+            let _ = dst_driver.execute_query(&ddl, 1).await;
+            let mut stmts = Vec::new();
+            if !data.columns.is_empty() && !data.rows.is_empty() {
+                let cols: Vec<String> = data
+                    .columns
+                    .iter()
+                    .map(|c| quote_ident_for(&c.name, dst_engine))
+                    .collect();
+                let col_list = cols.join(", ");
+                for row in &data.rows {
+                    let vals: Vec<String> =
+                        row.iter().map(|v| sql_literal(v, dst_engine)).collect();
+                    stmts.push(format!(
+                        "INSERT INTO {dst_qtable} ({col_list}) VALUES ({});",
+                        vals.join(", ")
+                    ));
+                }
+            }
+            if !stmts.is_empty() {
+                dst_driver.execute_transaction(&stmts).await?;
+            }
+            Ok::<usize, opengrip_core::DbError>(data.rows.len())
+        });
+
+        let dst_name = dst_entry.config.name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                match res {
+                    Ok(Ok(rows)) => {
+                        ws.copy_table_status =
+                            Some(format!("✓ Copied {rows} row(s) into \"{dst_name}\""));
+                        ws.status_notice = ws.copy_table_status.clone();
+                    }
+                    Ok(Err(e)) => {
+                        ws.copy_table_status = Some(format!("Copy failed: {e}"));
+                    }
+                    Err(e) => {
+                        ws.copy_table_status = Some(format!("Copy task panicked: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_copy_table_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let src_label = self
+            .copy_table_source
+            .as_ref()
+            .map(TableInfo::qualified_name)
+            .unwrap_or_else(|| "table".to_string());
+        let target_name = self
+            .connections
+            .get(self.copy_table_target_conn_idx)
+            .map(|c| {
+                format!(
+                    "{} ({}){}",
+                    c.config.name,
+                    c.config.engine().short_tag(),
+                    if c.driver.is_some() {
+                        ""
+                    } else {
+                        " [disconnected]"
+                    }
+                )
+            })
+            .unwrap_or_else(|| "None".to_string());
+        let conn_count = self.connections.len();
+
+        v_flex()
+            .id("copy-table-card")
+            .size_full()
+            .justify_between()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Stream schema DDL + rows from \"{src_label}\" directly into another live OpenGrip connection."
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(120.))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Target Connection:"),
+                            )
+                            .child(
+                                Button::new("copy-tbl-cycle-dst")
+                                    .secondary()
+                                    .small()
+                                    .label(target_name)
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if conn_count > 0 {
+                                            ws.copy_table_target_conn_idx =
+                                                (ws.copy_table_target_conn_idx + 1) % conn_count;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .when_some(self.copy_table_status.clone(), |col, msg| {
+                        col.child(
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .bg(cx.theme().status_bar)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("copy-tbl-cancel")
+                            .ghost()
+                            .small()
+                            .label("Close")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_copy_table_modal = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("copy-tbl-run")
+                            .primary()
+                            .small()
+                            .label("▶ Copy Schema & Rows")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.execute_copy_table_to_connection(cx);
+                            })),
+                    ),
+            )
     }
 
     fn record_audit_log(
@@ -2654,6 +2897,7 @@ impl OpenGripWorkspace {
         self.show_prod_confirm_modal = false;
         self.show_sessions_modal = false;
         self.show_usages_modal = false;
+        self.show_copy_table_modal = false;
         self.designer_alter_target = None;
         self.designer_alter_ops.clear();
         self.confirm_delete_connection = None;
@@ -13430,8 +13674,25 @@ impl OpenGripWorkspace {
                 .total_time_ms
                 .map(|ms| format!(" · {ms:.2} ms"))
                 .unwrap_or_default();
+            let explain_plans: Vec<_> = tab
+                .results
+                .iter()
+                .filter_map(|r| match &r.content {
+                    OutputContent::Explain(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            let cmp_part = if explain_plans.len() >= 2 {
+                let cmp = compare_explain_plans(
+                    explain_plans[explain_plans.len() - 2],
+                    explain_plans[explain_plans.len() - 1],
+                );
+                format!(" · Δ {}", cmp.summary)
+            } else {
+                String::new()
+            };
             format!(
-                "{} node(s) · {} bottleneck(s){time_part}",
+                "{} node(s) · {} bottleneck(s){time_part}{cmp_part}",
                 plan.node_count(),
                 plan.bottleneck_count()
             )
@@ -15654,6 +15915,21 @@ impl OpenGripWorkspace {
                                     })),
                             )
                             .child(
+                                Button::new("er-copy-routed-svg")
+                                    .secondary()
+                                    .small()
+                                    .label("Copy Routed SVG")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        let svg =
+                                            ErDiagram::from_schemas(&ws.schemas).to_routed_svg();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(svg));
+                                        ws.status_notice = Some(
+                                            "Copied layered orthogonal-routed ER SVG".to_string(),
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("er-export-svg")
                                     .primary()
                                     .small()
@@ -15848,7 +16124,10 @@ impl OpenGripWorkspace {
             } else {
                 for (i, ch) in diff.changes.iter().enumerate() {
                     let summary = ch.summary();
-                    let color = if summary.starts_with('+') {
+                    let included = !self.schema_diff_excluded.contains(&i);
+                    let color = if !included {
+                        cx.theme().muted_foreground
+                    } else if summary.starts_with('+') {
                         cx.theme().success
                     } else if summary.starts_with('-') {
                         cx.theme().danger
@@ -15856,12 +16135,36 @@ impl OpenGripWorkspace {
                         cx.theme().warning
                     };
                     change_rows = change_rows.child(
-                        div()
+                        h_flex()
                             .id(SharedString::from(format!("diff-ch-{i}")))
-                            .text_xs()
-                            .text_color(color)
-                            .truncate()
-                            .child(summary),
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if !ws.schema_diff_excluded.remove(&i) {
+                                    ws.schema_diff_excluded.insert(i);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if included {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(if included { "☑" } else { "☐" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .truncate()
+                                    .child(summary),
+                            ),
                     );
                 }
             }
@@ -16453,6 +16756,7 @@ impl OpenGripWorkspace {
 
         let tbl_open = table.clone();
         let tbl_alter = table.clone();
+        let tbl_copy_conn = table.clone();
         let tbl_export = table.clone();
         let tbl_ddl = table.clone();
         let tbl_copy_ddl = table.clone();
@@ -16571,6 +16875,31 @@ impl OpenGripWorkspace {
                                 .text_xs()
                                 .text_color(cx.theme().foreground)
                                 .child("Modify Table (ALTER)..."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("tbl-ctx-copy-conn")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.table_context_menu = None;
+                            ws.close_all_modals();
+                            ws.copy_table_source = Some(tbl_copy_conn.clone());
+                            ws.copy_table_status = None;
+                            ws.show_copy_table_modal = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Copy Table to Connection..."),
                         ),
                 )
             })
@@ -20151,17 +20480,26 @@ impl OpenGripWorkspace {
         self.sessions_error = None;
         cx.notify();
 
-        let task = runtime::runtime().spawn(async move { driver.load_sessions().await });
+        let task = runtime::runtime().spawn(async move {
+            let sessions = driver.load_sessions().await;
+            let locks = driver.load_locks().await.unwrap_or_default();
+            let roles = driver.load_roles().await.unwrap_or_default();
+            (sessions, locks, roles)
+        });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |ws, cx| {
                 ws.sessions_loading = false;
                 match res {
-                    Ok(Ok(list)) => {
+                    Ok((Ok(list), locks, roles)) => {
                         ws.sessions_list = list;
+                        ws.locks_list = locks;
+                        ws.roles_list = roles;
                         ws.sessions_error = None;
                     }
-                    Ok(Err(err)) => {
+                    Ok((Err(err), locks, roles)) => {
+                        ws.locks_list = locks;
+                        ws.roles_list = roles;
                         ws.sessions_error = Some(err.to_string());
                     }
                     Err(err) => {
@@ -20207,14 +20545,181 @@ impl OpenGripWorkspace {
             .unwrap_or_else(|| "Active Connection".to_string());
 
         let mut rows_col = v_flex().w_full().gap_1();
+        rows_col = rows_col.child(
+            h_flex().w_full().pb_2().gap_1p5().items_center().children(
+                [
+                    (
+                        ServerMonitorTab::Sessions,
+                        format!("Sessions ({})", self.sessions_list.len()),
+                    ),
+                    (
+                        ServerMonitorTab::Locks,
+                        format!("Locks ({})", self.locks_list.len()),
+                    ),
+                    (
+                        ServerMonitorTab::Roles,
+                        format!("Roles & Grants ({})", self.roles_list.len()),
+                    ),
+                ]
+                .into_iter()
+                .map(|(tab, label)| {
+                    let active = self.monitor_tab == tab;
+                    Button::new(SharedString::from(format!("mon-tab-{tab:?}")))
+                        .xsmall()
+                        .with_variant(if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(label)
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.monitor_tab = tab;
+                            cx.notify();
+                        }))
+                }),
+            ),
+        );
         if self.sessions_loading {
             rows_col = rows_col.child(
                 div()
                     .p_4()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Loading active server sessions..."),
+                    .child("Loading server sessions, locks & roles..."),
             );
+        } else if self.monitor_tab == ServerMonitorTab::Locks {
+            if self.locks_list.is_empty() {
+                rows_col = rows_col.child(
+                    div()
+                        .p_4()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No active blocking locks reported."),
+                );
+            } else {
+                for l in &self.locks_list {
+                    let blocked_txt = l
+                        .blocked_by_pid
+                        .as_ref()
+                        .map(|b| format!("BLOCKED BY {b}"))
+                        .unwrap_or_else(|| {
+                            if l.granted {
+                                "GRANTED".into()
+                            } else {
+                                "WAITING".into()
+                            }
+                        });
+                    rows_col = rows_col.child(
+                        v_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_0p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().primary)
+                                            .child(format!("PID {}", l.pid)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().foreground)
+                                            .child(l.relation.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(l.mode.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if l.blocked_by_pid.is_some() {
+                                                cx.theme().danger
+                                            } else {
+                                                cx.theme().success
+                                            })
+                                            .child(blocked_txt),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(l.query.clone()),
+                            ),
+                    );
+                }
+            }
+        } else if self.monitor_tab == ServerMonitorTab::Roles {
+            if self.roles_list.is_empty() {
+                rows_col = rows_col.child(
+                    div()
+                        .p_4()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No database roles reported for this engine."),
+                );
+            } else {
+                for r in &self.roles_list {
+                    let flags = format!(
+                        "{}{}",
+                        if r.is_superuser { "SUPERUSER · " } else { "" },
+                        if r.can_login { "LOGIN" } else { "NOLOGIN" }
+                    );
+                    let members = if r.member_of.is_empty() {
+                        "—".to_string()
+                    } else {
+                        r.member_of.join(", ")
+                    };
+                    rows_col = rows_col.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(r.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().primary)
+                                            .child(flags),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Member of: {members}")),
+                            ),
+                    );
+                }
+            }
         } else if self.sessions_list.is_empty() {
             rows_col = rows_col.child(
                 div()

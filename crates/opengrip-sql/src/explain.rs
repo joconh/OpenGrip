@@ -324,6 +324,70 @@ fn parse_generic_explain_plan(sql: &str, engine: EngineKind, result: &QueryResul
     }
 }
 
+/// Side-by-side comparison of two `EXPLAIN` query plans (Before vs. After optimization).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplainComparison {
+    pub before_time_ms: Option<f64>,
+    pub after_time_ms: Option<f64>,
+    pub time_delta_ms: Option<f64>,
+    pub time_delta_pct: Option<f64>,
+    pub before_bottlenecks: usize,
+    pub after_bottlenecks: usize,
+    pub before_nodes: usize,
+    pub after_nodes: usize,
+    pub summary: String,
+}
+
+/// Compare two `QueryPlan` snapshots to highlight speedups, regressions, and bottleneck reductions.
+pub fn compare_explain_plans(before: &QueryPlan, after: &QueryPlan) -> ExplainComparison {
+    let before_bottlenecks = before.bottleneck_count();
+    let after_bottlenecks = after.bottleneck_count();
+    let before_nodes = before.node_count();
+    let after_nodes = after.node_count();
+
+    let (time_delta_ms, time_delta_pct) = match (before.total_time_ms, after.total_time_ms) {
+        (Some(b), Some(a)) => {
+            let delta = a - b;
+            let pct = if b > 0.0 {
+                Some((delta / b) * 100.0)
+            } else {
+                None
+            };
+            (Some(delta), pct)
+        }
+        _ => (None, None),
+    };
+
+    let summary = match (before.total_time_ms, after.total_time_ms, time_delta_pct) {
+        (Some(b), Some(a), Some(pct)) if pct < -1.0 => format!(
+            "Faster by {:.1}% ({b:.2} ms → {a:.2} ms) · Bottlenecks: {before_bottlenecks} → {after_bottlenecks}",
+            pct.abs()
+        ),
+        (Some(b), Some(a), Some(pct)) if pct > 1.0 => format!(
+            "Slower by {:.1}% ({b:.2} ms → {a:.2} ms) · Bottlenecks: {before_bottlenecks} → {after_bottlenecks}",
+            pct
+        ),
+        (Some(b), Some(a), _) => format!(
+            "Similar timing ({b:.2} ms → {a:.2} ms) · Bottlenecks: {before_bottlenecks} → {after_bottlenecks}"
+        ),
+        _ => format!(
+            "Nodes: {before_nodes} → {after_nodes} · Bottlenecks: {before_bottlenecks} → {after_bottlenecks}"
+        ),
+    };
+
+    ExplainComparison {
+        before_time_ms: before.total_time_ms,
+        after_time_ms: after.total_time_ms,
+        time_delta_ms,
+        time_delta_pct,
+        before_bottlenecks,
+        after_bottlenecks,
+        before_nodes,
+        after_nodes,
+        summary,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +472,12 @@ mod tests {
         assert_eq!(plan.roots.len(), 2);
         assert!(plan.roots[0].is_bottleneck);
         assert!(!plan.roots[1].is_bottleneck);
+
+        let mut faster = plan.clone();
+        faster.total_time_ms = Some(4.0);
+        let mut slower = plan.clone();
+        slower.total_time_ms = Some(20.0);
+        let cmp = compare_explain_plans(&slower, &faster);
+        assert!(cmp.summary.contains("Faster by 80.0%"));
     }
 }

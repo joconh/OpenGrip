@@ -2116,6 +2116,123 @@ pub fn find_usages_in_sources(ident: &str, sources: &[(String, String)]) -> Vec<
     out
 }
 
+/// Collapsible SQL block range (CTEs, subqueries, `CASE ... END`, `CREATE TABLE (...)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldRegion {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub label: String,
+}
+
+/// Detect multi-line foldable SQL regions (parenthesized CTE/subquery blocks & `CASE ... END`).
+pub fn detect_sql_fold_regions(sql: &str) -> Vec<FoldRegion> {
+    let mut regions = Vec::new();
+    let mut paren_stack: Vec<(usize, String)> = Vec::new();
+    let mut case_stack: Vec<usize> = Vec::new();
+
+    for (line_idx, line) in sql.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let trimmed = line.trim();
+        for tok in tokenize_sql(line) {
+            if tok.text == "(" {
+                let label: String = trimmed.chars().take(48).collect();
+                paren_stack.push((line_no, label));
+            } else if tok.text == ")" {
+                if let Some((start_line, label)) = paren_stack.pop() {
+                    if line_no > start_line {
+                        regions.push(FoldRegion {
+                            start_line,
+                            end_line: line_no,
+                            label,
+                        });
+                    }
+                }
+            } else if tok.text.eq_ignore_ascii_case("CASE") {
+                case_stack.push(line_no);
+            } else if tok.text.eq_ignore_ascii_case("END") {
+                if let Some(start_line) = case_stack.pop() {
+                    if line_no > start_line {
+                        regions.push(FoldRegion {
+                            start_line,
+                            end_line: line_no,
+                            label: "CASE ... END".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    regions.sort_by_key(|r| (r.start_line, r.end_line));
+    regions
+}
+
+/// Extract projected column names for CTEs (`WITH cte AS (SELECT a, b AS c FROM ...)`)
+/// so autocomplete can resolve `cte.` columns accurately.
+pub fn extract_cte_columns(sql: &str) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    let toks = tokenize_sql(sql);
+    let mut i = 0;
+    while i + 3 < toks.len() {
+        if (toks[i].text.eq_ignore_ascii_case("WITH") || toks[i].text == ",")
+            && toks[i + 2].text.eq_ignore_ascii_case("AS")
+            && toks[i + 3].text == "("
+        {
+            let cte_name = unquote(toks[i + 1].text).to_string();
+            // Collect tokens inside CTE body up to matching ')'
+            let mut depth = 1usize;
+            let mut j = i + 4;
+            let mut body_start = j;
+            let mut body_end = j;
+            while j < toks.len() && depth > 0 {
+                if toks[j].text == "(" {
+                    depth += 1;
+                } else if toks[j].text == ")" {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = j;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if body_end > body_start && toks[body_start].text.eq_ignore_ascii_case("SELECT") {
+                body_start += 1;
+                let mut cols = Vec::new();
+                let mut expr_tokens: Vec<&str> = Vec::new();
+                let mut p_depth = 0usize;
+                for tok in &toks[body_start..body_end] {
+                    if tok.text == "(" {
+                        p_depth += 1;
+                    } else if tok.text == ")" {
+                        p_depth = p_depth.saturating_sub(1);
+                    }
+                    if p_depth == 0 && (tok.text == "," || tok.text.eq_ignore_ascii_case("FROM")) {
+                        if let Some(last) = expr_tokens.last() {
+                            let col = unquote(last);
+                            if !col.is_empty() && col != "*" {
+                                cols.push(col.to_string());
+                            }
+                        }
+                        expr_tokens.clear();
+                        if tok.text.eq_ignore_ascii_case("FROM") {
+                            break;
+                        }
+                    } else {
+                        expr_tokens.push(tok.text);
+                    }
+                }
+                if !cols.is_empty() {
+                    map.insert(cte_name, cols);
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    map
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2370,5 +2487,19 @@ mod tests {
             let _ = hover_sql(sql, offset, &schemas);
         }
         let _ = diagnose_sql(sql, EngineKind::Postgres, &schemas);
+    }
+
+    #[test]
+    fn extracts_cte_columns_and_detects_fold_regions() {
+        let sql = "WITH active_users AS (\n    SELECT id, email AS user_email\n    FROM users\n)\nSELECT * FROM active_users;";
+        let ctes = extract_cte_columns(sql);
+        assert_eq!(
+            ctes.get("active_users").map(Vec::as_slice),
+            Some(&["id".to_string(), "user_email".to_string()][..])
+        );
+        let folds = detect_sql_fold_regions(sql);
+        assert_eq!(folds.len(), 1);
+        assert_eq!(folds[0].start_line, 1);
+        assert_eq!(folds[0].end_line, 4);
     }
 }

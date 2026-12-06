@@ -307,6 +307,199 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Positioned table node produced by layered (Sugiyama-style) ER auto-layout.
+#[derive(Debug, Clone)]
+pub struct ErLayoutNode {
+    pub table_id: String,
+    pub layer: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Orthogonal Manhattan polyline route connecting a foreign-key column to its parent table.
+#[derive(Debug, Clone)]
+pub struct ErOrthogonalEdge {
+    pub from_table: String,
+    pub from_column: String,
+    pub to_table: String,
+    pub to_column: String,
+    pub points: Vec<(f32, f32)>,
+}
+
+/// Complete layered graph layout for interactive ER rendering & routed SVG export.
+#[derive(Debug, Clone)]
+pub struct ErLayeredLayout {
+    pub nodes: Vec<ErLayoutNode>,
+    pub edges: Vec<ErOrthogonalEdge>,
+    pub canvas_width: f32,
+    pub canvas_height: f32,
+}
+
+impl ErDiagram {
+    /// Compute a Sugiyama-style topological layered layout with orthogonal Manhattan FK routing.
+    pub fn compute_layered_layout(&self) -> ErLayeredLayout {
+        let mut in_degree: std::collections::HashMap<String, usize> = self
+            .nodes
+            .iter()
+            .map(|n| (n.table.qualified_name(), 0))
+            .collect();
+        for edge in &self.edges {
+            if edge.from_table != edge.to_table {
+                *in_degree.entry(edge.from_table.clone()).or_insert(0) += 1;
+            }
+        }
+
+        // Assign layers: root parent tables (in-degree 0) on left, referencing child tables to the right
+        let mut layers: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for node in &self.nodes {
+            let nid = node.table.qualified_name();
+            let depth = if *in_degree.get(&nid).unwrap_or(&0) == 0 {
+                0
+            } else {
+                1
+            };
+            layers.insert(nid, depth);
+        }
+        // Relax edges up to 4 passes for deeper FK chains
+        for _ in 0..4 {
+            for edge in &self.edges {
+                if edge.from_table == edge.to_table {
+                    continue;
+                }
+                let parent_layer = *layers.get(&edge.to_table).unwrap_or(&0);
+                let child_layer = layers.entry(edge.from_table.clone()).or_insert(0);
+                if *child_layer <= parent_layer {
+                    *child_layer = (parent_layer + 1).min(5);
+                }
+            }
+        }
+
+        let mut by_layer: std::collections::BTreeMap<usize, Vec<&ErNode>> =
+            std::collections::BTreeMap::new();
+        for node in &self.nodes {
+            let l = *layers.get(&node.table.qualified_name()).unwrap_or(&0);
+            by_layer.entry(l).or_default().push(node);
+        }
+
+        let col_w = 240.0f32;
+        let col_gap = 90.0f32;
+        let row_gap = 36.0f32;
+        let pad = 32.0f32;
+
+        let mut layout_nodes = Vec::new();
+        let mut pos_map: std::collections::HashMap<String, (f32, f32, f32, f32)> =
+            std::collections::HashMap::new();
+        let mut max_x = 600.0f32;
+        let mut max_y = 400.0f32;
+
+        for (layer_idx, group) in &by_layer {
+            let x = pad + (*layer_idx as f32) * (col_w + col_gap);
+            let mut y = pad;
+            for node in group {
+                let h = 44.0 + (node.table.columns.len().min(12) as f32) * 20.0;
+                let nid = node.table.qualified_name();
+                layout_nodes.push(ErLayoutNode {
+                    table_id: nid.clone(),
+                    layer: *layer_idx,
+                    x,
+                    y,
+                    width: col_w,
+                    height: h,
+                });
+                pos_map.insert(nid, (x, y, col_w, h));
+                max_x = max_x.max(x + col_w + pad);
+                max_y = max_y.max(y + h + pad);
+                y += h + row_gap;
+            }
+        }
+
+        // Route orthogonal Manhattan polylines between child and parent boxes
+        let mut routed_edges = Vec::new();
+        for (idx, edge) in self.edges.iter().enumerate() {
+            let Some(&(fx, fy, fw, fh)) = pos_map.get(&edge.from_table) else {
+                continue;
+            };
+            let Some(&(tx, ty, tw, th)) = pos_map.get(&edge.to_table) else {
+                continue;
+            };
+            let start_y = fy + fh * 0.5;
+            let end_y = ty + th * 0.5;
+            let lane_offset = ((idx % 5) as f32 - 2.0) * 10.0;
+            let points = if fx >= tx + tw {
+                let mid_x = (tx + tw + fx) * 0.5 + lane_offset;
+                vec![
+                    (fx, start_y),
+                    (mid_x, start_y),
+                    (mid_x, end_y),
+                    (tx + tw, end_y),
+                ]
+            } else {
+                let mid_x = (fx + fw + tx) * 0.5 + lane_offset;
+                vec![
+                    (fx + fw, start_y),
+                    (mid_x, start_y),
+                    (mid_x, end_y),
+                    (tx, end_y),
+                ]
+            };
+            routed_edges.push(ErOrthogonalEdge {
+                from_table: edge.from_table.clone(),
+                from_column: edge.from_column.clone(),
+                to_table: edge.to_table.clone(),
+                to_column: edge.to_column.clone(),
+                points,
+            });
+        }
+
+        ErLayeredLayout {
+            nodes: layout_nodes,
+            edges: routed_edges,
+            canvas_width: max_x,
+            canvas_height: max_y,
+        }
+    }
+
+    /// Export a layered ER diagram SVG with orthogonal routed FK connector lines and arrowheads.
+    pub fn to_routed_svg(&self) -> String {
+        let layout = self.compute_layered_layout();
+        let mut out = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\">\n\
+             <defs><marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\">\
+             <path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#3574F0\"/></marker></defs>\n\
+             <rect width=\"100%\" height=\"100%\" fill=\"#1E1F22\"/>\n",
+            layout.canvas_width, layout.canvas_height, layout.canvas_width, layout.canvas_height
+        );
+        for edge in &layout.edges {
+            let pts = edge
+                .points
+                .iter()
+                .map(|(x, y)| format!("{x:.1},{y:.1}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push_str(&format!(
+                "  <polyline points=\"{pts}\" fill=\"none\" stroke=\"#3574F0\" stroke-width=\"1.6\" marker-end=\"url(#arrow)\"/>\n"
+            ));
+        }
+        for ln in &layout.nodes {
+            out.push_str(&format!(
+                "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"6\" fill=\"#2B2D30\" stroke=\"#43454A\"/>\n\
+                   <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#DFE1E5\" font-family=\"monospace\" font-size=\"12\" font-weight=\"bold\">{}</text>\n",
+                ln.x,
+                ln.y,
+                ln.width,
+                ln.height,
+                ln.x + 10.0,
+                ln.y + 22.0,
+                ln.table_id
+            ));
+        }
+        out.push_str("</svg>\n");
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +574,12 @@ mod tests {
         let svg = diagram.to_svg();
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("organizations"));
+
+        let layout = diagram.compute_layered_layout();
+        assert_eq!(layout.nodes.len(), 2);
+        assert_eq!(layout.edges.len(), 1);
+        assert_eq!(layout.edges[0].points.len(), 4);
+        let routed_svg = diagram.to_routed_svg();
+        assert!(routed_svg.contains("<polyline"));
     }
 }

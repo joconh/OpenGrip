@@ -1,4 +1,4 @@
-use crate::{EngineKind, QueryResult, SchemaInfo, SessionInfo};
+use crate::{EngineKind, LockInfo, QueryResult, RoleInfo, SchemaInfo, SessionInfo};
 use async_trait::async_trait;
 use std::sync::Arc;
 use thiserror::Error;
@@ -134,6 +134,16 @@ pub trait DatabaseDriver: Send + Sync {
             "Killing server sessions is not supported on {}",
             self.engine().display_name()
         )))
+    }
+
+    /// List active server locks and blocking chains (`pg_locks`, `performance_schema`, `V$LOCK`).
+    async fn load_locks(&self) -> Result<Vec<LockInfo>, DbError> {
+        Ok(Vec::new())
+    }
+
+    /// List database roles, users, and role memberships.
+    async fn load_roles(&self) -> Result<Vec<RoleInfo>, DbError> {
+        Ok(Vec::new())
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
