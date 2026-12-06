@@ -1074,7 +1074,25 @@ fn statement_starters(engine: EngineKind) -> Vec<&'static str> {
         }
         EngineKind::Sqlite | EngineKind::LibSql => v.push("EXPLAIN QUERY PLAN"),
         EngineKind::Oracle => v.push("EXPLAIN PLAN FOR"),
-        EngineKind::ClickHouse => v.push("EXPLAIN"),
+        EngineKind::ClickHouse | EngineKind::Snowflake | EngineKind::BigQuery => v.push("EXPLAIN"),
+        EngineKind::MsSql => {
+            v.push("EXEC");
+            v.push("DECLARE");
+        }
+        EngineKind::Redis => {
+            v.clear();
+            v.extend_from_slice(&[
+                "GET", "SET", "DEL", "KEYS", "SCAN", "HGETALL", "LRANGE", "INFO", "PING",
+            ]);
+        }
+        EngineKind::MongoDb => {
+            v.clear();
+            v.extend_from_slice(&[
+                "{ \"find\": \"\", \"filter\": {} }",
+                "{ \"listCollections\": 1 }",
+                "{ \"ping\": 1 }",
+            ]);
+        }
     }
     v
 }
@@ -1189,6 +1207,28 @@ fn engine_functions(engine: EngineKind) -> Vec<(&'static str, &'static str)> {
             ("groupArray()", "Aggregate values into an array"),
             ("arrayJoin()", "Unfold an array into rows"),
         ],
+        EngineKind::MsSql => &[
+            ("GETDATE()", "Current SQL Server timestamp"),
+            ("ISNULL()", "Replace NULL with fallback value"),
+            ("STRING_AGG()", "Concatenate strings across rows"),
+            ("DATEADD()", "Add interval to date"),
+            ("TOP", "Limit result rows (T-SQL)"),
+        ],
+        EngineKind::Snowflake => &[
+            ("CURRENT_TIMESTAMP()", "Current Snowflake timestamp"),
+            ("PARSE_JSON()", "Parse JSON string into VARIANT"),
+            ("FLATTEN()", "Explode semi-structured array/object"),
+            ("IFF()", "Inline IF expression"),
+            ("QUALIFY", "Filter window function results"),
+        ],
+        EngineKind::BigQuery => &[
+            ("CURRENT_TIMESTAMP()", "Current UTC timestamp"),
+            ("SAFE_DIVIDE()", "Divide returning NULL on zero"),
+            ("ARRAY_AGG()", "Aggregate values into an ARRAY"),
+            ("UNNEST()", "Flatten an ARRAY into rows"),
+            ("FORMAT_TIMESTAMP()", "Format timestamp as string"),
+        ],
+        EngineKind::Redis | EngineKind::MongoDb => &[],
     };
     v.extend_from_slice(extra);
     v

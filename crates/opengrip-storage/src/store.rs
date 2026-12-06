@@ -645,7 +645,10 @@ impl WorkspaceStore {
             ConnectionTarget::Postgres { password, .. }
             | ConnectionTarget::MySql { password, .. }
             | ConnectionTarget::ClickHouse { password, .. }
-            | ConnectionTarget::Oracle { password, .. } => {
+            | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::Redis { password, .. }
+            | ConnectionTarget::MongoDb { password, .. } => {
                 if let Some(secret) = self.secrets.get_secret(&db_secret_account(cfg.id))? {
                     *password = secret;
                 }
@@ -653,6 +656,12 @@ impl WorkspaceStore {
             ConnectionTarget::LibSql { auth_token, .. } => {
                 if let Some(secret) = self.secrets.get_secret(&db_secret_account(cfg.id))? {
                     *auth_token = secret;
+                }
+            }
+            ConnectionTarget::Snowflake { token, .. }
+            | ConnectionTarget::BigQuery { token, .. } => {
+                if let Some(secret) = self.secrets.get_secret(&db_secret_account(cfg.id))? {
+                    *token = secret;
                 }
             }
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
@@ -689,6 +698,11 @@ fn engine_to_str(engine: EngineKind) -> &'static str {
         EngineKind::ClickHouse => "clickhouse",
         EngineKind::Oracle => "oracle",
         EngineKind::LibSql => "libsql",
+        EngineKind::MsSql => "mssql",
+        EngineKind::Snowflake => "snowflake",
+        EngineKind::BigQuery => "bigquery",
+        EngineKind::Redis => "redis",
+        EngineKind::MongoDb => "mongodb",
     }
 }
 
@@ -700,6 +714,11 @@ fn engine_from_str(s: &str) -> EngineKind {
         "clickhouse" => EngineKind::ClickHouse,
         "oracle" => EngineKind::Oracle,
         "libsql" => EngineKind::LibSql,
+        "mssql" => EngineKind::MsSql,
+        "snowflake" => EngineKind::Snowflake,
+        "bigquery" => EngineKind::BigQuery,
+        "redis" => EngineKind::Redis,
+        "mongodb" => EngineKind::MongoDb,
         _ => EngineKind::Sqlite,
     }
 }

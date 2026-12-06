@@ -11,8 +11,9 @@ pub use changeset::{
     quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 pub use config::{
-    ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind, EnvironmentTag, SshAuth,
-    SshTunnelConfig, SslMode, StructuredConnectionFields,
+    ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind, EnterpriseAuthConfig,
+    EnvironmentTag, SshAuth, SshConfigHost, SshTunnelConfig, SslMode, StructuredConnectionFields,
+    load_user_ssh_config_hosts, parse_ssh_config,
 };
 pub use driver::{CancelHandle, DatabaseDriver, DbError};
 pub use io::{

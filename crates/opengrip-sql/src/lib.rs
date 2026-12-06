@@ -28,8 +28,8 @@ pub use refactor::{
 use opengrip_core::EngineKind;
 use sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::{
-    AnsiDialect, ClickHouseDialect, Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect,
-    SQLiteDialect,
+    AnsiDialect, BigQueryDialect, ClickHouseDialect, Dialect, DuckDbDialect, MsSqlDialect,
+    MySqlDialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 use std::ops::Range;
@@ -67,7 +67,10 @@ pub(crate) fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
         EngineKind::MySql => Box::new(MySqlDialect {}),
         EngineKind::DuckDb => Box::new(DuckDbDialect {}),
         EngineKind::ClickHouse => Box::new(ClickHouseDialect {}),
-        EngineKind::Oracle => Box::new(AnsiDialect {}),
+        EngineKind::MsSql => Box::new(MsSqlDialect {}),
+        EngineKind::Snowflake => Box::new(SnowflakeDialect {}),
+        EngineKind::BigQuery => Box::new(BigQueryDialect {}),
+        EngineKind::Oracle | EngineKind::Redis | EngineKind::MongoDb => Box::new(AnsiDialect {}),
     }
 }
 

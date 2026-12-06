@@ -1,28 +1,42 @@
+pub mod aws_iam;
+pub mod bigquery;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
+pub mod cursor_stream;
 #[cfg(feature = "duckdb")]
 pub mod duckdb_driver;
 #[cfg(feature = "libsql")]
 pub mod libsql;
+pub mod mongodb;
+pub mod mssql;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "oracle")]
 pub mod oracle;
 pub mod postgres;
+pub mod redis;
+pub mod snowflake;
 pub mod sqlite;
 pub mod ssh;
 
+pub use aws_iam::{generate_rds_iam_auth_token, hmac_sha256, sha256};
+pub use bigquery::BigQueryDriver;
 #[cfg(feature = "clickhouse")]
 pub use clickhouse::ClickHouseDriver;
+pub use cursor_stream::{ServerCursorConfig, build_cursor_statements, stream_postgres_cursor};
 #[cfg(feature = "duckdb")]
 pub use duckdb_driver::DuckDbDriver;
 #[cfg(feature = "libsql")]
 pub use libsql::LibSqlDriver;
+pub use mongodb::MongoDbDriver;
+pub use mssql::MsSqlDriver;
 #[cfg(feature = "mysql")]
 pub use mysql::MySqlDriver;
 #[cfg(feature = "oracle")]
 pub use oracle::OracleDriver;
 pub use postgres::PostgresDriver;
+pub use redis::RedisDriver;
+pub use snowflake::SnowflakeDriver;
 pub use sqlite::SqliteDriver;
 pub use ssh::SshTunnel;
 
@@ -85,6 +99,26 @@ pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver
         ConnectionTarget::LibSql { .. } => Err(DbError::InvalidConfig(
             "LibSQL driver feature is disabled in this build".to_string(),
         )),
+        ConnectionTarget::MsSql { .. } => {
+            let driver = MsSqlDriver::connect(config).await?;
+            Ok(Arc::new(driver))
+        }
+        ConnectionTarget::Snowflake { .. } => {
+            let driver = SnowflakeDriver::connect(config)?;
+            Ok(Arc::new(driver))
+        }
+        ConnectionTarget::BigQuery { .. } => {
+            let driver = BigQueryDriver::connect(config)?;
+            Ok(Arc::new(driver))
+        }
+        ConnectionTarget::Redis { .. } => {
+            let driver = RedisDriver::connect(config).await?;
+            Ok(Arc::new(driver))
+        }
+        ConnectionTarget::MongoDb { .. } => {
+            let driver = MongoDbDriver::connect(config).await?;
+            Ok(Arc::new(driver))
+        }
     }
 }
 

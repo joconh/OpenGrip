@@ -90,6 +90,9 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
         EngineKind::DuckDb => format!("EXPLAIN {trimmed};"),
         EngineKind::ClickHouse => format!("EXPLAIN {trimmed}"),
         EngineKind::Oracle => format!("EXPLAIN PLAN FOR {trimmed}"),
+        EngineKind::MsSql => format!("SET SHOWPLAN_TEXT ON;\n{trimmed};"),
+        EngineKind::Snowflake | EngineKind::BigQuery => format!("EXPLAIN {trimmed};"),
+        EngineKind::Redis | EngineKind::MongoDb => trimmed.to_string(),
     }
 }
 

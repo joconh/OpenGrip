@@ -682,6 +682,7 @@ pub fn jdbc_url_to_connection(
                     in_memory: true,
                 },
                 ssh_tunnel: None,
+                enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
                 read_only: false,
                 environment: EnvironmentTag::Local,
             });
@@ -774,6 +775,7 @@ pub fn jdbc_url_to_connection(
                 password: String::new(),
             },
             ssh_tunnel: None,
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
         });

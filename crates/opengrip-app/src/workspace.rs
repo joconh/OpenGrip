@@ -179,8 +179,13 @@ enum ConnectFormEngine {
     Postgres,
     MySql,
     Oracle,
+    MsSql,
+    Snowflake,
+    BigQuery,
     ClickHouse,
     LibSql,
+    Redis,
+    MongoDb,
     DuckDb,
     Sqlite,
 }
@@ -190,8 +195,13 @@ impl ConnectFormEngine {
         Self::Postgres,
         Self::MySql,
         Self::Oracle,
+        Self::MsSql,
+        Self::Snowflake,
+        Self::BigQuery,
         Self::ClickHouse,
         Self::LibSql,
+        Self::Redis,
+        Self::MongoDb,
         Self::DuckDb,
         Self::Sqlite,
     ];
@@ -201,8 +211,13 @@ impl ConnectFormEngine {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL / MariaDB",
             Self::Oracle => "Oracle",
+            Self::MsSql => "SQL Server (MSSQL)",
+            Self::Snowflake => "Snowflake",
+            Self::BigQuery => "Google BigQuery",
             Self::ClickHouse => "ClickHouse",
             Self::LibSql => "LibSQL / Turso",
+            Self::Redis => "Redis",
+            Self::MongoDb => "MongoDB",
             Self::DuckDb => "DuckDB",
             Self::Sqlite => "SQLite",
         }
@@ -213,10 +228,32 @@ impl ConnectFormEngine {
             Self::Postgres => EngineKind::Postgres,
             Self::MySql => EngineKind::MySql,
             Self::Oracle => EngineKind::Oracle,
+            Self::MsSql => EngineKind::MsSql,
+            Self::Snowflake => EngineKind::Snowflake,
+            Self::BigQuery => EngineKind::BigQuery,
             Self::ClickHouse => EngineKind::ClickHouse,
             Self::LibSql => EngineKind::LibSql,
+            Self::Redis => EngineKind::Redis,
+            Self::MongoDb => EngineKind::MongoDb,
             Self::DuckDb => EngineKind::DuckDb,
             Self::Sqlite => EngineKind::Sqlite,
+        }
+    }
+
+    fn from_engine_kind(kind: EngineKind) -> Self {
+        match kind {
+            EngineKind::Postgres => Self::Postgres,
+            EngineKind::MySql => Self::MySql,
+            EngineKind::Oracle => Self::Oracle,
+            EngineKind::MsSql => Self::MsSql,
+            EngineKind::Snowflake => Self::Snowflake,
+            EngineKind::BigQuery => Self::BigQuery,
+            EngineKind::ClickHouse => Self::ClickHouse,
+            EngineKind::LibSql => Self::LibSql,
+            EngineKind::Redis => Self::Redis,
+            EngineKind::MongoDb => Self::MongoDb,
+            EngineKind::DuckDb => Self::DuckDb,
+            EngineKind::Sqlite => Self::Sqlite,
         }
     }
 }
@@ -5800,6 +5837,21 @@ impl OpenGripWorkspace {
                     inp.set_value(url, window, cx);
                 });
             }
+            ConnectFormEngine::MsSql
+            | ConnectFormEngine::Snowflake
+            | ConnectFormEngine::BigQuery
+            | ConnectFormEngine::Redis
+            | ConnectFormEngine::MongoDb => {
+                self.connect_use_ssh = false;
+                let default_name = engine.label();
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value(default_name, window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
             ConnectFormEngine::DuckDb => {
                 self.connect_use_ssh = false;
                 self.connect_name_input.update(cx, |inp, cx| {
@@ -6097,15 +6149,7 @@ impl OpenGripWorkspace {
             cfg.name = format!("{} (Copy)", cfg.name);
         }
 
-        let engine = match cfg.engine() {
-            EngineKind::Postgres => ConnectFormEngine::Postgres,
-            EngineKind::MySql => ConnectFormEngine::MySql,
-            EngineKind::Oracle => ConnectFormEngine::Oracle,
-            EngineKind::ClickHouse => ConnectFormEngine::ClickHouse,
-            EngineKind::LibSql => ConnectFormEngine::LibSql,
-            EngineKind::DuckDb => ConnectFormEngine::DuckDb,
-            EngineKind::Sqlite => ConnectFormEngine::Sqlite,
-        };
+        let engine = ConnectFormEngine::from_engine_kind(cfg.engine());
         let ssl_mode = match &cfg.target {
             ConnectionTarget::Postgres { ssl_mode, .. }
             | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
@@ -6203,15 +6247,7 @@ impl OpenGripWorkspace {
         }
 
         let cfg = entry.config;
-        let engine = match cfg.engine() {
-            EngineKind::Postgres => ConnectFormEngine::Postgres,
-            EngineKind::MySql => ConnectFormEngine::MySql,
-            EngineKind::Oracle => ConnectFormEngine::Oracle,
-            EngineKind::ClickHouse => ConnectFormEngine::ClickHouse,
-            EngineKind::LibSql => ConnectFormEngine::LibSql,
-            EngineKind::DuckDb => ConnectFormEngine::DuckDb,
-            EngineKind::Sqlite => ConnectFormEngine::Sqlite,
-        };
+        let engine = ConnectFormEngine::from_engine_kind(cfg.engine());
         let ssl_mode = match &cfg.target {
             ConnectionTarget::Postgres { ssl_mode, .. }
             | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
@@ -6300,15 +6336,7 @@ impl OpenGripWorkspace {
         }
 
         let display_name = if name.is_empty() {
-            match self.connect_engine {
-                ConnectFormEngine::Postgres => "PostgreSQL".to_string(),
-                ConnectFormEngine::MySql => "MySQL".to_string(),
-                ConnectFormEngine::Oracle => "Oracle".to_string(),
-                ConnectFormEngine::ClickHouse => "ClickHouse".to_string(),
-                ConnectFormEngine::LibSql => "LibSQL / Turso".to_string(),
-                ConnectFormEngine::DuckDb => "DuckDB".to_string(),
-                ConnectFormEngine::Sqlite => "SQLite".to_string(),
-            }
+            self.connect_engine.label().to_string()
         } else {
             name
         };
@@ -6342,6 +6370,21 @@ impl OpenGripWorkspace {
             }
             ConnectFormEngine::LibSql => {
                 ConnectionConfig::from_libsql_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::MsSql => {
+                ConnectionConfig::from_mssql_uri(display_name, &target_str)?
+            }
+            ConnectFormEngine::Snowflake => {
+                ConnectionConfig::from_snowflake_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::BigQuery => {
+                ConnectionConfig::from_bigquery_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::Redis => {
+                ConnectionConfig::from_redis_uri(display_name, &target_str)?
+            }
+            ConnectFormEngine::MongoDb => {
+                ConnectionConfig::from_mongodb_uri(display_name, &target_str)?
             }
             ConnectFormEngine::DuckDb => {
                 if target_str.is_empty() || target_str == ":memory:" {
@@ -7433,6 +7476,17 @@ impl OpenGripWorkspace {
             ConnectFormEngine::ClickHouse => "URL (live-synced — http(s)://user:pass@host:8123/db)",
             ConnectFormEngine::LibSql => {
                 "URL (live-synced — libsql://mydb-org.turso.io?authToken=...)"
+            }
+            ConnectFormEngine::MsSql => "URL (live-synced — mssql://sa:pass@localhost:1433/master)",
+            ConnectFormEngine::Snowflake => {
+                "URL (live-synced — snowflake://account.snowflakecomputing.com/DB?warehouse=WH)"
+            }
+            ConnectFormEngine::BigQuery => {
+                "URL (live-synced — bigquery://my-gcp-project/my_dataset)"
+            }
+            ConnectFormEngine::Redis => "URL (live-synced — redis://:pass@localhost:6379/0)",
+            ConnectFormEngine::MongoDb => {
+                "URL (live-synced — mongodb://user:pass@localhost:27017/admin)"
             }
             ConnectFormEngine::DuckDb => {
                 "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)"

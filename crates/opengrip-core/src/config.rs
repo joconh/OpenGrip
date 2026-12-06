@@ -11,6 +11,11 @@ pub enum EngineKind {
     ClickHouse,
     Oracle,
     LibSql,
+    MsSql,
+    Snowflake,
+    BigQuery,
+    Redis,
+    MongoDb,
 }
 
 impl EngineKind {
@@ -23,6 +28,11 @@ impl EngineKind {
             Self::ClickHouse => "ClickHouse",
             Self::Oracle => "Oracle",
             Self::LibSql => "LibSQL / Turso",
+            Self::MsSql => "SQL Server (MSSQL)",
+            Self::Snowflake => "Snowflake",
+            Self::BigQuery => "Google BigQuery",
+            Self::Redis => "Redis",
+            Self::MongoDb => "MongoDB",
         }
     }
 
@@ -35,6 +45,11 @@ impl EngineKind {
             Self::ClickHouse => "CH",
             Self::Oracle => "Oracle",
             Self::LibSql => "LibSQL",
+            Self::MsSql => "MSSQL",
+            Self::Snowflake => "Snowflake",
+            Self::BigQuery => "BigQuery",
+            Self::Redis => "Redis",
+            Self::MongoDb => "MongoDB",
         }
     }
 
@@ -49,6 +64,11 @@ impl EngineKind {
             Self::ClickHouse => Some(8123),
             Self::Oracle => Some(1521),
             Self::LibSql => Some(443),
+            Self::MsSql => Some(1433),
+            Self::Snowflake => Some(443),
+            Self::BigQuery => Some(443),
+            Self::Redis => Some(6379),
+            Self::MongoDb => Some(27017),
             Self::Sqlite | Self::DuckDb => None,
         }
     }
@@ -57,6 +77,9 @@ impl EngineKind {
         match self {
             Self::Oracle => "Service / SID",
             Self::LibSql => "Auth Token / DB",
+            Self::Snowflake => "Database / Warehouse",
+            Self::BigQuery => "Project / Dataset",
+            Self::Redis => "DB Index (0-15)",
             _ => "Database",
         }
     }
@@ -116,6 +139,46 @@ impl StructuredConnectionFields {
                 user: "turso".to_string(),
                 password: String::new(),
                 use_https: true,
+            },
+            EngineKind::MsSql => Self {
+                host: "localhost".to_string(),
+                port: "1433".to_string(),
+                database: "master".to_string(),
+                user: "sa".to_string(),
+                password: String::new(),
+                use_https: false,
+            },
+            EngineKind::Snowflake => Self {
+                host: "xy12345.us-east-1.snowflakecomputing.com".to_string(),
+                port: "443".to_string(),
+                database: "MY_DB".to_string(),
+                user: "COMPUTE_WH".to_string(),
+                password: String::new(),
+                use_https: true,
+            },
+            EngineKind::BigQuery => Self {
+                host: "bigquery.googleapis.com".to_string(),
+                port: "443".to_string(),
+                database: "my-gcp-project".to_string(),
+                user: "analytics".to_string(),
+                password: String::new(),
+                use_https: true,
+            },
+            EngineKind::Redis => Self {
+                host: "localhost".to_string(),
+                port: "6379".to_string(),
+                database: "0".to_string(),
+                user: String::new(),
+                password: String::new(),
+                use_https: false,
+            },
+            EngineKind::MongoDb => Self {
+                host: "localhost".to_string(),
+                port: "27017".to_string(),
+                database: "admin".to_string(),
+                user: String::new(),
+                password: String::new(),
+                use_https: false,
             },
             EngineKind::Sqlite | EngineKind::DuckDb => Self {
                 host: String::new(),
@@ -224,6 +287,78 @@ impl StructuredConnectionFields {
                     use_https,
                 }
             }
+            ConnectionTarget::MsSql {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } => Self {
+                host: host.clone(),
+                port: port.to_string(),
+                database: database.clone(),
+                user: user.clone(),
+                password: password.clone(),
+                use_https: false,
+            },
+            ConnectionTarget::Snowflake {
+                account_url,
+                warehouse,
+                database,
+                token,
+                ..
+            } => Self {
+                host: account_url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_end_matches('/')
+                    .to_string(),
+                port: "443".to_string(),
+                database: database.clone(),
+                user: warehouse.clone(),
+                password: token.clone(),
+                use_https: true,
+            },
+            ConnectionTarget::BigQuery {
+                project_id,
+                dataset,
+                token,
+            } => Self {
+                host: "bigquery.googleapis.com".to_string(),
+                port: "443".to_string(),
+                database: project_id.clone(),
+                user: dataset.clone(),
+                password: token.clone(),
+                use_https: true,
+            },
+            ConnectionTarget::Redis {
+                host,
+                port,
+                db_index,
+                password,
+            } => Self {
+                host: host.clone(),
+                port: port.to_string(),
+                database: db_index.to_string(),
+                user: String::new(),
+                password: password.clone(),
+                use_https: false,
+            },
+            ConnectionTarget::MongoDb {
+                host,
+                port,
+                database,
+                user,
+                password,
+            } => Self {
+                host: host.clone(),
+                port: port.to_string(),
+                database: database.clone(),
+                user: user.clone(),
+                password: password.clone(),
+                use_https: false,
+            },
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {
                 Self::defaults_for(cfg.engine())
             }
@@ -237,6 +372,11 @@ impl StructuredConnectionFields {
             EngineKind::ClickHouse => ConnectionConfig::from_clickhouse_url("_", url).ok()?,
             EngineKind::Oracle => ConnectionConfig::from_oracle_uri("_", url).ok()?,
             EngineKind::LibSql => ConnectionConfig::from_libsql_url("_", url).ok()?,
+            EngineKind::MsSql => ConnectionConfig::from_mssql_uri("_", url).ok()?,
+            EngineKind::Snowflake => ConnectionConfig::from_snowflake_url("_", url).ok()?,
+            EngineKind::BigQuery => ConnectionConfig::from_bigquery_url("_", url).ok()?,
+            EngineKind::Redis => ConnectionConfig::from_redis_uri("_", url).ok()?,
+            EngineKind::MongoDb => ConnectionConfig::from_mongodb_uri("_", url).ok()?,
             EngineKind::Sqlite | EngineKind::DuckDb => return None,
         };
         Some(Self::from_config(&cfg))
@@ -287,6 +427,17 @@ impl StructuredConnectionFields {
                 }
                 return format!("{proto}://{host_port}?authToken={password}");
             }
+            EngineKind::MsSql => "mssql",
+            EngineKind::Snowflake => {
+                let wh = if user.is_empty() { "COMPUTE_WH" } else { user };
+                return format!("snowflake://{host}/{db}?warehouse={wh}");
+            }
+            EngineKind::BigQuery => {
+                let ds = if user.is_empty() { "default" } else { user };
+                return format!("bigquery://{db}/{ds}");
+            }
+            EngineKind::Redis => "redis",
+            EngineKind::MongoDb => "mongodb",
             EngineKind::Sqlite | EngineKind::DuckDb => return String::new(),
         };
         if db.is_empty() {
@@ -466,6 +617,158 @@ pub enum ConnectionTarget {
         #[serde(default)]
         auth_token: String,
     },
+    MsSql {
+        host: String,
+        port: u16,
+        database: String,
+        user: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        ssl_mode: SslMode,
+    },
+    Snowflake {
+        account_url: String,
+        warehouse: String,
+        database: String,
+        #[serde(default)]
+        schema: String,
+        #[serde(default)]
+        token: String,
+    },
+    BigQuery {
+        project_id: String,
+        #[serde(default)]
+        dataset: String,
+        #[serde(default)]
+        token: String,
+    },
+    Redis {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        db_index: u8,
+        #[serde(default)]
+        password: String,
+    },
+    MongoDb {
+        host: String,
+        port: u16,
+        database: String,
+        #[serde(default)]
+        user: String,
+        #[serde(default)]
+        password: String,
+    },
+}
+
+/// Optional enterprise authentication & TLS settings (AWS IAM RDS tokens, mTLS client certs, ProxyJump).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterpriseAuthConfig {
+    #[serde(default)]
+    pub aws_iam_region: Option<String>,
+    #[serde(default)]
+    pub mtls_client_cert: Option<String>,
+    #[serde(default)]
+    pub mtls_client_key: Option<String>,
+    #[serde(default)]
+    pub mtls_ca_cert: Option<String>,
+    #[serde(default)]
+    pub ssh_proxy_jump: Option<String>,
+}
+
+/// Parsed host entry from `~/.ssh/config` for one-click SSH tunnel auto-fill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConfigHost {
+    pub alias: String,
+    pub hostname: String,
+    pub user: String,
+    pub port: u16,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
+/// Parse OpenSSH `~/.ssh/config` text into concrete non-wildcard host entries.
+pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
+    let mut hosts = Vec::new();
+    let mut current: Option<SshConfigHost> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let val = parts.collect::<Vec<_>>().join(" ");
+        if val.is_empty() {
+            continue;
+        }
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                if let Some(h) = current.take() {
+                    if !h.alias.contains('*') && !h.alias.contains('?') {
+                        hosts.push(h);
+                    }
+                }
+                let first_alias = val.split_whitespace().next().unwrap_or("").to_string();
+                current = Some(SshConfigHost {
+                    alias: first_alias.clone(),
+                    hostname: first_alias,
+                    user: whoami_default(),
+                    port: 22,
+                    identity_file: None,
+                    proxy_jump: None,
+                });
+            }
+            "hostname" => {
+                if let Some(ref mut h) = current {
+                    h.hostname = val;
+                }
+            }
+            "user" => {
+                if let Some(ref mut h) = current {
+                    h.user = val;
+                }
+            }
+            "port" => {
+                if let Some(ref mut h) = current {
+                    if let Ok(p) = val.parse::<u16>() {
+                        h.port = p;
+                    }
+                }
+            }
+            "identityfile" => {
+                if let Some(ref mut h) = current {
+                    h.identity_file = Some(val);
+                }
+            }
+            "proxyjump" => {
+                if let Some(ref mut h) = current {
+                    h.proxy_jump = Some(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(h) = current {
+        if !h.alias.contains('*') && !h.alias.contains('?') {
+            hosts.push(h);
+        }
+    }
+    hosts
+}
+
+/// Load host aliases from `~/.ssh/config` if present.
+pub fn load_user_ssh_config_hosts() -> Vec<SshConfigHost> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let path = PathBuf::from(home).join(".ssh").join("config");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_ssh_config(&text)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +780,8 @@ pub struct ConnectionConfig {
     pub target: ConnectionTarget,
     #[serde(default)]
     pub ssh_tunnel: Option<SshTunnelConfig>,
+    #[serde(default)]
+    pub enterprise_auth: EnterpriseAuthConfig,
     pub read_only: bool,
     pub environment: EnvironmentTag,
 }
@@ -494,6 +799,7 @@ impl ConnectionConfig {
                 in_memory: true,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Local,
         }
@@ -509,6 +815,7 @@ impl ConnectionConfig {
                 in_memory: false,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Local,
         }
@@ -524,6 +831,7 @@ impl ConnectionConfig {
                 in_memory: false,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Local,
         }
@@ -539,6 +847,7 @@ impl ConnectionConfig {
                 in_memory: true,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Local,
         }
@@ -565,6 +874,7 @@ impl ConnectionConfig {
                 ssl_mode: SslMode::Prefer,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
         }
@@ -591,6 +901,7 @@ impl ConnectionConfig {
                 ssl_mode: SslMode::Prefer,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
         }
@@ -694,6 +1005,7 @@ impl ConnectionConfig {
                 password,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
         })
@@ -725,6 +1037,7 @@ impl ConnectionConfig {
                 password,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
         })
@@ -762,6 +1075,151 @@ impl ConnectionConfig {
                 auth_token,
             },
             ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
+    pub fn from_mssql_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
+        let trimmed = uri.trim();
+        let rest = trimmed
+            .strip_prefix("mssql://")
+            .or_else(|| trimmed.strip_prefix("sqlserver://"))
+            .unwrap_or(trimmed);
+        let (user, password, host, port, database, ssl_mode) =
+            parse_sql_uri_parts(rest, 1433, "master", "sa".to_string())?;
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::MsSql {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ssl_mode,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
+    pub fn from_snowflake_url(name: impl Into<String>, url: &str) -> Result<Self, String> {
+        let trimmed = url.trim();
+        let rest = trimmed
+            .strip_prefix("snowflake://")
+            .or_else(|| trimmed.strip_prefix("https://"))
+            .unwrap_or(trimmed);
+        let (path_part, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (host, db) = path_part.split_once('/').unwrap_or((path_part, "MY_DB"));
+        let mut warehouse = "COMPUTE_WH".to_string();
+        let mut schema = "PUBLIC".to_string();
+        let mut token = String::new();
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k.to_ascii_lowercase().as_str() {
+                    "warehouse" => warehouse = v.to_string(),
+                    "schema" => schema = v.to_string(),
+                    "token" => token = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::Snowflake {
+                account_url: format!("https://{}", host.trim_end_matches('/')),
+                warehouse,
+                database: db.trim().to_string(),
+                schema,
+                token,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
+    pub fn from_bigquery_url(name: impl Into<String>, url: &str) -> Result<Self, String> {
+        let trimmed = url.trim();
+        let rest = trimmed
+            .strip_prefix("bigquery://")
+            .unwrap_or(trimmed)
+            .trim_end_matches('/');
+        let (project_id, dataset) = rest.split_once('/').unwrap_or((rest, ""));
+        if project_id.trim().is_empty() {
+            return Err("BigQuery project ID cannot be empty".to_string());
+        }
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::BigQuery {
+                project_id: project_id.trim().to_string(),
+                dataset: dataset.trim().to_string(),
+                token: String::new(),
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
+    pub fn from_redis_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
+        let trimmed = uri.trim();
+        let rest = trimmed
+            .strip_prefix("redis://")
+            .or_else(|| trimmed.strip_prefix("rediss://"))
+            .unwrap_or(trimmed);
+        let (_, password, host, port, db_str, _) =
+            parse_sql_uri_parts(rest, 6379, "0", String::new())?;
+        let db_index = db_str.parse::<u8>().unwrap_or(0);
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::Redis {
+                host,
+                port,
+                db_index,
+                password,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
+    pub fn from_mongodb_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
+        let trimmed = uri.trim();
+        let rest = trimmed
+            .strip_prefix("mongodb://")
+            .or_else(|| trimmed.strip_prefix("mongodb+srv://"))
+            .unwrap_or(trimmed);
+        let (user, password, host, port, database, _) =
+            parse_sql_uri_parts(rest, 27017, "admin", String::new())?;
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::MongoDb {
+                host,
+                port,
+                database,
+                user,
+                password,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
         })
@@ -776,6 +1234,11 @@ impl ConnectionConfig {
             ConnectionTarget::ClickHouse { .. } => EngineKind::ClickHouse,
             ConnectionTarget::Oracle { .. } => EngineKind::Oracle,
             ConnectionTarget::LibSql { .. } => EngineKind::LibSql,
+            ConnectionTarget::MsSql { .. } => EngineKind::MsSql,
+            ConnectionTarget::Snowflake { .. } => EngineKind::Snowflake,
+            ConnectionTarget::BigQuery { .. } => EngineKind::BigQuery,
+            ConnectionTarget::Redis { .. } => EngineKind::Redis,
+            ConnectionTarget::MongoDb { .. } => EngineKind::MongoDb,
         }
     }
 
@@ -786,8 +1249,13 @@ impl ConnectionConfig {
             ConnectionTarget::Postgres { password, .. }
             | ConnectionTarget::MySql { password, .. }
             | ConnectionTarget::ClickHouse { password, .. }
-            | ConnectionTarget::Oracle { password, .. } => password.clear(),
+            | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::Redis { password, .. }
+            | ConnectionTarget::MongoDb { password, .. } => password.clear(),
             ConnectionTarget::LibSql { auth_token, .. } => auth_token.clear(),
+            ConnectionTarget::Snowflake { token, .. }
+            | ConnectionTarget::BigQuery { token, .. } => token.clear(),
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
         if let Some(ref mut ssh) = copy.ssh_tunnel {
@@ -806,12 +1274,21 @@ impl ConnectionConfig {
             | ConnectionTarget::MySql { password, .. }
             | ConnectionTarget::ClickHouse { password, .. }
             | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::Redis { password, .. }
+            | ConnectionTarget::MongoDb { password, .. }
                 if !password.is_empty() =>
             {
                 Some(password.as_str())
             }
             ConnectionTarget::LibSql { auth_token, .. } if !auth_token.is_empty() => {
                 Some(auth_token.as_str())
+            }
+            ConnectionTarget::Snowflake { token, .. }
+            | ConnectionTarget::BigQuery { token, .. }
+                if !token.is_empty() =>
+            {
+                Some(token.as_str())
             }
             _ => None,
         }
@@ -823,8 +1300,13 @@ impl ConnectionConfig {
             ConnectionTarget::Postgres { password, .. }
             | ConnectionTarget::MySql { password, .. }
             | ConnectionTarget::ClickHouse { password, .. }
-            | ConnectionTarget::Oracle { password, .. } => *password = secret,
+            | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::Redis { password, .. }
+            | ConnectionTarget::MongoDb { password, .. } => *password = secret,
             ConnectionTarget::LibSql { auth_token, .. } => *auth_token = secret,
+            ConnectionTarget::Snowflake { token, .. }
+            | ConnectionTarget::BigQuery { token, .. } => *token = secret,
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
     }
@@ -928,6 +1410,61 @@ impl ConnectionConfig {
                     format!("{url}?authToken={auth_token}")
                 }
             }
+            ConnectionTarget::MsSql {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } => {
+                if password.is_empty() {
+                    format!("mssql://{user}@{host}:{port}/{database}")
+                } else {
+                    format!("mssql://{user}:{password}@{host}:{port}/{database}")
+                }
+            }
+            ConnectionTarget::Snowflake {
+                account_url,
+                warehouse,
+                database,
+                ..
+            } => format!(
+                "snowflake://{}/{database}?warehouse={warehouse}",
+                account_url.trim_start_matches("https://")
+            ),
+            ConnectionTarget::BigQuery {
+                project_id,
+                dataset,
+                ..
+            } => format!("bigquery://{project_id}/{dataset}"),
+            ConnectionTarget::Redis {
+                host,
+                port,
+                db_index,
+                password,
+            } => {
+                if password.is_empty() {
+                    format!("redis://{host}:{port}/{db_index}")
+                } else {
+                    format!("redis://:{password}@{host}:{port}/{db_index}")
+                }
+            }
+            ConnectionTarget::MongoDb {
+                host,
+                port,
+                database,
+                user,
+                password,
+            } => {
+                if user.is_empty() {
+                    format!("mongodb://{host}:{port}/{database}")
+                } else if password.is_empty() {
+                    format!("mongodb://{user}@{host}:{port}/{database}")
+                } else {
+                    format!("mongodb://{user}:{password}@{host}:{port}/{database}")
+                }
+            }
         }
     }
 
@@ -990,6 +1527,36 @@ impl ConnectionConfig {
                 ..
             } => format!("oracle://{user}@{host}:{port}/{service}"),
             ConnectionTarget::LibSql { url, .. } => url.clone(),
+            ConnectionTarget::MsSql {
+                host,
+                port,
+                database,
+                user,
+                ..
+            } => format!("mssql://{user}@{host}:{port}/{database}"),
+            ConnectionTarget::Snowflake {
+                account_url,
+                warehouse,
+                database,
+                ..
+            } => format!("{account_url} · {database} ({warehouse})"),
+            ConnectionTarget::BigQuery {
+                project_id,
+                dataset,
+                ..
+            } => format!("bigquery://{project_id}/{dataset}"),
+            ConnectionTarget::Redis {
+                host,
+                port,
+                db_index,
+                ..
+            } => format!("redis://{host}:{port}/{db_index}"),
+            ConnectionTarget::MongoDb {
+                host,
+                port,
+                database,
+                ..
+            } => format!("mongodb://{host}:{port}/{database}"),
         };
 
         if let Some(ssh) = &self.ssh_tunnel {
