@@ -184,10 +184,10 @@ async fn connect_plain(pg_cfg: &tokio_postgres::Config) -> Result<Client, DbErro
     let (client, connection) = pg_cfg
         .connect(NoTls)
         .await
-        .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        .map_err(|e| DbError::ConnectionFailed(format_pg_error(&e)))?;
     tokio::spawn(async move {
         if let Err(err) = connection.await {
-            tracing::warn!("PostgreSQL connection closed: {err}");
+            tracing::warn!("PostgreSQL connection closed: {}", format_pg_error(&err));
         }
     });
     Ok(client)
@@ -197,13 +197,15 @@ async fn connect_tls(
     pg_cfg: &tokio_postgres::Config,
     tls: MakeRustlsConnect,
 ) -> Result<Client, DbError> {
-    let (client, connection) = pg_cfg
-        .connect(tls)
-        .await
-        .map_err(|e| DbError::ConnectionFailed(format!("TLS connection failed: {e}")))?;
+    let (client, connection) = pg_cfg.connect(tls).await.map_err(|e| {
+        DbError::ConnectionFailed(format!("TLS connection failed: {}", format_pg_error(&e)))
+    })?;
     tokio::spawn(async move {
         if let Err(err) = connection.await {
-            tracing::warn!("PostgreSQL TLS connection closed: {err}");
+            tracing::warn!(
+                "PostgreSQL TLS connection closed: {}",
+                format_pg_error(&err)
+            );
         }
     });
     Ok(client)
@@ -266,7 +268,7 @@ impl DatabaseDriver for PostgresDriver {
             .simple_query("SELECT 1")
             .await
             .map(|_| ())
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))
+            .map_err(|e| DbError::ConnectionFailed(format_pg_error(&e)))
     }
 
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
@@ -334,18 +336,27 @@ impl DatabaseDriver for PostgresDriver {
                 &[],
             )
             .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_pg_err)?;
 
         let col_rows = client
             .query(
-                "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default
+                "SELECT table_schema,
+                        table_name,
+                        column_name,
+                        CASE
+                            WHEN character_maximum_length IS NOT NULL
+                                THEN data_type || '(' || character_maximum_length || ')'
+                            ELSE data_type
+                        END AS full_data_type,
+                        is_nullable,
+                        column_default
                  FROM information_schema.columns
                  WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
                  ORDER BY table_schema, table_name, ordinal_position",
                 &[],
             )
             .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            .map_err(map_pg_err)?;
 
         let pk_rows = client
             .query(
@@ -911,13 +922,56 @@ fn quote_pg_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+fn format_pg_error(err: &tokio_postgres::Error) -> String {
+    if let Some(db) = err.as_db_error() {
+        let mut msg = format!("[{}] {}: {}", db.code().code(), db.severity(), db.message());
+        if let Some(detail) = db.detail().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!("\nDetail: {detail}"));
+        }
+        if let Some(hint) = db.hint().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!("\nHint: {hint}"));
+        }
+        if let Some(constraint) = db.constraint().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!("\nConstraint: {constraint}"));
+        }
+        if let Some(col) = db.column().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!("\nColumn: {col}"));
+        }
+        if let Some(where_) = db.where_().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!("\nWhere: {where_}"));
+        }
+        if let Some(pos) = db.position() {
+            match pos {
+                tokio_postgres::error::ErrorPosition::Original(p) => {
+                    msg.push_str(&format!(" (at character {p})"));
+                }
+                tokio_postgres::error::ErrorPosition::Internal { position, query } => {
+                    msg.push_str(&format!(" (internal pos {position} in `{query}`)"));
+                }
+            }
+        }
+        return msg;
+    }
+
+    let mut parts = vec![err.to_string()];
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 fn map_pg_err(err: tokio_postgres::Error) -> DbError {
     if let Some(code) = err.code() {
         if code.code() == "57014" {
             return DbError::Cancelled;
         }
     }
-    DbError::QueryFailed(err.to_string())
+    DbError::QueryFailed(format_pg_error(&err))
 }
 
 /// Fallback binary/text decoder so arbitrary Postgres types never crash the grid.
