@@ -1,0 +1,559 @@
+use crate::ssh::SshTunnel;
+use async_trait::async_trait;
+use opengrip_core::{
+    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
+    EngineKind, ForeignKeyInfo, QueryResult, SchemaInfo, TableInfo, TableKind, quote_ident,
+};
+use opengrip_sql::analyze_sql;
+use oracledb::{Config as OracleConfig, Connection as OracleConnection, Row as OracleRow};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub struct OracleDriver {
+    label: String,
+    read_only: bool,
+    schema_owner: String,
+    conn: Arc<Mutex<OracleConnection>>,
+    in_manual_tx: Arc<AtomicBool>,
+    _ssh_tunnel: Option<SshTunnel>,
+}
+
+impl OracleDriver {
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
+        let (host, port, service, user, password) = match &config.target {
+            ConnectionTarget::Oracle {
+                host,
+                port,
+                service,
+                user,
+                password,
+            } => (
+                host.clone(),
+                *port,
+                service.clone(),
+                user.clone(),
+                password.clone(),
+            ),
+            _ => {
+                return Err(DbError::InvalidConfig(
+                    "Expected Oracle connection config".to_string(),
+                ));
+            }
+        };
+
+        let (connect_host, connect_port, ssh_tunnel) = match &config.ssh_tunnel {
+            Some(ssh) => {
+                let tunnel = SshTunnel::start(ssh, &host, port).await?;
+                let local_port = tunnel.local_port();
+                ("127.0.0.1".to_string(), local_port, Some(tunnel))
+            }
+            None => (host, port, None),
+        };
+
+        let connect_str = format!("{connect_host}:{connect_port}/{service}");
+        let schema_owner = user.to_ascii_uppercase();
+        let user_clone = user.clone();
+        let pass_clone = password.clone();
+
+        let conn = tokio::task::spawn_blocking(move || {
+            let cfg = OracleConfig::default()
+                .set_credentials(&user_clone, &pass_clone)
+                .set_connect_string(&connect_str)
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            oracledb::connect(cfg).map_err(|e| DbError::ConnectionFailed(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::ConnectionFailed(e.to_string()))??;
+
+        Ok(Self {
+            label: config.name.clone(),
+            read_only: config.read_only,
+            schema_owner,
+            conn: Arc::new(Mutex::new(conn)),
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
+            _ssh_tunnel: ssh_tunnel,
+        })
+    }
+}
+
+#[async_trait]
+impl DatabaseDriver for OracleDriver {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Oracle
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    async fn test_connection(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::ConnectionFailed("Oracle mutex poisoned".to_string()))?;
+            guard
+                .ping()
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
+    }
+
+    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+        let conn = Arc::clone(&self.conn);
+        let owner = self.schema_owner.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+
+            // Tables and views owned by the current user
+            let mut objects: Vec<(String, TableKind, Option<i64>)> = Vec::new();
+            let tbl_cursor = guard
+                .query(
+                    "SELECT table_name, num_rows FROM user_tables ORDER BY table_name",
+                    &[],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            for row_res in tbl_cursor {
+                let row = row_res.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let name: String = row
+                    .get(0)
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let num_rows: Option<i64> = row.get(1).ok().flatten();
+                objects.push((name, TableKind::Table, num_rows));
+            }
+
+            if let Ok(view_cursor) =
+                guard.query("SELECT view_name FROM user_views ORDER BY view_name", &[])
+            {
+                for row_res in view_cursor {
+                    if let Ok(row) = row_res {
+                        if let Ok(name) = row.get::<String>(0) {
+                            objects.push((name, TableKind::View, None));
+                        }
+                    }
+                }
+            }
+
+            // Primary keys
+            let mut pk_cols: HashSet<(String, String)> = HashSet::new();
+            if let Ok(pk_cursor) = guard.query(
+                "SELECT cc.table_name, cc.column_name
+                 FROM user_constraints c
+                 JOIN user_cons_columns cc ON c.constraint_name = cc.constraint_name
+                 WHERE c.constraint_type = 'P'",
+                &[],
+            ) {
+                for row_res in pk_cursor {
+                    if let Ok(row) = row_res {
+                        if let (Ok(tbl), Ok(col)) = (row.get::<String>(0), row.get::<String>(1)) {
+                            pk_cols.insert((tbl, col));
+                        }
+                    }
+                }
+            }
+
+            // Foreign keys
+            let mut fks_by_table: BTreeMap<String, Vec<ForeignKeyInfo>> = BTreeMap::new();
+            if let Ok(fk_cursor) = guard.query(
+                "SELECT a.table_name, a.column_name, c_pk.owner, c_pk.table_name, b.column_name
+                 FROM user_cons_columns a
+                 JOIN user_constraints c ON a.constraint_name = c.constraint_name
+                 JOIN user_constraints c_pk ON c.r_constraint_name = c_pk.constraint_name
+                 JOIN user_cons_columns b ON c_pk.constraint_name = b.constraint_name
+                   AND a.position = b.position
+                 WHERE c.constraint_type = 'R'",
+                &[],
+            ) {
+                for row_res in fk_cursor {
+                    if let Ok(row) = row_res {
+                        if let (Ok(tbl), Ok(col), Ok(tgt_owner), Ok(tgt_tbl), Ok(tgt_col)) = (
+                            row.get::<String>(0),
+                            row.get::<String>(1),
+                            row.get::<String>(2),
+                            row.get::<String>(3),
+                            row.get::<String>(4),
+                        ) {
+                            fks_by_table.entry(tbl).or_default().push(ForeignKeyInfo {
+                                column: col,
+                                target_schema: tgt_owner,
+                                target_table: tgt_tbl,
+                                target_column: tgt_col,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Columns
+            let mut cols_by_table: BTreeMap<String, Vec<ColumnInfo>> = BTreeMap::new();
+            let col_cursor = guard
+                .query(
+                    "SELECT table_name, column_name, data_type, nullable
+                     FROM user_tab_columns
+                     ORDER BY table_name, column_id",
+                    &[],
+                )
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            for row_res in col_cursor {
+                let row = row_res.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let tbl: String = row
+                    .get(0)
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let col: String = row
+                    .get(1)
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let dtype: String = row
+                    .get(2)
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let nullable_str: String = row.get(3).unwrap_or_else(|_| "Y".to_string());
+                let is_pk = pk_cols.contains(&(tbl.clone(), col.clone()));
+                cols_by_table.entry(tbl).or_default().push(ColumnInfo {
+                    name: col,
+                    data_type: dtype,
+                    nullable: nullable_str.eq_ignore_ascii_case("Y"),
+                    is_primary_key: is_pk,
+                    default_value: None,
+                });
+            }
+
+            let tables: Vec<TableInfo> = objects
+                .into_iter()
+                .map(|(name, kind, row_estimate)| {
+                    let columns = cols_by_table.remove(&name).unwrap_or_default();
+                    let foreign_keys = fks_by_table.remove(&name).unwrap_or_default();
+                    TableInfo {
+                        schema: owner.clone(),
+                        name,
+                        kind,
+                        columns,
+                        foreign_keys,
+                        row_estimate,
+                    }
+                })
+                .collect();
+
+            Ok(vec![SchemaInfo {
+                name: owner,
+                tables,
+            }])
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Ok(QueryResult::empty(0));
+        }
+
+        if self.read_only {
+            let analysis = analyze_sql(trimmed, EngineKind::Oracle);
+            if analysis.is_write {
+                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+            }
+        }
+
+        let cleaned = normalize_oracle_sql(trimmed);
+        let conn = Arc::clone(&self.conn);
+        let in_manual_tx = self.in_manual_tx.load(Ordering::SeqCst);
+
+        tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+
+            let upper = cleaned.to_ascii_uppercase();
+            if upper.starts_with("EXPLAIN PLAN") {
+                guard
+                    .execute(&cleaned, &[])
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let cursor = guard
+                    .query(
+                        "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY())",
+                        &[],
+                    )
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                return collect_cursor(cursor, max_rows, start);
+            }
+
+            let is_query = upper.starts_with("SELECT") || upper.starts_with("WITH");
+            if is_query {
+                let cursor = guard
+                    .query(&cleaned, &[])
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                collect_cursor(cursor, max_rows, start)
+            } else {
+                let exec_res = guard
+                    .execute(&cleaned, &[])
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                if !in_manual_tx {
+                    guard
+                        .commit()
+                        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                }
+                Ok(QueryResult::command_ok(
+                    exec_res.rows_affected(),
+                    start.elapsed().as_millis() as u64,
+                ))
+            }
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn preview_table(
+        &self,
+        schema: &str,
+        table: &str,
+        limit: usize,
+    ) -> Result<QueryResult, DbError> {
+        let qname = if schema.is_empty() {
+            quote_ident(table)
+        } else {
+            format!("{}.{}", quote_ident(schema), quote_ident(table))
+        };
+        let sql = format!("SELECT * FROM {qname} FETCH FIRST {limit} ROWS ONLY");
+        self.execute_query(&sql, limit).await
+    }
+
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        // Oracle starts a transaction implicitly on the first DML statement;
+        // marking manual mode suppresses auto-commit until explicit commit/rollback.
+        self.in_manual_tx.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+            let res = guard
+                .commit()
+                .map_err(|e| DbError::QueryFailed(e.to_string()));
+            in_tx.store(false, Ordering::SeqCst);
+            res
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let in_tx = Arc::clone(&self.in_manual_tx);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+            let res = guard
+                .rollback()
+                .map_err(|e| DbError::QueryFailed(e.to_string()));
+            in_tx.store(false, Ordering::SeqCst);
+            res
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+
+    async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
+        if statements.is_empty() {
+            return Ok(0);
+        }
+        if self.read_only {
+            return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+
+        let conn = Arc::clone(&self.conn);
+        let stmts: Vec<String> = statements.iter().map(|s| normalize_oracle_sql(s)).collect();
+        let already_in_tx = self.in_manual_tx.load(Ordering::SeqCst);
+
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
+
+            if already_in_tx {
+                guard
+                    .execute("SAVEPOINT opengrip_apply", &[])
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let mut total = 0u64;
+                for sql in &stmts {
+                    match guard.execute(sql, &[]) {
+                        Ok(res) => total += res.rows_affected(),
+                        Err(err) => {
+                            let _ = guard.execute("ROLLBACK TO SAVEPOINT opengrip_apply", &[]);
+                            return Err(DbError::QueryFailed(err.to_string()));
+                        }
+                    }
+                }
+                Ok(total)
+            } else {
+                let mut total = 0u64;
+                for sql in &stmts {
+                    match guard.execute(sql, &[]) {
+                        Ok(res) => total += res.rows_affected(),
+                        Err(err) => {
+                            let _ = guard.rollback();
+                            return Err(DbError::QueryFailed(err.to_string()));
+                        }
+                    }
+                }
+                guard
+                    .commit()
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                Ok(total)
+            }
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+    }
+}
+
+/// Strip trailing semicolons from single Oracle SQL statements while keeping PL/SQL blocks intact.
+fn normalize_oracle_sql(sql: &str) -> String {
+    let trimmed = sql.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("BEGIN") || upper.starts_with("DECLARE") {
+        trimmed.to_string()
+    } else {
+        trimmed.trim_end_matches(';').trim().to_string()
+    }
+}
+
+fn collect_cursor(
+    cursor: oracledb::Cursor,
+    max_rows: usize,
+    start: Instant,
+) -> Result<QueryResult, DbError> {
+    let columns: Vec<ColumnMeta> = cursor
+        .columns()
+        .iter()
+        .map(|col| ColumnMeta {
+            name: col.name().to_string(),
+            type_name: col.data_type(),
+            nullable: Some(col.nullable()),
+        })
+        .collect();
+    let col_count = columns.len();
+
+    let mut rows = Vec::new();
+    let mut truncated = false;
+
+    for row_res in cursor {
+        let row = row_res.map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        if rows.len() >= max_rows {
+            truncated = true;
+            break;
+        }
+        let mut cells = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            cells.push(decode_oracle_cell(&row, idx));
+        }
+        rows.push(cells);
+    }
+
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: None,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        truncated,
+    })
+}
+
+fn decode_oracle_cell(row: &OracleRow, idx: usize) -> CellValue {
+    let col_type = row
+        .columns()
+        .get(idx)
+        .map(|c| c.data_type().to_ascii_uppercase())
+        .unwrap_or_default();
+
+    if col_type.contains("DATE") || col_type.contains("TIMESTAMP") {
+        if let Ok(opt) = row.get::<Option<oracledb::OracleTimestamp>>(idx) {
+            return match opt {
+                Some(ts) => CellValue::Timestamp(Arc::from(ts.to_string())),
+                None => CellValue::Null,
+            };
+        }
+    }
+
+    if col_type.contains("BOOL") {
+        if let Ok(opt) = row.get::<Option<bool>>(idx) {
+            return opt.map(CellValue::Bool).unwrap_or(CellValue::Null);
+        }
+    }
+
+    if col_type.contains("BINARY_FLOAT") || col_type.contains("BINARY_DOUBLE") {
+        if let Ok(opt) = row.get::<Option<f64>>(idx) {
+            return opt.map(CellValue::Float).unwrap_or(CellValue::Null);
+        }
+    }
+
+    if col_type.contains("NUMBER") || col_type.contains("INT") {
+        if let Ok(opt) = row.get::<Option<i64>>(idx) {
+            return opt.map(CellValue::Int).unwrap_or(CellValue::Null);
+        }
+        if let Ok(opt) = row.get::<Option<String>>(idx) {
+            return match opt {
+                Some(s) => CellValue::Decimal(Arc::from(s)),
+                None => CellValue::Null,
+            };
+        }
+    }
+
+    if col_type.contains("JSON") {
+        if let Ok(opt) = row.get::<Option<oracledb::JsonValue>>(idx) {
+            return match opt {
+                Some(jv) => CellValue::Json(Arc::from(format!("{jv:?}"))),
+                None => CellValue::Null,
+            };
+        }
+    }
+
+    if col_type.contains("RAW") || col_type.contains("BLOB") {
+        if let Ok(opt) = row.get::<Option<Vec<u8>>>(idx) {
+            return match opt {
+                Some(bytes) => CellValue::Bytes(Arc::from(bytes)),
+                None => CellValue::Null,
+            };
+        }
+    }
+
+    if let Ok(opt) = row.get::<Option<String>>(idx) {
+        return match opt {
+            Some(s) => CellValue::Text(Arc::from(s)),
+            None => CellValue::Null,
+        };
+    }
+
+    if let Ok(opt) = row.get::<Option<f64>>(idx) {
+        return opt.map(CellValue::Float).unwrap_or(CellValue::Null);
+    }
+
+    if let Ok(opt) = row.get::<Option<Vec<u8>>>(idx) {
+        return match opt {
+            Some(bytes) => CellValue::Bytes(Arc::from(bytes)),
+            None => CellValue::Null,
+        };
+    }
+
+    CellValue::Null
+}

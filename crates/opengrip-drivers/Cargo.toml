@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["mysql", "duckdb", "clickhouse"]
+default = ["mysql", "duckdb", "clickhouse", "oracle"]
 mysql = ["dep:mysql_async"]
 duckdb = ["dep:duckdb"]
 clickhouse = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:base64"]
+oracle = ["dep:oracledb"]
 
 [dependencies]
 async-trait.workspace = true
@@ -20,6 +21,7 @@ hyper = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
+oracledb = { workspace = true, optional = true }
 opengrip-core.workspace = true
 opengrip-sql.workspace = true
 rusqlite.workspace = true

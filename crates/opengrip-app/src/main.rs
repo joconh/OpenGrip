@@ -1,3 +1,4 @@
+mod assets;
 mod fuzzy;
 mod palette;
 mod results_table;
@@ -55,7 +56,7 @@ fn main() {
     let _ = runtime::runtime();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::OpenGripAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             configure_sql_editor(cx);

@@ -16,7 +16,8 @@ pub use intel::{
 use opengrip_core::EngineKind;
 use sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::{
-    ClickHouseDialect, Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    AnsiDialect, ClickHouseDialect, Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect,
+    SQLiteDialect,
 };
 use sqlparser::parser::Parser;
 use std::ops::Range;
@@ -54,6 +55,7 @@ pub(crate) fn dialect_for(engine: EngineKind) -> Box<dyn Dialect> {
         EngineKind::MySql => Box::new(MySqlDialect {}),
         EngineKind::DuckDb => Box::new(DuckDbDialect {}),
         EngineKind::ClickHouse => Box::new(ClickHouseDialect {}),
+        EngineKind::Oracle => Box::new(AnsiDialect {}),
     }
 }
 

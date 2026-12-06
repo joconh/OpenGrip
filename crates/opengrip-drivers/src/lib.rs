@@ -4,6 +4,8 @@ pub mod clickhouse;
 pub mod duckdb_driver;
 #[cfg(feature = "mysql")]
 pub mod mysql;
+#[cfg(feature = "oracle")]
+pub mod oracle;
 pub mod postgres;
 pub mod sqlite;
 pub mod ssh;
@@ -14,6 +16,8 @@ pub use clickhouse::ClickHouseDriver;
 pub use duckdb_driver::DuckDbDriver;
 #[cfg(feature = "mysql")]
 pub use mysql::MySqlDriver;
+#[cfg(feature = "oracle")]
+pub use oracle::OracleDriver;
 pub use postgres::PostgresDriver;
 pub use sqlite::SqliteDriver;
 pub use ssh::SshTunnel;
@@ -58,6 +62,15 @@ pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver
         #[cfg(not(feature = "clickhouse"))]
         ConnectionTarget::ClickHouse { .. } => Err(DbError::InvalidConfig(
             "ClickHouse driver feature is disabled in this build".to_string(),
+        )),
+        #[cfg(feature = "oracle")]
+        ConnectionTarget::Oracle { .. } => {
+            let driver = OracleDriver::connect(config).await?;
+            Ok(Arc::new(driver))
+        }
+        #[cfg(not(feature = "oracle"))]
+        ConnectionTarget::Oracle { .. } => Err(DbError::InvalidConfig(
+            "Oracle driver feature is disabled in this build".to_string(),
         )),
     }
 }

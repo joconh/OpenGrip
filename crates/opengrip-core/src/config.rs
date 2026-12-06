@@ -9,6 +9,7 @@ pub enum EngineKind {
     MySql,
     DuckDb,
     ClickHouse,
+    Oracle,
 }
 
 impl EngineKind {
@@ -19,6 +20,7 @@ impl EngineKind {
             Self::MySql => "MySQL",
             Self::DuckDb => "DuckDB",
             Self::ClickHouse => "ClickHouse",
+            Self::Oracle => "Oracle",
         }
     }
 
@@ -29,6 +31,7 @@ impl EngineKind {
             Self::MySql => "MySQL",
             Self::DuckDb => "DuckDB",
             Self::ClickHouse => "CH",
+            Self::Oracle => "Oracle",
         }
     }
 }
@@ -178,6 +181,14 @@ pub enum ConnectionTarget {
     ClickHouse {
         url: String,
         database: String,
+        user: String,
+        #[serde(default)]
+        password: String,
+    },
+    Oracle {
+        host: String,
+        port: u16,
+        service: String,
         user: String,
         #[serde(default)]
         password: String,
@@ -415,6 +426,37 @@ impl ConnectionConfig {
         })
     }
 
+    /// Parse an Oracle URI such as `oracle://user:pass@localhost:1521/FREEPDB1`.
+    pub fn from_oracle_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
+        let trimmed = uri.trim();
+        let rest = trimmed
+            .strip_prefix("oracle://")
+            .or_else(|| trimmed.strip_prefix("oracles://"))
+            .ok_or_else(|| {
+                "Oracle URI must start with oracle:// (e.g. oracle://user:pass@localhost:1521/FREEPDB1)"
+                    .to_string()
+            })?;
+
+        let (user, password, host, port, service, _) =
+            parse_sql_uri_parts(rest, 1521, "FREEPDB1", "system".to_string())?;
+
+        Ok(Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            folder: None,
+            target: ConnectionTarget::Oracle {
+                host,
+                port,
+                service,
+                user,
+                password,
+            },
+            ssh_tunnel: None,
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        })
+    }
+
     pub fn engine(&self) -> EngineKind {
         match self.target {
             ConnectionTarget::Sqlite { .. } => EngineKind::Sqlite,
@@ -422,6 +464,7 @@ impl ConnectionConfig {
             ConnectionTarget::MySql { .. } => EngineKind::MySql,
             ConnectionTarget::DuckDb { .. } => EngineKind::DuckDb,
             ConnectionTarget::ClickHouse { .. } => EngineKind::ClickHouse,
+            ConnectionTarget::Oracle { .. } => EngineKind::Oracle,
         }
     }
 
@@ -431,7 +474,8 @@ impl ConnectionConfig {
         match &mut copy.target {
             ConnectionTarget::Postgres { password, .. }
             | ConnectionTarget::MySql { password, .. }
-            | ConnectionTarget::ClickHouse { password, .. } => password.clear(),
+            | ConnectionTarget::ClickHouse { password, .. }
+            | ConnectionTarget::Oracle { password, .. } => password.clear(),
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
         if let Some(ref mut ssh) = copy.ssh_tunnel {
@@ -449,6 +493,7 @@ impl ConnectionConfig {
             ConnectionTarget::Postgres { password, .. }
             | ConnectionTarget::MySql { password, .. }
             | ConnectionTarget::ClickHouse { password, .. }
+            | ConnectionTarget::Oracle { password, .. }
                 if !password.is_empty() =>
             {
                 Some(password.as_str())
@@ -526,6 +571,19 @@ impl ConnectionConfig {
                     format!("{scheme}://{user}:{password}@{host_clean}/{database}")
                 }
             }
+            ConnectionTarget::Oracle {
+                host,
+                port,
+                service,
+                user,
+                password,
+            } => {
+                if password.is_empty() {
+                    format!("oracle://{user}@{host}:{port}/{service}")
+                } else {
+                    format!("oracle://{user}:{password}@{host}:{port}/{service}")
+                }
+            }
         }
     }
 
@@ -573,6 +631,13 @@ impl ConnectionConfig {
                 user,
                 ..
             } => format!("{url}/{database} ({user})"),
+            ConnectionTarget::Oracle {
+                host,
+                port,
+                service,
+                user,
+                ..
+            } => format!("oracle://{user}@{host}:{port}/{service}"),
         };
 
         if let Some(ssh) = &self.ssh_tunnel {
@@ -698,6 +763,18 @@ mod tests {
         assert_eq!(
             ch.connection_string(),
             "https://analyst:tok@ch.example.com:8443/events"
+        );
+
+        let ora = ConnectionConfig::from_oracle_uri(
+            "Prod Oracle",
+            "oracle://hr:welcome1@ora.example.com:1521/ORCLPDB1",
+        )
+        .unwrap();
+        assert_eq!(ora.engine(), EngineKind::Oracle);
+        assert_eq!(ora.db_password(), Some("welcome1"));
+        assert_eq!(
+            ora.connection_string(),
+            "oracle://hr:welcome1@ora.example.com:1521/ORCLPDB1"
         );
     }
 }

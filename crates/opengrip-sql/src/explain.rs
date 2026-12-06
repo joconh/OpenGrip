@@ -89,6 +89,7 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
         EngineKind::MySql => format!("EXPLAIN {trimmed};"),
         EngineKind::DuckDb => format!("EXPLAIN {trimmed};"),
         EngineKind::ClickHouse => format!("EXPLAIN {trimmed}"),
+        EngineKind::Oracle => format!("EXPLAIN PLAN FOR {trimmed}"),
     }
 }
 

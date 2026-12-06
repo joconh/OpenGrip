@@ -11,7 +11,9 @@ pub fn quote_ident_for(ident: &str, engine: EngineKind) -> String {
         EngineKind::MySql | EngineKind::ClickHouse => {
             format!("`{}`", ident.replace('`', "``"))
         }
-        EngineKind::Sqlite | EngineKind::Postgres | EngineKind::DuckDb => quote_ident(ident),
+        EngineKind::Sqlite | EngineKind::Postgres | EngineKind::DuckDb | EngineKind::Oracle => {
+            quote_ident(ident)
+        }
     }
 }
 
@@ -25,7 +27,7 @@ pub fn qualified_table(schema: &str, table: &str, engine: EngineKind) -> String 
                 format!("{}.{}", quote_ident(schema), quote_ident(table))
             }
         }
-        EngineKind::Postgres => {
+        EngineKind::Postgres | EngineKind::Oracle => {
             if schema.is_empty() {
                 quote_ident(table)
             } else {
@@ -60,7 +62,7 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
                     "FALSE".to_string()
                 }
             }
-            EngineKind::Sqlite => {
+            EngineKind::Sqlite | EngineKind::Oracle => {
                 if *b {
                     "1".to_string()
                 } else {
@@ -86,6 +88,7 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
                 EngineKind::Sqlite | EngineKind::MySql => format!("X'{hex}'"),
                 EngineKind::Postgres | EngineKind::DuckDb => format!("'\\x{hex}'::bytea"),
                 EngineKind::ClickHouse => format!("unhex('{hex}')"),
+                EngineKind::Oracle => format!("HEXTORAW('{hex}')"),
             }
         }
     }
@@ -142,9 +145,19 @@ pub fn build_table_query(
         sql.push_str(" ORDER BY ");
         sql.push_str(o);
     }
-    sql.push_str(&format!(" LIMIT {limit}"));
-    if offset > 0 {
-        sql.push_str(&format!(" OFFSET {offset}"));
+    if engine == EngineKind::Oracle {
+        if offset > 0 {
+            sql.push_str(&format!(
+                " OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            ));
+        } else {
+            sql.push_str(&format!(" FETCH FIRST {limit} ROWS ONLY"));
+        }
+    } else {
+        sql.push_str(&format!(" LIMIT {limit}"));
+        if offset > 0 {
+            sql.push_str(&format!(" OFFSET {offset}"));
+        }
     }
     sql.push(';');
     sql

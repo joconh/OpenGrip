@@ -1,3 +1,4 @@
+use crate::assets::render_engine_icon;
 use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
 use crate::runtime;
 use crate::sql_lsp::{SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
@@ -16,7 +17,7 @@ use opengrip_core::{
     CellEdit, CellValue, ConnectionConfig, ConnectionTarget, CsvDelimiter, DataExtractorFormat,
     DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions, ForeignKeyInfo, SchemaInfo, SshAuth,
     SshTunnelConfig, SslMode, TableInfo, build_table_query, csv_to_insert_statements,
-    parse_cell_input, quote_ident_for, sql_literal,
+    parse_cell_input, qualified_table, quote_ident_for, sql_literal,
 };
 use opengrip_sql::{
     ErDiagram, SafetyWarning, SchemaDiff, analyze_sql, build_explain_sql, diff_schemas,
@@ -103,9 +104,23 @@ struct ConnectionEntry {
 enum ConnectFormEngine {
     Postgres,
     MySql,
+    Oracle,
     ClickHouse,
     DuckDb,
     Sqlite,
+}
+
+impl ConnectFormEngine {
+    fn to_engine_kind(self) -> EngineKind {
+        match self {
+            Self::Postgres => EngineKind::Postgres,
+            Self::MySql => EngineKind::MySql,
+            Self::Oracle => EngineKind::Oracle,
+            Self::ClickHouse => EngineKind::ClickHouse,
+            Self::DuckDb => EngineKind::DuckDb,
+            Self::Sqlite => EngineKind::Sqlite,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2495,6 +2510,16 @@ impl OpenGripWorkspace {
         self.preview_table_with_filter(table, None, window, cx);
     }
 
+    /// Run `SELECT * FROM <table>` directly into a Result tab in the bottom Results pane
+    /// without disturbing the user's current SQL console text.
+    fn quick_select_table_into_result(&mut self, table: &TableInfo, cx: &mut Context<Self>) {
+        let engine = self.active_engine();
+        let qname = qualified_table(&table.schema, &table.name, engine);
+        let sql = format!("SELECT * FROM {qname};");
+        self.selected_table = Some(table.qualified_name());
+        self.execute_statements_in_active_tab(vec![sql], cx);
+    }
+
     fn preview_table_with_filter(
         &mut self,
         table: &TableInfo,
@@ -2739,6 +2764,18 @@ impl OpenGripWorkspace {
                 });
                 self.connect_uri_input.update(cx, |inp, cx| {
                     inp.set_value("mysql://root@localhost:3306/mysql", window, cx);
+                });
+            }
+            ConnectFormEngine::Oracle => {
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local Oracle", window, cx);
+                });
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(
+                        "oracle://system:password@localhost:1521/FREEPDB1",
+                        window,
+                        cx,
+                    );
                 });
             }
             ConnectFormEngine::ClickHouse => {
@@ -3009,6 +3046,7 @@ impl OpenGripWorkspace {
         let engine = match cfg.engine() {
             EngineKind::Postgres => ConnectFormEngine::Postgres,
             EngineKind::MySql => ConnectFormEngine::MySql,
+            EngineKind::Oracle => ConnectFormEngine::Oracle,
             EngineKind::ClickHouse => ConnectFormEngine::ClickHouse,
             EngineKind::DuckDb => ConnectFormEngine::DuckDb,
             EngineKind::Sqlite => ConnectFormEngine::Sqlite,
@@ -3094,6 +3132,7 @@ impl OpenGripWorkspace {
             match self.connect_engine {
                 ConnectFormEngine::Postgres => "PostgreSQL".to_string(),
                 ConnectFormEngine::MySql => "MySQL".to_string(),
+                ConnectFormEngine::Oracle => "Oracle".to_string(),
                 ConnectFormEngine::ClickHouse => "ClickHouse".to_string(),
                 ConnectFormEngine::DuckDb => "DuckDB".to_string(),
                 ConnectFormEngine::Sqlite => "SQLite".to_string(),
@@ -3123,6 +3162,9 @@ impl OpenGripWorkspace {
                 }
                 c
             }
+            ConnectFormEngine::Oracle => {
+                ConnectionConfig::from_oracle_uri(display_name, &target_str)?
+            }
             ConnectFormEngine::ClickHouse => {
                 ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
             }
@@ -3145,7 +3187,7 @@ impl OpenGripWorkspace {
 
         let supports_ssh = matches!(
             self.connect_engine,
-            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql | ConnectFormEngine::Oracle
         );
         if supports_ssh && self.connect_use_ssh {
             let ssh_host_raw = self
@@ -3631,15 +3673,23 @@ impl OpenGripWorkspace {
                             .child("OpenGrip"),
                     )
                     .child(
-                        div()
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
                             .bg(cx.theme().secondary)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().secondary_foreground)
-                            .child(engine_badge),
+                            .when_some(active.map(|e| e.config.engine()), |row, eng| {
+                                row.child(render_engine_icon(eng, 13.))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().secondary_foreground)
+                                    .child(engine_badge),
+                            ),
                     )
                     .child(
                         div()
@@ -3804,9 +3854,13 @@ impl OpenGripWorkspace {
 
     fn render_connect_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_editing = self.editing_connection_id.is_some();
-        let supports_ssl_ssh = matches!(
+        let supports_ssl = matches!(
             self.connect_engine,
             ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        );
+        let supports_ssh = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql | ConnectFormEngine::Oracle
         );
         let is_file_engine = matches!(
             self.connect_engine,
@@ -3815,6 +3869,7 @@ impl OpenGripWorkspace {
         let uri_label = match self.connect_engine {
             ConnectFormEngine::Postgres => "PostgreSQL URI (supports ?sslmode=...)",
             ConnectFormEngine::MySql => "MySQL / MariaDB URI (mysql://user:pass@host:3306/db)",
+            ConnectFormEngine::Oracle => "Oracle URI (oracle://user:pass@host:1521/service_name)",
             ConnectFormEngine::ClickHouse => {
                 "ClickHouse HTTP(S) URL (http://user:pass@host:8123/db)"
             }
@@ -3828,23 +3883,48 @@ impl OpenGripWorkspace {
                           label: &'static str,
                           eng: ConnectFormEngine,
                           cx: &mut Context<Self>| {
-            Button::new(id)
-                .xsmall()
-                .with_variant(if self.connect_engine == eng {
-                    ButtonVariant::Primary
+            let is_selected = self.connect_engine == eng;
+            h_flex()
+                .id(id)
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded_md()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if is_selected {
+                    cx.theme().primary
                 } else {
-                    ButtonVariant::Secondary
+                    cx.theme().border
                 })
-                .label(label)
+                .bg(if is_selected {
+                    cx.theme().sidebar_accent
+                } else {
+                    cx.theme().secondary
+                })
+                .hover(|s| s.bg(cx.theme().list_hover))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.connect_test_result = None;
                     ws.switch_connect_engine(eng, window, cx);
                 }))
+                .child(render_engine_icon(eng.to_engine_kind(), 14.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(cx.theme().foreground)
+                        .child(label),
+                )
         };
 
         let mut card = v_flex()
             .id("connect-modal-card")
-            .w(px(680.))
+            .w(px(720.))
             .rounded_lg()
             .bg(cx.theme().popover)
             .border_1()
@@ -3921,6 +4001,12 @@ impl OpenGripWorkspace {
                                         "pick-mysql",
                                         "MySQL",
                                         ConnectFormEngine::MySql,
+                                        cx,
+                                    ))
+                                    .child(engine_btn(
+                                        "pick-oracle",
+                                        "Oracle",
+                                        ConnectFormEngine::Oracle,
                                         cx,
                                     ))
                                     .child(engine_btn(
@@ -4015,7 +4101,7 @@ impl OpenGripWorkspace {
                             .w_full()
                             .gap_2()
                             .items_center()
-                            .when(supports_ssl_ssh, |this| {
+                            .when(supports_ssl, |this| {
                                 this.child(
                                     Button::new("cycle-ssl")
                                         .xsmall()
@@ -4026,7 +4112,9 @@ impl OpenGripWorkspace {
                                             cx.notify();
                                         })),
                                 )
-                                .child(
+                            })
+                            .when(supports_ssh, |this| {
+                                this.child(
                                     Button::new("toggle-ssh")
                                         .xsmall()
                                         .ghost()
@@ -4070,7 +4158,7 @@ impl OpenGripWorkspace {
                                     })),
                             ),
                     )
-                    .when(supports_ssl_ssh && self.connect_use_ssh, |this| {
+                    .when(supports_ssh && self.connect_use_ssh, |this| {
                         this.child(
                             v_flex()
                                 .w_full()
@@ -4748,7 +4836,7 @@ impl OpenGripWorkspace {
             let id = entry.config.id;
             let is_active = id == self.active_connection_id;
             let is_connected = entry.driver.is_some();
-            let engine_tag = entry.config.engine().short_tag();
+            let engine = entry.config.engine();
             let label = match &entry.config.folder {
                 Some(folder) => format!("{folder} / {}", entry.config.name),
                 None => entry.config.name.clone(),
@@ -4780,24 +4868,13 @@ impl OpenGripWorkspace {
                             .w_full()
                             .justify_between()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
                                     .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .flex_shrink_0()
-                                            .bg(if is_connected {
-                                                cx.theme().success
-                                            } else {
-                                                cx.theme().muted_foreground
-                                            }),
-                                    )
+                                    .child(render_engine_icon(engine, 15.))
                                     .child(
                                         div()
                                             .text_xs()
@@ -4811,12 +4888,13 @@ impl OpenGripWorkspace {
                                             .child(label),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(engine_tag),
-                            ),
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
+                                if is_connected {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().muted_foreground
+                                },
+                            )),
                     ),
             );
         }
@@ -4839,6 +4917,7 @@ impl OpenGripWorkspace {
                     let expanded = self.expanded_tables.contains(&qname);
                     let selected = self.selected_table.as_deref() == Some(qname.as_str());
                     let table_for_preview = table.clone();
+                    let table_for_dblclick = table.clone();
                     let table_for_ddl = table.clone();
                     let qname_for_toggle = qname.clone();
 
@@ -4860,11 +4939,15 @@ impl OpenGripWorkspace {
                             .cursor_pointer()
                             .when(selected, |el| el.bg(cx.theme().sidebar_accent))
                             .hover(|s| s.bg(cx.theme().list_hover))
-                            .on_click(cx.listener(move |ws, _, _, cx| {
-                                if !ws.expanded_tables.remove(&qname_for_toggle) {
-                                    ws.expanded_tables.insert(qname_for_toggle.clone());
+                            .on_click(cx.listener(move |ws, ev: &ClickEvent, _, cx| {
+                                if ev.click_count() >= 2 {
+                                    ws.quick_select_table_into_result(&table_for_dblclick, cx);
+                                } else {
+                                    if !ws.expanded_tables.remove(&qname_for_toggle) {
+                                        ws.expanded_tables.insert(qname_for_toggle.clone());
+                                    }
+                                    cx.notify();
                                 }
-                                cx.notify();
                             }))
                             .child(
                                 h_flex()
