@@ -614,6 +614,9 @@ pub struct OpenGripWorkspace {
     tab_context_menu: Option<(Uuid, Point<Pixels>)>,
     renaming_tab_id: Option<Uuid>,
     tab_rename_input: Entity<InputState>,
+    result_tab_context_menu: Option<(Uuid, usize, Point<Pixels>)>,
+    renaming_result_id: Option<Uuid>,
+    result_rename_input: Entity<InputState>,
 
     // Cell Inspector & Inline Editor
     show_inspector: bool,
@@ -1107,6 +1110,8 @@ impl OpenGripWorkspace {
         let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let history_detail_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let tab_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("console.sql"));
+        let result_rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Result name"));
         let git_commit_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
         let git_repo_status = git_status(&scripts_dir);
@@ -1357,6 +1362,13 @@ impl OpenGripWorkspace {
                 ws.commit_rename_tab(cx);
             }
         });
+        let result_rename_sub = cx.subscribe(&result_rename_input, |ws, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                && ws.renaming_result_id.is_some()
+            {
+                ws.commit_rename_result_tab(cx);
+            }
+        });
 
         let settings_max_rows_sub =
             cx.subscribe(&settings_max_rows_input, |ws, inp, ev: &InputEvent, cx| {
@@ -1422,6 +1434,9 @@ impl OpenGripWorkspace {
             tab_context_menu: None,
             renaming_tab_id: None,
             tab_rename_input,
+            result_tab_context_menu: None,
+            renaming_result_id: None,
+            result_rename_input,
             show_inspector: false,
             inspector_mode: CellInspectorMode::Raw,
             inspector_editor,
@@ -1643,6 +1658,7 @@ impl OpenGripWorkspace {
                 insp_sub,
                 ai_prompt_sub,
                 tab_rename_sub,
+                result_rename_sub,
                 host_sub,
                 port_sub,
                 db_sub,
@@ -3252,6 +3268,7 @@ impl OpenGripWorkspace {
     fn has_transient_menu(&self) -> bool {
         self.editor_context_menu.is_some()
             || self.tab_context_menu.is_some()
+            || self.result_tab_context_menu.is_some()
             || self.history_context_menu.is_some()
             || self.conn_context_menu.is_some()
             || self.folder_context_menu.is_some()
@@ -3310,6 +3327,8 @@ impl OpenGripWorkspace {
         self.schema_dropdown_pos = None;
         self.copy_format_menu_pos = None;
         self.renaming_tab_id = None;
+        self.renaming_result_id = None;
+        self.result_tab_context_menu = None;
         self.date_picker_open = false;
         self.inline_edit_active = false;
     }
@@ -13864,6 +13883,167 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    fn start_rename_result_tab(
+        &mut self,
+        result_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_label) = self
+            .active_tab()
+            .results
+            .iter()
+            .find(|r| r.id == result_id)
+            .map(|r| r.label.clone())
+        else {
+            return;
+        };
+        self.renaming_result_id = Some(result_id);
+        self.result_rename_input.update(cx, |inp, cx| {
+            inp.set_value(current_label, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_result_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(result_id) = self.renaming_result_id.take() else {
+            return;
+        };
+        let new_label = self.result_rename_input.read(cx).value().trim().to_string();
+        if !new_label.is_empty() {
+            if let Some(res) = self
+                .active_tab_mut()
+                .results
+                .iter_mut()
+                .find(|r| r.id == result_id)
+            {
+                res.label = new_label.clone();
+                self.status_notice = Some(format!("Renamed result tab to '{new_label}'"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_result_tab_context_menu(
+        &self,
+        result_id: Uuid,
+        ridx: usize,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_pinned = self
+            .active_tab()
+            .results
+            .get(ridx)
+            .is_some_and(|r| r.pinned);
+        let menu =
+            v_flex()
+                .id("result-tab-ctx-menu")
+                .w(px(180.))
+                .py_1()
+                .rounded_md()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    h_flex()
+                        .id("ctx-res-rename")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.result_tab_context_menu = None;
+                            ws.start_rename_result_tab(result_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("✎ Rename Result Tab…"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("ctx-res-pin")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.result_tab_context_menu = None;
+                            if let Some(pinned) = ws.active_tab_mut().toggle_pin_result(ridx) {
+                                ws.status_notice = Some(if pinned {
+                                    "Pinned result tab (preserved across new runs)".into()
+                                } else {
+                                    "Unpinned result tab".into()
+                                });
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().text_xs().text_color(cx.theme().foreground).child(
+                            if is_pinned {
+                                "📌 Unpin Tab"
+                            } else {
+                                "📌 Pin Tab"
+                            },
+                        )),
+                )
+                .when(!is_pinned, |m| {
+                    m.child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-res-close")
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    ws.result_tab_context_menu = None;
+                                    ws.active_tab_mut().close_result_tab(ridx);
+                                    ws.active_tab().sync_active_result_to_table(cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child("× Close Tab"),
+                                ),
+                        )
+                });
+
+        div()
+            .id("result-tab-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.result_tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.result_tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+    }
+
     fn duplicate_tab(&mut self, tab_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some((title, sql)) = self
             .tabs
@@ -14856,17 +15036,37 @@ impl OpenGripWorkspace {
                                 cx.theme().transparent
                             })
                             .hover(|s| s.bg(cx.theme().list_hover))
-                            .on_click(cx.listener(move |ws, _, _, cx| {
+                            .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
                                 ws.bottom_tab = BottomTab::Output;
                                 ws.active_tab_mut().active_result_idx = ridx;
                                 ws.active_tab_mut().sync_editable_table_from_active_result();
                                 ws.active_tab().sync_active_result_to_table(cx);
-                                cx.notify();
+                                if ev.click_count() >= 2 {
+                                    ws.start_rename_result_tab(item_id, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                    ws.result_tab_context_menu = Some((item_id, ridx, ev.position));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                             .when(is_explain, |el| {
                                 el.child(render_ui_icon(UiIcon::Explain, 11., cx.theme().warning))
                             })
-                            .child(
+                            .child(if self.renaming_result_id == Some(item_id) {
+                                div()
+                                    .w(px(120.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(Input::new(&self.result_rename_input).xsmall())
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .text_xs()
                                     .font_weight(if is_selected {
@@ -14879,8 +15079,9 @@ impl OpenGripWorkspace {
                                     } else {
                                         cx.theme().tab_foreground
                                     })
-                                    .child(tab_label),
-                            )
+                                    .child(tab_label)
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("pin-res-{item_id}")))
@@ -24487,6 +24688,12 @@ impl Render for OpenGripWorkspace {
                 } else if ws.renaming_tab_id.is_some() {
                     ws.renaming_tab_id = None;
                     cx.notify();
+                } else if ws.renaming_result_id.is_some() {
+                    ws.renaming_result_id = None;
+                    cx.notify();
+                } else if ws.result_tab_context_menu.is_some() {
+                    ws.result_tab_context_menu = None;
+                    cx.notify();
                 } else if ws.editor_context_menu.is_some() {
                     ws.editor_context_menu = None;
                     cx.notify();
@@ -24724,6 +24931,16 @@ impl Render for OpenGripWorkspace {
                                 .when_some(self.tab_context_menu, |d, (tab_id, pos)| {
                                     d.child(self.render_tab_context_menu(tab_id, pos, cx))
                                 })
+                                .when_some(
+                                    self.result_tab_context_menu,
+                                    |d, (res_id, ridx, pos)| {
+                                        d.child(
+                                            self.render_result_tab_context_menu(
+                                                res_id, ridx, pos, cx,
+                                            ),
+                                        )
+                                    },
+                                )
                                 .when_some(self.history_context_menu, |d, (entry_id, pos)| {
                                     d.child(self.render_history_context_menu(entry_id, pos, cx))
                                 })
