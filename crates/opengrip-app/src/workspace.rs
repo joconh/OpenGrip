@@ -75,6 +75,7 @@ const COPY_FORMAT_SETTING_KEY: &str = "copy_format";
 const EDITOR_FONT_SIZE_KEY: &str = "editor_font_size";
 const GRID_FONT_SIZE_KEY: &str = "grid_font_size";
 const COMPACT_ROWS_KEY: &str = "compact_rows";
+const SHOW_DEMO_CONNECTION_KEY: &str = "show_demo_connection";
 const RESULTS_ON_RIGHT_KEY: &str = "results_on_right";
 const KEYMAP_PRESET_KEY: &str = "keymap_preset";
 const VIM_MODE_KEY: &str = "vim_mode";
@@ -841,6 +842,7 @@ pub struct OpenGripWorkspace {
     editor_font_size: f32,
     grid_font_size: f32,
     compact_rows: bool,
+    show_demo_connection: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -892,6 +894,12 @@ impl OpenGripWorkspace {
         let ai_history = store.list_ai_history(100).unwrap_or_default();
         let compact_rows = store
             .get_setting(COMPACT_ROWS_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let show_demo_connection = store
+            .get_setting(SHOW_DEMO_CONNECTION_KEY)
             .ok()
             .flatten()
             .map(|v| v != "false")
@@ -1628,6 +1636,7 @@ impl OpenGripWorkspace {
             editor_font_size,
             grid_font_size,
             compact_rows,
+            show_demo_connection,
             _subscriptions: vec![
                 hist_sub,
                 pal_sub,
@@ -3669,6 +3678,40 @@ impl OpenGripWorkspace {
             COMPACT_ROWS_KEY,
             if self.compact_rows { "true" } else { "false" },
         );
+        cx.notify();
+    }
+
+    fn toggle_show_demo_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_demo_connection = !self.show_demo_connection;
+        let _ = self.store.set_setting(
+            SHOW_DEMO_CONNECTION_KEY,
+            if self.show_demo_connection {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        if !self.show_demo_connection {
+            if self.active_entry().is_some_and(|e| e.is_demo) {
+                if let Some(other_id) = self
+                    .connections
+                    .iter()
+                    .find(|c| !c.is_demo)
+                    .map(|c| c.config.id)
+                {
+                    self.switch_connection(other_id, window, cx);
+                } else {
+                    self.schemas.clear();
+                    self.databases.clear();
+                    self.active_database = None;
+                    self.active_schema = None;
+                    self.sync_shared_schemas();
+                }
+            }
+            self.status_notice = Some("Sample Demo SQLite database hidden".to_string());
+        } else {
+            self.status_notice = Some("Sample Demo SQLite database visible".to_string());
+        }
         cx.notify();
     }
 
@@ -8210,7 +8253,6 @@ impl OpenGripWorkspace {
         let tokens = DataGripTokens::for_theme(cx);
         let db_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Database;
         let files_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Files;
-        let history_active = self.bottom_tab == BottomTab::History;
         let sessions_active = self.show_sessions_modal;
 
         v_flex()
@@ -8263,25 +8305,6 @@ impl OpenGripWorkspace {
                                 ws.left_tool_window = LeftToolWindow::Files;
                             }
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        jb_rail_btn(
-                            "rail-history",
-                            UiIcon::History,
-                            history_active,
-                            "Query History",
-                            None,
-                            cx,
-                        )
-                        .on_click(cx.listener(|ws, _, _, cx| {
-                            if ws.bottom_tab == BottomTab::History {
-                                ws.bottom_tab = BottomTab::Output;
-                                cx.notify();
-                            } else {
-                                ws.bottom_tab = BottomTab::History;
-                                ws.reload_history(cx);
-                            }
                         })),
                     )
                     .child(
@@ -9636,6 +9659,35 @@ impl OpenGripWorkspace {
                                                         }
                                                     })),
                                             ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Sample Data (OpenGrip Demo SQLite)"),
+                                    )
+                                    .child(
+                                        Button::new("toggle-show-demo-conn")
+                                            .xsmall()
+                                            .with_variant(if self.show_demo_connection {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label(if self.show_demo_connection {
+                                                "Show Sample Data: ON"
+                                            } else {
+                                                "Show Sample Data: OFF"
+                                            })
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.toggle_show_demo_connection(window, cx);
+                                            })),
                                     ),
                             ),
                     )
@@ -11676,6 +11728,9 @@ impl OpenGripWorkspace {
             }
         }
         for (idx, entry) in self.connections.iter().enumerate() {
+            if entry.is_demo && !self.show_demo_connection {
+                continue;
+            }
             if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
                 let mut cursor = &mut root_folder;
                 for seg in norm.split('/') {
@@ -19376,7 +19431,6 @@ impl OpenGripWorkspace {
             if is_expanded {
                 let mut children_box = v_flex()
                     .w_full()
-                    .ml_2p5()
                     .pl_1p5()
                     .gap_0p5()
                     .border_l_1()
@@ -19390,7 +19444,7 @@ impl OpenGripWorkspace {
                     &mut children_box,
                     cx,
                 );
-                folder_block = folder_block.child(children_box);
+                folder_block = folder_block.child(div().w_full().pl_2().child(children_box));
             }
 
             *out = std::mem::replace(out, v_flex().w_full().gap_0p5()).child(folder_block);
@@ -19510,33 +19564,35 @@ impl OpenGripWorkspace {
 
             if is_connecting_this || is_loading_dbs_under_conn {
                 conn_node = conn_node.child(
-                    div()
-                        .w_full()
-                        .ml_2p5()
-                        .pl_1p5()
-                        .py_1()
-                        .border_l_1()
-                        .border_color(tokens.tree_guide)
-                        .child(jb_loader_pill(
-                            SharedString::from(format!("conn-sub-loader-{id}")),
-                            if is_connecting_this {
-                                "Connecting…"
-                            } else {
-                                "Loading databases…"
-                            },
-                            cx,
-                        )),
+                    div().w_full().pl_2().child(
+                        div()
+                            .w_full()
+                            .pl_1p5()
+                            .py_1()
+                            .border_l_1()
+                            .border_color(tokens.tree_guide)
+                            .child(jb_loader_pill(
+                                SharedString::from(format!("conn-sub-loader-{id}")),
+                                if is_connecting_this {
+                                    "Connecting…"
+                                } else {
+                                    "Loading databases…"
+                                },
+                                cx,
+                            )),
+                    ),
                 );
             } else if is_expanded {
                 if let Some(sub) = active_subtree_opt.take() {
                     conn_node = conn_node.child(
-                        div()
-                            .w_full()
-                            .ml_2p5()
-                            .pl_1p5()
-                            .border_l_1()
-                            .border_color(tokens.tree_guide)
-                            .child(sub),
+                        div().w_full().pl_2().child(
+                            div()
+                                .w_full()
+                                .pl_1p5()
+                                .border_l_1()
+                                .border_color(tokens.tree_guide)
+                                .child(sub),
+                        ),
                     );
                 }
             }
@@ -19627,6 +19683,8 @@ impl OpenGripWorkspace {
                 )
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .items_center()
                         .overflow_hidden()
@@ -19646,6 +19704,8 @@ impl OpenGripWorkspace {
                         ))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(cx.theme().foreground)
@@ -19655,7 +19715,8 @@ impl OpenGripWorkspace {
                 )
                 .child(
                     h_flex()
-                        .gap_1()
+                        .flex_shrink_0()
+                        .gap_0p5()
                         .items_center()
                         .child(
                             div()
