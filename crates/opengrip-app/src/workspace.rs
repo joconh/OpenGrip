@@ -585,6 +585,7 @@ pub struct OpenGripWorkspace {
     databases: Vec<String>,
     active_database: Option<String>,
     database_dropdown_pos: Option<Point<Pixels>>,
+    connection_dropdown_pos: Option<Point<Pixels>>,
     is_switching_database: bool,
     switching_database_name: Option<String>,
     is_loading_schema: bool,
@@ -1432,6 +1433,7 @@ impl OpenGripWorkspace {
             databases: Vec::new(),
             active_database: None,
             database_dropdown_pos: None,
+            connection_dropdown_pos: None,
             is_switching_database: false,
             switching_database_name: None,
             is_loading_schema: false,
@@ -3307,6 +3309,7 @@ impl OpenGripWorkspace {
             || self.table_context_menu.is_some()
             || self.copy_format_menu_pos.is_some()
             || self.database_dropdown_pos.is_some()
+            || self.connection_dropdown_pos.is_some()
             || self.schema_dropdown_pos.is_some()
     }
 
@@ -3354,6 +3357,7 @@ impl OpenGripWorkspace {
         self.tab_context_menu = None;
         self.history_context_menu = None;
         self.database_dropdown_pos = None;
+        self.connection_dropdown_pos = None;
         self.schema_dropdown_pos = None;
         self.copy_format_menu_pos = None;
         self.renaming_tab_id = None;
@@ -5310,6 +5314,7 @@ impl OpenGripWorkspace {
 
     fn switch_active_database(&mut self, database: String, cx: &mut Context<Self>) {
         self.database_dropdown_pos = None;
+        self.connection_dropdown_pos = None;
         self.schema_dropdown_pos = None;
         if self
             .active_database
@@ -6565,6 +6570,7 @@ impl OpenGripWorkspace {
         self.ensure_active_tab_for_connection(id, window, cx);
         self.schema_dropdown_pos = None;
         self.database_dropdown_pos = None;
+        self.connection_dropdown_pos = None;
         self.expanded_tables.clear();
         self.selected_table = None;
 
@@ -8669,8 +8675,20 @@ impl OpenGripWorkspace {
                             .items_center()
                             .rounded_md()
                             .cursor_pointer()
+                            .when(self.connection_dropdown_pos.is_some(), |el| {
+                                el.bg(cx.theme().sidebar_accent)
+                            })
                             .hover(|s| s.bg(cx.theme().list_hover))
-                            .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
+                            .on_click(cx.listener(|ws, ev: &ClickEvent, _, cx| {
+                                if ws.connection_dropdown_pos.is_some() {
+                                    ws.connection_dropdown_pos = None;
+                                } else {
+                                    ws.database_dropdown_pos = None;
+                                    ws.schema_dropdown_pos = None;
+                                    ws.connection_dropdown_pos = Some(ev.position());
+                                }
+                                cx.notify();
+                            }))
                             .when_some(active.map(|e| e.config.engine()), |row, eng| {
                                 row.child(render_engine_icon(eng, 14.))
                             })
@@ -21440,6 +21458,188 @@ impl OpenGripWorkspace {
             .child(menu)
     }
 
+    fn render_connection_dropdown(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let menu_w = px(280.);
+        let menu_left = (pos.x - px(40.)).max(px(12.));
+        let menu_top = (pos.y + px(14.)).max(px(40.));
+
+        let visible_conns: Vec<&ConnectionEntry> = self
+            .connections
+            .iter()
+            .filter(|e| !e.is_demo || self.show_demo_connection)
+            .collect();
+
+        let mut menu = v_flex()
+            .id("connection-dropdown-card")
+            .absolute()
+            .left(menu_left)
+            .top(menu_top)
+            .w(menu_w)
+            .max_h(px(380.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("CONNECTIONS ({})", visible_conns.len())),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+
+        for entry in visible_conns {
+            let conn_id = entry.config.id;
+            let conn_name = entry.config.name.clone();
+            let engine = entry.config.engine();
+            let is_active = conn_id == self.active_connection_id;
+            let is_connected = entry.driver.is_some();
+            let env_tag = entry.config.environment;
+            let (env_bg, env_fg) = match env_tag {
+                EnvironmentTag::Production => (cx.theme().danger, cx.theme().background),
+                EnvironmentTag::Staging => (cx.theme().warning, cx.theme().background),
+                EnvironmentTag::Local | EnvironmentTag::Development => {
+                    (cx.theme().secondary, cx.theme().muted_foreground)
+                }
+            };
+
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("conn-dd-opt-{conn_id}")))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.connection_dropdown_pos = None;
+                        if ws.active_connection_id != conn_id {
+                            ws.switch_connection(conn_id, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
+                                if is_connected {
+                                    tokens.run_green
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.35)
+                                },
+                            ))
+                            .child(render_engine_icon(engine, 13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(conn_name),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(env_bg)
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(env_fg)
+                                    .child(env_tag.label()),
+                            )
+                            .when(is_active, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().primary)
+                                        .child("✓"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        menu = menu
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("conn-dd-new-connection")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.connection_dropdown_pos = None;
+                        ws.open_new_connection_modal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().primary)
+                            .child("+ New Connection..."),
+                    ),
+            );
+
+        div()
+            .id("connection-dropdown-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.connection_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.connection_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
     fn render_database_dropdown(
         &self,
         pos: Point<Pixels>,
@@ -25524,6 +25724,9 @@ impl Render for OpenGripWorkspace {
                 } else if ws.database_dropdown_pos.is_some() {
                     ws.database_dropdown_pos = None;
                     cx.notify();
+                } else if ws.connection_dropdown_pos.is_some() {
+                    ws.connection_dropdown_pos = None;
+                    cx.notify();
                 } else if ws.schema_dropdown_pos.is_some() {
                     ws.schema_dropdown_pos = None;
                     cx.notify();
@@ -25816,6 +26019,9 @@ impl Render for OpenGripWorkspace {
                                 })
                                 .when_some(self.database_dropdown_pos, |d, pos| {
                                     d.child(self.render_database_dropdown(pos, cx))
+                                })
+                                .when_some(self.connection_dropdown_pos, |d, pos| {
+                                    d.child(self.render_connection_dropdown(pos, cx))
                                 })
                                 .when_some(self.schema_dropdown_pos, |d, pos| {
                                     d.child(self.render_schema_dropdown(pos, cx))
