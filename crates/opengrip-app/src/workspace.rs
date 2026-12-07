@@ -5225,6 +5225,7 @@ impl OpenGripWorkspace {
 
     fn refresh_schema(&mut self, cx: &mut Context<Self>) {
         let Some(driver) = self.active_driver() else {
+            self.connect_and_refresh_active_connection(cx);
             return;
         };
         let target_id = self.active_connection_id;
@@ -5319,9 +5320,6 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         }
-        let Some(driver) = self.active_driver() else {
-            return;
-        };
         let target_id = self.active_connection_id;
         let db_name = database.clone();
         let cached_schemas = self
@@ -5331,6 +5329,150 @@ impl OpenGripWorkspace {
             .connection_by_id(target_id)
             .map(|e| e.cached_databases.clone())
             .unwrap_or_default();
+
+        let Some(driver) = self.active_driver() else {
+            // Connection is offline: switch purely from cache if available;
+            // otherwise auto-connect and load schemas for this uncached database.
+            if let Some(schemas) = cached_schemas {
+                self.active_database = Some(db_name.clone());
+                self.schemas = schemas;
+                self.selected_table = None;
+                self.expanded_tables.clear();
+                self.expanded_tables.insert(format!("db:{db_name}"));
+                self.active_schema = self
+                    .schemas
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case("public"))
+                    .or_else(|| self.schemas.first())
+                    .map(|s| s.name.clone());
+                if let Some(entry) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.config.id == target_id)
+                {
+                    entry.cached_active_database = Some(db_name.clone());
+                    entry.cached_active_schema = self.active_schema.clone();
+                }
+                self.persist_connection_metadata_cache(target_id);
+                if let Some(ref focus_schema) = self.active_schema {
+                    self.expanded_tables
+                        .insert(format!("schema:{focus_schema}"));
+                    self.expanded_tables
+                        .insert(format!("folder:{focus_schema}:tables"));
+                }
+                self.sync_shared_schemas();
+                let active_id = self.active_tab().id;
+                self.refresh_tab_diagnostics(active_id, cx);
+                self.status_notice = Some(format!("Active database: {db_name} (offline — cached)"));
+                cx.notify();
+                return;
+            }
+
+            self.ensure_connection_hydrated(target_id);
+            let Some(entry) = self.connection_by_id(target_id).cloned() else {
+                return;
+            };
+            let cfg = entry.config.clone();
+            let conn_name = cfg.name.clone();
+            self.is_connecting = true;
+            self.connecting_connection_id = Some(target_id);
+            self.is_switching_database = true;
+            self.switching_database_name = Some(db_name.clone());
+            self.status_notice = Some(format!(
+                "Connecting to {conn_name} & loading '{db_name}'..."
+            ));
+            cx.notify();
+
+            let rx = runtime::spawn_db(async move {
+                let driver = opengrip_drivers::connect(&cfg).await?;
+                driver.test_connection().await?;
+                driver.switch_database(&db_name).await?;
+                let schemas = driver.load_schema().await?;
+                let databases = if cached_dbs.is_empty() {
+                    driver.list_databases().await.unwrap_or_default()
+                } else {
+                    cached_dbs
+                };
+                let current_db = driver.current_database().or(Some(db_name));
+                Ok::<_, opengrip_core::DbError>((driver, schemas, databases, current_db))
+            });
+
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = rx.await else {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.is_connecting = false;
+                        ws.connecting_connection_id = None;
+                        ws.is_switching_database = false;
+                        ws.switching_database_name = None;
+                        cx.notify();
+                    });
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_connecting = false;
+                    ws.connecting_connection_id = None;
+                    ws.is_switching_database = false;
+                    ws.switching_database_name = None;
+                    match outcome {
+                        Ok((driver, schemas, databases, current_db)) => {
+                            if let Some(entry) =
+                                ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                            {
+                                entry.driver = Some(driver);
+                                entry.in_transaction = false;
+                                entry.uncommitted_changes = 0;
+                                entry.cached_databases = databases.clone();
+                                entry.cached_active_database = current_db.clone();
+                                let db_key = current_db.clone().unwrap_or_default();
+                                entry.cached_schemas_by_db.insert(db_key, schemas.clone());
+                            }
+                            if ws.active_connection_id == target_id {
+                                ws.databases = databases;
+                                ws.active_database = current_db.clone();
+                                ws.schemas = schemas;
+                                ws.selected_table = None;
+                                ws.expanded_tables.clear();
+                                if let Some(ref db) = current_db {
+                                    ws.expanded_tables.insert(format!("db:{db}"));
+                                }
+                                ws.active_schema = ws
+                                    .schemas
+                                    .iter()
+                                    .find(|s| s.name.eq_ignore_ascii_case("public"))
+                                    .or_else(|| ws.schemas.first())
+                                    .map(|s| s.name.clone());
+                                if let Some(entry) =
+                                    ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                                {
+                                    entry.cached_active_schema = ws.active_schema.clone();
+                                }
+                                if let Some(ref focus_schema) = ws.active_schema {
+                                    ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                                    ws.expanded_tables
+                                        .insert(format!("folder:{focus_schema}:tables"));
+                                }
+                                ws.sync_shared_schemas();
+                                let active_id = ws.active_tab().id;
+                                ws.refresh_tab_diagnostics(active_id, cx);
+                                ws.status_notice = Some(format!(
+                                    "Connected & switched to {}",
+                                    current_db.as_deref().unwrap_or(&database)
+                                ));
+                            }
+                            ws.persist_connection_metadata_cache(target_id);
+                        }
+                        Err(err) => {
+                            ws.active_tab_mut().last_error =
+                                Some(format!("Failed to connect & switch to '{database}': {err}"));
+                            ws.status_notice = Some(format!("Connection failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        };
         self.is_switching_database = true;
         self.switching_database_name = Some(db_name.clone());
         self.status_notice = Some(format!("Switching database to '{db_name}'..."));
@@ -5619,10 +5761,81 @@ impl OpenGripWorkspace {
             return;
         };
         let Some(driver) = entry.driver else {
-            self.active_tab_mut().last_error = Some(
-                "Connection is disconnected — click it in the sidebar to connect.".to_string(),
-            );
+            // Connection is offline — auto-connect and then execute the queued statements.
+            self.ensure_connection_hydrated(conn_id);
+            let Some(hydrated) = self.connection_by_id(conn_id).cloned() else {
+                return;
+            };
+            let cfg = hydrated.config.clone();
+            let conn_name = cfg.name.clone();
+            let desired_db = if self.active_connection_id == conn_id {
+                self.active_database.clone()
+            } else {
+                None
+            }
+            .or_else(|| hydrated.cached_active_database.clone());
+
+            self.is_connecting = true;
+            self.connecting_connection_id = Some(conn_id);
+            self.active_tab_mut().is_running = true;
+            self.active_tab_mut().last_error = None;
+            self.status_notice = Some(format!("Connecting to {conn_name} to run query..."));
             cx.notify();
+
+            let rx = runtime::spawn_db(async move {
+                let driver = opengrip_drivers::connect(&cfg).await?;
+                driver.test_connection().await?;
+                if let Some(ref db) = desired_db {
+                    if driver.current_database().as_deref() != Some(db.as_str()) {
+                        let _ = driver.switch_database(db).await;
+                    }
+                }
+                Ok::<_, opengrip_core::DbError>(driver)
+            });
+
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = rx.await else {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.is_connecting = false;
+                        ws.connecting_connection_id = None;
+                        if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.is_running = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_connecting = false;
+                    ws.connecting_connection_id = None;
+                    match outcome {
+                        Ok(driver) => {
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                            {
+                                slot.driver = Some(driver);
+                                slot.in_transaction = false;
+                                slot.uncommitted_changes = 0;
+                            }
+                            if ws.active_tab().id == tab_id {
+                                ws.execute_statements_in_active_tab_direct(statements, cx);
+                            } else if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.is_running = false;
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.is_running = false;
+                                tab.last_error =
+                                    Some(format!("Failed to connect to {conn_name}: {err}"));
+                            }
+                            ws.status_notice = Some(format!("Connection failed ({conn_name})"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         };
 
@@ -6331,70 +6544,220 @@ impl OpenGripWorkspace {
             return;
         };
 
-        if entry.driver.is_some() {
-            // Save outgoing connection's active schema selection before switching.
-            let prev_id = self.active_connection_id;
-            if let Some(prev) = self.connections.iter_mut().find(|c| c.config.id == prev_id) {
-                if !self.databases.is_empty() {
-                    prev.cached_databases = self.databases.clone();
-                }
+        // Save outgoing connection's active database/schema selection before switching.
+        let prev_id = self.active_connection_id;
+        if let Some(prev) = self.connections.iter_mut().find(|c| c.config.id == prev_id) {
+            if !self.databases.is_empty() {
+                prev.cached_databases = self.databases.clone();
+            }
+            if self.active_database.is_some() {
                 prev.cached_active_database = self.active_database.clone();
+            }
+            if self.active_schema.is_some() {
                 prev.cached_active_schema = self.active_schema.clone();
             }
-
-            self.active_connection_id = id;
-            if let Ok(mut guard) = self.shared_engine.write() {
-                *guard = entry.config.engine();
-            }
-            self.ensure_active_tab_for_connection(id, window, cx);
-            self.schema_dropdown_pos = None;
-            self.database_dropdown_pos = None;
-            self.expanded_tables.clear();
-            self.selected_table = None;
-
-            let db_key = entry.cached_active_database.clone().unwrap_or_default();
-            if let Some(cached_schemas) = entry.cached_schemas_by_db.get(&db_key).cloned() {
-                self.databases = entry.cached_databases.clone();
-                self.active_database = entry.cached_active_database.clone();
-                self.schemas = cached_schemas;
-                self.active_schema = entry.cached_active_schema.clone().or_else(|| {
-                    self.schemas
-                        .iter()
-                        .find(|s| s.name.eq_ignore_ascii_case("public"))
-                        .or_else(|| self.schemas.first())
-                        .map(|s| s.name.clone())
-                });
-                if let Some(ref db_name) = self.active_database {
-                    self.expanded_tables.insert(format!("db:{db_name}"));
-                }
-                if let Some(focus_schema) = self
-                    .active_schema
-                    .clone()
-                    .or_else(|| self.schemas.first().map(|s| s.name.clone()))
-                {
-                    self.expanded_tables
-                        .insert(format!("schema:{focus_schema}"));
-                    self.expanded_tables
-                        .insert(format!("folder:{focus_schema}:tables"));
-                }
-                self.sync_shared_schemas();
-                let active_id = self.active_tab().id;
-                self.refresh_tab_diagnostics(active_id, cx);
-                self.status_notice = Some(format!("Switched to {} (cached)", entry.config.name));
-            } else {
-                self.schemas.clear();
-                self.active_schema = None;
-                self.databases.clear();
-                self.active_database = None;
-                self.status_notice = Some(format!("Switched to {}", entry.config.name));
-                self.refresh_schema(cx);
-            }
-            self.reload_history(cx);
-            cx.notify();
-            return;
         }
 
-        self.connect_existing_entry(id, window, cx);
+        self.active_connection_id = id;
+        if let Ok(mut guard) = self.shared_engine.write() {
+            *guard = entry.config.engine();
+        }
+        self.ensure_active_tab_for_connection(id, window, cx);
+        self.schema_dropdown_pos = None;
+        self.database_dropdown_pos = None;
+        self.expanded_tables.clear();
+        self.selected_table = None;
+
+        let is_connected = entry.driver.is_some();
+        let mut resolved_active_db = entry.cached_active_database.clone();
+        let cached_schemas = resolved_active_db
+            .as_deref()
+            .and_then(|k| entry.cached_schemas_by_db.get(k))
+            .or_else(|| entry.cached_schemas_by_db.get(""))
+            .or_else(|| {
+                entry.cached_schemas_by_db.iter().next().map(|(k, v)| {
+                    if resolved_active_db.is_none() && !k.is_empty() {
+                        resolved_active_db = Some(k.clone());
+                    }
+                    v
+                })
+            })
+            .cloned();
+
+        if cached_schemas.is_some() || !entry.cached_databases.is_empty() {
+            self.databases = entry.cached_databases.clone();
+            self.active_database = resolved_active_db;
+            self.schemas = cached_schemas.unwrap_or_default();
+            self.active_schema = entry.cached_active_schema.clone().or_else(|| {
+                self.schemas
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case("public"))
+                    .or_else(|| self.schemas.first())
+                    .map(|s| s.name.clone())
+            });
+            if let Some(ref db_name) = self.active_database {
+                self.expanded_tables.insert(format!("db:{db_name}"));
+            }
+            if let Some(focus_schema) = self
+                .active_schema
+                .clone()
+                .or_else(|| self.schemas.first().map(|s| s.name.clone()))
+            {
+                self.expanded_tables
+                    .insert(format!("schema:{focus_schema}"));
+                self.expanded_tables
+                    .insert(format!("folder:{focus_schema}:tables"));
+            }
+            self.sync_shared_schemas();
+            let active_id = self.active_tab().id;
+            self.refresh_tab_diagnostics(active_id, cx);
+            self.status_notice = Some(if is_connected {
+                format!("Switched to {} (cached)", entry.config.name)
+            } else {
+                format!(
+                    "Selected {} (offline — loaded from cache)",
+                    entry.config.name
+                )
+            });
+        } else {
+            self.schemas.clear();
+            self.active_schema = None;
+            self.databases.clear();
+            self.active_database = None;
+            self.sync_shared_schemas();
+            let active_id = self.active_tab().id;
+            self.refresh_tab_diagnostics(active_id, cx);
+            if is_connected {
+                self.status_notice = Some(format!("Switched to {}", entry.config.name));
+                self.refresh_schema(cx);
+            } else {
+                self.status_notice = Some(format!(
+                    "Selected {} (offline — click Connect or Refresh to load schemas)",
+                    entry.config.name
+                ));
+            }
+        }
+        self.reload_history(cx);
+        cx.notify();
+    }
+
+    fn connect_and_refresh_active_connection(&mut self, cx: &mut Context<Self>) {
+        let target_id = self.active_connection_id;
+        let _ = self.store.clear_connection_metadata_cache(target_id);
+        if let Some(entry) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.config.id == target_id)
+        {
+            entry.clear_schema_cache();
+        }
+        self.ensure_connection_hydrated(target_id);
+        let Some(entry) = self.connection_by_id(target_id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            if let Ok(driver) = opengrip_drivers::connect_demo() {
+                if let Some(slot) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.config.id == target_id)
+                {
+                    slot.driver = Some(driver);
+                }
+                self.refresh_schema(cx);
+            }
+            return;
+        }
+        let cfg = entry.config.clone();
+        let name = cfg.name.clone();
+        self.is_connecting = true;
+        self.connecting_connection_id = Some(target_id);
+        self.is_loading_schema = true;
+        self.status_notice = Some(format!("Connecting & refreshing {name}..."));
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move {
+            let driver = opengrip_drivers::connect(&cfg).await?;
+            driver.test_connection().await?;
+            let schemas = driver.load_schema().await?;
+            let databases = driver.list_databases().await.unwrap_or_default();
+            let current_db = driver.current_database();
+            Ok::<_, opengrip_core::DbError>((driver, schemas, databases, current_db))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_connecting = false;
+                    ws.connecting_connection_id = None;
+                    ws.is_loading_schema = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.is_connecting = false;
+                ws.connecting_connection_id = None;
+                ws.is_loading_schema = false;
+                match outcome {
+                    Ok((driver, schemas, databases, current_db)) => {
+                        let engine = driver.engine();
+                        if let Some(slot) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            slot.driver = Some(driver);
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
+                            slot.cached_databases = databases.clone();
+                            slot.cached_active_database = current_db.clone();
+                            let db_key = current_db.clone().unwrap_or_default();
+                            slot.cached_schemas_by_db.insert(db_key, schemas.clone());
+                        }
+                        if ws.active_connection_id == target_id {
+                            if let Ok(mut guard) = ws.shared_engine.write() {
+                                *guard = engine;
+                            }
+                            ws.databases = databases;
+                            ws.active_database = current_db.clone();
+                            ws.schemas = schemas;
+                            ws.selected_table = None;
+                            ws.expanded_tables.clear();
+                            if let Some(ref db_name) = current_db {
+                                ws.expanded_tables.insert(format!("db:{db_name}"));
+                            }
+                            ws.active_schema = ws
+                                .schemas
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case("public"))
+                                .or_else(|| ws.schemas.first())
+                                .map(|s| s.name.clone());
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                            {
+                                slot.cached_active_schema = ws.active_schema.clone();
+                            }
+                            if let Some(ref focus_schema) = ws.active_schema {
+                                ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                                ws.expanded_tables
+                                    .insert(format!("folder:{focus_schema}:tables"));
+                            }
+                            ws.sync_shared_schemas();
+                            let active_id = ws.active_tab().id;
+                            ws.refresh_tab_diagnostics(active_id, cx);
+                            ws.status_notice = Some(format!("Connected & refreshed {name}"));
+                        }
+                        ws.persist_connection_metadata_cache(target_id);
+                    }
+                    Err(err) => {
+                        ws.active_tab_mut().last_error =
+                            Some(format!("Failed to connect to {name}: {err}"));
+                        ws.status_notice = Some(format!("Connection failed ({name})"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn persist_connection_metadata_cache(&self, conn_id: Uuid) {
@@ -6466,10 +6829,36 @@ impl OpenGripWorkspace {
     }
 
     fn disconnect_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let is_active = self.active_connection_id == id;
+        let saved_dbs = if is_active && !self.databases.is_empty() {
+            Some(self.databases.clone())
+        } else {
+            None
+        };
+        let saved_active_db = if is_active {
+            self.active_database.clone()
+        } else {
+            None
+        };
+        let saved_active_schema = if is_active {
+            self.active_schema.clone()
+        } else {
+            None
+        };
+
         let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) else {
             return;
         };
         let name = entry.config.name.clone();
+        if let Some(dbs) = saved_dbs {
+            entry.cached_databases = dbs;
+        }
+        if saved_active_db.is_some() {
+            entry.cached_active_database = saved_active_db;
+        }
+        if saved_active_schema.is_some() {
+            entry.cached_active_schema = saved_active_schema;
+        }
         entry.driver = None;
         entry.in_transaction = false;
         entry.uncommitted_changes = 0;
@@ -6484,24 +6873,17 @@ impl OpenGripWorkspace {
             }
         }
 
-        if self.active_connection_id == id {
-            self.schemas.clear();
-            self.active_schema = None;
+        if is_active {
             self.schema_dropdown_pos = None;
-            self.databases.clear();
             self.is_loading_schema = false;
             self.is_switching_database = false;
             self.switching_database_name = None;
-            self.active_database = None;
             self.database_dropdown_pos = None;
-            if let Ok(mut guard) = self.shared_schemas.write() {
-                guard.clear();
-            }
-            self.expanded_tables.clear();
-            self.selected_table = None;
         }
 
-        self.status_notice = Some(format!("Disconnected from {name}"));
+        self.status_notice = Some(format!(
+            "Disconnected from {name} (offline — showing cache)"
+        ));
         cx.notify();
     }
 
@@ -6520,8 +6902,25 @@ impl OpenGripWorkspace {
         let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
+        if entry.is_demo {
+            if let Ok(driver) = opengrip_drivers::connect_demo() {
+                if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == id) {
+                    slot.driver = Some(driver);
+                    slot.in_transaction = false;
+                    slot.uncommitted_changes = 0;
+                }
+                self.switch_connection(id, window, cx);
+            }
+            return;
+        }
         let cfg = entry.config.clone();
         let name = cfg.name.clone();
+        let desired_db = if self.active_connection_id == id {
+            self.active_database.clone()
+        } else {
+            None
+        }
+        .or_else(|| entry.cached_active_database.clone());
         self.is_connecting = true;
         self.connecting_connection_id = Some(id);
         self.status_notice = Some(format!("Connecting to {name}..."));
@@ -6530,6 +6929,11 @@ impl OpenGripWorkspace {
         let rx = runtime::spawn_db(async move {
             let driver = opengrip_drivers::connect(&cfg).await?;
             driver.test_connection().await?;
+            if let Some(ref db) = desired_db {
+                if driver.current_database().as_deref() != Some(db.as_str()) {
+                    let _ = driver.switch_database(db).await;
+                }
+            }
             Ok::<_, opengrip_core::DbError>(driver)
         });
 
@@ -11017,27 +11421,55 @@ impl OpenGripWorkspace {
                         ),
                 );
         } else {
-            menu = menu.child(
-                h_flex()
-                    .id("ctx-connect")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.conn_context_menu = None;
-                        ws.reconnect_connection(conn_id, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("⚡ Connect"),
-                    ),
-            );
+            menu = menu
+                .child(
+                    h_flex()
+                        .id("ctx-connect")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.conn_context_menu = None;
+                            ws.connect_existing_entry(conn_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⚡ Connect"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("ctx-refresh-schema-offline")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.conn_context_menu = None;
+                            ws.refresh_connection_metadata(conn_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("⟳ Refresh"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘R"),
+                        ),
+                );
         }
 
         if !is_demo {
@@ -11437,13 +11869,18 @@ impl OpenGripWorkspace {
             .to_ascii_lowercase();
         let mut schema_tree = v_flex().w_full().gap_0p5();
         if self.schemas.is_empty() {
+            let empty_msg = if self.active_driver().is_none() {
+                "Offline — right-click → Connect or press ⌘R to refresh."
+            } else {
+                "No database objects found."
+            };
             schema_tree = schema_tree.child(
                 div()
                     .px_2()
                     .py_2()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No database objects found."),
+                    .child(empty_msg),
             );
         } else {
             // Focus on active_schema when chosen in the top bar (respecting selective schema visibility)
@@ -20070,9 +20507,8 @@ impl OpenGripWorkspace {
             let engine = entry.config.engine();
             let conn_name = entry.config.name.clone();
             let collapsed_key = format!("conn-collapsed:{id}");
-            let is_expanded = is_active
-                && is_connected
-                && (filtering || !self.expanded_tables.contains(&collapsed_key));
+            let is_expanded =
+                is_active && (filtering || !self.expanded_tables.contains(&collapsed_key));
             let collapsed_key_toggle = collapsed_key.clone();
 
             let is_connecting_this = self.connecting_connection_id == Some(id);
@@ -20094,7 +20530,7 @@ impl OpenGripWorkspace {
                 .hover(|s| s.bg(cx.theme().list_hover))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.sidebar_focus_handle.focus(window, cx);
-                    if is_active && is_connected {
+                    if is_active {
                         if !ws.expanded_tables.remove(&collapsed_key_toggle) {
                             ws.expanded_tables.insert(collapsed_key_toggle.clone());
                         }
