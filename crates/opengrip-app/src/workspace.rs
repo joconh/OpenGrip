@@ -51,14 +51,14 @@ use opengrip_sql::{
     wrap_paginated_select,
 };
 use opengrip_storage::{
-    AiHistoryEntry, CachedConnectionMetadata, DetectedDataGripDir, GitRepoStatus, NativeDumpTools,
-    NewAiHistoryEntry, NewHistoryEntry, OpenGripPlugin, ParsedImportData, PasswordStorageBackend,
-    QueryHistoryEntry, SavedConsole, SavedScript, WorkspaceStore, build_import_inserts,
-    build_sql_dump, default_plugins_dir, default_scripts_dir, detect_datagrip_dirs,
-    detect_native_dump_tools, export_connections_json, git_stage_and_commit, git_status,
-    import_connections_json, import_from_datagrip_path, infer_create_table_sql,
+    AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
+    GitRepoStatus, NativeDumpTools, NewAiHistoryEntry, NewHistoryEntry, OpenGripPlugin,
+    ParsedImportData, PasswordStorageBackend, QueryHistoryEntry, SavedConsole, SavedScript,
+    WorkspaceStore, build_import_inserts, build_sql_dump, default_plugins_dir, default_scripts_dir,
+    detect_datagrip_dirs, detect_native_dump_tools, export_connections_json, git_stage_and_commit,
+    git_status, import_connections_json, import_from_datagrip_path, infer_create_table_sql,
     install_sample_plugin, list_scripts, load_plugins, parse_github_release_json,
-    parse_import_file, read_script, write_script, write_xlsx_file,
+    parse_import_file, read_script, render_plugin_template, write_script, write_xlsx_file,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -806,6 +806,7 @@ pub struct OpenGripWorkspace {
     sessions_loading: bool,
     sessions_error: Option<String>,
     export_use_custom_template: bool,
+    export_active_plugin_tpl: Option<CustomExportTemplate>,
     export_tpl_header: Entity<InputState>,
     export_tpl_row: Entity<InputState>,
     export_tpl_footer: Entity<InputState>,
@@ -1614,6 +1615,7 @@ impl OpenGripWorkspace {
             sessions_loading: false,
             sessions_error: None,
             export_use_custom_template: false,
+            export_active_plugin_tpl: None,
             export_tpl_header,
             export_tpl_row,
             export_tpl_footer,
@@ -7749,7 +7751,14 @@ impl OpenGripWorkspace {
     }
 
     fn refresh_export_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let preview = if self.export_use_custom_template {
+        let (_, table_name) = self.active_export_table_meta();
+        let preview = if let Some(ref ptpl) = self.export_active_plugin_tpl {
+            let table = self.active_tab().table_state.read(cx);
+            let res = table.delegate().current_result();
+            let mut capped = res.clone();
+            capped.rows.truncate(25);
+            render_plugin_template(ptpl, &table_name, &capped)
+        } else if self.export_use_custom_template {
             let hdr = self.export_tpl_header.read(cx).value().to_string();
             let row = self.export_tpl_row.read(cx).value().to_string();
             let ftr = self.export_tpl_footer.read(cx).value().to_string();
@@ -7805,6 +7814,13 @@ impl OpenGripWorkspace {
             Some(s) => s.sorted_rows_and_cols().0.len(),
             None => res.rows.len(),
         };
+        if let Some(ref ptpl) = self.export_active_plugin_tpl {
+            let (_, table_name) = self.active_export_table_meta();
+            return (
+                render_plugin_template(ptpl, &table_name, res),
+                res.rows.len(),
+            );
+        }
         if self.export_use_custom_template {
             let hdr = self.export_tpl_header.read(cx).value().to_string();
             let row = self.export_tpl_row.read(cx).value().to_string();
@@ -7911,8 +7927,16 @@ impl OpenGripWorkspace {
             return;
         }
         let (_, table_name) = self.active_export_table_meta();
-        let ext = self.export_format.extension();
-        let fmt_label = self.export_format.label();
+        let ext = self
+            .export_active_plugin_tpl
+            .as_ref()
+            .map(|t| t.file_ext.as_str())
+            .unwrap_or_else(|| self.export_format.extension());
+        let fmt_label = self
+            .export_active_plugin_tpl
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| self.export_format.label().to_string());
         let suggested = format!("{table_name}.{ext}");
         let dir = self.scripts_dir.clone();
 
@@ -16767,6 +16791,69 @@ impl OpenGripWorkspace {
             );
         }
 
+        let mut plugin_templates: Vec<CustomExportTemplate> = Vec::new();
+        for p in &self.loaded_plugins {
+            plugin_templates.extend(p.export_templates.iter().cloned());
+        }
+        if !plugin_templates.is_empty() {
+            menu = menu
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(
+                    div()
+                        .px_3()
+                        .py_0p5()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Plugin Exporters"),
+                );
+            for (idx, ptpl) in plugin_templates.into_iter().enumerate() {
+                let tpl_name = ptpl.name.clone();
+                let tpl_ext = ptpl.file_ext.clone();
+                menu = menu.child(
+                    h_flex()
+                        .id(SharedString::from(format!("copy-fmt-plugin-{idx}")))
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.copy_format_menu_pos = None;
+                            let (_, table_name) = ws.active_export_table_meta();
+                            let rendered = {
+                                let tbl = ws.active_tab().table_state.read(cx);
+                                render_plugin_template(
+                                    &ptpl,
+                                    &table_name,
+                                    tbl.delegate().current_result(),
+                                )
+                            };
+                            cx.write_to_clipboard(ClipboardItem::new_string(rendered));
+                            ws.status_notice = Some(format!(
+                                "Copied result via plugin '{}' (.{})",
+                                ptpl.name, ptpl.file_ext
+                            ));
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(tpl_name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(".{tpl_ext}")),
+                        ),
+                );
+            }
+        }
+
         menu = menu
             .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
             .child(
@@ -16865,7 +16952,9 @@ impl OpenGripWorkspace {
 
         let mut format_pills = h_flex().flex_wrap().gap_1p5().items_center();
         for &fmt in DataExtractorFormat::ALL {
-            let is_active = !self.export_use_custom_template && self.export_format == fmt;
+            let is_active = !self.export_use_custom_template
+                && self.export_active_plugin_tpl.is_none()
+                && self.export_format == fmt;
             format_pills = format_pills.child(
                 Button::new(SharedString::from(format!("exp-fmt-{}", fmt.id())))
                     .xsmall()
@@ -16877,6 +16966,7 @@ impl OpenGripWorkspace {
                     .label(fmt.label())
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         ws.export_use_custom_template = false;
+                        ws.export_active_plugin_tpl = None;
                         ws.export_format = fmt;
                         ws.refresh_export_preview(window, cx);
                         cx.notify();
@@ -16886,18 +16976,46 @@ impl OpenGripWorkspace {
         format_pills = format_pills.child(
             Button::new("exp-fmt-custom-template")
                 .xsmall()
-                .with_variant(if self.export_use_custom_template {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                })
+                .with_variant(
+                    if self.export_use_custom_template && self.export_active_plugin_tpl.is_none() {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                )
                 .label("Custom Template")
                 .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.export_active_plugin_tpl = None;
                     ws.export_use_custom_template = true;
                     ws.refresh_export_preview(window, cx);
                     cx.notify();
                 })),
         );
+        for (pidx, plugin) in self.loaded_plugins.iter().enumerate() {
+            for (tidx, ptpl) in plugin.export_templates.iter().enumerate() {
+                let is_active = self
+                    .export_active_plugin_tpl
+                    .as_ref()
+                    .is_some_and(|a| a.name == ptpl.name && a.file_ext == ptpl.file_ext);
+                let tpl_clone = ptpl.clone();
+                format_pills = format_pills.child(
+                    Button::new(SharedString::from(format!("exp-fmt-plugin-{pidx}-{tidx}")))
+                        .xsmall()
+                        .with_variant(if is_active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(format!("{} (.{})", ptpl.name, ptpl.file_ext))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.export_use_custom_template = false;
+                            ws.export_active_plugin_tpl = Some(tpl_clone.clone());
+                            ws.refresh_export_preview(window, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
 
         let mut delim_pills = h_flex().gap_1().items_center();
         for &delim in CsvDelimiter::ALL {
