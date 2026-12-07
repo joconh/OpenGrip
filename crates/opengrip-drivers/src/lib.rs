@@ -19,7 +19,9 @@ pub mod snowflake;
 pub mod sqlite;
 pub mod ssh;
 
-pub use aws_iam::{generate_rds_iam_auth_token, hmac_sha256, sha256};
+pub use aws_iam::{
+    generate_rds_iam_auth_token, generate_rds_iam_auth_token_now, hmac_sha256, sha256,
+};
 pub use bigquery::BigQueryDriver;
 #[cfg(feature = "clickhouse")]
 pub use clickhouse::ClickHouseDriver;
@@ -68,6 +70,43 @@ pub fn emit_live_message(subs: &LiveMessageSubscribers, msg: impl Into<String>) 
 
 /// Connect to SQLite, PostgreSQL, MySQL, DuckDB, or ClickHouse using a unified `ConnectionConfig`.
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver>, DbError> {
+    let mut effective_cfg = config.clone();
+    // If AWS RDS IAM Auth is enabled, generate a fresh 15-minute SigV4 token automatically.
+    if let Some(region) = effective_cfg
+        .enterprise_auth
+        .aws_iam_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+    {
+        match &mut effective_cfg.target {
+            ConnectionTarget::Postgres {
+                host,
+                port,
+                user,
+                password,
+                ..
+            }
+            | ConnectionTarget::MySql {
+                host,
+                port,
+                user,
+                password,
+                ..
+            } => {
+                if password.trim().is_empty() {
+                    let token = generate_rds_iam_auth_token_now(
+                        host, *port, &region, user, None, None, None,
+                    )
+                    .map_err(DbError::ConnectionFailed)?;
+                    *password = token;
+                }
+            }
+            _ => {}
+        }
+    }
+    let config = &effective_cfg;
     match &config.target {
         ConnectionTarget::Sqlite { .. } => {
             let driver = SqliteDriver::connect(config)?;

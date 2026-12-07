@@ -705,6 +705,11 @@ pub struct OpenGripWorkspace {
     connect_ssl: SslMode,
     connect_use_ssh: bool,
     connect_ssh_use_agent: bool,
+    connect_use_aws_iam: bool,
+    connect_aws_region_input: Entity<InputState>,
+    connect_aws_access_key_input: Entity<InputState>,
+    connect_aws_secret_key_input: Entity<InputState>,
+    connect_aws_session_token_input: Entity<InputState>,
     connect_name_input: Entity<InputState>,
     connect_folder_selected: Option<String>,
     connect_folder_dropdown_open: bool,
@@ -1197,6 +1202,24 @@ impl OpenGripWorkspace {
                 .placeholder("Connection name (e.g. Prod Postgres)")
                 .default_value("Local Postgres")
         });
+        let connect_aws_region_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("us-east-1")
+                .default_value("us-east-1")
+        });
+        let connect_aws_access_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional (uses env / ~/.aws/credentials)")
+        });
+        let connect_aws_secret_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional AWS Secret Access Key")
+                .masked(true)
+        });
+        let connect_aws_session_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional AWS Session Token (STS)")
+                .masked(true)
+        });
         let new_folder_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Production or Analytics"));
         let connection_folders: Vec<String> = store
@@ -1511,6 +1534,11 @@ impl OpenGripWorkspace {
             connect_ssl: SslMode::Prefer,
             connect_use_ssh: false,
             connect_ssh_use_agent: false,
+            connect_use_aws_iam: false,
+            connect_aws_region_input,
+            connect_aws_access_key_input,
+            connect_aws_secret_key_input,
+            connect_aws_session_token_input,
             connect_name_input,
             connect_folder_selected: None,
             connect_folder_dropdown_open: false,
@@ -7034,6 +7062,19 @@ impl OpenGripWorkspace {
         self.connect_ssl = SslMode::Prefer;
         self.connect_use_ssh = false;
         self.connect_ssh_use_agent = false;
+        self.connect_use_aws_iam = false;
+        self.connect_aws_region_input.update(cx, |inp, cx| {
+            inp.set_value("us-east-1", window, cx);
+        });
+        self.connect_aws_access_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_aws_secret_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_aws_session_token_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
         self.connect_url_show_secret = false;
         self.connect_password_input.update(cx, |inp, cx| {
             inp.set_masked(true, window, cx);
@@ -7264,8 +7305,98 @@ impl OpenGripWorkspace {
             });
         }
 
+        if let Some(region) = cfg
+            .enterprise_auth
+            .aws_iam_region
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+        {
+            self.connect_use_aws_iam = true;
+            self.connect_aws_region_input.update(cx, |inp, cx| {
+                inp.set_value(region, window, cx);
+            });
+        } else {
+            self.connect_use_aws_iam = false;
+        }
         self.connect_engine_dropdown_open = false;
         self.show_connect_modal = true;
+        cx.notify();
+    }
+
+    fn generate_aws_iam_token_in_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.connect_host_input.read(cx).value().trim().to_string();
+        let port: u16 = self
+            .connect_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(match self.connect_engine {
+                ConnectFormEngine::MySql => 3306,
+                _ => 5432,
+            });
+        let user = self.connect_user_input.read(cx).value().trim().to_string();
+        let region = self
+            .connect_aws_region_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let ak = self
+            .connect_aws_access_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let sk = self
+            .connect_aws_secret_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let st = self
+            .connect_aws_session_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        if host.is_empty() || user.is_empty() || region.is_empty() {
+            self.connect_error = Some(
+                "Enter Host, Username, and AWS Region before generating an RDS IAM token."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        match opengrip_drivers::generate_rds_iam_auth_token_now(
+            &host,
+            port,
+            &region,
+            &user,
+            (!ak.is_empty()).then_some(ak.as_str()),
+            (!sk.is_empty()).then_some(sk.as_str()),
+            (!st.is_empty()).then_some(st.as_str()),
+        ) {
+            Ok(token) => {
+                self.connect_error = None;
+                if self.connect_ssl == SslMode::Disable {
+                    self.connect_ssl = SslMode::Require;
+                }
+                self.connect_password_input.update(cx, |inp, cx| {
+                    inp.set_value(token.clone(), window, cx);
+                });
+                self.sync_url_from_structured_fields(window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(token));
+                self.connect_test_result = Some(Ok(format!(
+                    "Generated 15-min AWS RDS IAM token for {user}@{host} ({region}) — filled into Password & copied."
+                )));
+            }
+            Err(err) => {
+                self.connect_error = Some(err);
+            }
+        }
         cx.notify();
     }
 
@@ -7350,6 +7481,21 @@ impl OpenGripWorkspace {
         cfg.read_only = self.connect_read_only;
         cfg.environment = self.connect_env;
         cfg.folder = (!folder.is_empty()).then_some(folder);
+        let supports_iam = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        );
+        if supports_iam && self.connect_use_aws_iam {
+            let region = self
+                .connect_aws_region_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            cfg.enterprise_auth.aws_iam_region = (!region.is_empty()).then_some(region);
+        } else {
+            cfg.enterprise_auth.aws_iam_region = None;
+        }
 
         let supports_ssh = matches!(
             self.connect_engine,
@@ -8966,6 +9112,33 @@ impl OpenGripWorkspace {
                                         })),
                                 )
                             })
+                            .when(
+                                matches!(
+                                    self.connect_engine,
+                                    ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+                                ),
+                                |this| {
+                                    this.child(
+                                        Button::new("toggle-aws-iam")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if self.connect_use_aws_iam {
+                                                "☑ AWS RDS IAM"
+                                            } else {
+                                                "☐ AWS RDS IAM"
+                                            })
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.connect_use_aws_iam = !ws.connect_use_aws_iam;
+                                                if ws.connect_use_aws_iam
+                                                    && ws.connect_ssl == SslMode::Disable
+                                                {
+                                                    ws.connect_ssl = SslMode::Require;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("toggle-ro")
                                     .xsmall()
@@ -8994,6 +9167,124 @@ impl OpenGripWorkspace {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .when(
+                        matches!(
+                            self.connect_engine,
+                            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+                        ) && self.connect_use_aws_iam,
+                        |this| {
+                            this.child(
+                                v_flex()
+                                    .w_full()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child("AWS SigV4 RDS IAM Auth (15-min token)"),
+                                            )
+                                            .child(
+                                                Button::new("generate-aws-iam-token")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Generate IAM Token")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.generate_aws_iam_token_in_modal(
+                                                            window, cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(140.))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("AWS Region"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.connect_aws_region_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Access Key ID (optional)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(
+                                                            &self.connect_aws_access_key_input,
+                                                        )
+                                                        .small(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Secret Access Key (optional)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(
+                                                            &self.connect_aws_secret_key_input,
+                                                        )
+                                                        .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Session Token (optional)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(
+                                                            &self.connect_aws_session_token_input,
+                                                        )
+                                                        .small(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                        },
                     )
                     .when(supports_ssh && self.connect_use_ssh, |this| {
                         this.child(

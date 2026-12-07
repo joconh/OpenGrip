@@ -194,6 +194,100 @@ pub fn generate_rds_iam_auth_token(
     format!("{host_header}/?{canonical_qs}&X-Amz-Signature={signature}")
 }
 
+/// Resolve AWS credentials from environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+/// `AWS_SESSION_TOKEN`) or `~/.aws/credentials` (`[default]` or `$AWS_PROFILE`).
+pub fn load_aws_credentials_from_env_or_file() -> Option<(String, String, Option<String>)> {
+    if let (Ok(ak), Ok(sk)) = (
+        std::env::var("AWS_ACCESS_KEY_ID"),
+        std::env::var("AWS_SECRET_ACCESS_KEY"),
+    ) {
+        if !ak.trim().is_empty() && !sk.trim().is_empty() {
+            let st = std::env::var("AWS_SESSION_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            return Some((ak.trim().to_string(), sk.trim().to_string(), st));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let creds_path = std::path::PathBuf::from(home)
+        .join(".aws")
+        .join("credentials");
+    let content = std::fs::read_to_string(creds_path).ok()?;
+    let profile = std::env::var("AWS_PROFILE")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let target_header = format!("[{profile}]");
+
+    let mut in_section = false;
+    let mut ak = None;
+    let mut sk = None;
+    let mut st = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == target_header;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().to_string();
+            match key {
+                "aws_access_key_id" => ak = Some(val),
+                "aws_secret_access_key" => sk = Some(val),
+                "aws_session_token" => st = Some(val),
+                _ => {}
+            }
+        }
+    }
+    Some((ak?, sk?, st))
+}
+
+/// Generate a live 15-minute AWS RDS IAM auth token using current UTC time and credentials from
+/// environment variables or `~/.aws/credentials`.
+pub fn generate_rds_iam_auth_token_now(
+    host: &str,
+    port: u16,
+    region: &str,
+    db_user: &str,
+    explicit_access_key: Option<&str>,
+    explicit_secret_key: Option<&str>,
+    explicit_session_token: Option<&str>,
+) -> Result<String, String> {
+    let (ak, sk, st) = match (
+        explicit_access_key.filter(|s| !s.trim().is_empty()),
+        explicit_secret_key.filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(a), Some(s)) => (
+            a.trim().to_string(),
+            s.trim().to_string(),
+            explicit_session_token
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.trim().to_string()),
+        ),
+        _ => load_aws_credentials_from_env_or_file().ok_or_else(|| {
+            "AWS credentials not found. Enter Access Key & Secret Key, set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or configure ~/.aws/credentials.".to_string()
+        })?,
+    };
+    let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    Ok(generate_rds_iam_auth_token(
+        host,
+        port,
+        region,
+        db_user,
+        &ak,
+        &sk,
+        st.as_deref(),
+        &amz_date,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
