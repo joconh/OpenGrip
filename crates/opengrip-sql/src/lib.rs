@@ -375,24 +375,47 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Extract the SQL statement at a given byte offset (cursor position) in a multi-statement script.
-/// If the cursor sits past the final semicolon, falls back to the last statement.
-pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
+/// Extract the trimmed byte range of the SQL statement at a given byte offset (cursor position)
+/// in a multi-statement script. If the cursor sits past the final semicolon, falls back to the
+/// last statement.
+pub fn statement_range_at_offset(sql: &str, cursor_byte: usize) -> Option<std::ops::Range<usize>> {
+    let trim_range = |r: std::ops::Range<usize>| -> Option<std::ops::Range<usize>> {
+        let slice = &sql[r.clone()];
+        let lead = slice.len() - slice.trim_start().len();
+        let trimmed = slice.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let start = r.start + lead;
+        Some(start..start + trimmed.len())
+    };
     let ranges = statement_ranges(sql);
     if ranges.is_empty() {
-        return sql.trim();
+        return trim_range(0..sql.len());
     }
     let clamped = cursor_byte.min(sql.len());
     for range in &ranges {
         if clamped >= range.start && clamped <= range.end {
-            return sql[range.clone()].trim();
+            if let Some(r) = trim_range(range.clone()) {
+                return Some(r);
+            }
         }
     }
-    // If cursor is in whitespace before a statement, pick the nearest preceding or next statement
     if let Some(prev) = ranges.iter().rev().find(|r| r.end <= clamped) {
-        return sql[prev.clone()].trim();
+        if let Some(r) = trim_range(prev.clone()) {
+            return Some(r);
+        }
     }
-    sql[ranges[0].clone()].trim()
+    trim_range(ranges[0].clone())
+}
+
+/// Extract the SQL statement at a given byte offset (cursor position) in a multi-statement script.
+/// If the cursor sits past the final semicolon, falls back to the last statement.
+pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
+    match statement_range_at_offset(sql, cursor_byte) {
+        Some(range) => &sql[range],
+        None => "",
+    }
 }
 
 #[cfg(test)]
@@ -518,5 +541,21 @@ $$
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("RAISE NOTICE 'Value: %', v;"));
         assert!(stmts[0].trim_end().ends_with("$$"));
+    }
+
+    #[test]
+    fn statement_range_at_offset_targets_second_statement() {
+        let sql = "SELECT * FROM orders;\n\nSELECT * FROM users;";
+        let second_pos = sql.find("users").unwrap();
+        let range = statement_range_at_offset(sql, second_pos).unwrap();
+        assert_eq!(&sql[range.clone()], "SELECT * FROM users;");
+        let mut spliced = String::new();
+        spliced.push_str(&sql[..range.start]);
+        spliced.push_str("SELECT id, email FROM users;");
+        spliced.push_str(&sql[range.end..]);
+        assert_eq!(
+            spliced,
+            "SELECT * FROM orders;\n\nSELECT id, email FROM users;"
+        );
     }
 }

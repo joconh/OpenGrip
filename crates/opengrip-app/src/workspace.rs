@@ -47,8 +47,8 @@ use opengrip_sql::{
     compare_query_results, diff_schemas, expand_select_star, extract_single_select_table,
     extract_subquery_to_cte, find_usages_in_sources, format_sql, generate_add_column_sql,
     generate_alter_table_sql, generate_table_ddl, parse_explain_result, qualify_columns,
-    resolve_definition_at_offset, split_statements, statement_at_offset, unique_param_names,
-    wrap_paginated_select,
+    resolve_definition_at_offset, split_statements, statement_at_offset, statement_range_at_offset,
+    unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
@@ -4279,22 +4279,12 @@ impl OpenGripWorkspace {
             return;
         }
 
-        let conn_header = self
-            .connection_by_id(conn_id)
-            .map(|c| {
-                format!(
-                    "-- {} ({}) SQL console\n",
-                    c.config.name,
-                    c.config.engine().display_name()
-                )
-            })
-            .unwrap_or_else(|| "-- New SQL console\n".to_string());
         let title = self.next_console_title_for(conn_id);
         let tab = QueryTab::new(
             title,
             TabKind::Console,
             conn_id,
-            conn_header,
+            "",
             None,
             None,
             self.sql_lsp.clone(),
@@ -4317,7 +4307,7 @@ impl OpenGripWorkspace {
             title,
             TabKind::Console,
             conn_id,
-            "-- New SQL console\n",
+            "",
             None,
             None,
             self.sql_lsp.clone(),
@@ -6164,9 +6154,15 @@ impl OpenGripWorkspace {
                 if was_cancelled {
                     ws.status_notice = Some("Query stopped by user".to_string());
                 } else {
-                    // Open and focus the Results tab when the query finishes!
+                    // Show the Results tab when the query finishes, but keep keyboard focus
+                    // in the SQL console editor (only focus the grid for TableViewer tabs).
                     ws.bottom_tab = BottomTab::Output;
-                    ws.pending_focus_results = true;
+                    if ws
+                        .tab_idx_by_id(tab_id)
+                        .is_some_and(|idx| ws.tabs[idx].kind == TabKind::TableViewer)
+                    {
+                        ws.pending_focus_results = true;
+                    }
 
                     if let Some(err) = err_out {
                         ws.status_notice = Some(format!("Query failed: {err}"));
@@ -13221,6 +13217,9 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_expand_select_star(window, cx);
                                     }))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build("Expand SELECT *", Some("⌥⌘E"), cx)
+                                    })
                                     .child("Expand *"),
                             )
                             .child(
@@ -13237,6 +13236,9 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_qualify_columns(window, cx);
                                     }))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build("Qualify Columns", Some("⌥⌘Q"), cx)
+                                    })
                                     .child("Qualify"),
                             )
                             .child(
@@ -13253,6 +13255,9 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_extract_cte(window, cx);
                                     }))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build("Extract Subquery to CTE", Some("⌥⌘C"), cx)
+                                    })
                                     .child("→ CTE"),
                             )
                             .child(jb_hairline_v(cx))
@@ -15054,7 +15059,7 @@ impl OpenGripWorkspace {
                 )),
             )
             .child(
-                item_row("ed-ctx-expand", "Expand SELECT *", "", cx).on_click(cx.listener(
+                item_row("ed-ctx-expand", "Expand SELECT *", "⌥⌘E", cx).on_click(cx.listener(
                     |ws, _, window, cx| {
                         ws.editor_context_menu = None;
                         ws.refactor_expand_select_star(window, cx);
@@ -15062,7 +15067,7 @@ impl OpenGripWorkspace {
                 )),
             )
             .child(
-                item_row("ed-ctx-qualify", "Qualify Columns", "", cx).on_click(cx.listener(
+                item_row("ed-ctx-qualify", "Qualify Columns", "⌥⌘Q", cx).on_click(cx.listener(
                     |ws, _, window, cx| {
                         ws.editor_context_menu = None;
                         ws.refactor_qualify_columns(window, cx);
@@ -15070,7 +15075,7 @@ impl OpenGripWorkspace {
                 )),
             )
             .child(
-                item_row("ed-ctx-cte", "Extract Subquery to CTE", "", cx).on_click(cx.listener(
+                item_row("ed-ctx-cte", "Extract Subquery to CTE", "⌥⌘C", cx).on_click(cx.listener(
                     |ws, _, window, cx| {
                         ws.editor_context_menu = None;
                         ws.refactor_extract_cte(window, cx);
@@ -22376,12 +22381,37 @@ impl OpenGripWorkspace {
 
         card.into_any_element()
     }
+    fn refactor_statement_at_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transform: impl FnOnce(&str) -> Option<String>,
+    ) -> bool {
+        let (full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let Some(range) = statement_range_at_offset(&full_sql, cursor) else {
+            return false;
+        };
+        let target_stmt = &full_sql[range.clone()];
+        let Some(replacement) = transform(target_stmt) else {
+            return false;
+        };
+        let mut updated = String::with_capacity(full_sql.len() + replacement.len());
+        updated.push_str(&full_sql[..range.start]);
+        updated.push_str(&replacement);
+        updated.push_str(&full_sql[range.end..]);
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.set_value(updated, window, cx);
+        });
+        true
+    }
+
     fn refactor_expand_select_star(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.active_tab().editor_state.read(cx).value().to_string();
-        if let Some(expanded) = expand_select_star(&sql, &self.schemas) {
-            self.active_tab().editor_state.update(cx, |ed, cx| {
-                ed.set_value(expanded, window, cx);
-            });
+        let schemas = self.schemas.clone();
+        if self.refactor_statement_at_cursor(window, cx, |stmt| expand_select_star(stmt, &schemas))
+        {
             self.status_notice = Some("Refactored: Expanded SELECT * to explicit columns".into());
         } else {
             self.status_notice =
@@ -22391,11 +22421,8 @@ impl OpenGripWorkspace {
     }
 
     fn refactor_qualify_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.active_tab().editor_state.read(cx).value().to_string();
-        if let Some(qualified) = qualify_columns(&sql, &self.schemas) {
-            self.active_tab().editor_state.update(cx, |ed, cx| {
-                ed.set_value(qualified, window, cx);
-            });
+        let schemas = self.schemas.clone();
+        if self.refactor_statement_at_cursor(window, cx, |stmt| qualify_columns(stmt, &schemas)) {
             self.status_notice = Some("Refactored: Qualified SELECT column names".into());
         } else {
             self.status_notice = Some("All SELECT columns are already qualified".into());
@@ -22404,11 +22431,9 @@ impl OpenGripWorkspace {
     }
 
     fn refactor_extract_cte(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.active_tab().editor_state.read(cx).value().to_string();
-        if let Some(cte_sql) = extract_subquery_to_cte(&sql, "extracted_cte") {
-            self.active_tab().editor_state.update(cx, |ed, cx| {
-                ed.set_value(cte_sql, window, cx);
-            });
+        if self.refactor_statement_at_cursor(window, cx, |stmt| {
+            extract_subquery_to_cte(stmt, "extracted_cte")
+        }) {
             self.status_notice = Some("Refactored: Extracted subquery into WITH CTE".into());
         } else {
             self.status_notice =
