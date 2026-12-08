@@ -76,6 +76,7 @@ const EDITOR_FONT_SIZE_KEY: &str = "editor_font_size";
 const GRID_FONT_SIZE_KEY: &str = "grid_font_size";
 const COMPACT_ROWS_KEY: &str = "compact_rows";
 const SHOW_DEMO_CONNECTION_KEY: &str = "show_demo_connection";
+const LAST_ACTIVE_CONNECTION_KEY: &str = "last_active_connection_id";
 const RESULTS_ON_RIGHT_KEY: &str = "results_on_right";
 const KEYMAP_PRESET_KEY: &str = "keymap_preset";
 const VIM_MODE_KEY: &str = "vim_mode";
@@ -914,6 +915,11 @@ impl OpenGripWorkspace {
             .flatten()
             .map(|v| v != "false")
             .unwrap_or(true);
+        let last_active_connection_id = store
+            .get_setting(LAST_ACTIVE_CONNECTION_KEY)
+            .ok()
+            .flatten()
+            .and_then(|v| Uuid::parse_str(v.trim()).ok());
         let results_on_right = store
             .get_setting(RESULTS_ON_RIGHT_KEY)
             .ok()
@@ -1710,12 +1716,40 @@ impl OpenGripWorkspace {
         if !demo_has_console {
             workspace.persist_consoles_for_connection(demo_id, cx);
         }
-        workspace.refresh_schema(cx);
-        if startup_paths.is_empty() {
-            workspace.run_active_tab_smart(cx);
-        } else {
+
+        let initial_conn_id = last_active_connection_id
+            .filter(|id| {
+                workspace
+                    .connections
+                    .iter()
+                    .any(|c| c.config.id == *id && (!c.is_demo || show_demo_connection))
+            })
+            .or_else(|| {
+                if !show_demo_connection {
+                    workspace
+                        .connections
+                        .iter()
+                        .find(|c| !c.is_demo)
+                        .map(|c| c.config.id)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(demo_id);
+
+        if initial_conn_id != demo_id {
+            workspace.switch_connection(initial_conn_id, window, cx);
             for path in &startup_paths {
                 workspace.open_external_path(path, window, cx);
+            }
+        } else {
+            workspace.refresh_schema(cx);
+            if startup_paths.is_empty() {
+                workspace.run_active_tab_smart(cx);
+            } else {
+                for path in &startup_paths {
+                    workspace.open_external_path(path, window, cx);
+                }
             }
         }
         workspace
@@ -1887,6 +1921,14 @@ impl OpenGripWorkspace {
         for entry in &self.connections {
             self.persist_consoles_for_connection(entry.config.id, cx);
         }
+        self.persist_active_connection_id();
+    }
+
+    fn persist_active_connection_id(&self) {
+        let _ = self.store.set_setting(
+            LAST_ACTIVE_CONNECTION_KEY,
+            &self.active_connection_id.to_string(),
+        );
     }
 
     pub(crate) fn persist_window_size(&self, size: Size<Pixels>) {
@@ -6560,6 +6602,7 @@ impl OpenGripWorkspace {
         }
 
         self.active_connection_id = id;
+        self.persist_active_connection_id();
         if let Ok(mut guard) = self.shared_engine.write() {
             *guard = entry.config.engine();
         }
@@ -6984,6 +7027,7 @@ impl OpenGripWorkspace {
                             }
                         }
                         ws.active_connection_id = id;
+                        ws.persist_active_connection_id();
                         if let Ok(mut guard) = ws.shared_engine.write() {
                             *guard = engine;
                         }
