@@ -21953,37 +21953,12 @@ impl OpenGripWorkspace {
 
         let expanded = self.expanded_tables.contains(&node_key);
         let selected = self.selected_table.as_deref() == Some(qname.as_str());
-        let table_for_preview = table.clone();
         let table_for_dblclick = table.clone();
-        let table_for_ddl = table.clone();
         let table_for_ctx = table.clone();
         let node_key_toggle = node_key.clone();
         let cols_key_auto = cols_key.clone();
 
         let active_engine = self.active_engine();
-        let row_meta = match active_engine {
-            EngineKind::Redis => {
-                let kind_badge = table
-                    .comment
-                    .as_deref()
-                    .and_then(|c| c.split('·').next())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("KEY");
-                match table.row_estimate {
-                    Some(n) if kind_badge != "STRING" => format!("{kind_badge} ({n})"),
-                    _ => kind_badge.to_string(),
-                }
-            }
-            EngineKind::MongoDb => table
-                .row_estimate
-                .map(|n| format!("{n} docs"))
-                .unwrap_or_else(|| "coll".to_string()),
-            _ => table
-                .row_estimate
-                .map(|n| format!("{n}"))
-                .unwrap_or_else(|| table.kind.badge().to_string()),
-        };
 
         let mut table_block = v_flex().w_full().child(
             h_flex()
@@ -21993,7 +21968,6 @@ impl OpenGripWorkspace {
                 .py_1()
                 .rounded_md()
                 .items_center()
-                .justify_between()
                 .gap_1()
                 .cursor_pointer()
                 .when(selected, |el| el.bg(cx.theme().sidebar_accent))
@@ -22049,36 +22023,6 @@ impl OpenGripWorkspace {
                                 .text_color(cx.theme().foreground)
                                 .truncate()
                                 .child(table.name.clone()),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_0p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(row_meta),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("ddl-{qname}")))
-                                .ghost()
-                                .xsmall()
-                                .label("DDL")
-                                .on_click(cx.listener(move |ws, _, window, cx| {
-                                    ws.open_ddl_modal(table_for_ddl.clone(), window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("preview-{qname}")))
-                                .ghost()
-                                .xsmall()
-                                .label("▶")
-                                .on_click(cx.listener(move |ws, _, window, cx| {
-                                    ws.preview_table(&table_for_preview, window, cx);
-                                })),
                         ),
                 ),
         );
