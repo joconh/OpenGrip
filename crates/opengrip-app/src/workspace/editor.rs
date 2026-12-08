@@ -186,7 +186,7 @@ impl OpenGripWorkspace {
         let target_sql = if !selected.trim().is_empty() {
             selected.trim().to_string()
         } else {
-            statement_at_offset(&full_sql, cursor).to_string()
+            statement_at_offset_for(&full_sql, cursor, self.active_engine()).to_string()
         };
         if target_sql.is_empty() {
             return;
@@ -1054,7 +1054,7 @@ impl OpenGripWorkspace {
         let target_sql = if !selected.trim().is_empty() {
             selected.trim().to_string()
         } else {
-            statement_at_offset(&full_sql, cursor).to_string()
+            statement_at_offset_for(&full_sql, cursor, self.active_engine()).to_string()
         };
 
         if !target_sql.is_empty() {
@@ -1064,7 +1064,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn run_active_tab_full_script(&mut self, cx: &mut Context<Self>) {
         let full_sql = self.active_tab().editor_state.read(cx).value().to_string();
-        let statements: Vec<String> = split_statements(&full_sql)
+        let statements: Vec<String> = split_statements_for(&full_sql, self.active_engine())
             .into_iter()
             .map(str::to_string)
             .collect();
@@ -1869,7 +1869,7 @@ impl OpenGripWorkspace {
         );
 
         let active_sql_text = active_tab.editor_state.read(cx).value().to_string();
-        let all_stmts = split_statements(&active_sql_text);
+        let all_stmts = split_statements_for(&active_sql_text, self.active_engine());
         let stmt_count = all_stmts.len();
         let quick_stmts: Vec<String> = all_stmts.into_iter().take(6).map(str::to_string).collect();
         let split_tab_editor = self.split_editor_tab_id.and_then(|sid| {

@@ -92,6 +92,11 @@ pub fn sql_literal(value: &CellValue, engine: EngineKind) -> String {
             }
         }
         CellValue::Decimal(s) => s.to_string(),
+        // Without `N`, SQL Server converts the literal to the database code page and replaces
+        // characters it lacks with `?`.
+        CellValue::Text(s) | CellValue::Json(s) if engine == EngineKind::MsSql => {
+            format!("N'{}'", s.replace('\'', "''"))
+        }
         CellValue::Text(s) | CellValue::Json(s) | CellValue::Timestamp(s) | CellValue::Uuid(s) => {
             format!("'{}'", s.replace('\'', "''"))
         }
@@ -389,6 +394,23 @@ pub fn calendar_month_grid(year: i32, month: u32) -> (&'static str, u32, u32) {
     (name, first_wd, days)
 }
 
+/// `SELECT {columns} FROM {source}` returning at most `limit` rows, in the syntax of `engine`.
+/// `source` is everything after `FROM`, such as a table name with an optional `WHERE`.
+pub fn limited_select(columns: &str, source: &str, limit: usize, engine: EngineKind) -> String {
+    // A column list laid out one per line gets `FROM` on its own line too.
+    let (before, from) = if columns.starts_with('\n') {
+        ("", "FROM")
+    } else {
+        (" ", " FROM")
+    };
+    let select = |top: &str| format!("{top}{before}{columns}{from} {source}");
+    match engine {
+        EngineKind::MsSql => format!("{};", select(&format!("SELECT TOP {limit}"))),
+        EngineKind::Oracle => format!("{} FETCH FIRST {limit} ROWS ONLY;", select("SELECT")),
+        _ => format!("{} LIMIT {limit};", select("SELECT")),
+    }
+}
+
 /// Build a paginated table-viewer query with optional `WHERE` and `ORDER BY` clauses.
 pub fn build_table_query(
     schema: &str,
@@ -410,7 +432,14 @@ pub fn build_table_query(
         sql.push_str(" ORDER BY ");
         sql.push_str(o);
     }
-    if engine == EngineKind::Oracle {
+    if engine == EngineKind::MsSql {
+        if order_by.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            sql.push_str(" ORDER BY (SELECT NULL)");
+        }
+        sql.push_str(&format!(
+            " OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+        ));
+    } else if engine == EngineKind::Oracle {
         if offset > 0 {
             sql.push_str(&format!(
                 " OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
@@ -619,6 +648,34 @@ fn format_pk_where(pk_values: &[(String, CellValue)], engine: EngineKind) -> Str
         })
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+#[cfg(test)]
+mod dialect_tests {
+    use super::*;
+
+    #[test]
+    fn sql_server_uses_unicode_literals_and_top() {
+        let text = CellValue::Text(Arc::from("O'Brien 漢"));
+        assert_eq!(sql_literal(&text, EngineKind::MsSql), "N'O''Brien 漢'");
+        assert_eq!(sql_literal(&text, EngineKind::Postgres), "'O''Brien 漢'");
+        assert_eq!(
+            limited_select("*", "[t]", 5, EngineKind::MsSql),
+            "SELECT TOP 5 * FROM [t];"
+        );
+        assert_eq!(
+            limited_select("\n    a,\n    b\n", "t", 5, EngineKind::Postgres),
+            "SELECT\n    a,\n    b\nFROM t LIMIT 5;"
+        );
+        assert_eq!(
+            build_table_query("dbo", "t", EngineKind::MsSql, None, None, 50, 100),
+            "SELECT * FROM [dbo].[t] ORDER BY (SELECT NULL) OFFSET 100 ROWS FETCH NEXT 50 ROWS ONLY;"
+        );
+        assert_eq!(
+            build_table_query("", "t", EngineKind::MsSql, Some("a = 1"), Some("a"), 50, 0),
+            "SELECT * FROM [t] WHERE a = 1 ORDER BY a OFFSET 0 ROWS FETCH NEXT 50 ROWS ONLY;"
+        );
+    }
 }
 
 #[cfg(test)]

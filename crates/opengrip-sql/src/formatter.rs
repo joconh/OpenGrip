@@ -1,4 +1,5 @@
 use crate::split_statements;
+use crate::tsql::is_go_line;
 
 const MAJOR_SINGLE_CLAUSES: &[&str] = &[
     "SELECT",
@@ -159,6 +160,27 @@ fn lex_for_format(sql: &str) -> Vec<FmtTok> {
 
 /// Format SQL queries with consistent uppercase keywords and clause line breaks.
 pub fn format_sql(sql: &str) -> String {
+    // `GO` lines separate SQL Server batches: format around them, never into them.
+    if sql.lines().any(is_go_line) {
+        let mut out: Vec<String> = Vec::new();
+        let mut batch = String::new();
+        for line in sql.lines() {
+            if is_go_line(line) {
+                if !batch.trim().is_empty() {
+                    out.push(format_sql(&batch));
+                }
+                out.push(line.trim().to_string());
+                batch.clear();
+            } else {
+                batch.push_str(line);
+                batch.push('\n');
+            }
+        }
+        if !batch.trim().is_empty() {
+            out.push(format_sql(&batch));
+        }
+        return out.join("\n");
+    }
     let stmts = split_statements(sql);
     if stmts.is_empty() {
         return sql.to_string();

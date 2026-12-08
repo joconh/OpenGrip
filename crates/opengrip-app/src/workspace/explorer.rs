@@ -2477,7 +2477,8 @@ impl OpenGripWorkspace {
                 .collect::<Vec<_>>()
                 .join(",\n    ")
         };
-        let select_sql = format!("SELECT\n    {cols_select}\nFROM {quoted_tbl}\nLIMIT 500;\n");
+        let columns = format!("\n    {cols_select}\n");
+        let select_sql = format!("{}\n", limited_select(&columns, &quoted_tbl, 500, engine));
         let select_title = format!("select_{}.sql", table.name);
 
         let insert_cols = table

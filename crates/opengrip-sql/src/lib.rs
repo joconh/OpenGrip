@@ -6,6 +6,7 @@ pub mod formatter;
 pub mod intel;
 pub mod params;
 pub mod refactor;
+mod tsql;
 
 pub use compare::{DataDiff, RowDiffEntry, RowDiffKind, compare_query_results};
 pub use ddl::{
@@ -27,6 +28,7 @@ pub use params::{QueryParam, bind_query_params, extract_query_params, unique_par
 pub use refactor::{
     expand_select_star, extract_subquery_to_cte, qualify_columns, rename_sql_identifier,
 };
+pub use tsql::{is_read_only_tsql, is_single_dml_without_output};
 
 use opengrip_core::EngineKind;
 use sqlparser::ast::{GroupByExpr, SetExpr, Statement, TableFactor};
@@ -82,11 +84,14 @@ pub fn analyze_sql(sql: &str, engine: EngineKind) -> SqlAnalysis {
     let dialect = dialect_for(engine);
     let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
         let upper = sql.trim().to_uppercase();
-        let is_write = [
-            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE",
-        ]
-        .iter()
-        .any(|kw| upper.starts_with(kw));
+        // T-SQL batches the parser cannot read (`DECLARE ...; UPDATE`, `IF ... DELETE`) must
+        // not count as reads, or manual-commit mode would run them outside a transaction.
+        let is_write = (engine == EngineKind::MsSql && !upper.is_empty())
+            || [
+                "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE",
+            ]
+            .iter()
+            .any(|kw| upper.starts_with(kw));
         return SqlAnalysis {
             statement_count: usize::from(!upper.is_empty()),
             is_write,
@@ -357,6 +362,7 @@ pub fn wrap_paginated_select(
     let offset = page_index.saturating_mul(page_size);
 
     match engine {
+        EngineKind::MsSql => paginate_tsql(query, inner, limit, offset),
         EngineKind::Oracle => Some(format!(
             "SELECT * FROM (\n{inner}\n) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
         )),
@@ -366,9 +372,57 @@ pub fn wrap_paginated_select(
     }
 }
 
+/// Appends `OFFSET ... FETCH` to the query itself. Returns `None` where that is not valid T-SQL;
+/// the driver's row limit still applies then.
+fn paginate_tsql(
+    query: &sqlparser::ast::Query,
+    inner: &str,
+    limit: usize,
+    offset: usize,
+) -> Option<String> {
+    if query.for_clause.is_some() {
+        return None;
+    }
+    let select = match query.body.as_ref() {
+        SetExpr::Select(select) => Some(select),
+        _ => None,
+    };
+    if select.is_some_and(|s| s.top.is_some() || s.into.is_some()) {
+        return None;
+    }
+    let order_by = if query.order_by.is_some() {
+        ""
+    } else if select.is_some_and(|s| s.distinct.is_none()) {
+        // OFFSET requires an ORDER BY; this one leaves the order as it comes.
+        "ORDER BY (SELECT NULL) "
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{inner}\n{order_by}OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+    ))
+}
+
+/// Statement ranges as `engine` executes them (SQL Server has `GO` batches and `[identifiers]`).
+pub(crate) fn statement_ranges_for(sql: &str, engine: EngineKind) -> Vec<Range<usize>> {
+    match engine {
+        EngineKind::MsSql => tsql::statement_ranges(sql),
+        _ => statement_ranges(sql),
+    }
+}
+
 /// Split a multi-statement SQL script into individual executable SQL statements.
 pub fn split_statements(sql: &str) -> Vec<&str> {
-    statement_ranges(sql)
+    trimmed_statements(sql, statement_ranges(sql))
+}
+
+/// [`split_statements`] following the rules of `engine`.
+pub fn split_statements_for(sql: &str, engine: EngineKind) -> Vec<&str> {
+    trimmed_statements(sql, statement_ranges_for(sql, engine))
+}
+
+fn trimmed_statements(sql: &str, ranges: Vec<Range<usize>>) -> Vec<&str> {
+    ranges
         .into_iter()
         .map(|r| sql[r].trim())
         .filter(|s| !s.is_empty())
@@ -379,6 +433,14 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
 /// in a multi-statement script. If the cursor sits past the final semicolon, falls back to the
 /// last statement.
 pub fn statement_range_at_offset(sql: &str, cursor_byte: usize) -> Option<std::ops::Range<usize>> {
+    range_at_offset(sql, cursor_byte, statement_ranges(sql))
+}
+
+fn range_at_offset(
+    sql: &str,
+    cursor_byte: usize,
+    ranges: Vec<Range<usize>>,
+) -> Option<Range<usize>> {
     let trim_range = |r: std::ops::Range<usize>| -> Option<std::ops::Range<usize>> {
         let slice = &sql[r.clone()];
         let lead = slice.len() - slice.trim_start().len();
@@ -389,7 +451,6 @@ pub fn statement_range_at_offset(sql: &str, cursor_byte: usize) -> Option<std::o
         let start = r.start + lead;
         Some(start..start + trimmed.len())
     };
-    let ranges = statement_ranges(sql);
     if ranges.is_empty() {
         return trim_range(0..sql.len());
     }
@@ -418,9 +479,26 @@ pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
     }
 }
 
+/// [`statement_at_offset`] following the rules of `engine`.
+pub fn statement_at_offset_for(sql: &str, cursor_byte: usize, engine: EngineKind) -> &str {
+    match range_at_offset(sql, cursor_byte, statement_ranges_for(sql, engine)) {
+        Some(range) => &sql[range],
+        None => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unparsed_tsql_counts_as_a_write() {
+        let write = |sql| analyze_sql(sql, EngineKind::MsSql).is_write;
+        assert!(write("DECLARE @x int = 1; UPDATE t SET a = @x"));
+        assert!(write("IF 1 = 1 DELETE FROM t"));
+        assert!(write("EXEC sp_who"));
+        assert!(!write("SELECT TOP (10) * FROM dbo.t WITH (NOLOCK)"));
+    }
 
     #[test]
     fn detects_delete_without_where() {

@@ -2249,6 +2249,7 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn restore_sql_dump_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.active_engine();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2265,7 +2266,7 @@ impl OpenGripWorkspace {
             let Ok(sql) = std::fs::read_to_string(&path) else {
                 return;
             };
-            let stmts: Vec<String> = split_statements(&sql)
+            let stmts: Vec<String> = split_statements_for(&sql, engine)
                 .into_iter()
                 .map(str::to_string)
                 .collect();

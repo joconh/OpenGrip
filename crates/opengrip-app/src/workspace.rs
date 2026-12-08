@@ -38,7 +38,7 @@ use opengrip_core::{
     ForeignKeyInfo, LockInfo, ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo,
     SqlAuditCategory, SqlAuditEntry, SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields,
     TableInfo, TableKind, build_table_query, calendar_month_grid, classify_column_type,
-    csv_to_insert_statements, find_referencing_foreign_keys, find_table_in_schemas,
+    csv_to_insert_statements, find_referencing_foreign_keys, find_table_in_schemas, limited_select,
     qualified_table, quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
@@ -47,8 +47,8 @@ use opengrip_sql::{
     compare_query_results, diff_schemas, expand_select_star, extract_single_select_table,
     extract_subquery_to_cte, find_usages_in_sources, format_sql, generate_add_column_sql,
     generate_alter_table_sql, generate_table_ddl, parse_explain_result, qualify_columns,
-    resolve_definition_at_offset, split_statements, statement_at_offset, statement_range_at_offset,
-    unique_param_names, wrap_paginated_select,
+    resolve_definition_at_offset, split_statements_for, statement_at_offset_for,
+    statement_range_at_offset, unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,

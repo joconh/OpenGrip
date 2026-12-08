@@ -1,4 +1,4 @@
-use crate::{analyze_sql, dialect_for, statement_at_offset, statement_ranges};
+use crate::{analyze_sql, dialect_for, statement_at_offset, statement_ranges_for};
 use opengrip_core::{EngineKind, SchemaInfo, TableInfo};
 use sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
@@ -1796,7 +1796,7 @@ fn column_hover_markdown(tbl: &TableInfo, col: &opengrip_core::ColumnInfo) -> St
 pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Vec<SqlDiagnostic> {
     let mut diags = Vec::new();
     let dialect = dialect_for(engine);
-    let ranges = statement_ranges(sql);
+    let ranges = statement_ranges_for(sql, engine);
 
     let known_tables: HashMap<String, &TableInfo> = schemas
         .iter()

@@ -34,9 +34,14 @@ pub fn build_sql_dump(
     tables_with_data: &[(TableInfo, String, QueryResult)],
     engine: EngineKind,
 ) -> String {
+    // A bare `BEGIN` opens a block, not a transaction, in T-SQL.
+    let (begin, commit) = match engine {
+        EngineKind::MsSql => ("BEGIN TRANSACTION;", "COMMIT TRANSACTION;"),
+        _ => ("BEGIN;", "COMMIT;"),
+    };
     let mut out = String::new();
     out.push_str(&format!(
-        "-- OpenGrip SQL Dump ({})\n-- Tables exported: {}\n\nBEGIN;\n\n",
+        "-- OpenGrip SQL Dump ({})\n-- Tables exported: {}\n\n{begin}\n\n",
         engine.display_name(),
         tables_with_data.len()
     ));
@@ -68,7 +73,8 @@ pub fn build_sql_dump(
         }
     }
 
-    out.push_str("COMMIT;\n");
+    out.push_str(commit);
+    out.push('\n');
     out
 }
 
@@ -215,6 +221,9 @@ pub fn infer_create_table_sql(
                 "INTEGER"
             } else if saw_any && all_float {
                 "DOUBLE PRECISION"
+            } else if engine == EngineKind::MsSql {
+                // `TEXT` is deprecated there and not Unicode.
+                "NVARCHAR(MAX)"
             } else {
                 "TEXT"
             };

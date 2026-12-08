@@ -1,5 +1,6 @@
 use opengrip_core::{
-    ColumnInfo, EngineKind, SchemaInfo, TableInfo, TableKind, qualified_table, quote_ident_for,
+    ColumnInfo, EngineKind, SchemaInfo, TableInfo, TableKind, limited_select, qualified_table,
+    quote_ident_for,
 };
 use std::collections::BTreeMap;
 
@@ -14,10 +15,11 @@ pub fn generate_table_ddl(table: &TableInfo, engine: EngineKind) -> String {
             .map(|c| format!("    -- {} {}", c.name, c.data_type))
             .collect();
         return format!(
-            "-- {} {}\n-- Columns:\n{}\nSELECT * FROM {qtable} LIMIT 100;",
+            "-- {} {}\n-- Columns:\n{}\n{}",
             table.kind.badge(),
             table.qualified_name(),
-            cols.join("\n")
+            cols.join("\n"),
+            limited_select("*", &qtable, 100, engine)
         );
     }
 
@@ -63,6 +65,14 @@ pub fn generate_table_ddl(table: &TableInfo, engine: EngineKind) -> String {
     format!("CREATE TABLE {qtable} (\n{}\n);", lines.join(",\n"))
 }
 
+/// T-SQL writes `ADD name type`, without the `COLUMN` keyword.
+fn add_column_keyword(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::MsSql => "ADD",
+        _ => "ADD COLUMN",
+    }
+}
+
 /// Generate a safe `ALTER TABLE ... ADD COLUMN ...` statement.
 pub fn generate_add_column_sql(
     table: &TableInfo,
@@ -74,7 +84,8 @@ pub fn generate_add_column_sql(
 ) -> String {
     let qtable = qualified_table(&table.schema, &table.name, engine);
     let qcol = quote_ident_for(col_name, engine);
-    let mut sql = format!("ALTER TABLE {qtable} ADD COLUMN {qcol} {data_type}");
+    let add = add_column_keyword(engine);
+    let mut sql = format!("ALTER TABLE {qtable} {add} {qcol} {data_type}");
     if !nullable {
         sql.push_str(" NOT NULL");
     }
@@ -225,6 +236,13 @@ pub fn diff_schemas(
                                 "ALTER TABLE {qtable} MODIFY COLUMN {qcol} {};",
                                 col.data_type
                             ),
+                            EngineKind::MsSql => {
+                                let nulls = if col.nullable { "NULL" } else { "NOT NULL" };
+                                format!(
+                                    "ALTER TABLE {qtable} ALTER COLUMN {qcol} {} {nulls};",
+                                    col.data_type
+                                )
+                            }
                             _ => format!(
                                 "-- Review column type change on {qtable}.{qcol}: {} -> {}",
                                 existing.data_type, col.data_type
@@ -348,7 +366,10 @@ pub fn generate_alter_table_sql(
                 let qcol = quote_ident_for(name, engine);
                 let mut s = match engine {
                     EngineKind::Oracle => format!("ALTER TABLE {qtable} ADD ({qcol} {data_type}"),
-                    _ => format!("ALTER TABLE {qtable} ADD COLUMN {qcol} {data_type}"),
+                    _ => format!(
+                        "ALTER TABLE {qtable} {} {qcol} {data_type}",
+                        add_column_keyword(engine)
+                    ),
                 };
                 if !nullable {
                     s.push_str(" NOT NULL");
@@ -373,7 +394,17 @@ pub fn generate_alter_table_sql(
             AlterTableOp::RenameColumn { from, to } => {
                 let qfrom = quote_ident_for(from, engine);
                 let qto = quote_ident_for(to, engine);
-                format!("ALTER TABLE {qtable} RENAME COLUMN {qfrom} TO {qto};")
+                if engine == EngineKind::MsSql {
+                    let literal = |s: &str| s.replace('\'', "''");
+                    format!(
+                        "EXEC sp_rename N'{}.{}', N'{}', N'COLUMN';",
+                        literal(&qtable),
+                        literal(&qfrom),
+                        literal(to)
+                    )
+                } else {
+                    format!("ALTER TABLE {qtable} RENAME COLUMN {qfrom} TO {qto};")
+                }
             }
             AlterTableOp::AlterColumnType {
                 name,
@@ -399,6 +430,11 @@ pub fn generate_alter_table_sql(
                             "-- SQLite/LibSQL requires table rebuild to change column type of {qcol} -> {new_type};"
                         )
                     }
+                    EngineKind::MsSql => {
+                        format!(
+                            "ALTER TABLE {qtable} ALTER COLUMN {qcol} {new_type} {null_clause};"
+                        )
+                    }
                     _ => format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} TYPE {new_type};"),
                 }
             }
@@ -416,6 +452,10 @@ pub fn generate_alter_table_sql(
                     EngineKind::Oracle => {
                         let nc = if *nullable { "NULL" } else { "NOT NULL" };
                         format!("ALTER TABLE {qtable} MODIFY ({qcol} {nc});")
+                    }
+                    EngineKind::MsSql => {
+                        let nc = if *nullable { "NULL" } else { "NOT NULL" };
+                        format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} {data_type} {nc};")
                     }
                     _ => {
                         let action = if *nullable {
@@ -478,6 +518,7 @@ pub fn generate_alter_table_sql(
                 let qix = quote_ident_for(index_name, engine);
                 match engine {
                     EngineKind::MySql => format!("DROP INDEX {qix} ON {qtable};"),
+                    EngineKind::MsSql => format!("DROP INDEX IF EXISTS {qix} ON {qtable};"),
                     _ => format!("DROP INDEX IF EXISTS {qix};"),
                 }
             }

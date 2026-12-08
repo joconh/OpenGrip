@@ -40,7 +40,8 @@ impl OpenGripWorkspace {
             let qtarget = qualified_table(&fk.target_schema, &fk.target_table, engine);
             let qcol = quote_ident_for(&fk.target_column, engine);
             let lit = sql_literal(&val, engine);
-            let sql = format!("SELECT * FROM {qtarget} WHERE {qcol} = {lit} LIMIT 500;\n");
+            let source = format!("{qtarget} WHERE {qcol} = {lit}");
+            let sql = format!("{}\n", limited_select("*", &source, 500, engine));
             self.record_audit_log(SqlAuditCategory::FkNavigation, sql.clone(), 0, None, None);
             if let Some(target_tbl) =
                 find_table_in_schemas(&self.schemas, &fk.target_schema, &fk.target_table).cloned()
@@ -84,7 +85,8 @@ impl OpenGripWorkspace {
         let qsrc = qualified_table(&rev.source_schema, &rev.source_table, engine);
         let qcol = quote_ident_for(&rev.source_column, engine);
         let lit = sql_literal(val, engine);
-        let sql = format!("SELECT * FROM {qsrc} WHERE {qcol} = {lit} LIMIT 500;\n");
+        let source = format!("{qsrc} WHERE {qcol} = {lit}");
+        let sql = format!("{}\n", limited_select("*", &source, 500, engine));
         self.record_audit_log(SqlAuditCategory::FkNavigation, sql.clone(), 0, None, None);
         self.open_sql_in_new_tab(
             &format!("refs_{}.sql", rev.source_table),
