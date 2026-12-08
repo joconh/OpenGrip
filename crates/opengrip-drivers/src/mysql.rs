@@ -5,8 +5,8 @@ use mysql_async::prelude::*;
 use mysql_async::{Conn, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
 use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SessionInfo,
-    SslMode, TableInfo, TableKind, TriggerInfo, quote_ident_for,
+    EngineKind, ForeignKeyInfo, IndexInfo, LockInfo, QueryResult, RoleInfo, RoutineInfo,
+    SchemaInfo, SessionInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident_for,
 };
 use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
@@ -611,6 +611,64 @@ impl DatabaseDriver for MySqlDriver {
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         Ok(())
     }
+
+    async fn load_locks(&self) -> Result<Vec<LockInfo>, DbError> {
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        // MySQL 8+: performance_schema.data_locks. MariaDB has no such table and only reports
+        // waiting locks through information_schema.INNODB_LOCK_WAITS.
+        let rows: Vec<Row> = match conn.query(MYSQL_LOCKS_SQL).await {
+            Ok(rows) => rows,
+            Err(_) => conn
+                .query(MARIADB_LOCKS_SQL)
+                .await
+                .map_err(|e| DbError::QueryFailed(format!("Cannot read InnoDB locks: {e}")))?,
+        };
+        Ok(rows
+            .iter()
+            .map(|row| LockInfo {
+                pid: row_string(row, 0),
+                blocked_by_pid: Some(row_string(row, 1)).filter(|s| !s.trim().is_empty()),
+                relation: row_string(row, 2),
+                mode: row_string(row, 3),
+                granted: row.get_opt::<i64, _>(4).and_then(|r| r.ok()).unwrap_or(0) != 0,
+                query: row_string(row, 5),
+            })
+            .collect())
+    }
+
+    async fn load_roles(&self) -> Result<Vec<RoleInfo>, DbError> {
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        // MySQL 8+ (account_locked, role_edges) first, then MariaDB (is_role, roles_mapping).
+        let rows: Vec<Row> = match conn.query(MYSQL_ROLES_SQL).await {
+            Ok(rows) => rows,
+            Err(_) => conn
+                .query(MARIADB_ROLES_SQL)
+                .await
+                .map_err(|e| DbError::QueryFailed(format!("Cannot read mysql.user: {e}")))?,
+        };
+        Ok(rows
+            .iter()
+            .map(|row| RoleInfo {
+                name: row_string(row, 0),
+                is_superuser: row.get_opt::<i64, _>(1).and_then(|r| r.ok()).unwrap_or(0) != 0,
+                can_login: row.get_opt::<i64, _>(2).and_then(|r| r.ok()).unwrap_or(0) != 0,
+                member_of: row_string(row, 3)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect(),
+            })
+            .collect())
+    }
 }
 
 async fn collect_mysql_warnings(
@@ -742,5 +800,175 @@ fn decode_mysql_value(val: Value) -> CellValue {
             Ok(s) => CellValue::Text(Arc::from(s)),
             Err(err) => CellValue::Bytes(Arc::from(err.into_bytes())),
         },
+    }
+}
+
+fn row_string(row: &Row, idx: usize) -> String {
+    row.get_opt::<Option<String>, _>(idx)
+        .and_then(|r| r.ok())
+        .flatten()
+        .unwrap_or_default()
+}
+
+const MYSQL_LOCKS_SQL: &str = "\
+SELECT CAST(t.PROCESSLIST_ID AS CHAR),
+       (SELECT GROUP_CONCAT(DISTINCT CAST(bt.PROCESSLIST_ID AS CHAR) SEPARATOR ', ')
+          FROM performance_schema.data_lock_waits w
+          JOIN performance_schema.threads bt ON bt.THREAD_ID = w.BLOCKING_THREAD_ID
+         WHERE l.LOCK_STATUS = 'WAITING' AND w.REQUESTING_THREAD_ID = l.THREAD_ID),
+       CONCAT_WS('.', l.OBJECT_SCHEMA, l.OBJECT_NAME),
+       l.LOCK_MODE,
+       l.LOCK_STATUS = 'GRANTED',
+       COALESCE(t.PROCESSLIST_INFO, '')
+  FROM performance_schema.data_locks l
+  JOIN performance_schema.threads t ON t.THREAD_ID = l.THREAD_ID
+ WHERE t.PROCESSLIST_ID <> CONNECTION_ID()
+ ORDER BY 5, 1
+ LIMIT 200";
+
+const MARIADB_LOCKS_SQL: &str = "\
+SELECT CAST(r.trx_mysql_thread_id AS CHAR),
+       CAST(b.trx_mysql_thread_id AS CHAR),
+       l.lock_table,
+       l.lock_mode,
+       0,
+       COALESCE(r.trx_query, '')
+  FROM information_schema.INNODB_LOCK_WAITS w
+  JOIN information_schema.INNODB_TRX r ON r.trx_id = w.requesting_trx_id
+  JOIN information_schema.INNODB_TRX b ON b.trx_id = w.blocking_trx_id
+  JOIN information_schema.INNODB_LOCKS l ON l.lock_id = w.requested_lock_id
+ WHERE r.trx_mysql_thread_id <> CONNECTION_ID()
+ LIMIT 200";
+
+const MYSQL_ROLES_SQL: &str = "\
+SELECT CONCAT(u.User, '@', u.Host),
+       u.Super_priv = 'Y',
+       u.account_locked = 'N',
+       COALESCE((SELECT GROUP_CONCAT(CONCAT(e.FROM_USER, '@', e.FROM_HOST) SEPARATOR ',')
+                   FROM mysql.role_edges e
+                  WHERE e.TO_USER = u.User AND e.TO_HOST = u.Host), '')
+  FROM mysql.user u
+ ORDER BY u.User, u.Host";
+
+const MARIADB_ROLES_SQL: &str = "\
+SELECT IF(u.is_role = 'Y', u.User, CONCAT(u.User, '@', u.Host)),
+       u.Super_priv = 'Y',
+       u.is_role = 'N',
+       COALESCE((SELECT GROUP_CONCAT(m.Role SEPARATOR ',')
+                   FROM mysql.roles_mapping m
+                  WHERE m.User = u.User AND m.Host = u.Host), '')
+  FROM mysql.user u
+ ORDER BY u.User, u.Host";
+
+#[cfg(test)]
+mod lock_role_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Needs a MySQL 8 or MariaDB server with an admin user:
+    /// `OPENGRIP_TEST_MYSQL=mysql://root:pw@127.0.0.1:3390/mysql cargo test -p opengrip-drivers -- --ignored mysql_`
+    /// Creates and drops the database `og_lock_test` and the account `og_u2`/role `og_r2`.
+    async fn connect() -> MySqlDriver {
+        let url = std::env::var("OPENGRIP_TEST_MYSQL").expect("OPENGRIP_TEST_MYSQL not set");
+        let cfg = ConnectionConfig::from_mysql_uri("test", &url).unwrap();
+        MySqlDriver::connect(&cfg).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_load_locks_reports_waiter_and_blocker() {
+        let drv = connect().await;
+        let mut holder = drv.pool.get_conn().await.unwrap();
+        holder
+            .query_drop("CREATE DATABASE IF NOT EXISTS og_lock_test")
+            .await
+            .unwrap();
+        holder
+            .query_drop("CREATE TABLE IF NOT EXISTS og_lock_test.t (id INT PRIMARY KEY, v INT)")
+            .await
+            .unwrap();
+        holder
+            .query_drop("REPLACE INTO og_lock_test.t VALUES (1, 1)")
+            .await
+            .unwrap();
+        holder.query_drop("START TRANSACTION").await.unwrap();
+        holder
+            .query_drop("SELECT * FROM og_lock_test.t WHERE id = 1 FOR UPDATE")
+            .await
+            .unwrap();
+        let holder_id: u64 = holder
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut waiter = drv.pool.get_conn().await.unwrap();
+        let waiting = tokio::spawn(async move {
+            let _ = waiter
+                .query_drop("UPDATE og_lock_test.t SET v = 2 WHERE id = 1")
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let locks = drv.load_locks().await.unwrap();
+        holder.query_drop("ROLLBACK").await.unwrap();
+        let _ = waiting.await;
+        holder
+            .query_drop("DROP DATABASE og_lock_test")
+            .await
+            .unwrap();
+
+        let blocked = locks
+            .iter()
+            .find(|l| !l.granted && l.blocked_by_pid.is_some())
+            .unwrap_or_else(|| panic!("no waiting lock in {locks:?}"));
+        assert!(
+            blocked
+                .blocked_by_pid
+                .as_deref()
+                .unwrap()
+                .contains(&holder_id.to_string())
+        );
+        assert!(blocked.relation.contains("t"), "{blocked:?}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_load_roles_reports_accounts_roles_and_membership() {
+        let drv = connect().await;
+        let mut conn = drv.pool.get_conn().await.unwrap();
+        for sql in [
+            "DROP USER IF EXISTS og_u2",
+            "DROP ROLE IF EXISTS og_r2",
+            "CREATE ROLE og_r2",
+            "CREATE USER og_u2 IDENTIFIED BY 'x'",
+            "GRANT og_r2 TO og_u2",
+        ] {
+            conn.query_drop(sql).await.unwrap();
+        }
+        let roles = drv.load_roles().await.unwrap();
+        let _ = conn.query_drop("DROP USER IF EXISTS og_u2").await;
+        let _ = conn.query_drop("DROP ROLE IF EXISTS og_r2").await;
+
+        let user = roles
+            .iter()
+            .find(|r| r.name.starts_with("og_u2"))
+            .expect("og_u2 missing");
+        assert!(user.can_login);
+        assert!(!user.is_superuser);
+        assert!(
+            user.member_of.iter().any(|m| m.starts_with("og_r2")),
+            "{user:?}"
+        );
+        let role = roles
+            .iter()
+            .find(|r| r.name.starts_with("og_r2"))
+            .expect("og_r2 missing");
+        assert!(!role.can_login, "{role:?}");
+        assert!(
+            roles
+                .iter()
+                .any(|r| r.name.starts_with("root") && r.is_superuser)
+        );
     }
 }
