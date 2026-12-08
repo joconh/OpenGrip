@@ -1,8 +1,8 @@
 # OpenGrip
 
-A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **GPUI** (`gpui-kit`), supporting **PostgreSQL**, **MySQL / MariaDB**, **ClickHouse**, **DuckDB**, and **SQLite**.
+A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **GPUI** (`gpui-kit`), supporting 12 engines: **PostgreSQL**, **MySQL / MariaDB**, **Oracle**, **Microsoft SQL Server**, **Redis**, **MongoDB**, **ClickHouse**, **DuckDB**, **SQLite**, **LibSQL / Turso**, **Snowflake**, and **BigQuery**.
 
-> **Current Version:** `v0.8.0` — see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Current Version:** `v0.16.0` — see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Workspace Architecture
 
@@ -12,7 +12,18 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections, theme/app settings & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.8.0`)
+## Features (`v0.16.0`)
+
+Added since `v0.8.0` (details in [CHANGELOG.md](CHANGELOG.md)):
+
+- **12 database engines** — Oracle, Microsoft SQL Server, Redis, MongoDB, LibSQL, Snowflake and BigQuery join the original five; AWS RDS IAM auth, `~/.ssh/config` parsing and mTLS client certificates.
+- **Everyday navigation** — foreign-key jump and reverse lookup, Go to Definition / Find Usages, a visual `ALTER TABLE` designer, structured cell viewers (`Raw | JSON | XML | Hex`), native `.xlsx` export/import, and a wire-level **SQL Log** drawer.
+- **Data tooling** — database-to-database table copy, selective schema diff, explain-plan comparison, Sugiyama ER layout, and a Server Monitor with sessions, locks and roles.
+- **Scripts & extensibility** — in-app Git panel for `.sql` scripts, custom export templates, a JSON dialect plugin API, and an opt-in update checker.
+- **Cross-platform packaging** — macOS `.dmg`, Linux `.tar.gz`, Windows `.zip` (see [packaging/](packaging)). macOS is the primary platform; Linux and Windows build in CI but have had less testing.
+
+Core features:
+
 
 - **5 Built-In Theme Presets** — switch instantly between **OpenGrip Dark**, **Darcula**, **Tokyo Night**, **Catppuccin Mocha**, and **OpenGrip Light** via the toolbar or `⌘K` Command Palette (persisted across launches).
 - **macOS `.app` Bundle, `.dmg` Packager & CLI File Opening** — launch `opengrip path/to/file.sql data.parquet app.sqlite` or package a standalone macOS `.app` & `.dmg` via `./scripts/bundle-macos.sh` (with Homebrew Cask formula in `packaging/homebrew/opengrip.rb`).
