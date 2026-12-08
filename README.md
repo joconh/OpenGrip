@@ -48,6 +48,14 @@ Core features:
 - **Native macOS File Picker & Drag-and-Drop** — browse for database files or SSH keys, or drop `.sqlite`/`.db`/`.duckdb`/`.parquet`/`.csv`/`.sql` files directly onto the window.
 - **Schema Explorer & Virtualized Results Grid** — expandable schemas/tables/columns, Tree-sitter SQL syntax highlighting, sortable/resizable `DataTable`, and one-click CSV/JSON export.
 
+## SQL Server
+
+Works with SQL Server and Azure SQL using a username and password: `mssql://user:password@host:1433/database`. Tested against SQL Server 2022.
+
+- **TLS** — `?sslmode=prefer` (default) encrypts without verifying the certificate; `require` verifies it (set `OPENGRIP_TLS_CA_FILE` for a private CA); `disable` encrypts only the login.
+- **Scripts** — `GO` separates batches. Batches with `DECLARE`, control flow or routine definitions are sent whole.
+- **Not supported yet** — Windows and Microsoft Entra sign-in, `PRINT` messages, the Server Monitor (sessions, locks, roles), and all but the first result set of a batch. Read-only connections reject anything that is not a plain query.
+
 ## Running
 
 ```bash

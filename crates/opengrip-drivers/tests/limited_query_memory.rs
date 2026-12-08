@@ -1,7 +1,7 @@
 //! A row-limited query must use memory in proportion to the limit, not to the size of the result.
 //!
 //! Needs live servers, so the tests are ignored by default:
-//! `OPENGRIP_TEST_PG=postgres://user:pass@127.0.0.1:5432/postgres OPENGRIP_TEST_MYSQL=mysql://root:pw@127.0.0.1:3390/mysql cargo test -p opengrip-drivers --test limited_query_memory -- --ignored --test-threads=1`
+//! `OPENGRIP_TEST_PG=postgres://user:pass@127.0.0.1:5432/postgres OPENGRIP_TEST_MYSQL=mysql://root:pw@127.0.0.1:3390/mysql OPENGRIP_TEST_MSSQL=mssql://sa:pw@127.0.0.1:1433/master cargo test -p opengrip-drivers --test limited_query_memory -- --ignored --test-threads=1`
 
 use opengrip_core::{ConnectionConfig, DatabaseDriver};
 use opengrip_drivers::PostgresDriver;
@@ -83,6 +83,20 @@ async fn mysql_limited_query_has_bounded_memory() {
     let sql = format!(
         "SELECT a.n, REPEAT('x', 200) FROM ({digits}) a, ({digits}) b, ({digits}) c, \
          ({digits}) d, ({digits}) e, (SELECT 0 AS n UNION ALL SELECT 1) f"
+    );
+    assert_bounded(&driver, &sql).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn mssql_limited_query_has_bounded_memory() {
+    let url = std::env::var("OPENGRIP_TEST_MSSQL").expect("OPENGRIP_TEST_MSSQL not set");
+    let config = ConnectionConfig::from_mssql_uri("test", &url).unwrap();
+    let driver = opengrip_drivers::MsSqlDriver::connect(&config)
+        .await
+        .unwrap();
+    let sql = format!(
+        "SELECT TOP {ROWS} 1, REPLICATE('x', 200) FROM sys.all_columns a CROSS JOIN sys.all_columns b"
     );
     assert_bounded(&driver, &sql).await;
 }

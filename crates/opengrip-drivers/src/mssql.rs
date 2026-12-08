@@ -1,162 +1,372 @@
-//! Pure-Rust Microsoft SQL Server (MSSQL / Azure SQL) TDS 7.4 driver over `tokio::net::TcpStream`.
+//! Microsoft SQL Server / Azure SQL driver, built on `tiberius` (TDS).
+//!
+//! Each request takes the connection out of the session and puts it back only once the whole
+//! response was read. The app cancels a query by dropping its future, so a half-read connection
+//! is closed (which also makes the server stop the batch) instead of being reused.
+//!
+//! Not available through `tiberius`: `PRINT` / informational messages, and affected-row counts
+//! for anything but a single `INSERT` / `UPDATE` / `DELETE`.
 
+mod catalog;
+mod decode;
+
+use crate::ssh::SshTunnel;
 use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use opengrip_core::{
-    CellValue, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError, EngineKind,
-    QueryResult, SchemaInfo,
+    CancelHandle, CellValue, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver,
+    DbError, EngineKind, QueryResult, SchemaInfo, SslMode, qualified_table,
 };
-use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use opengrip_sql::{is_read_only_tsql, is_single_dml_without_output};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel, QueryItem};
 use tokio::net::TcpStream;
+use tokio::sync::{Mutex, MutexGuard, watch};
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-const TDS_PKT_SQL_BATCH: u8 = 0x01;
-const TDS_PKT_PRELOGIN: u8 = 0x12;
-const TDS_STATUS_EOM: u8 = 0x01;
+type TdsClient = Client<Compat<TcpStream>>;
 
-/// Build a TDS 7.4 packet header (8 bytes) + payload.
-fn frame_tds_packet(pkt_type: u8, payload: &[u8]) -> Vec<u8> {
-    let total_len = (8 + payload.len()) as u16;
-    let mut pkt = Vec::with_capacity(total_len as usize);
-    pkt.push(pkt_type);
-    pkt.push(TDS_STATUS_EOM);
-    pkt.extend_from_slice(&total_len.to_be_bytes());
-    pkt.extend_from_slice(&0u16.to_be_bytes()); // SPID
-    pkt.push(1); // PacketID
-    pkt.push(0); // Window
-    pkt.extend_from_slice(payload);
-    pkt
+/// Environment variable naming a CA certificate file to trust when TLS is required.
+const EXTRA_CA_ENV: &str = "OPENGRIP_TLS_CA_FILE";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Prefix `build_explain_sql` puts in front of the statement to explain.
+const SHOWPLAN_PREFIX: &str = "SET SHOWPLAN_TEXT ON;";
+const SAVEPOINT: &str = "opengrip_apply";
+
+struct Endpoint {
+    host: String,
+    port: u16,
+    /// Host name the server certificate must match (differs from `host` through a tunnel).
+    server_name: String,
+    user: String,
+    password: String,
+    ssl_mode: SslMode,
 }
 
-/// Build a minimal TDS 7.4 PreLogin payload (Version + Encryption=OFF + Terminator).
-pub fn build_tds_prelogin_packet() -> Vec<u8> {
-    let mut payload = Vec::new();
-    // Option 0: VERSION (offset 16, len 6)
-    payload.push(0x00);
-    payload.extend_from_slice(&11u16.to_be_bytes());
-    payload.extend_from_slice(&6u16.to_be_bytes());
-    // Option 1: ENCRYPTION (offset 17, len 1)
-    payload.push(0x01);
-    payload.extend_from_slice(&17u16.to_be_bytes());
-    payload.extend_from_slice(&1u16.to_be_bytes());
-    // Terminator
-    payload.push(0xFF);
-    // Version bytes (16.0.0.0, subbuild 0)
-    payload.extend_from_slice(&[0x10, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    // Encryption: 0x02 = ENCRYPT_NOT_SUP
-    payload.push(0x02);
-    frame_tds_packet(TDS_PKT_PRELOGIN, &payload)
-}
-
-/// Encode a UTF-16LE SQL batch payload for TDS 7.4.
-pub fn build_tds_sql_batch_packet(sql: &str) -> Vec<u8> {
-    // ALL_HEADERS (total len = 22 bytes: TransactionDescriptor header)
-    let mut payload = Vec::with_capacity(22 + sql.len() * 2);
-    payload.extend_from_slice(&22u32.to_le_bytes()); // TotalLength
-    payload.extend_from_slice(&18u32.to_le_bytes()); // HeaderLength
-    payload.extend_from_slice(&2u16.to_le_bytes()); // HeaderType = TransactionDescriptor
-    payload.extend_from_slice(&0u64.to_le_bytes()); // TransactionDescriptor
-    payload.extend_from_slice(&1u32.to_le_bytes()); // OutstandingRequestCount
-    for unit in sql.encode_utf16() {
-        payload.extend_from_slice(&unit.to_le_bytes());
-    }
-    frame_tds_packet(TDS_PKT_SQL_BATCH, &payload)
-}
-
-/// Decode TDS 7.4 `INFO` (`0xAB`, e.g. `PRINT` / `RAISERROR WITH NOWAIT`) and `ERROR` (`0xAA`)
-/// tokens from a TDS token stream.
-pub fn parse_tds_info_tokens(buf: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 10 < buf.len() {
-        let token = buf[i];
-        if token == 0xAB || token == 0xAA {
-            let token_len = u16::from_le_bytes([buf[i + 1], buf[i + 2]]) as usize;
-            let end = (i + 3 + token_len).min(buf.len());
-            if i + 11 <= end {
-                let msg_number =
-                    i32::from_le_bytes([buf[i + 3], buf[i + 4], buf[i + 5], buf[i + 6]]);
-                let severity = buf[i + 8];
-                let char_len = u16::from_le_bytes([buf[i + 9], buf[i + 10]]) as usize;
-                let msg_start = i + 11;
-                let msg_end = (msg_start + char_len * 2).min(end);
-                if msg_end > msg_start {
-                    let units: Vec<u16> = buf[msg_start..msg_end]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    let text = String::from_utf16_lossy(&units);
-                    let tag = if token == 0xAA || severity > 10 {
-                        "WARNING"
-                    } else {
-                        "PRINT"
-                    };
-                    out.push(format!("[{tag} {msg_number}] {text}"));
+impl Endpoint {
+    fn config(&self, database: &str) -> Config {
+        let mut config = Config::new();
+        config.host(&self.host);
+        config.port(self.port);
+        if !database.is_empty() {
+            config.database(database);
+        }
+        config.application_name("OpenGrip");
+        config.authentication(AuthMethod::sql_server(&self.user, &self.password));
+        // `Disable` still encrypts the login, so the password never crosses the network bare.
+        // As with libpq, only `Require` verifies the server certificate.
+        match self.ssl_mode {
+            SslMode::Disable => {
+                config.encryption(EncryptionLevel::Off);
+                config.trust_cert();
+            }
+            SslMode::Prefer => {
+                config.encryption(EncryptionLevel::Required);
+                config.trust_cert();
+            }
+            SslMode::Require => {
+                config.encryption(EncryptionLevel::Required);
+                config.hostname_in_certificate(&self.server_name);
+                if let Ok(path) = std::env::var(EXTRA_CA_ENV) {
+                    config.trust_cert_ca(path);
                 }
-                i = end;
-                continue;
             }
         }
-        i += 1;
+        config
     }
-    out
+
+    async fn connect(&self, database: &str) -> Result<TdsClient, DbError> {
+        tokio::time::timeout(CONNECT_TIMEOUT, self.connect_following_redirect(database))
+            .await
+            .map_err(|_| {
+                DbError::ConnectionFailed(format!(
+                    "Timed out connecting to SQL Server at {}:{}",
+                    self.host, self.port
+                ))
+            })?
+    }
+
+    async fn connect_following_redirect(&self, database: &str) -> Result<TdsClient, DbError> {
+        let mut config = self.config(database);
+        // Azure SQL may answer the login with the address of the node to use instead.
+        for _ in 0..2 {
+            let address = config.get_addr();
+            let tcp = TcpStream::connect(&address).await.map_err(|e| {
+                DbError::ConnectionFailed(format!("Cannot connect to SQL Server at {address}: {e}"))
+            })?;
+            let _ = tcp.set_nodelay(true);
+            match Client::connect(config.clone(), tcp.compat_write()).await {
+                Ok(client) => return Ok(client),
+                Err(tiberius::error::Error::Routing { host, port }) => {
+                    config.host(host);
+                    config.port(port);
+                }
+                Err(err) => return Err(DbError::ConnectionFailed(describe(&err))),
+            }
+        }
+        Err(DbError::ConnectionFailed(
+            "SQL Server redirected the connection more than once".into(),
+        ))
+    }
+}
+
+fn describe(err: &tiberius::error::Error) -> String {
+    match err {
+        tiberius::error::Error::Server(token) => format!(
+            "[{}] {} (line {})",
+            token.code(),
+            token.message(),
+            token.line()
+        ),
+        other => other.to_string(),
+    }
+}
+
+fn query_error(err: tiberius::error::Error) -> DbError {
+    DbError::QueryFailed(describe(&err))
+}
+
+/// A server error leaves the connection usable; an I/O or protocol error does not.
+fn keeps_connection(err: &DbError) -> bool {
+    matches!(err, DbError::QueryFailed(message) if message.starts_with('['))
 }
 
 pub struct MsSqlDriver {
     label: String,
     read_only: bool,
-    host: String,
-    port: u16,
-    database: String,
-    user: String,
+    endpoint: Endpoint,
+    database: RwLock<String>,
+    session: Mutex<Option<TdsClient>>,
+    in_manual_tx: AtomicBool,
+    cancel: watch::Sender<u64>,
     live_subscribers: LiveMessageSubscribers,
+    _ssh_tunnel: Option<SshTunnel>,
+}
+
+/// The connection taken out of the session for one request.
+struct Lease<'a> {
+    slot: MutexGuard<'a, Option<TdsClient>>,
+    client: TdsClient,
+}
+
+impl Lease<'_> {
+    /// Hands the connection back unless the request left it unusable.
+    fn finish<T>(mut self, result: Result<T, DbError>) -> Result<T, DbError> {
+        if result.as_ref().map_or_else(keeps_connection, |_| true) {
+            *self.slot = Some(self.client);
+        }
+        result
+    }
+}
+
+/// Runs an expression using `$client` on a leased connection.
+macro_rules! with_client {
+    ($driver:expr, |$client:ident| $body:expr) => {{
+        let mut lease = $driver.lease().await?;
+        let result = {
+            let $client = &mut lease.client;
+            $body
+        };
+        lease.finish(result)
+    }};
 }
 
 impl MsSqlDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
-        let (host, port, database, user) = match &config.target {
+        let (host, port, database, user, password, ssl_mode) = match &config.target {
             ConnectionTarget::MsSql {
                 host,
                 port,
                 database,
                 user,
-                ..
-            } => (host.clone(), *port, database.clone(), user.clone()),
+                password,
+                ssl_mode,
+            } => (
+                host.clone(),
+                *port,
+                database.clone(),
+                user.clone(),
+                password.clone(),
+                *ssl_mode,
+            ),
             _ => return Err(DbError::InvalidConfig("Expected MSSQL target".into())),
         };
 
-        let addr = format!("{host}:{port}");
-        let mut stream = TcpStream::connect(&addr).await.map_err(|e| {
-            DbError::ConnectionFailed(format!("Cannot connect to SQL Server at {addr}: {e}"))
-        })?;
-
-        let prelogin = build_tds_prelogin_packet();
-        stream
-            .write_all(&prelogin)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("TDS PreLogin write failed: {e}")))?;
-        let mut hdr = [0u8; 8];
-        stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("TDS PreLogin response failed: {e}")))?;
-        if hdr[0] != 0x04 {
-            return Err(DbError::ConnectionFailed(format!(
-                "Unexpected TDS PreLogin reply packet type: 0x{:02x}",
-                hdr[0]
-            )));
-        }
-
-        Ok(Self {
+        let (connect_host, connect_port, tunnel) = match &config.ssh_tunnel {
+            Some(ssh) => {
+                let tunnel = SshTunnel::start(ssh, &host, port).await?;
+                let local_port = tunnel.local_port();
+                ("127.0.0.1".to_string(), local_port, Some(tunnel))
+            }
+            None => (host.clone(), port, None),
+        };
+        let endpoint = Endpoint {
+            host: connect_host,
+            port: connect_port,
+            server_name: host,
+            user,
+            password,
+            ssl_mode,
+        };
+        let client = endpoint.connect(&database).await?;
+        let driver = Self {
             label: config.name.clone(),
             read_only: config.read_only,
-            host,
-            port,
-            database,
-            user,
+            endpoint,
+            database: RwLock::new(database),
+            session: Mutex::new(Some(client)),
+            in_manual_tx: AtomicBool::new(false),
+            cancel: watch::Sender::new(0),
             live_subscribers: new_live_subscribers(),
-        })
+            _ssh_tunnel: tunnel,
+        };
+        // The login may have fallen back to the user's default database.
+        let actual = driver.query_scalar("SELECT DB_NAME()").await?;
+        if let (Some(actual), Ok(mut guard)) = (actual, driver.database.write()) {
+            *guard = actual;
+        }
+        Ok(driver)
     }
+
+    fn database_name(&self) -> String {
+        self.database
+            .read()
+            .map(|name| name.clone())
+            .unwrap_or_default()
+    }
+
+    async fn lease(&self) -> Result<Lease<'_>, DbError> {
+        let mut slot = self.session.lock().await;
+        let client = match slot.take() {
+            Some(client) => client,
+            None if self.in_manual_tx.load(Ordering::SeqCst) => {
+                return Err(DbError::QueryFailed(
+                    "The connection was closed, so the server rolled back the open transaction. \
+                     Roll back to continue."
+                        .into(),
+                ));
+            }
+            None => self.endpoint.connect(&self.database_name()).await?,
+        };
+        Ok(Lease { slot, client })
+    }
+
+    async fn query_scalar(&self, sql: &str) -> Result<Option<String>, DbError> {
+        let result = self.run(sql, 1).await?;
+        Ok(result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .filter(|cell| !cell.is_null())
+            .map(CellValue::display_text))
+    }
+
+    /// Runs one batch, keeping at most `max_rows` rows of its first result set.
+    async fn run(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        with_client!(self, |client| run_batch(client, sql, max_rows).await)
+    }
+
+    /// Runs a statement for its affected-row count.
+    async fn run_dml(&self, sql: &str) -> Result<u64, DbError> {
+        with_client!(self, |client| client
+            .execute(sql, &[])
+            .await
+            .map(|done| done.total())
+            .map_err(query_error))
+    }
+
+    /// `SHOWPLAN` must be the only statement of its batch, and applies to the batches after it.
+    async fn explain(&self, statement: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        let mut lease = self.lease().await?;
+        let client = &mut lease.client;
+        run_batch(client, "SET SHOWPLAN_TEXT ON", 0).await?;
+        let plan = run_all_result_sets(client, statement, max_rows).await;
+        // A connection stuck in SHOWPLAN mode would silently stop executing statements, so it is
+        // only handed back once the mode is off.
+        match run_batch(client, "SET SHOWPLAN_TEXT OFF", 0).await {
+            Ok(_) => lease.finish(plan),
+            Err(err) => Err(plan.err().unwrap_or(err)),
+        }
+    }
+}
+
+async fn run_batch(
+    client: &mut TdsClient,
+    sql: &str,
+    max_rows: usize,
+) -> Result<QueryResult, DbError> {
+    collect(client, sql, max_rows, false).await
+}
+
+/// Like [`run_batch`], appending the rows of later result sets that have the same columns.
+async fn run_all_result_sets(
+    client: &mut TdsClient,
+    sql: &str,
+    max_rows: usize,
+) -> Result<QueryResult, DbError> {
+    collect(client, sql, max_rows, true).await
+}
+
+async fn collect(
+    client: &mut TdsClient,
+    sql: &str,
+    max_rows: usize,
+    merge_result_sets: bool,
+) -> Result<QueryResult, DbError> {
+    let start = Instant::now();
+    let mut stream = client.simple_query(sql).await.map_err(query_error)?;
+    let mut columns: Vec<ColumnMeta> = Vec::new();
+    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    let mut truncated = false;
+    let mut hidden_result_sets = 0usize;
+    // The stream is read to its end: an error can arrive after the rows kept.
+    while let Some(item) = stream.try_next().await.map_err(query_error)? {
+        match item {
+            QueryItem::Metadata(meta) => {
+                if meta.result_index() == 0 {
+                    columns = meta.columns().iter().map(decode::column_meta).collect();
+                } else if !merge_result_sets {
+                    hidden_result_sets += 1;
+                }
+            }
+            QueryItem::Row(row) => {
+                if row.result_index() != 0 && !merge_result_sets {
+                    continue;
+                }
+                if rows.len() >= max_rows {
+                    truncated = true;
+                    continue;
+                }
+                if rows.is_empty() {
+                    decode::refine_type_names(&mut columns, &row);
+                }
+                rows.push(row.cells().map(|(_, data)| decode::cell(data)).collect());
+            }
+        }
+    }
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    if columns.is_empty() {
+        return Ok(QueryResult::command_ok(0, elapsed_ms));
+    }
+    let messages = if hidden_result_sets > 0 {
+        vec![format!(
+            "[MSSQL] Showing the first result set; {hidden_result_sets} more not shown."
+        )]
+    } else {
+        Vec::new()
+    };
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: None,
+        elapsed_ms,
+        truncated,
+        messages,
+    })
 }
 
 #[async_trait]
@@ -177,72 +387,52 @@ impl DatabaseDriver for MsSqlDriver {
         Some(subscribe_live(&self.live_subscribers))
     }
 
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        Some(CancelHandle::new(move || cancel.send_modify(|n| *n += 1)))
+    }
+
     async fn test_connection(&self) -> Result<(), DbError> {
-        let addr = format!("{}:{}", self.host, self.port);
-        let mut stream = TcpStream::connect(&addr).await.map_err(|e| {
-            DbError::ConnectionFailed(format!("SQL Server unreachable at {addr}: {e}"))
-        })?;
-        stream
-            .write_all(&build_tds_prelogin_packet())
-            .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        let mut hdr = [0u8; 8];
-        stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-        Ok(())
+        self.run("SELECT 1", 1).await.map(|_| ())
     }
 
-    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
-        Ok(vec![SchemaInfo {
-            name: "dbo".to_string(),
-            tables: vec![].into(),
-            routines: vec![].into(),
-            sequences: vec![].into(),
-        }])
-    }
-
-    async fn execute_query(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
-        let started = Instant::now();
-        let _batch = build_tds_sql_batch_packet(sql);
-        let addr = format!("{}:{}", self.host, self.port);
-        let mut stream = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("SQL Server connection failed: {e}")))?;
-        stream
-            .write_all(&build_tds_prelogin_packet())
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let mut hdr = [0u8; 8];
-        stream
-            .read_exact(&mut hdr)
-            .await
-            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        let status_msg = format!(
-            "TDS 7.4 PreLogin verified on {}:{}/{} (user={})",
-            self.host, self.port, self.database, self.user
-        );
-        let mut messages = vec![emit_live_message(
-            &self.live_subscribers,
-            format!("[TDS INFO] {status_msg}"),
-        )];
-        for info in parse_tds_info_tokens(&hdr) {
-            messages.push(emit_live_message(&self.live_subscribers, info));
+    async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Ok(QueryResult::empty(0));
         }
-        Ok(QueryResult {
-            columns: vec![ColumnMeta {
-                name: "tds_status".into(),
-                type_name: "NVARCHAR".into(),
-                nullable: Some(false),
-            }],
-            rows: vec![vec![CellValue::Text(status_msg.into())]],
-            rows_affected: None,
-            elapsed_ms,
-            truncated: false,
-            messages,
-        })
+        let explained = trimmed.strip_prefix(SHOWPLAN_PREFIX).map(str::trim);
+        // SHOWPLAN returns the plan without executing, so it is safe on read-only connections.
+        if self.read_only && explained.is_none() && !is_read_only_tsql(trimmed) {
+            return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+        }
+
+        let mut cancelled = self.cancel.subscribe();
+        let request = async {
+            if let Some(statement) = explained {
+                self.explain(statement, max_rows).await
+            } else if is_single_dml_without_output(trimmed, EngineKind::MsSql) {
+                let start = Instant::now();
+                let affected = self.run_dml(trimmed).await?;
+                Ok(QueryResult::command_ok(
+                    affected,
+                    start.elapsed().as_millis() as u64,
+                ))
+            } else {
+                self.run(trimmed, max_rows).await
+            }
+        };
+        let mut result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err(DbError::Cancelled),
+            result = request => result,
+        }?;
+        result.messages = result
+            .messages
+            .into_iter()
+            .map(|m| emit_live_message(&self.live_subscribers, m))
+            .collect();
+        Ok(result)
     }
 
     async fn preview_table(
@@ -251,41 +441,139 @@ impl DatabaseDriver for MsSqlDriver {
         table: &str,
         limit: usize,
     ) -> Result<QueryResult, DbError> {
-        let q = opengrip_core::qualified_table(schema, table, EngineKind::MsSql);
-        self.execute_query(&format!("SELECT TOP {limit} * FROM {q}"), limit)
+        let name = qualified_table(schema, table, EngineKind::MsSql);
+        self.run(&format!("SELECT TOP {limit} * FROM {name}"), limit)
             .await
     }
 
+    fn supports_transactions(&self) -> bool {
+        true
+    }
+
+    async fn begin_transaction(&self) -> Result<(), DbError> {
+        if self.in_manual_tx.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        with_client!(self, |client| client
+            .begin_transaction()
+            .await
+            .map_err(query_error))?;
+        self.in_manual_tx.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn commit_transaction(&self) -> Result<(), DbError> {
+        // The flag is cleared even if the connection was lost, so the session can recover.
+        let result = async {
+            with_client!(self, |client| client
+                .commit_transaction()
+                .await
+                .map_err(query_error))
+        }
+        .await;
+        self.in_manual_tx.store(false, Ordering::SeqCst);
+        result
+    }
+
+    async fn rollback_transaction(&self) -> Result<(), DbError> {
+        // A closed connection already rolled back.
+        if self.in_manual_tx.swap(false, Ordering::SeqCst) && self.session.lock().await.is_none() {
+            return Ok(());
+        }
+        with_client!(self, |client| client
+            .rollback_transaction()
+            .await
+            .map_err(query_error))
+    }
+
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
+        if statements.is_empty() {
+            return Ok(0);
+        }
         if self.read_only {
-            return Err(DbError::ReadOnlyViolation(
-                "SQL Server connection is read-only".into(),
+            return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+        // Inside a manual transaction, undo only this batch if it fails.
+        let nested = self.in_manual_tx.load(Ordering::SeqCst);
+        let mut lease = self.lease().await?;
+        let client = &mut lease.client;
+        let started = if nested {
+            // `Client::save_transaction` sends a request SQL Server rejects (error 3979).
+            run_batch(client, &format!("SAVE TRANSACTION {SAVEPOINT}"), 0)
+                .await
+                .map(|_| ())
+        } else {
+            client.begin_transaction().await.map_err(query_error)
+        };
+        if let Err(err) = started {
+            return lease.finish(Err(err));
+        }
+
+        let mut total = 0u64;
+        for sql in statements {
+            match client.execute(sql.as_str(), &[]).await {
+                Ok(done) => total += done.total(),
+                Err(err) => {
+                    let error = query_error(err);
+                    let undone = if nested {
+                        run_batch(client, &format!("ROLLBACK TRANSACTION {SAVEPOINT}"), 0)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        client.rollback_transaction().await.map_err(query_error)
+                    };
+                    // If undoing failed, closing the connection rolls everything back.
+                    return match undone {
+                        Ok(()) => lease.finish(Err(error)),
+                        Err(_) => Err(error),
+                    };
+                }
+            }
+        }
+        if !nested {
+            client.commit_transaction().await.map_err(query_error)?;
+        }
+        lease.finish(Ok(total))
+    }
+
+    async fn list_databases(&self) -> Result<Vec<String>, DbError> {
+        with_client!(self, |client| catalog::databases(client).await)
+    }
+
+    fn current_database(&self) -> Option<String> {
+        Some(self.database_name()).filter(|name| !name.is_empty())
+    }
+
+    async fn switch_database(&self, database: &str) -> Result<(), DbError> {
+        if self.in_manual_tx.load(Ordering::SeqCst) {
+            return Err(DbError::QueryFailed(
+                "Commit or roll back the open transaction before switching databases".into(),
             ));
         }
-        let mut count = 0u64;
-        for stmt in statements {
-            self.execute_query(stmt, 100).await?;
-            count += 1;
+        let client = self.endpoint.connect(database).await?;
+        *self.session.lock().await = Some(client);
+        if let Ok(mut guard) = self.database.write() {
+            *guard = database.to_string();
         }
-        Ok(count)
+        Ok(())
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+        with_client!(self, |client| catalog::schemas(client).await)
+    }
 
-    #[test]
-    fn frames_tds_prelogin_and_sql_batch_packets() {
-        let pre = build_tds_prelogin_packet();
-        assert_eq!(pre[0], TDS_PKT_PRELOGIN);
-        assert_eq!(pre[1], TDS_STATUS_EOM);
-        let declared_len = u16::from_be_bytes([pre[2], pre[3]]) as usize;
-        assert_eq!(declared_len, pre.len());
-
-        let batch = build_tds_sql_batch_packet("SELECT 1");
-        assert_eq!(batch[0], TDS_PKT_SQL_BATCH);
-        let batch_len = u16::from_be_bytes([batch[2], batch[3]]) as usize;
-        assert_eq!(batch_len, batch.len());
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let definition = with_client!(self, |client| catalog::definition(client, schema, name)
+            .await)?;
+        Ok(definition.unwrap_or_else(|| {
+            format!(
+                "-- No stored definition for {kind} {schema}.{name} (or no permission to see it)"
+            )
+        }))
     }
 }
