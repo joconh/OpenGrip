@@ -8,6 +8,7 @@ use opengrip_core::{
 };
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -323,6 +324,53 @@ impl RedisDriver {
 
     /// Type-aware key inspection (DataGrip-style): checks `TYPE` + `TTL` and fetches
     /// `GET` / `HGETALL` / `LRANGE` / `SMEMBERS` / `ZRANGE WITHSCORES` / `XRANGE`.
+    /// Reads up to `limit` entries of a hash (`HSCAN`, width 2) or set (`SSCAN`, width 1),
+    /// without pulling the whole key into memory. The result is flat: `width` strings per entry.
+    async fn scan_key(
+        &self,
+        command: &str,
+        key: &str,
+        width: usize,
+        limit: usize,
+    ) -> Result<Vec<String>, DbError> {
+        let mut out = Vec::new();
+        // SCAN may return an entry more than once.
+        let mut seen = HashSet::new();
+        let mut cursor = "0".to_string();
+        loop {
+            let resp = self
+                .send_command(&[
+                    command.into(),
+                    key.to_string(),
+                    cursor,
+                    "COUNT".into(),
+                    "500".into(),
+                ])
+                .await?;
+            let mut parts = match resp {
+                RespValue::Array(parts) => parts.into_iter(),
+                RespValue::Error(err) => return Err(DbError::QueryFailed(err)),
+                _ => break,
+            };
+            cursor = parts.next().map(|c| c.as_display()).unwrap_or_default();
+            if let Some(RespValue::Array(items)) = parts.next() {
+                for entry in items.chunks(width) {
+                    if out.len() >= limit * width {
+                        return Ok(out);
+                    }
+                    let name = entry.first().map(RespValue::as_display).unwrap_or_default();
+                    if seen.insert(name) {
+                        out.extend(entry.iter().map(RespValue::as_display));
+                    }
+                }
+            }
+            if cursor == "0" || cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     async fn inspect_key(&self, key: &str, limit: usize) -> Result<QueryResult, DbError> {
         let started = Instant::now();
         let key_type = match self.send_command(&["TYPE".into(), key.to_string()]).await? {
@@ -352,17 +400,13 @@ impl RedisDriver {
                     .with_messages(vec![log_line]),
             ),
             "hash" => {
-                let resp = self
-                    .send_command(&["HGETALL".into(), key.to_string()])
-                    .await?;
+                let items = self.scan_key("HSCAN", key, 2, limit).await?;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let mut rows = Vec::new();
-                if let RespValue::Array(items) = resp {
-                    for pair in items.chunks(2).take(limit) {
-                        let f = pair.first().map(RespValue::as_display).unwrap_or_default();
-                        let v = pair.get(1).map(RespValue::as_display).unwrap_or_default();
-                        rows.push(vec![CellValue::Text(f.into()), CellValue::Text(v.into())]);
-                    }
+                for pair in items.chunks(2) {
+                    let f = pair.first().cloned().unwrap_or_default();
+                    let v = pair.get(1).cloned().unwrap_or_default();
+                    rows.push(vec![CellValue::Text(f.into()), CellValue::Text(v.into())]);
                 }
                 Ok(QueryResult {
                     columns: vec![
@@ -419,16 +463,12 @@ impl RedisDriver {
                 })
             }
             "set" => {
-                let resp = self
-                    .send_command(&["SMEMBERS".into(), key.to_string()])
-                    .await?;
+                let items = self.scan_key("SSCAN", key, 1, limit).await?;
                 let elapsed_ms = started.elapsed().as_millis() as u64;
-                let mut rows = Vec::new();
-                if let RespValue::Array(items) = resp {
-                    for item in items.into_iter().take(limit) {
-                        rows.push(vec![CellValue::Text(item.as_display().into())]);
-                    }
-                }
+                let rows = items
+                    .into_iter()
+                    .map(|item| vec![CellValue::Text(item.into())])
+                    .collect();
                 Ok(QueryResult {
                     columns: vec![ColumnMeta {
                         name: "member".into(),
@@ -1004,6 +1044,9 @@ mod tests {
         let url = std::env::var("OPENGRIP_TEST_REDIS").expect("OPENGRIP_TEST_REDIS not set");
         let cfg = ConnectionConfig::from_redis_uri("test", &url).unwrap();
         let drv = RedisDriver::connect(&cfg).await.unwrap();
+        // RPUSH appends, so start from a clean slate when run again.
+        let stale = ["DEL", "og:test:str", "og:test:hash", "og:test:list"].map(String::from);
+        drv.send_command(&stale).await.unwrap();
         for (key, cmd) in [
             ("og:test:str", vec!["SET", "og:test:str", "v"]),
             (
@@ -1048,6 +1091,48 @@ mod tests {
         let cleanup: Vec<Vec<String>> = (0..2500)
             .map(|i| vec!["DEL".into(), format!("og:scan:{i}")])
             .collect();
+        drv.send_pipeline(&cleanup).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn redis_key_preview_pages_large_hashes_and_sets() {
+        let url = std::env::var("OPENGRIP_TEST_REDIS").expect("OPENGRIP_TEST_REDIS not set");
+        let cfg = ConnectionConfig::from_redis_uri("test", &url).unwrap();
+        let drv = RedisDriver::connect(&cfg).await.unwrap();
+        let mut cmds: Vec<Vec<String>> = vec![vec![
+            "DEL".into(),
+            "og:preview:hash".into(),
+            "og:preview:set".into(),
+        ]];
+        for i in 0..2000 {
+            let (field, value) = (format!("f{i}"), format!("v{i}"));
+            cmds.push(vec!["HSET".into(), "og:preview:hash".into(), field, value]);
+            cmds.push(vec![
+                "SADD".into(),
+                "og:preview:set".into(),
+                format!("m{i}"),
+            ]);
+        }
+        drv.send_pipeline(&cmds).await.unwrap();
+
+        // Below and above the key's size.
+        for (limit, expected) in [(500, 500), (5000, 2000)] {
+            let hash = drv.inspect_key("og:preview:hash", limit).await.unwrap();
+            assert_eq!(hash.rows.len(), expected);
+            for row in &hash.rows {
+                let (field, value) = (row[0].to_string(), row[1].to_string());
+                assert_eq!(field.strip_prefix('f'), value.strip_prefix('v'));
+            }
+            let set = drv.inspect_key("og:preview:set", limit).await.unwrap();
+            assert_eq!(set.rows.len(), expected);
+        }
+
+        let cleanup = vec![vec![
+            "DEL".into(),
+            "og:preview:hash".into(),
+            "og:preview:set".into(),
+        ]];
         drv.send_pipeline(&cleanup).await.unwrap();
     }
 
