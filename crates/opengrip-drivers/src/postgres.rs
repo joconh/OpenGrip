@@ -425,23 +425,34 @@ impl DatabaseDriver for PostgresDriver {
         let client = self.active_client();
         let schema_rows = client
             .query(
-                "SELECT schema_name
-                 FROM information_schema.schemata
-                 WHERE schema_name NOT LIKE 'pg_toast%'
-                   AND schema_name NOT LIKE 'pg_temp%'
-                 ORDER BY schema_name",
+                "SELECT n.nspname
+                 FROM pg_namespace n
+                 WHERE n.nspname NOT LIKE 'pg_toast%'
+                   AND n.nspname NOT LIKE 'pg_temp%'
+                   AND has_schema_privilege(n.oid, 'USAGE')
+                 ORDER BY n.nspname",
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .map_err(map_pg_err)?;
 
         let tables_rows = client
             .query(
-                "SELECT table_schema, table_name, table_type
-                 FROM information_schema.tables
-                 WHERE table_schema NOT LIKE 'pg_toast%'
-                   AND table_schema NOT LIKE 'pg_temp%'
-                 ORDER BY table_schema, table_type, table_name",
+                "SELECT n.nspname,
+                        c.relname,
+                        CASE c.relkind
+                            WHEN 'v' THEN 'VIEW'
+                            WHEN 'm' THEN 'MATERIALIZED VIEW'
+                            WHEN 'f' THEN 'FOREIGN'
+                            ELSE 'BASE TABLE'
+                        END AS table_type
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND n.nspname NOT LIKE 'pg_toast%'
+                   AND n.nspname NOT LIKE 'pg_temp%'
+                   AND has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                 ORDER BY n.nspname, table_type, c.relname",
                 &[],
             )
             .await
@@ -449,20 +460,22 @@ impl DatabaseDriver for PostgresDriver {
 
         let col_rows = client
             .query(
-                "SELECT table_schema,
-                        table_name,
-                        column_name,
-                        CASE
-                            WHEN character_maximum_length IS NOT NULL
-                                THEN data_type || '(' || character_maximum_length || ')'
-                            ELSE data_type
-                        END AS full_data_type,
-                        is_nullable,
-                        column_default
-                 FROM information_schema.columns
-                 WHERE table_schema NOT LIKE 'pg_toast%'
-                   AND table_schema NOT LIKE 'pg_temp%'
-                 ORDER BY table_schema, table_name, ordinal_position",
+                "SELECT n.nspname,
+                        c.relname,
+                        a.attname,
+                        pg_catalog.format_type(a.atttypid, a.atttypmod) AS full_data_type,
+                        CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+                        pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default
+                 FROM pg_attribute a
+                 JOIN pg_class c ON c.oid = a.attrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                 WHERE a.attnum > 0
+                   AND NOT a.attisdropped
+                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND n.nspname NOT LIKE 'pg_toast%'
+                   AND n.nspname NOT LIKE 'pg_temp%'
+                 ORDER BY n.nspname, c.relname, a.attnum",
                 &[],
             )
             .await
@@ -480,7 +493,7 @@ impl DatabaseDriver for PostgresDriver {
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("primary keys");
 
         let pk_set: HashSet<(String, String, String)> = pk_rows
             .into_iter()
@@ -509,7 +522,7 @@ impl DatabaseDriver for PostgresDriver {
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("foreign keys");
 
         let mut fks_by_table: BTreeMap<(String, String), Vec<ForeignKeyInfo>> = BTreeMap::new();
         for row in fk_rows {
@@ -538,7 +551,7 @@ impl DatabaseDriver for PostgresDriver {
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("comments");
         let mut col_comments: HashMap<(String, String, String), String> = HashMap::new();
         let mut table_comments: HashMap<(String, String), String> = HashMap::new();
         for row in comment_rows {
@@ -599,7 +612,7 @@ impl DatabaseDriver for PostgresDriver {
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("indexes");
 
         let mut idxs_by_table: BTreeMap<(String, String), Vec<IndexInfo>> = BTreeMap::new();
         for row in idx_rows {
@@ -624,14 +637,24 @@ impl DatabaseDriver for PostgresDriver {
 
         let trg_rows = client
             .query(
-                "SELECT trigger_schema, event_object_table, trigger_name, action_timing, event_manipulation
-                 FROM information_schema.triggers
-                 WHERE trigger_schema NOT IN ('pg_catalog', 'information_schema')
-                 ORDER BY trigger_schema, event_object_table, trigger_name",
+                "SELECT n.nspname, c.relname, t.tgname,
+                        CASE WHEN t.tgtype::int & 2 <> 0 THEN 'BEFORE'
+                             WHEN t.tgtype::int & 64 <> 0 THEN 'INSTEAD OF'
+                             ELSE 'AFTER' END,
+                        ev.event
+                 FROM pg_trigger t
+                 JOIN pg_class c ON c.oid = t.tgrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 CROSS JOIN LATERAL (VALUES (4, 'INSERT'), (8, 'DELETE'), (16, 'UPDATE'), (32, 'TRUNCATE'))
+                        AS ev(bit, event)
+                 WHERE NOT t.tgisinternal
+                   AND t.tgtype::int & ev.bit <> 0
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY n.nspname, c.relname, t.tgname",
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("triggers");
 
         let mut trgs_by_table: BTreeMap<(String, String), Vec<TriggerInfo>> = BTreeMap::new();
         for row in trg_rows {
@@ -661,7 +684,7 @@ impl DatabaseDriver for PostgresDriver {
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("routines");
 
         let mut routines_by_schema: BTreeMap<String, Vec<RoutineInfo>> = BTreeMap::new();
         for row in routine_rows {
@@ -679,14 +702,22 @@ impl DatabaseDriver for PostgresDriver {
 
         let seq_rows = client
             .query(
-                "SELECT sequence_schema, sequence_name
-                 FROM information_schema.sequences
-                 WHERE sequence_schema NOT IN ('pg_catalog', 'information_schema')
-                 ORDER BY sequence_schema, sequence_name",
+                "SELECT n.nspname, c.relname
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relkind = 'S'
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pg_depend dep
+                       WHERE dep.classid = 'pg_class'::regclass
+                         AND dep.objid = c.oid
+                         AND dep.deptype = 'i')
+                   AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'SELECT,UPDATE,USAGE') END
+                 ORDER BY n.nspname, c.relname",
                 &[],
             )
             .await
-            .unwrap_or_default();
+            .or_warn("sequences");
 
         let mut seqs_by_schema: BTreeMap<String, Vec<SequenceInfo>> = BTreeMap::new();
         for row in seq_rows {
@@ -1183,6 +1214,21 @@ fn format_pg_error(err: &tokio_postgres::Error) -> String {
     parts.join(": ")
 }
 
+/// Optional catalog lookups (keys, comments, indexes, ...) must not fail the whole schema load,
+/// but a failure is logged instead of silently looking like "nothing found".
+trait OrWarn {
+    fn or_warn(self, what: &str) -> Vec<tokio_postgres::Row>;
+}
+
+impl OrWarn for Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+    fn or_warn(self, what: &str) -> Vec<tokio_postgres::Row> {
+        self.unwrap_or_else(|err| {
+            tracing::warn!("Postgres schema load: {what} query failed: {err}");
+            Vec::new()
+        })
+    }
+}
+
 fn map_pg_err(err: tokio_postgres::Error) -> DbError {
     if let Some(code) = err.code() {
         if code.code() == "57014" {
@@ -1311,5 +1357,70 @@ mod tests {
         assert_eq!(notices.lock().unwrap().len(), 2);
         // Closed subscriber was pruned automatically
         assert_eq!(subs.lock().unwrap().len(), 1);
+    }
+
+    /// Needs a running Postgres: `OPENGRIP_TEST_PG=postgres://user:pass@127.0.0.1:5432/postgres cargo test -p opengrip-drivers -- --ignored postgres`
+    /// Creates and drops the schema `og_schema_test`.
+    #[tokio::test]
+    #[ignore]
+    async fn postgres_catalog_schema_load_reports_kinds_columns_triggers_and_sequences() {
+        let url = std::env::var("OPENGRIP_TEST_PG").expect("OPENGRIP_TEST_PG not set");
+        let cfg = ConnectionConfig::from_postgres_uri("test", &url).unwrap();
+        let drv = PostgresDriver::connect(&cfg).await.unwrap();
+        let setup: Vec<String> = [
+            "DROP SCHEMA IF EXISTS og_schema_test CASCADE",
+            "CREATE SCHEMA og_schema_test",
+            "CREATE TABLE og_schema_test.t (id serial PRIMARY KEY, name varchar(20) NOT NULL DEFAULT 'x', n numeric(10,2))",
+            "CREATE VIEW og_schema_test.v AS SELECT id FROM og_schema_test.t",
+            "CREATE MATERIALIZED VIEW og_schema_test.m AS SELECT id FROM og_schema_test.t",
+            "CREATE SEQUENCE og_schema_test.s",
+            "CREATE FUNCTION og_schema_test.trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TRIGGER tg BEFORE INSERT OR UPDATE ON og_schema_test.t FOR EACH ROW EXECUTE FUNCTION og_schema_test.trg()",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        drv.execute_transaction(&setup).await.unwrap();
+        let schemas = drv.load_schema().await.unwrap();
+        let _ = drv
+            .execute_query("DROP SCHEMA og_schema_test CASCADE", 10)
+            .await;
+        let schema = schemas
+            .iter()
+            .find(|s| s.name == "og_schema_test")
+            .expect("schema missing");
+
+        let kind_of = |n: &str| {
+            schema
+                .tables
+                .iter()
+                .find(|t| t.name == n)
+                .map(|t| t.kind.clone())
+        };
+        assert!(matches!(kind_of("t"), Some(TableKind::Table)));
+        assert!(matches!(kind_of("v"), Some(TableKind::View)));
+        assert!(matches!(kind_of("m"), Some(TableKind::MaterializedView)));
+
+        let t = schema.tables.iter().find(|t| t.name == "t").unwrap();
+        let cols: Vec<_> = t.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cols, ["id", "name", "n"]);
+        assert!(t.columns[0].is_primary_key);
+        assert!(!t.columns[1].nullable);
+        assert_eq!(t.columns[1].data_type, "character varying(20)");
+        assert_eq!(
+            t.columns[1].default_value.as_deref(),
+            Some("'x'::character varying")
+        );
+        assert!(t.columns[2].nullable);
+        let mut events: Vec<_> = t.triggers.iter().map(|g| g.event.as_str()).collect();
+        events.sort();
+        assert_eq!(events, ["INSERT", "UPDATE"]);
+        assert!(t.triggers.iter().all(|g| g.timing == "BEFORE"));
+        let seqs: Vec<_> = schema.sequences.iter().map(|s| s.name.as_str()).collect();
+        assert!(seqs.contains(&"s"), "sequences: {seqs:?}");
+        assert!(
+            seqs.contains(&"t_id_seq"),
+            "serial sequence missing: {seqs:?}"
+        );
     }
 }
