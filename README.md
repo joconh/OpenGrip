@@ -56,6 +56,21 @@ Works with SQL Server and Azure SQL using a username and password: `mssql://user
 - **Scripts** — `GO` separates batches. Batches with `DECLARE`, control flow or routine definitions are sent whole.
 - **Not supported yet** — Windows and Microsoft Entra sign-in, `PRINT` messages, the Server Monitor (sessions, locks, roles), and all but the first result set of a batch. Read-only connections reject anything that is not a plain query.
 
+## MongoDB
+
+Uses the official MongoDB library: `mongodb://user:password@host:27017/database?options` or `mongodb+srv://…`, with sign-in, TLS (`?tls=true`) and replica sets. Tested against MongoDB 8.
+
+- **Queries** — `db.<collection>.find({...})` and the other common shell methods, or a JSON command document. Filters must be valid JSON (quoted keys); Extended JSON such as `{"$oid": "…"}` works.
+- **Not supported** — chained calls (`.sort()`, `.limit()`), shell updates (`updateOne`; use a JSON `update` command), and grid editing.
+
+## Experimental engines
+
+**Snowflake** and **Google BigQuery** have never been tested against the real services. Known gaps: a statement still running can be reported as finished (BigQuery may show an empty result), large results are cut off after the first part, and saving several edits is not atomic.
+
+## Read-only connections
+
+Only statements recognized as reads are allowed; anything else is refused. PostgreSQL, MySQL, ClickHouse, SQLite and DuckDB also enforce this in the server or file. Elsewhere, including Redis, Oracle and SQL Server, the check is in the app, so use a database user without write permission when it matters.
+
 ## Running
 
 ```bash

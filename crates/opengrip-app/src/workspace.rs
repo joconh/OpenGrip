@@ -385,8 +385,9 @@ impl ConnectFormEngine {
             Self::MySql => "MySQL / MariaDB",
             Self::Oracle => "Oracle",
             Self::MsSql => "SQL Server (MSSQL)",
-            Self::Snowflake => "Snowflake",
-            Self::BigQuery => "Google BigQuery",
+            // Not yet verified against the real services.
+            Self::Snowflake => "Snowflake (experimental)",
+            Self::BigQuery => "Google BigQuery (experimental)",
             Self::ClickHouse => "ClickHouse",
             Self::LibSql => "LibSQL / Turso",
             Self::Redis => "Redis",

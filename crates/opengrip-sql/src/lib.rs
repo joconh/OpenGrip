@@ -345,7 +345,8 @@ pub fn wrap_paginated_select(
     page_size: usize,
     page_index: usize,
 ) -> Option<String> {
-    if page_size == 0 {
+    // Redis and MongoDB commands are not SQL and cannot be wrapped.
+    if page_size == 0 || matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
         return None;
     }
     let dialect = dialect_for(engine);

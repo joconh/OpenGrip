@@ -354,13 +354,19 @@ impl StructuredConnectionFields {
                 database,
                 user,
                 password,
+                srv,
+                options,
             } => Self {
                 host: host.clone(),
                 port: port.to_string(),
-                database: database.clone(),
+                database: if options.is_empty() {
+                    database.clone()
+                } else {
+                    format!("{database}?{options}")
+                },
                 user: user.clone(),
                 password: password.clone(),
-                use_https: false,
+                use_https: *srv,
             },
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {
                 Self::defaults_for(cfg.engine())
@@ -452,7 +458,12 @@ impl StructuredConnectionFields {
                     "redis"
                 }
             }
-            EngineKind::MongoDb => "mongodb",
+            EngineKind::MongoDb => {
+                if self.use_https {
+                    return format!("mongodb+srv://{auth}{host}/{db}");
+                }
+                "mongodb"
+            }
             EngineKind::Sqlite | EngineKind::DuckDb => return String::new(),
         };
         if db.is_empty() {
@@ -683,6 +694,12 @@ pub enum ConnectionTarget {
         user: String,
         #[serde(default)]
         password: String,
+        /// `mongodb+srv://`: the hosts come from DNS, and `port` is unused.
+        #[serde(default)]
+        srv: bool,
+        /// URL query string (`authSource=admin&tls=true`), without the `?`.
+        #[serde(default)]
+        options: String,
     },
 }
 
@@ -1231,10 +1248,17 @@ impl ConnectionConfig {
 
     pub fn from_mongodb_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
         let trimmed = uri.trim();
+        let srv = trimmed.starts_with("mongodb+srv://");
         let rest = trimmed
             .strip_prefix("mongodb://")
             .or_else(|| trimmed.strip_prefix("mongodb+srv://"))
             .unwrap_or(trimmed);
+        // The options follow the host part; a `?` before the `@` belongs to the password.
+        let authority_end = rest.rfind('@').unwrap_or(0);
+        let (rest, options) = match rest[authority_end..].find('?') {
+            Some(at) => (&rest[..authority_end + at], &rest[authority_end + at + 1..]),
+            None => (rest, ""),
+        };
         let (user, password, host, port, database, _) =
             parse_sql_uri_parts(rest, 27017, "admin", String::new())?;
         Ok(Self {
@@ -1247,6 +1271,8 @@ impl ConnectionConfig {
                 database,
                 user,
                 password,
+                srv,
+                options: options.to_string(),
             },
             ssh_tunnel: None,
             enterprise_auth: EnterpriseAuthConfig::default(),
@@ -1491,14 +1517,25 @@ impl ConnectionConfig {
                 database,
                 user,
                 password,
+                srv,
+                options,
             } => {
-                if user.is_empty() {
-                    format!("mongodb://{host}:{port}/{database}")
-                } else if password.is_empty() {
-                    format!("mongodb://{user}@{host}:{port}/{database}")
+                let auth = match (user.is_empty(), password.is_empty()) {
+                    (true, _) => String::new(),
+                    (false, true) => format!("{user}@"),
+                    (false, false) => format!("{user}:{password}@"),
+                };
+                let address = if *srv {
+                    format!("mongodb+srv://{auth}{host}")
                 } else {
-                    format!("mongodb://{user}:{password}@{host}:{port}/{database}")
-                }
+                    format!("mongodb://{auth}{host}:{port}")
+                };
+                let query = if options.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{options}")
+                };
+                format!("{address}/{database}{query}")
             }
         }
     }
@@ -1686,6 +1723,32 @@ fn parse_sql_uri_parts(
 
 fn whoami_default() -> String {
     std::env::var("USER").unwrap_or_else(|_| "postgres".to_string())
+}
+
+#[cfg(test)]
+mod mongo_uri_tests {
+    use super::*;
+
+    #[test]
+    fn mongodb_urls_keep_scheme_and_options() {
+        for url in [
+            "mongodb://localhost:27017/shop",
+            "mongodb://app:p?w@db.example.com:27018/shop?authSource=admin&tls=true",
+            "mongodb+srv://app:pw@cluster0.example.net/shop?retryWrites=true",
+        ] {
+            let config = ConnectionConfig::from_mongodb_uri("m", url).unwrap();
+            let fields = StructuredConnectionFields::from_url(EngineKind::MongoDb, url).unwrap();
+            assert_eq!(fields.to_url(EngineKind::MongoDb), url);
+            assert_eq!(config.engine(), EngineKind::MongoDb);
+        }
+        let config =
+            ConnectionConfig::from_mongodb_uri("m", "mongodb://app:p?w@host/shop?authSource=admin")
+                .unwrap();
+        assert_eq!(config.db_password(), Some("p?w"));
+        // Saved connections from before these fields existed still load.
+        let old = r#"{"MongoDb":{"host":"h","port":1,"database":"d"}}"#;
+        assert!(serde_json::from_str::<ConnectionTarget>(old).is_ok());
+    }
 }
 
 #[cfg(test)]

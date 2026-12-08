@@ -32,10 +32,14 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 tokio-rustls.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# MongoDB takes the first key of a command as its name, so key order must survive parsing.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokio.workspace = true
 tokio-postgres.workspace = true
 tiberius.workspace = true
+mongodb.workspace = true
+# Only to enable its JSON conversions; used through `mongodb::bson`.
+bson.workspace = true
 tokio-util.workspace = true
 tokio-postgres-rustls.workspace = true
 tracing.workspace = true
