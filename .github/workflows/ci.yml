@@ -27,6 +27,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Clippy (correctness and suspicious lints)
+        run: cargo clippy --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious
+
       - name: Run workspace tests
         run: cargo test --workspace
 
@@ -50,3 +53,38 @@ jobs:
 
       - name: Test engine-agnostic crates
         run: cargo test -p opengrip-core -p opengrip-sql -p opengrip-drivers
+
+  linux-app:
+    name: Linux App Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GUI & Vulkan deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig1-dev pkg-config
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the desktop app compiles
+        run: cargo check -p opengrip-app
+
+  windows-app:
+    name: Windows App Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the desktop app compiles
+        run: cargo check -p opengrip-app
