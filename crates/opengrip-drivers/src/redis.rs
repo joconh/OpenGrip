@@ -224,17 +224,32 @@ impl RedisDriver {
         Ok(replies)
     }
 
-    /// Keys shown in the explorer (a single `SCAN` page).
-    async fn scan_keys(&self, _limit: usize) -> Result<Vec<String>, DbError> {
-        let resp = self
-            .send_command(&["SCAN".into(), "0".into(), "COUNT".into(), "200".into()])
-            .await?;
+    /// Walks the `SCAN` cursor until it returns to 0 or `limit` keys are collected.
+    async fn scan_keys(&self, limit: usize) -> Result<Vec<String>, DbError> {
         let mut keys = Vec::new();
-        if let RespValue::Array(parts) = resp {
+        let mut cursor = "0".to_string();
+        loop {
+            let resp = self
+                .send_command(&["SCAN".into(), cursor, "COUNT".into(), "1000".into()])
+                .await?;
+            let RespValue::Array(parts) = resp else {
+                break;
+            };
+            cursor = parts
+                .first()
+                .map(RespValue::as_display)
+                .unwrap_or_else(|| "0".to_string());
             if let Some(RespValue::Array(found)) = parts.get(1) {
                 keys.extend(found.iter().map(RespValue::as_display));
             }
+            if cursor == "0" || keys.len() >= limit {
+                break;
+            }
         }
+        // SCAN may return a key more than once while the keyspace changes.
+        keys.sort();
+        keys.dedup();
+        keys.truncate(limit);
         Ok(keys)
     }
 
@@ -945,5 +960,26 @@ mod tests {
         assert_eq!(find("og:test:hash").columns.len(), 2);
         assert_eq!(find("og:test:list").row_estimate, Some(3));
         assert_eq!(find("og:test:str").row_estimate, Some(1));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn redis_scan_keys_follows_cursor_past_first_page() {
+        let url = std::env::var("OPENGRIP_TEST_REDIS").expect("OPENGRIP_TEST_REDIS not set");
+        let cfg = ConnectionConfig::from_redis_uri("test", &url).unwrap();
+        let drv = RedisDriver::connect(&cfg).await.unwrap();
+        let cmds: Vec<Vec<String>> = (0..2500)
+            .map(|i| vec!["SET".into(), format!("og:scan:{i}"), "v".into()])
+            .collect();
+        drv.send_pipeline(&cmds).await.unwrap();
+        let keys = drv.scan_keys(SCHEMA_KEY_LIMIT).await.unwrap();
+        let ours = keys.iter().filter(|k| k.starts_with("og:scan:")).count();
+        assert_eq!(ours, 2500);
+        let capped = drv.scan_keys(100).await.unwrap();
+        assert_eq!(capped.len(), 100);
+        let cleanup: Vec<Vec<String>> = (0..2500)
+            .map(|i| vec!["DEL".into(), format!("og:scan:{i}")])
+            .collect();
+        drv.send_pipeline(&cleanup).await.unwrap();
     }
 }
