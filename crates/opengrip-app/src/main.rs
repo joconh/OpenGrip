@@ -10,6 +10,7 @@ mod sql_lsp;
 mod tabs;
 mod themes;
 mod ui_chrome;
+mod virtual_rows;
 mod visuals;
 mod workspace;
 

@@ -1,4 +1,8 @@
 use super::*;
+use crate::virtual_rows::VirtualRows;
+
+/// Height of a collapsed table row; virtualization relies on every such row having it.
+const TREE_ROW_HEIGHT: f32 = 24.;
 
 impl OpenGripWorkspace {
     pub(super) fn resolve_table_for_select(
@@ -1476,23 +1480,25 @@ impl OpenGripWorkspace {
         } else {
             // Show all visible (non-hidden) schemas in the explorer tree.
             let active_conn_id = self.active_connection_id;
-            let visible_schemas: Vec<&SchemaInfo> = self
+            let visible_schemas: Vec<(usize, &SchemaInfo)> = self
                 .schemas
                 .iter()
-                .filter(|s| !self.is_schema_hidden(active_conn_id, &s.name))
+                .enumerate()
+                .filter(|(_, s)| !self.is_schema_hidden(active_conn_id, &s.name))
                 .collect();
 
-            for schema in visible_schemas {
+            for (schema_ix, schema) in visible_schemas {
                 let schema_key = format!("schema:{}", schema.name);
                 let filtering = !schema_filter.is_empty();
                 let schema_expanded = filtering || self.expanded_tables.contains(&schema_key);
                 let schema_key_toggle = schema_key.clone();
 
-                let tables: Vec<&TableInfo> = schema
+                let tables: Vec<(usize, &TableInfo)> = schema
                     .tables
                     .iter()
-                    .filter(|t| t.kind == TableKind::Table)
-                    .filter(|t| {
+                    .enumerate()
+                    .filter(|(_, t)| t.kind == TableKind::Table)
+                    .filter(|(_, t)| {
                         !filtering
                             || t.name.to_ascii_lowercase().contains(&schema_filter)
                             || t.columns
@@ -1506,11 +1512,14 @@ impl OpenGripWorkspace {
                                 .any(|tr| tr.name.to_ascii_lowercase().contains(&schema_filter))
                     })
                     .collect();
-                let views: Vec<&TableInfo> = schema
+                let views: Vec<(usize, &TableInfo)> = schema
                     .tables
                     .iter()
-                    .filter(|t| t.kind != TableKind::Table)
-                    .filter(|t| !filtering || t.name.to_ascii_lowercase().contains(&schema_filter))
+                    .enumerate()
+                    .filter(|(_, t)| t.kind != TableKind::Table)
+                    .filter(|(_, t)| {
+                        !filtering || t.name.to_ascii_lowercase().contains(&schema_filter)
+                    })
                     .collect();
                 let routines: Vec<_> = schema
                     .routines
@@ -1688,11 +1697,8 @@ impl OpenGripWorkspace {
                             ),
                     );
                     if tables_expanded {
-                        let mut rows = v_flex().w_full().pl_2().gap_0p5();
-                        for table in tables {
-                            rows = rows.child(self.render_sidebar_table_node(table, cx));
-                        }
-                        tables_folder = tables_folder.child(rows);
+                        tables_folder = tables_folder
+                            .child(self.render_sidebar_table_list(schema_ix, &tables, cx));
                     }
                     folder_list = folder_list.child(tables_folder);
 
@@ -1771,11 +1777,8 @@ impl OpenGripWorkspace {
                                 ),
                         );
                         if views_expanded {
-                            let mut rows = v_flex().w_full().pl_2().gap_0p5();
-                            for view in views {
-                                rows = rows.child(self.render_sidebar_table_node(view, cx));
-                            }
-                            views_folder = views_folder.child(rows);
+                            views_folder = views_folder
+                                .child(self.render_sidebar_table_list(schema_ix, &views, cx));
                         }
                         folder_list = folder_list.child(views_folder);
                     }
@@ -4570,6 +4573,56 @@ impl OpenGripWorkspace {
         }
     }
 
+    /// Table / view rows of one schema folder. Runs of collapsed rows are virtualized so only the
+    /// ones on screen are built; expanded tables have variable height and are rendered directly.
+    pub(super) fn render_sidebar_table_list(
+        &self,
+        schema_ix: usize,
+        tables: &[(usize, &TableInfo)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut rows = v_flex().w_full().pl_2().gap_0p5();
+        let mut collapsed: Vec<usize> = Vec::new();
+        for &(table_ix, table) in tables {
+            let node_key = format!("tbl:{}", table.qualified_name());
+            if !self.expanded_tables.contains(&node_key) {
+                collapsed.push(table_ix);
+                continue;
+            }
+            if !collapsed.is_empty() {
+                let run = std::mem::take(&mut collapsed);
+                rows = rows.child(Self::virtual_table_rows(schema_ix, run, cx));
+            }
+            rows = rows.child(self.render_sidebar_table_node(table, cx));
+        }
+        if !collapsed.is_empty() {
+            rows = rows.child(Self::virtual_table_rows(schema_ix, collapsed, cx));
+        }
+        rows
+    }
+
+    fn virtual_table_rows(
+        schema_ix: usize,
+        table_ixs: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> VirtualRows {
+        let workspace = cx.entity();
+        VirtualRows::new(
+            table_ixs.len(),
+            px(TREE_ROW_HEIGHT),
+            px(2.),
+            move |range, _, cx| {
+                workspace.update(cx, |ws, cx| {
+                    table_ixs[range]
+                        .iter()
+                        .filter_map(|&ix| ws.schemas.get(schema_ix)?.tables.get(ix))
+                        .map(|table| ws.render_sidebar_table_node(table, cx).into_any_element())
+                        .collect()
+                })
+            },
+        )
+    }
+
     pub(super) fn render_sidebar_table_node(
         &self,
         table: &TableInfo,
@@ -4597,8 +4650,8 @@ impl OpenGripWorkspace {
             h_flex()
                 .id(SharedString::from(format!("tbl-{qname}")))
                 .w_full()
+                .h(px(TREE_ROW_HEIGHT))
                 .px_1p5()
-                .py_1()
                 .rounded_md()
                 .items_center()
                 .gap_1()
