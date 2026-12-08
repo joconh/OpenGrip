@@ -168,6 +168,11 @@ actions!(
         CopyConnection,
         PasteConnection,
         DuplicateConnection,
+        ExplorerUp,
+        ExplorerDown,
+        ExplorerRight,
+        ExplorerLeft,
+        ExplorerEnter,
         Quit
     ]
 );
@@ -242,6 +247,15 @@ impl Render for ExplorerDragGhost {
 }
 
 /// Recursive folder tree built from slash-separated `ConnectionConfig::folder` paths.
+#[derive(Clone)]
+enum ExplorerNavAction {
+    Folder(String),
+    Connection(Uuid, String),
+    Database(String, bool),
+    Table(TableInfo),
+    ToggleKey(String),
+}
+
 #[derive(Default)]
 struct ConnFolderNode {
     subfolders: BTreeMap<String, ConnFolderNode>,
@@ -606,6 +620,7 @@ pub struct OpenGripWorkspace {
     sql_lsp: Rc<SqlLspProvider>,
     expanded_tables: HashSet<String>,
     selected_table: Option<String>,
+    selected_explorer_node: Option<String>,
     schema_filter_input: Entity<InputState>,
 
     scripts_dir: PathBuf,
@@ -1532,6 +1547,7 @@ impl OpenGripWorkspace {
             sql_lsp,
             expanded_tables: HashSet::new(),
             selected_table: None,
+            selected_explorer_node: None,
             schema_filter_input,
             scripts_dir,
             saved_scripts,
@@ -12806,6 +12822,10 @@ impl OpenGripWorkspace {
                     continue;
                 }
 
+                let schema_sel =
+                    self.selected_explorer_node.as_deref() == Some(schema_key.as_str());
+                let schema_key_row = schema_key.clone();
+                let schema_key_chev_sel = schema_key.clone();
                 let mut schema_block = v_flex().w_full().gap_0p5().child(
                     h_flex()
                         .id(SharedString::from(format!("schema-hdr-{}", schema.name)))
@@ -12816,11 +12836,11 @@ impl OpenGripWorkspace {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
+                        .when(schema_sel, |el| el.bg(cx.theme().sidebar_accent))
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            if !ws.expanded_tables.remove(&schema_key_toggle) {
-                                ws.expanded_tables.insert(schema_key_toggle.clone());
-                            }
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.sidebar_focus_handle.focus(window, cx);
+                            ws.selected_explorer_node = Some(schema_key_row.clone());
                             cx.notify();
                         }))
                         .child(
@@ -12828,10 +12848,28 @@ impl OpenGripWorkspace {
                                 .gap_1()
                                 .items_center()
                                 .overflow_hidden()
-                                .child(render_tree_chevron(
-                                    schema_expanded,
-                                    cx.theme().muted_foreground,
-                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "chev-schema-{}",
+                                            schema.name
+                                        )))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_focus_handle.focus(window, cx);
+                                            ws.selected_explorer_node =
+                                                Some(schema_key_chev_sel.clone());
+                                            if !ws.expanded_tables.remove(&schema_key_toggle) {
+                                                ws.expanded_tables
+                                                    .insert(schema_key_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(render_tree_chevron(
+                                            schema_expanded,
+                                            cx.theme().muted_foreground,
+                                        )),
+                                )
                                 .child(render_object_icon(
                                     SchemaObjectIcon::Schema,
                                     12.,
@@ -12871,6 +12909,10 @@ impl OpenGripWorkspace {
                     let tables_expanded =
                         filtering || self.expanded_tables.contains(&tables_folder_key);
                     let tables_key_toggle = tables_folder_key.clone();
+                    let tables_sel =
+                        self.selected_explorer_node.as_deref() == Some(tables_folder_key.as_str());
+                    let tables_key_row = tables_folder_key.clone();
+                    let tables_key_chev_sel = tables_folder_key.clone();
                     let mut tables_folder = v_flex().w_full().child(
                         h_flex()
                             .id(SharedString::from(format!("fld-tbl-{}", schema.name)))
@@ -12881,21 +12923,39 @@ impl OpenGripWorkspace {
                             .items_center()
                             .justify_between()
                             .cursor_pointer()
+                            .when(tables_sel, |el| el.bg(cx.theme().sidebar_accent))
                             .hover(|s| s.bg(cx.theme().list_hover))
-                            .on_click(cx.listener(move |ws, _, _, cx| {
-                                if !ws.expanded_tables.remove(&tables_key_toggle) {
-                                    ws.expanded_tables.insert(tables_key_toggle.clone());
-                                }
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.sidebar_focus_handle.focus(window, cx);
+                                ws.selected_explorer_node = Some(tables_key_row.clone());
                                 cx.notify();
                             }))
                             .child(
                                 h_flex()
                                     .gap_1()
                                     .items_center()
-                                    .child(render_tree_chevron(
-                                        tables_expanded,
-                                        cx.theme().muted_foreground,
-                                    ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chev-tbl-{}",
+                                                schema.name
+                                            )))
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.sidebar_focus_handle.focus(window, cx);
+                                                ws.selected_explorer_node =
+                                                    Some(tables_key_chev_sel.clone());
+                                                if !ws.expanded_tables.remove(&tables_key_toggle) {
+                                                    ws.expanded_tables
+                                                        .insert(tables_key_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(render_tree_chevron(
+                                                tables_expanded,
+                                                cx.theme().muted_foreground,
+                                            )),
+                                    )
                                     .child(render_object_icon(
                                         SchemaObjectIcon::Folder,
                                         11.,
@@ -12931,6 +12991,10 @@ impl OpenGripWorkspace {
                         let views_expanded =
                             filtering || self.expanded_tables.contains(&views_folder_key);
                         let views_key_toggle = views_folder_key.clone();
+                        let views_sel = self.selected_explorer_node.as_deref()
+                            == Some(views_folder_key.as_str());
+                        let views_key_row = views_folder_key.clone();
+                        let views_key_chev_sel = views_folder_key.clone();
                         let mut views_folder = v_flex().w_full().child(
                             h_flex()
                                 .id(SharedString::from(format!("fld-view-{}", schema.name)))
@@ -12941,21 +13005,40 @@ impl OpenGripWorkspace {
                                 .items_center()
                                 .justify_between()
                                 .cursor_pointer()
+                                .when(views_sel, |el| el.bg(cx.theme().sidebar_accent))
                                 .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_click(cx.listener(move |ws, _, _, cx| {
-                                    if !ws.expanded_tables.remove(&views_key_toggle) {
-                                        ws.expanded_tables.insert(views_key_toggle.clone());
-                                    }
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.sidebar_focus_handle.focus(window, cx);
+                                    ws.selected_explorer_node = Some(views_key_row.clone());
                                     cx.notify();
                                 }))
                                 .child(
                                     h_flex()
                                         .gap_1()
                                         .items_center()
-                                        .child(render_tree_chevron(
-                                            views_expanded,
-                                            cx.theme().muted_foreground,
-                                        ))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "chev-view-{}",
+                                                    schema.name
+                                                )))
+                                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.sidebar_focus_handle.focus(window, cx);
+                                                    ws.selected_explorer_node =
+                                                        Some(views_key_chev_sel.clone());
+                                                    if !ws.expanded_tables.remove(&views_key_toggle)
+                                                    {
+                                                        ws.expanded_tables
+                                                            .insert(views_key_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(render_tree_chevron(
+                                                    views_expanded,
+                                                    cx.theme().muted_foreground,
+                                                )),
+                                        )
                                         .child(render_object_icon(
                                             SchemaObjectIcon::View,
                                             11.,
@@ -12991,6 +13074,9 @@ impl OpenGripWorkspace {
                         let r_key = format!("folder:{}:routines", schema.name);
                         let r_expanded = filtering || self.expanded_tables.contains(&r_key);
                         let r_toggle = r_key.clone();
+                        let r_sel = self.selected_explorer_node.as_deref() == Some(r_key.as_str());
+                        let r_key_row = r_key.clone();
+                        let r_key_chev_sel = r_key.clone();
                         let mut r_folder = v_flex().w_full().child(
                             h_flex()
                                 .id(SharedString::from(format!("fld-rout-{}", schema.name)))
@@ -13001,21 +13087,38 @@ impl OpenGripWorkspace {
                                 .items_center()
                                 .justify_between()
                                 .cursor_pointer()
+                                .when(r_sel, |el| el.bg(cx.theme().sidebar_accent))
                                 .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_click(cx.listener(move |ws, _, _, cx| {
-                                    if !ws.expanded_tables.remove(&r_toggle) {
-                                        ws.expanded_tables.insert(r_toggle.clone());
-                                    }
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.sidebar_focus_handle.focus(window, cx);
+                                    ws.selected_explorer_node = Some(r_key_row.clone());
                                     cx.notify();
                                 }))
                                 .child(
                                     h_flex()
                                         .gap_1()
                                         .items_center()
-                                        .child(render_tree_chevron(
-                                            r_expanded,
-                                            cx.theme().muted_foreground,
-                                        ))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "chev-rout-{}",
+                                                    schema.name
+                                                )))
+                                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.sidebar_focus_handle.focus(window, cx);
+                                                    ws.selected_explorer_node =
+                                                        Some(r_key_chev_sel.clone());
+                                                    if !ws.expanded_tables.remove(&r_toggle) {
+                                                        ws.expanded_tables.insert(r_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(render_tree_chevron(
+                                                    r_expanded,
+                                                    cx.theme().muted_foreground,
+                                                )),
+                                        )
                                         .child(render_object_icon(
                                             SchemaObjectIcon::Routine,
                                             11.,
@@ -13109,6 +13212,9 @@ impl OpenGripWorkspace {
                         let s_key = format!("folder:{}:sequences", schema.name);
                         let s_expanded = filtering || self.expanded_tables.contains(&s_key);
                         let s_toggle = s_key.clone();
+                        let s_sel = self.selected_explorer_node.as_deref() == Some(s_key.as_str());
+                        let s_key_row = s_key.clone();
+                        let s_key_chev_sel = s_key.clone();
                         let mut s_folder = v_flex().w_full().child(
                             h_flex()
                                 .id(SharedString::from(format!("fld-seq-{}", schema.name)))
@@ -13119,21 +13225,38 @@ impl OpenGripWorkspace {
                                 .items_center()
                                 .justify_between()
                                 .cursor_pointer()
+                                .when(s_sel, |el| el.bg(cx.theme().sidebar_accent))
                                 .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_click(cx.listener(move |ws, _, _, cx| {
-                                    if !ws.expanded_tables.remove(&s_toggle) {
-                                        ws.expanded_tables.insert(s_toggle.clone());
-                                    }
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.sidebar_focus_handle.focus(window, cx);
+                                    ws.selected_explorer_node = Some(s_key_row.clone());
                                     cx.notify();
                                 }))
                                 .child(
                                     h_flex()
                                         .gap_1()
                                         .items_center()
-                                        .child(render_tree_chevron(
-                                            s_expanded,
-                                            cx.theme().muted_foreground,
-                                        ))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "chev-seq-{}",
+                                                    schema.name
+                                                )))
+                                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    ws.sidebar_focus_handle.focus(window, cx);
+                                                    ws.selected_explorer_node =
+                                                        Some(s_key_chev_sel.clone());
+                                                    if !ws.expanded_tables.remove(&s_toggle) {
+                                                        ws.expanded_tables.insert(s_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(render_tree_chevron(
+                                                    s_expanded,
+                                                    cx.theme().muted_foreground,
+                                                )),
+                                        )
                                         .child(render_object_icon(
                                             SchemaObjectIcon::Sequence,
                                             11.,
@@ -13233,8 +13356,11 @@ impl OpenGripWorkspace {
                 let db_key = format!("db:{db_name}");
                 let db_expanded =
                     is_active_db && (filtering || self.expanded_tables.contains(&db_key));
+                let db_selected = self.selected_explorer_node.as_deref() == Some(db_key.as_str());
                 let db_click_name = db_name.clone();
                 let db_key_toggle = db_key.clone();
+                let db_key_row = db_key.clone();
+                let db_key_chev_sel = db_key.clone();
 
                 let mut db_block = v_flex().w_full().gap_0p5().child(
                     h_flex()
@@ -13246,28 +13372,49 @@ impl OpenGripWorkspace {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
-                        .when(is_active_db, |el| el.bg(cx.theme().sidebar_accent))
+                        .when(db_selected, |el| el.bg(cx.theme().sidebar_accent))
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            if is_active_db {
-                                if !ws.expanded_tables.remove(&db_key_toggle) {
-                                    ws.expanded_tables.insert(db_key_toggle.clone());
-                                }
-                                cx.notify();
-                            } else {
-                                ws.switch_active_database(db_click_name.clone(), cx);
-                            }
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.sidebar_focus_handle.focus(window, cx);
+                            ws.selected_explorer_node = Some(db_key_row.clone());
+                            cx.notify();
                         }))
                         .child(
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
                                 .overflow_hidden()
-                                .child(render_tree_chevron(
-                                    db_expanded,
-                                    cx.theme().muted_foreground,
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("chev-db-{db_name}")))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_focus_handle.focus(window, cx);
+                                            ws.selected_explorer_node =
+                                                Some(db_key_chev_sel.clone());
+                                            if is_active_db {
+                                                if !ws.expanded_tables.remove(&db_key_toggle) {
+                                                    ws.expanded_tables
+                                                        .insert(db_key_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            } else {
+                                                ws.switch_active_database(
+                                                    db_click_name.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(render_tree_chevron(
+                                            db_expanded,
+                                            cx.theme().muted_foreground,
+                                        )),
+                                )
+                                .child(render_object_icon(
+                                    SchemaObjectIcon::Database,
+                                    12.,
+                                    cx.theme().primary,
                                 ))
-                                .child(render_engine_icon(self.active_engine(), 12.))
                                 .child(
                                     div()
                                         .text_xs()
@@ -13446,6 +13593,21 @@ impl OpenGripWorkspace {
                     ws.status_notice = Some("Select a saved connection to duplicate".to_string());
                     cx.notify();
                 }
+            }))
+            .on_action(cx.listener(|ws, _: &ExplorerUp, _, cx| {
+                ws.explorer_move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ExplorerDown, _, cx| {
+                ws.explorer_move_selection(1, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ExplorerRight, window, cx| {
+                ws.explorer_expand_or_descend(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ExplorerLeft, _, cx| {
+                ws.explorer_collapse_or_ascend(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ExplorerEnter, window, cx| {
+                ws.explorer_activate_selected(window, cx);
             }))
             .bg(cx.theme().sidebar)
             .border_r_1()
@@ -13988,7 +14150,11 @@ impl OpenGripWorkspace {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(render_engine_icon(self.active_engine(), 11.))
+                                        .child(render_object_icon(
+                                            SchemaObjectIcon::Database,
+                                            11.,
+                                            cx.theme().primary,
+                                        ))
                                         .child(
                                             div()
                                                 .text_size(px(11.))
@@ -20807,10 +20973,6 @@ impl OpenGripWorkspace {
             .connection_by_id(conn_id)
             .map(|e| e.config.name.clone())
             .unwrap_or_else(|| "Connection".to_string());
-        let engine = self
-            .connection_by_id(conn_id)
-            .map(|e| e.config.engine())
-            .unwrap_or_else(|| self.active_engine());
         let all_dbs = self.databases_for_connection(conn_id);
         let filter = self
             .manage_filter_input
@@ -20882,7 +21044,11 @@ impl OpenGripWorkspace {
                                         })
                                         .child(if is_visible { "☑" } else { "☐" }),
                                 )
-                                .child(render_engine_icon(engine, 13.))
+                                .child(render_object_icon(
+                                    SchemaObjectIcon::Database,
+                                    13.,
+                                    cx.theme().primary,
+                                ))
                                 .child(
                                     div()
                                         .text_xs()
@@ -21626,6 +21792,471 @@ impl OpenGripWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn collect_visible_explorer_items_for_folder(
+        &self,
+        node: &ConnFolderNode,
+        parent_path: &str,
+        parent_key: Option<&str>,
+        filtering: bool,
+        schema_filter: &str,
+        out: &mut Vec<(String, Option<String>, bool, bool, ExplorerNavAction)>,
+    ) {
+        for (folder_name, child_node) in &node.subfolders {
+            let full_path = if parent_path.is_empty() {
+                folder_name.clone()
+            } else {
+                format!("{parent_path}/{folder_name}")
+            };
+            let collapsed_key = format!("folder-collapsed:{full_path}");
+            let is_expanded = filtering || !self.expanded_tables.contains(&collapsed_key);
+            let key = format!("conn-folder:{full_path}");
+            out.push((
+                key.clone(),
+                parent_key.map(str::to_string),
+                true,
+                is_expanded,
+                ExplorerNavAction::Folder(collapsed_key),
+            ));
+            if is_expanded {
+                self.collect_visible_explorer_items_for_folder(
+                    child_node,
+                    &full_path,
+                    Some(&key),
+                    filtering,
+                    schema_filter,
+                    out,
+                );
+            }
+        }
+
+        for &conn_idx in &node.connection_indices {
+            let entry = &self.connections[conn_idx];
+            let id = entry.config.id;
+            let is_active = id == self.active_connection_id;
+            let collapsed_key = format!("conn-collapsed:{id}");
+            let is_expanded =
+                is_active && (filtering || !self.expanded_tables.contains(&collapsed_key));
+            let conn_key = format!("conn:{id}");
+            out.push((
+                conn_key.clone(),
+                parent_key.map(str::to_string),
+                true,
+                is_expanded,
+                ExplorerNavAction::Connection(id, collapsed_key),
+            ));
+
+            if is_expanded && is_active {
+                let active_conn_id = self.active_connection_id;
+                let collect_schemas = |schema_parent: &str,
+                                       out: &mut Vec<(
+                    String,
+                    Option<String>,
+                    bool,
+                    bool,
+                    ExplorerNavAction,
+                )>| {
+                    for schema in self
+                        .schemas
+                        .iter()
+                        .filter(|s| !self.is_schema_hidden(active_conn_id, &s.name))
+                    {
+                        let tables: Vec<&TableInfo> = schema
+                            .tables
+                            .iter()
+                            .filter(|t| t.kind == TableKind::Table)
+                            .filter(|t| {
+                                !filtering
+                                    || t.name.to_ascii_lowercase().contains(schema_filter)
+                                    || t.columns.iter().any(|c| {
+                                        c.name.to_ascii_lowercase().contains(schema_filter)
+                                    })
+                            })
+                            .collect();
+                        let views: Vec<&TableInfo> = schema
+                            .tables
+                            .iter()
+                            .filter(|t| t.kind != TableKind::Table)
+                            .filter(|t| {
+                                !filtering || t.name.to_ascii_lowercase().contains(schema_filter)
+                            })
+                            .collect();
+                        let routines: Vec<_> = schema
+                            .routines
+                            .iter()
+                            .filter(|r| {
+                                !filtering || r.name.to_ascii_lowercase().contains(schema_filter)
+                            })
+                            .collect();
+                        let sequences: Vec<_> = schema
+                            .sequences
+                            .iter()
+                            .filter(|s| {
+                                !filtering || s.name.to_ascii_lowercase().contains(schema_filter)
+                            })
+                            .collect();
+                        if filtering
+                            && tables.is_empty()
+                            && views.is_empty()
+                            && routines.is_empty()
+                            && sequences.is_empty()
+                            && !schema.name.to_ascii_lowercase().contains(schema_filter)
+                        {
+                            continue;
+                        }
+                        let schema_key = format!("schema:{}", schema.name);
+                        let schema_expanded =
+                            filtering || self.expanded_tables.contains(&schema_key);
+                        out.push((
+                            schema_key.clone(),
+                            Some(schema_parent.to_string()),
+                            true,
+                            schema_expanded,
+                            ExplorerNavAction::ToggleKey(schema_key.clone()),
+                        ));
+                        if !schema_expanded {
+                            continue;
+                        }
+
+                        let push_table_group = |folder_key: String,
+                                                list: &[&TableInfo],
+                                                out: &mut Vec<(
+                            String,
+                            Option<String>,
+                            bool,
+                            bool,
+                            ExplorerNavAction,
+                        )>| {
+                            let f_exp = filtering || self.expanded_tables.contains(&folder_key);
+                            out.push((
+                                folder_key.clone(),
+                                Some(schema_key.clone()),
+                                true,
+                                f_exp,
+                                ExplorerNavAction::ToggleKey(folder_key.clone()),
+                            ));
+                            if !f_exp {
+                                return;
+                            }
+                            for tbl in list {
+                                let qname = tbl.qualified_name();
+                                let tbl_key = format!("tbl:{qname}");
+                                let tbl_exp = self.expanded_tables.contains(&tbl_key);
+                                out.push((
+                                    tbl_key.clone(),
+                                    Some(folder_key.clone()),
+                                    true,
+                                    tbl_exp,
+                                    ExplorerNavAction::Table((*tbl).clone()),
+                                ));
+                                if tbl_exp {
+                                    let cols_key = format!("tbl:{qname}:cols");
+                                    let cols_exp = self.expanded_tables.contains(&cols_key);
+                                    out.push((
+                                        cols_key.clone(),
+                                        Some(tbl_key.clone()),
+                                        true,
+                                        cols_exp,
+                                        ExplorerNavAction::ToggleKey(cols_key),
+                                    ));
+                                    let has_keys = tbl.columns.iter().any(|c| c.is_primary_key)
+                                        || !tbl.foreign_keys.is_empty();
+                                    if has_keys {
+                                        let keys_key = format!("tbl:{qname}:keys");
+                                        let keys_exp = self.expanded_tables.contains(&keys_key);
+                                        out.push((
+                                            keys_key.clone(),
+                                            Some(tbl_key.clone()),
+                                            true,
+                                            keys_exp,
+                                            ExplorerNavAction::ToggleKey(keys_key),
+                                        ));
+                                    }
+                                    if !tbl.indexes.is_empty() {
+                                        let idx_key = format!("tbl:{qname}:idx");
+                                        let idx_exp = self.expanded_tables.contains(&idx_key);
+                                        out.push((
+                                            idx_key.clone(),
+                                            Some(tbl_key.clone()),
+                                            true,
+                                            idx_exp,
+                                            ExplorerNavAction::ToggleKey(idx_key),
+                                        ));
+                                    }
+                                    if !tbl.triggers.is_empty() {
+                                        let trg_key = format!("tbl:{qname}:trg");
+                                        let trg_exp = self.expanded_tables.contains(&trg_key);
+                                        out.push((
+                                            trg_key.clone(),
+                                            Some(tbl_key.clone()),
+                                            true,
+                                            trg_exp,
+                                            ExplorerNavAction::ToggleKey(trg_key),
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+
+                        let tables_folder_key = format!("folder:{}:tables", schema.name);
+                        push_table_group(tables_folder_key, &tables, out);
+                        if !views.is_empty() {
+                            let views_folder_key = format!("folder:{}:views", schema.name);
+                            push_table_group(views_folder_key, &views, out);
+                        }
+                        if !routines.is_empty() {
+                            let r_key = format!("folder:{}:routines", schema.name);
+                            let r_exp = filtering || self.expanded_tables.contains(&r_key);
+                            out.push((
+                                r_key.clone(),
+                                Some(schema_key.clone()),
+                                true,
+                                r_exp,
+                                ExplorerNavAction::ToggleKey(r_key),
+                            ));
+                        }
+                        if !sequences.is_empty() {
+                            let s_key = format!("folder:{}:sequences", schema.name);
+                            let s_exp = filtering || self.expanded_tables.contains(&s_key);
+                            out.push((
+                                s_key.clone(),
+                                Some(schema_key.clone()),
+                                true,
+                                s_exp,
+                                ExplorerNavAction::ToggleKey(s_key),
+                            ));
+                        }
+                    }
+                };
+
+                if !self.databases.is_empty() {
+                    for db_name in &self.databases {
+                        if self.is_database_hidden(active_conn_id, db_name) {
+                            continue;
+                        }
+                        let is_active_db = self
+                            .active_database
+                            .as_deref()
+                            .is_some_and(|cur| cur == db_name);
+                        if filtering
+                            && !is_active_db
+                            && !db_name.to_ascii_lowercase().contains(schema_filter)
+                        {
+                            continue;
+                        }
+                        let db_key = format!("db:{db_name}");
+                        let db_expanded =
+                            is_active_db && (filtering || self.expanded_tables.contains(&db_key));
+                        out.push((
+                            db_key.clone(),
+                            Some(conn_key.clone()),
+                            true,
+                            db_expanded,
+                            ExplorerNavAction::Database(db_name.clone(), is_active_db),
+                        ));
+                        if db_expanded {
+                            collect_schemas(&db_key, out);
+                        }
+                    }
+                } else {
+                    collect_schemas(&conn_key, out);
+                }
+            }
+        }
+    }
+
+    fn visible_explorer_items(
+        &self,
+        cx: &App,
+    ) -> Vec<(String, Option<String>, bool, bool, ExplorerNavAction)> {
+        let schema_filter = self
+            .schema_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtering = !schema_filter.is_empty();
+        let mut root_folder = ConnFolderNode::default();
+        for fpath in &self.connection_folders {
+            if let Some(norm) = normalize_folder_path(Some(fpath.as_str())) {
+                let mut cursor = &mut root_folder;
+                for seg in norm.split('/') {
+                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
+                }
+            }
+        }
+        for (idx, entry) in self.connections.iter().enumerate() {
+            if entry.is_demo && !self.show_demo_connection {
+                continue;
+            }
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                let mut cursor = &mut root_folder;
+                for seg in norm.split('/') {
+                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
+                }
+                cursor.connection_indices.push(idx);
+            } else {
+                root_folder.connection_indices.push(idx);
+            }
+        }
+        let mut items = Vec::new();
+        self.collect_visible_explorer_items_for_folder(
+            &root_folder,
+            "",
+            None,
+            filtering,
+            &schema_filter,
+            &mut items,
+        );
+        items
+    }
+
+    fn explorer_move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let items = self.visible_explorer_items(cx);
+        if items.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .selected_explorer_node
+            .as_deref()
+            .and_then(|sel| items.iter().position(|(k, ..)| k == sel))
+        {
+            Some(cur) => {
+                if delta < 0 {
+                    cur.saturating_sub((-delta) as usize)
+                } else {
+                    (cur + delta as usize).min(items.len() - 1)
+                }
+            }
+            None => 0,
+        };
+        self.selected_explorer_node = Some(items[next_idx].0.clone());
+        cx.notify();
+    }
+
+    fn explorer_expand_or_descend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.visible_explorer_items(cx);
+        let Some(idx) = self
+            .selected_explorer_node
+            .as_deref()
+            .and_then(|sel| items.iter().position(|(k, ..)| k == sel))
+        else {
+            if let Some(first) = items.first() {
+                self.selected_explorer_node = Some(first.0.clone());
+                cx.notify();
+            }
+            return;
+        };
+        let (key, _, is_expandable, is_expanded, action) = items[idx].clone();
+        if !is_expandable {
+            return;
+        }
+        if is_expanded {
+            if let Some(next) = items.get(idx + 1) {
+                if next.1.as_deref() == Some(key.as_str()) {
+                    self.selected_explorer_node = Some(next.0.clone());
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        match action {
+            ExplorerNavAction::Folder(collapsed_key) => {
+                self.expanded_tables.remove(&collapsed_key);
+                cx.notify();
+            }
+            ExplorerNavAction::Connection(id, collapsed_key) => {
+                self.expanded_tables.remove(&collapsed_key);
+                if self.active_connection_id != id {
+                    self.switch_connection(id, window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ExplorerNavAction::Database(db_name, is_active_db) => {
+                let db_key = format!("db:{db_name}");
+                if is_active_db {
+                    self.expanded_tables.insert(db_key);
+                    cx.notify();
+                } else {
+                    self.switch_active_database(db_name, cx);
+                }
+            }
+            ExplorerNavAction::Table(tbl) => {
+                let qname = tbl.qualified_name();
+                self.expanded_tables.insert(format!("tbl:{qname}"));
+                self.expanded_tables.insert(format!("tbl:{qname}:cols"));
+                cx.notify();
+            }
+            ExplorerNavAction::ToggleKey(k) => {
+                self.expanded_tables.insert(k);
+                cx.notify();
+            }
+        }
+    }
+
+    fn explorer_collapse_or_ascend(&mut self, cx: &mut Context<Self>) {
+        let items = self.visible_explorer_items(cx);
+        let Some(idx) = self
+            .selected_explorer_node
+            .as_deref()
+            .and_then(|sel| items.iter().position(|(k, ..)| k == sel))
+        else {
+            return;
+        };
+        let (_, parent_key, _, is_expanded, action) = items[idx].clone();
+        if is_expanded {
+            match action {
+                ExplorerNavAction::Folder(collapsed_key)
+                | ExplorerNavAction::Connection(_, collapsed_key) => {
+                    self.expanded_tables.insert(collapsed_key);
+                }
+                ExplorerNavAction::Database(db_name, _) => {
+                    self.expanded_tables.remove(&format!("db:{db_name}"));
+                }
+                ExplorerNavAction::Table(tbl) => {
+                    self.expanded_tables
+                        .remove(&format!("tbl:{}", tbl.qualified_name()));
+                }
+                ExplorerNavAction::ToggleKey(k) => {
+                    self.expanded_tables.remove(&k);
+                }
+            }
+            cx.notify();
+        } else if let Some(parent) = parent_key {
+            self.selected_explorer_node = Some(parent);
+            cx.notify();
+        }
+    }
+
+    fn explorer_activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.visible_explorer_items(cx);
+        let Some(idx) = self
+            .selected_explorer_node
+            .as_deref()
+            .and_then(|sel| items.iter().position(|(k, ..)| k == sel))
+        else {
+            return;
+        };
+        match items[idx].4.clone() {
+            ExplorerNavAction::Table(table) => {
+                self.quick_select_table_into_result(&table, cx);
+            }
+            ExplorerNavAction::Connection(id, collapsed_key) => {
+                if self.active_connection_id != id {
+                    self.switch_connection(id, window, cx);
+                    self.expanded_tables.insert(collapsed_key);
+                }
+                cx.notify();
+            }
+            ExplorerNavAction::Database(db_name, is_active_db) => {
+                if !is_active_db {
+                    self.switch_active_database(db_name, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn render_conn_folder_contents(
         &self,
         node: &ConnFolderNode,
@@ -21652,6 +22283,11 @@ impl OpenGripWorkspace {
             let ctx_folder_path = full_path.clone();
             let total_count = child_node.total_connections();
 
+            let folder_sel_key = format!("conn-folder:{full_path}");
+            let folder_selected =
+                self.selected_explorer_node.as_deref() == Some(folder_sel_key.as_str());
+            let folder_sel_row = folder_sel_key.clone();
+            let folder_sel_chev = folder_sel_key.clone();
             let mut folder_block = v_flex().w_full().gap_0p5().child(
                 div()
                     .id(SharedString::from(format!("conn-folder-{full_path}")))
@@ -21664,6 +22300,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .flex()
                     .items_center()
+                    .when(folder_selected, |el| el.bg(cx.theme().sidebar_accent))
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -21700,10 +22337,9 @@ impl OpenGripWorkspace {
                     .on_drop(cx.listener(move |ws, item: &ExplorerDragItem, _, cx| {
                         ws.handle_explorer_drop(item, Some(drop_target.clone()), cx);
                     }))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        if !ws.expanded_tables.remove(&collapsed_key_toggle) {
-                            ws.expanded_tables.insert(collapsed_key_toggle.clone());
-                        }
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.sidebar_focus_handle.focus(window, cx);
+                        ws.selected_explorer_node = Some(folder_sel_row.clone());
                         cx.notify();
                     }))
                     .child(
@@ -21717,10 +22353,28 @@ impl OpenGripWorkspace {
                                     .gap_1p5()
                                     .items_center()
                                     .overflow_hidden()
-                                    .child(render_tree_chevron(
-                                        is_expanded,
-                                        cx.theme().muted_foreground,
-                                    ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chev-folder-{full_path}"
+                                            )))
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.sidebar_focus_handle.focus(window, cx);
+                                                ws.selected_explorer_node =
+                                                    Some(folder_sel_chev.clone());
+                                                if !ws.expanded_tables.remove(&collapsed_key_toggle)
+                                                {
+                                                    ws.expanded_tables
+                                                        .insert(collapsed_key_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(render_tree_chevron(
+                                                is_expanded,
+                                                cx.theme().muted_foreground,
+                                            )),
+                                    )
                                     .child(render_object_icon(
                                         SchemaObjectIcon::Folder,
                                         13.,
@@ -21780,6 +22434,12 @@ impl OpenGripWorkspace {
             let is_expanded =
                 is_active && (filtering || !self.expanded_tables.contains(&collapsed_key));
             let collapsed_key_toggle = collapsed_key.clone();
+            let collapsed_key_row = collapsed_key.clone();
+            let conn_sel_key = format!("conn:{id}");
+            let conn_selected =
+                self.selected_explorer_node.as_deref() == Some(conn_sel_key.as_str());
+            let conn_sel_row = conn_sel_key.clone();
+            let conn_sel_chev = conn_sel_key.clone();
 
             let is_connecting_this = self.connecting_connection_id == Some(id);
             let is_loading_dbs_under_conn =
@@ -21796,19 +22456,18 @@ impl OpenGripWorkspace {
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                .when(conn_selected, |el| el.bg(cx.theme().sidebar_accent))
                 .hover(|s| s.bg(cx.theme().list_hover))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.sidebar_focus_handle.focus(window, cx);
-                    if is_active {
-                        if !ws.expanded_tables.remove(&collapsed_key_toggle) {
-                            ws.expanded_tables.insert(collapsed_key_toggle.clone());
-                        }
-                        cx.notify();
-                    } else {
-                        ws.expanded_tables.remove(&collapsed_key_toggle);
+                    ws.selected_explorer_node = Some(conn_sel_row.clone());
+                    if !is_active {
+                        // Switch active connection without auto-expanding its tree
+                        // (only clicking the arrow or pressing Right expands it).
                         ws.switch_connection(id, window, cx);
+                        ws.expanded_tables.insert(collapsed_key_row.clone());
                     }
+                    cx.notify();
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -21850,10 +22509,30 @@ impl OpenGripWorkspace {
                                 .gap_1p5()
                                 .items_center()
                                 .overflow_hidden()
-                                .child(render_tree_chevron(
-                                    show_conn_expanded,
-                                    cx.theme().muted_foreground,
-                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("chev-conn-{id}")))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_focus_handle.focus(window, cx);
+                                            ws.selected_explorer_node = Some(conn_sel_chev.clone());
+                                            if is_active {
+                                                if !ws.expanded_tables.remove(&collapsed_key_toggle)
+                                                {
+                                                    ws.expanded_tables
+                                                        .insert(collapsed_key_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            } else {
+                                                ws.expanded_tables.remove(&collapsed_key_toggle);
+                                                ws.switch_connection(id, window, cx);
+                                            }
+                                        }))
+                                        .child(render_tree_chevron(
+                                            show_conn_expanded,
+                                            cx.theme().muted_foreground,
+                                        )),
+                                )
                                 .child(render_engine_icon(engine, 14.))
                                 .child(
                                     div()
@@ -21952,10 +22631,12 @@ impl OpenGripWorkspace {
         let trg_key = format!("tbl:{qname}:trg");
 
         let expanded = self.expanded_tables.contains(&node_key);
-        let selected = self.selected_table.as_deref() == Some(qname.as_str());
+        let selected = self.selected_explorer_node.as_deref() == Some(node_key.as_str());
         let table_for_dblclick = table.clone();
         let table_for_ctx = table.clone();
         let node_key_toggle = node_key.clone();
+        let node_key_row = node_key.clone();
+        let node_key_chev = node_key.clone();
         let cols_key_auto = cols_key.clone();
 
         let active_engine = self.active_engine();
@@ -21972,14 +22653,12 @@ impl OpenGripWorkspace {
                 .cursor_pointer()
                 .when(selected, |el| el.bg(cx.theme().sidebar_accent))
                 .hover(|s| s.bg(cx.theme().list_hover))
-                .on_click(cx.listener(move |ws, ev: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                    ws.sidebar_focus_handle.focus(window, cx);
+                    ws.selected_explorer_node = Some(node_key_row.clone());
                     if ev.click_count() >= 2 {
                         ws.quick_select_table_into_result(&table_for_dblclick, cx);
                     } else {
-                        if !ws.expanded_tables.remove(&node_key_toggle) {
-                            ws.expanded_tables.insert(node_key_toggle.clone());
-                            ws.expanded_tables.insert(cols_key_auto.clone());
-                        }
                         cx.notify();
                     }
                 }))
@@ -21987,6 +22666,8 @@ impl OpenGripWorkspace {
                     MouseButton::Right,
                     cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
                         ws.selected_table = Some(table_for_ctx.qualified_name());
+                        ws.selected_explorer_node =
+                            Some(format!("tbl:{}", table_for_ctx.qualified_name()));
                         ws.conn_context_menu = None;
                         ws.table_context_menu = Some((table_for_ctx.clone(), ev.position));
                         cx.stop_propagation();
@@ -22000,7 +22681,21 @@ impl OpenGripWorkspace {
                         .gap_1()
                         .items_center()
                         .overflow_hidden()
-                        .child(render_tree_chevron(expanded, cx.theme().muted_foreground))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("chev-tbl-{qname}")))
+                                .on_click(cx.listener(move |ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.sidebar_focus_handle.focus(window, cx);
+                                    ws.selected_explorer_node = Some(node_key_chev.clone());
+                                    if !ws.expanded_tables.remove(&node_key_toggle) {
+                                        ws.expanded_tables.insert(node_key_toggle.clone());
+                                        ws.expanded_tables.insert(cols_key_auto.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(render_tree_chevron(expanded, cx.theme().muted_foreground)),
+                        )
                         .child(render_object_icon(
                             if table.kind == TableKind::Table {
                                 SchemaObjectIcon::Table
@@ -22036,7 +22731,10 @@ impl OpenGripWorkspace {
                 _ => "Columns",
             };
             let cols_expanded = self.expanded_tables.contains(&cols_key);
+            let cols_selected = self.selected_explorer_node.as_deref() == Some(cols_key.as_str());
             let cols_toggle = cols_key.clone();
+            let cols_row = cols_key.clone();
+            let cols_chev = cols_key.clone();
             let mut cols_group = v_flex().w_full().child(
                 h_flex()
                     .id(SharedString::from(format!("sub-cols-{qname}")))
@@ -22047,21 +22745,34 @@ impl OpenGripWorkspace {
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
+                    .when(cols_selected, |el| el.bg(cx.theme().sidebar_accent))
                     .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        if !ws.expanded_tables.remove(&cols_toggle) {
-                            ws.expanded_tables.insert(cols_toggle.clone());
-                        }
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.sidebar_focus_handle.focus(window, cx);
+                        ws.selected_explorer_node = Some(cols_row.clone());
                         cx.notify();
                     }))
                     .child(
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(render_tree_chevron(
-                                cols_expanded,
-                                cx.theme().muted_foreground,
-                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chev-cols-{qname}")))
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        cx.stop_propagation();
+                                        ws.sidebar_focus_handle.focus(window, cx);
+                                        ws.selected_explorer_node = Some(cols_chev.clone());
+                                        if !ws.expanded_tables.remove(&cols_toggle) {
+                                            ws.expanded_tables.insert(cols_toggle.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(render_tree_chevron(
+                                        cols_expanded,
+                                        cx.theme().muted_foreground,
+                                    )),
+                            )
                             .child(render_object_icon(
                                 SchemaObjectIcon::Column,
                                 10.,
@@ -22145,7 +22856,11 @@ impl OpenGripWorkspace {
             let key_count = usize::from(!pk_cols.is_empty()) + table.foreign_keys.len();
             if key_count > 0 {
                 let keys_expanded = self.expanded_tables.contains(&keys_key);
+                let keys_selected =
+                    self.selected_explorer_node.as_deref() == Some(keys_key.as_str());
                 let keys_toggle = keys_key.clone();
+                let keys_row = keys_key.clone();
+                let keys_chev = keys_key.clone();
                 let mut keys_group = v_flex().w_full().child(
                     h_flex()
                         .id(SharedString::from(format!("sub-keys-{qname}")))
@@ -22156,21 +22871,34 @@ impl OpenGripWorkspace {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
+                        .when(keys_selected, |el| el.bg(cx.theme().sidebar_accent))
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            if !ws.expanded_tables.remove(&keys_toggle) {
-                                ws.expanded_tables.insert(keys_toggle.clone());
-                            }
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.sidebar_focus_handle.focus(window, cx);
+                            ws.selected_explorer_node = Some(keys_row.clone());
                             cx.notify();
                         }))
                         .child(
                             h_flex()
                                 .gap_1()
                                 .items_center()
-                                .child(render_tree_chevron(
-                                    keys_expanded,
-                                    cx.theme().muted_foreground,
-                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("chev-keys-{qname}")))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_focus_handle.focus(window, cx);
+                                            ws.selected_explorer_node = Some(keys_chev.clone());
+                                            if !ws.expanded_tables.remove(&keys_toggle) {
+                                                ws.expanded_tables.insert(keys_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(render_tree_chevron(
+                                            keys_expanded,
+                                            cx.theme().muted_foreground,
+                                        )),
+                                )
                                 .child(render_object_icon(
                                     SchemaObjectIcon::Key,
                                     10.,
@@ -22247,7 +22975,10 @@ impl OpenGripWorkspace {
             // Subfolder 3: Indexes
             if !table.indexes.is_empty() {
                 let idx_expanded = self.expanded_tables.contains(&idx_key);
+                let idx_selected = self.selected_explorer_node.as_deref() == Some(idx_key.as_str());
                 let idx_toggle = idx_key.clone();
+                let idx_row = idx_key.clone();
+                let idx_chev = idx_key.clone();
                 let mut idx_group = v_flex().w_full().child(
                     h_flex()
                         .id(SharedString::from(format!("sub-idx-{qname}")))
@@ -22258,21 +22989,34 @@ impl OpenGripWorkspace {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
+                        .when(idx_selected, |el| el.bg(cx.theme().sidebar_accent))
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            if !ws.expanded_tables.remove(&idx_toggle) {
-                                ws.expanded_tables.insert(idx_toggle.clone());
-                            }
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.sidebar_focus_handle.focus(window, cx);
+                            ws.selected_explorer_node = Some(idx_row.clone());
                             cx.notify();
                         }))
                         .child(
                             h_flex()
                                 .gap_1()
                                 .items_center()
-                                .child(render_tree_chevron(
-                                    idx_expanded,
-                                    cx.theme().muted_foreground,
-                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("chev-idx-{qname}")))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_focus_handle.focus(window, cx);
+                                            ws.selected_explorer_node = Some(idx_chev.clone());
+                                            if !ws.expanded_tables.remove(&idx_toggle) {
+                                                ws.expanded_tables.insert(idx_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(render_tree_chevron(
+                                            idx_expanded,
+                                            cx.theme().muted_foreground,
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -22381,7 +23125,10 @@ impl OpenGripWorkspace {
             // Subfolder 4: Triggers
             if !table.triggers.is_empty() {
                 let trg_expanded = self.expanded_tables.contains(&trg_key);
+                let trg_selected = self.selected_explorer_node.as_deref() == Some(trg_key.as_str());
                 let trg_toggle = trg_key.clone();
+                let trg_row = trg_key.clone();
+                let trg_chev = trg_key.clone();
                 let mut trg_group = v_flex().w_full().child(
                     h_flex()
                         .id(SharedString::from(format!("sub-trg-{qname}")))
@@ -22392,21 +23139,34 @@ impl OpenGripWorkspace {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
+                        .when(trg_selected, |el| el.bg(cx.theme().sidebar_accent))
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            if !ws.expanded_tables.remove(&trg_toggle) {
-                                ws.expanded_tables.insert(trg_toggle.clone());
-                            }
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.sidebar_focus_handle.focus(window, cx);
+                            ws.selected_explorer_node = Some(trg_row.clone());
                             cx.notify();
                         }))
                         .child(
                             h_flex()
                                 .gap_1()
                                 .items_center()
-                                .child(render_tree_chevron(
-                                    trg_expanded,
-                                    cx.theme().muted_foreground,
-                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("chev-trg-{qname}")))
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            cx.stop_propagation();
+                                            ws.sidebar_focus_handle.focus(window, cx);
+                                            ws.selected_explorer_node = Some(trg_chev.clone());
+                                            if !ws.expanded_tables.remove(&trg_toggle) {
+                                                ws.expanded_tables.insert(trg_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(render_tree_chevron(
+                                            trg_expanded,
+                                            cx.theme().muted_foreground,
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -22918,7 +23678,11 @@ impl OpenGripWorkspace {
                             .gap_1p5()
                             .items_center()
                             .overflow_hidden()
-                            .child(render_engine_icon(self.active_engine(), 12.))
+                            .child(render_object_icon(
+                                SchemaObjectIcon::Database,
+                                12.,
+                                cx.theme().primary,
+                            ))
                             .child(
                                 div()
                                     .text_xs()

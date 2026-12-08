@@ -19,8 +19,15 @@ const REDIS_PNG: &[u8] = include_bytes!("../assets/engines/redis.png");
 const MONGODB_PNG: &[u8] = include_bytes!("../assets/engines/mongodb.png");
 
 // Crisp monochrome Schema Explorer object icons (DataGrip-style)
-const OBJ_SCHEMA_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
+const OBJ_DATABASE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
   <path d="M8 2C4.7 2 2 3.1 2 4.5v7C2 12.9 4.7 14 8 14s6-1.1 6-2.5v-7C14 3.1 11.3 2 8 2zm0 1.4c2.6 0 4.6.7 4.6 1.1S10.6 5.6 8 5.6 3.4 4.9 3.4 4.5 5.4 3.4 8 3.4zM3.4 6.4c1.2.6 2.8.9 4.6.9s3.4-.3 4.6-.9v2c0 .4-2 1.1-4.6 1.1S3.4 8.8 3.4 8.4v-2zm0 3.3c1.2.6 2.8.9 4.6.9s3.4-.3 4.6-.9v1.8c0 .4-2 1.1-4.6 1.1s-4.6-.7-4.6-1.1V9.7z"/>
+</svg>"#;
+
+const OBJ_SCHEMA_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5" y="1.8" width="6" height="3.6" rx="0.9"/>
+  <rect x="1.8" y="10.4" width="4.6" height="3.6" rx="0.9"/>
+  <rect x="9.6" y="10.4" width="4.6" height="3.6" rx="0.9"/>
+  <path d="M8 5.4v2.5M4.1 10.4V7.9h7.8v2.5"/>
 </svg>"#;
 
 const OBJ_FOLDER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor">
@@ -275,6 +282,7 @@ impl AssetSource for OpenGripAssets {
             "icons/db/bigquery.png" => Ok(Some(Cow::Borrowed(BIGQUERY_PNG))),
             "icons/db/redis.png" => Ok(Some(Cow::Borrowed(REDIS_PNG))),
             "icons/db/mongodb.png" => Ok(Some(Cow::Borrowed(MONGODB_PNG))),
+            "icons/obj/database.svg" => Ok(Some(Cow::Borrowed(OBJ_DATABASE_SVG))),
             "icons/obj/schema.svg" => Ok(Some(Cow::Borrowed(OBJ_SCHEMA_SVG))),
             "icons/obj/folder.svg" => Ok(Some(Cow::Borrowed(OBJ_FOLDER_SVG))),
             "icons/obj/table.svg" => Ok(Some(Cow::Borrowed(OBJ_TABLE_SVG))),
@@ -334,6 +342,7 @@ impl AssetSource for OpenGripAssets {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaObjectIcon {
+    Database,
     Schema,
     Folder,
     Table,
@@ -349,6 +358,7 @@ pub enum SchemaObjectIcon {
 impl SchemaObjectIcon {
     pub fn path(self) -> &'static str {
         match self {
+            Self::Database => "icons/obj/database.svg",
             Self::Schema => "icons/obj/schema.svg",
             Self::Folder => "icons/obj/folder.svg",
             Self::Table => "icons/obj/table.svg",
