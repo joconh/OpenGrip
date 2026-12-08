@@ -6054,6 +6054,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]

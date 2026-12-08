@@ -336,14 +336,16 @@ impl StructuredConnectionFields {
                 host,
                 port,
                 db_index,
+                username,
                 password,
+                tls,
             } => Self {
                 host: host.clone(),
                 port: port.to_string(),
                 database: db_index.to_string(),
-                user: String::new(),
+                user: username.clone(),
                 password: password.clone(),
-                use_https: false,
+                use_https: *tls,
             },
             ConnectionTarget::MongoDb {
                 host,
@@ -436,7 +438,13 @@ impl StructuredConnectionFields {
                 let ds = if user.is_empty() { "default" } else { user };
                 return format!("bigquery://{db}/{ds}");
             }
-            EngineKind::Redis => "redis",
+            EngineKind::Redis => {
+                if self.use_https {
+                    "rediss"
+                } else {
+                    "redis"
+                }
+            }
             EngineKind::MongoDb => "mongodb",
             EngineKind::Sqlite | EngineKind::DuckDb => return String::new(),
         };
@@ -648,8 +656,14 @@ pub enum ConnectionTarget {
         port: u16,
         #[serde(default)]
         db_index: u8,
+        /// ACL username (Redis 6+); empty means the `default` user / legacy `requirepass`.
+        #[serde(default)]
+        username: String,
         #[serde(default)]
         password: String,
+        /// Connect over TLS (`rediss://`).
+        #[serde(default)]
+        tls: bool,
     },
     MongoDb {
         host: String,
@@ -1175,11 +1189,11 @@ impl ConnectionConfig {
 
     pub fn from_redis_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
         let trimmed = uri.trim();
-        let rest = trimmed
-            .strip_prefix("redis://")
-            .or_else(|| trimmed.strip_prefix("rediss://"))
-            .unwrap_or(trimmed);
-        let (_, password, host, port, db_str, _) =
+        let (tls, rest) = match trimmed.strip_prefix("rediss://") {
+            Some(rest) => (true, rest),
+            None => (false, trimmed.strip_prefix("redis://").unwrap_or(trimmed)),
+        };
+        let (username, password, host, port, db_str, _) =
             parse_sql_uri_parts(rest, 6379, "0", String::new())?;
         let db_index = db_str.parse::<u8>().unwrap_or(0);
         Ok(Self {
@@ -1190,7 +1204,9 @@ impl ConnectionConfig {
                 host,
                 port,
                 db_index,
+                username,
                 password,
+                tls,
             },
             ssh_tunnel: None,
             enterprise_auth: EnterpriseAuthConfig::default(),
@@ -1442,12 +1458,15 @@ impl ConnectionConfig {
                 host,
                 port,
                 db_index,
+                username,
                 password,
+                tls,
             } => {
-                if password.is_empty() {
-                    format!("redis://{host}:{port}/{db_index}")
-                } else {
-                    format!("redis://:{password}@{host}:{port}/{db_index}")
+                let scheme = if *tls { "rediss" } else { "redis" };
+                match (username.is_empty(), password.is_empty()) {
+                    (true, true) => format!("{scheme}://{host}:{port}/{db_index}"),
+                    (false, true) => format!("{scheme}://{username}@{host}:{port}/{db_index}"),
+                    _ => format!("{scheme}://{username}:{password}@{host}:{port}/{db_index}"),
                 }
             }
             ConnectionTarget::MongoDb {
@@ -1549,8 +1568,17 @@ impl ConnectionConfig {
                 host,
                 port,
                 db_index,
+                username,
+                tls,
                 ..
-            } => format!("redis://{host}:{port}/{db_index}"),
+            } => {
+                let scheme = if *tls { "rediss" } else { "redis" };
+                if username.is_empty() {
+                    format!("{scheme}://{host}:{port}/{db_index}")
+                } else {
+                    format!("{scheme}://{username}@{host}:{port}/{db_index}")
+                }
+            }
             ConnectionTarget::MongoDb {
                 host,
                 port,
@@ -1723,5 +1751,53 @@ mod tests {
             pg_all.redacted_connection_string(),
             "postgres://alice@db.example.com:5432"
         );
+    }
+
+    #[test]
+    fn redis_uri_parses_acl_user_and_tls() {
+        let cfg =
+            ConnectionConfig::from_redis_uri("r", "rediss://app:s3cret@cache.example.com:6380/2")
+                .unwrap();
+        match &cfg.target {
+            ConnectionTarget::Redis {
+                host,
+                port,
+                db_index,
+                username,
+                password,
+                tls,
+            } => {
+                assert_eq!(host, "cache.example.com");
+                assert_eq!(*port, 6380);
+                assert_eq!(*db_index, 2);
+                assert_eq!(username, "app");
+                assert_eq!(password, "s3cret");
+                assert!(*tls);
+            }
+            other => panic!("unexpected target {other:?}"),
+        }
+        assert_eq!(
+            cfg.redacted_connection_string(),
+            "rediss://app@cache.example.com:6380/2"
+        );
+    }
+
+    #[test]
+    fn redis_uri_without_user_keeps_legacy_password_form() {
+        let cfg = ConnectionConfig::from_redis_uri("r", "redis://:pw@localhost:6379/0").unwrap();
+        match &cfg.target {
+            ConnectionTarget::Redis {
+                username,
+                password,
+                tls,
+                ..
+            } => {
+                assert!(username.is_empty());
+                assert_eq!(password, "pw");
+                assert!(!*tls);
+            }
+            other => panic!("unexpected target {other:?}"),
+        }
+        assert_eq!(cfg.redacted_connection_string(), "redis://localhost:6379/0");
     }
 }

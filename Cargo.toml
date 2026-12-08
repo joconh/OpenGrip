@@ -32,6 +32,7 @@ rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
 russh = "0.61"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 security-framework = "3"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

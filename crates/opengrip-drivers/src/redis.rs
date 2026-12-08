@@ -6,10 +6,43 @@ use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
     EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
 };
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::{ClientConfig, RootCertStore};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+/// Environment variable naming a PEM bundle of extra CA certificates to trust for TLS
+/// connections (private or corporate CAs), in addition to the system roots.
+const EXTRA_CA_ENV: &str = "OPENGRIP_TLS_CA_FILE";
+
+trait RedisIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RedisIo for T {}
+
+fn build_tls_connector() -> Result<TlsConnector, DbError> {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    if let Ok(path) = std::env::var(EXTRA_CA_ENV) {
+        let certs = CertificateDer::pem_file_iter(&path).map_err(|e| {
+            DbError::InvalidConfig(format!("Cannot read {EXTRA_CA_ENV} ({path}): {e}"))
+        })?;
+        for cert in certs.flatten() {
+            let _ = roots.add(cert);
+        }
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DbError::ConnectionFailed(format!("TLS protocol init failed: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
 
 /// Keys per pipelined batch when loading the explorer tree.
 const PIPELINE_CHUNK: usize = 500;
@@ -128,19 +161,30 @@ pub struct RedisDriver {
     host: String,
     port: u16,
     db_index: AtomicU8,
+    username: String,
     password: String,
+    tls: bool,
     live_subscribers: LiveMessageSubscribers,
 }
 
 impl RedisDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
-        let (host, port, db_index, password) = match &config.target {
+        let (host, port, db_index, username, password, tls) = match &config.target {
             ConnectionTarget::Redis {
                 host,
                 port,
                 db_index,
+                username,
                 password,
-            } => (host.clone(), *port, *db_index, password.clone()),
+                tls,
+            } => (
+                host.clone(),
+                *port,
+                *db_index,
+                username.clone(),
+                password.clone(),
+                *tls,
+            ),
             _ => return Err(DbError::InvalidConfig("Expected Redis target".into())),
         };
         let drv = Self {
@@ -149,7 +193,9 @@ impl RedisDriver {
             host,
             port,
             db_index: AtomicU8::new(db_index),
+            username,
             password,
+            tls,
             live_subscribers: new_live_subscribers(),
         };
         // Verify connectivity via PING
@@ -178,14 +224,36 @@ impl RedisDriver {
             return Ok(Vec::new());
         }
         let addr = format!("{}:{}", self.host, self.port);
-        let stream = TcpStream::connect(&addr).await.map_err(|e| {
+        let tcp = TcpStream::connect(&addr).await.map_err(|e| {
             DbError::ConnectionFailed(format!("Cannot connect to Redis at {addr}: {e}"))
         })?;
-        let (read_half, mut write_half) = stream.into_split();
+        let stream: Box<dyn RedisIo> = if self.tls {
+            let server_name = ServerName::try_from(self.host.clone()).map_err(|e| {
+                DbError::InvalidConfig(format!("Invalid TLS server name {}: {e}", self.host))
+            })?;
+            let tls = build_tls_connector()?
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| {
+                    DbError::ConnectionFailed(format!(
+                        "Redis TLS handshake with {addr} failed: {e}"
+                    ))
+                })?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
+        let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
 
-        if !self.password.is_empty() {
-            let auth = encode_resp_command(&["AUTH".to_string(), self.password.clone()]);
+        if !self.password.is_empty() || !self.username.is_empty() {
+            // ACL login (`AUTH user pass`) when a user is set, legacy `AUTH pass` otherwise.
+            let mut auth_args = vec!["AUTH".to_string()];
+            if !self.username.is_empty() {
+                auth_args.push(self.username.clone());
+            }
+            auth_args.push(self.password.clone());
+            let auth = encode_resp_command(&auth_args);
             write_half
                 .write_all(&auth)
                 .await
@@ -981,5 +1049,28 @@ mod tests {
             .map(|i| vec!["DEL".into(), format!("og:scan:{i}")])
             .collect();
         drv.send_pipeline(&cleanup).await.unwrap();
+    }
+
+    /// Needs a TLS Redis with an ACL user, e.g.
+    /// `OPENGRIP_TEST_REDIS_TLS=rediss://user:pass@localhost:6390/0 OPENGRIP_TLS_CA_FILE=ca.crt cargo test -p opengrip-drivers -- --ignored redis_tls`
+    #[tokio::test]
+    #[ignore]
+    async fn redis_tls_with_acl_user_connects_and_rejects_bad_password() {
+        let url =
+            std::env::var("OPENGRIP_TEST_REDIS_TLS").expect("OPENGRIP_TEST_REDIS_TLS not set");
+        let cfg = ConnectionConfig::from_redis_uri("test", &url).unwrap();
+        let drv = RedisDriver::connect(&cfg).await.unwrap();
+        let set: Vec<String> = ["SET", "og:tls:k", "v"].map(String::from).to_vec();
+        drv.send_command(&set).await.unwrap();
+        let schema = drv.load_schema().await.unwrap();
+        assert!(schema[0].tables.iter().any(|t| t.name == "og:tls:k"));
+
+        let mut bad = cfg.clone();
+        bad.set_db_password("wrong");
+        let err = RedisDriver::connect(&bad)
+            .await
+            .err()
+            .expect("bad password must fail");
+        assert!(err.to_string().contains("AUTH failed"), "{err}");
     }
 }
