@@ -12,6 +12,7 @@ use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
     EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
 };
+use opengrip_sql::is_read_only_sql;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -190,6 +191,9 @@ impl DatabaseDriver for BigQueryDriver {
     }
 
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
+        if self.read_only && !is_read_only_sql(sql, EngineKind::BigQuery) {
+            return Err(DbError::ReadOnlyViolation(sql.to_string()));
+        }
         let started = Instant::now();
         let val = self.post_query(sql, max_rows).await?;
         let elapsed_ms = started.elapsed().as_millis() as u64;

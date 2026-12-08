@@ -11,7 +11,7 @@ use opengrip_core::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
     EngineKind, QueryResult, SchemaInfo, SessionInfo, TableInfo, TableKind, quote_ident_for,
 };
-use opengrip_sql::analyze_sql;
+use opengrip_sql::is_read_only_sql;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -99,7 +99,13 @@ impl ClickHouseDriver {
     }
 
     async fn send_sql(&self, sql: &str) -> Result<String, DbError> {
-        let uri = format!("{}/?database={}", self.endpoint, self.current_database());
+        // `readonly=1` makes the server refuse writes too.
+        let read_only = if self.read_only { "&readonly=1" } else { "" };
+        let uri = format!(
+            "{}/?database={}{read_only}",
+            self.endpoint,
+            self.current_database()
+        );
         let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(&uri)
@@ -305,8 +311,7 @@ impl DatabaseDriver for ClickHouseDriver {
             return Ok(QueryResult::empty(0));
         }
 
-        let analysis = analyze_sql(trimmed, EngineKind::ClickHouse);
-        if self.read_only && analysis.is_write {
+        if self.read_only && !is_read_only_sql(trimmed, EngineKind::ClickHouse) {
             return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
         }
 

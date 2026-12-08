@@ -156,6 +156,121 @@ async fn read_resp_value<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<R
     }
 }
 
+/// Commands allowed on a read-only connection. Anything not listed is refused.
+fn is_read_command(args: &[String]) -> bool {
+    let upper = |ix: usize| args.get(ix).map(|a| a.to_ascii_uppercase());
+    let command = upper(0).unwrap_or_default();
+    let subcommand = upper(1).unwrap_or_default();
+    let subcommands: &[&str] = match command.as_str() {
+        "ACL" => &["WHOAMI", "LIST", "USERS", "CAT", "GETUSER"],
+        "CLIENT" => &["LIST", "INFO", "GETNAME", "ID"],
+        "CLUSTER" => &["INFO", "NODES", "SLOTS", "SHARDS", "KEYSLOT"],
+        "CONFIG" => &["GET"],
+        "FUNCTION" => &["LIST", "STATS"],
+        "LATENCY" => &["LATEST", "HISTORY", "DOCTOR"],
+        "MEMORY" => &["USAGE", "STATS", "DOCTOR"],
+        "MODULE" => &["LIST"],
+        "OBJECT" => &["ENCODING", "FREQ", "IDLETIME", "REFCOUNT"],
+        "PUBSUB" => &["CHANNELS", "NUMSUB", "NUMPAT"],
+        "SLOWLOG" => &["GET", "LEN"],
+        "XINFO" => &["STREAM", "GROUPS", "CONSUMERS"],
+        _ => {
+            return matches!(
+                command.as_str(),
+                "BITCOUNT"
+                    | "BITFIELD_RO"
+                    | "BITPOS"
+                    | "COMMAND"
+                    | "DBSIZE"
+                    | "DUMP"
+                    | "ECHO"
+                    | "EVALSHA_RO"
+                    | "EVAL_RO"
+                    | "EXISTS"
+                    | "EXPIRETIME"
+                    | "FCALL_RO"
+                    | "GEODIST"
+                    | "GEOHASH"
+                    | "GEOPOS"
+                    | "GEORADIUS_RO"
+                    | "GEOSEARCH"
+                    | "GET"
+                    | "GETBIT"
+                    | "GETRANGE"
+                    | "HEXISTS"
+                    | "HGET"
+                    | "HGETALL"
+                    | "HKEYS"
+                    | "HLEN"
+                    | "HMGET"
+                    | "HRANDFIELD"
+                    | "HSCAN"
+                    | "HSTRLEN"
+                    | "HVALS"
+                    | "INFO"
+                    | "JSON.GET"
+                    | "JSON.MGET"
+                    | "JSON.TYPE"
+                    | "KEYS"
+                    | "LASTSAVE"
+                    | "LCS"
+                    | "LINDEX"
+                    | "LLEN"
+                    | "LPOS"
+                    | "LRANGE"
+                    | "MGET"
+                    | "PEXPIRETIME"
+                    | "PING"
+                    | "PTTL"
+                    | "RANDOMKEY"
+                    | "ROLE"
+                    | "SCAN"
+                    | "SCARD"
+                    | "SDIFF"
+                    | "SINTER"
+                    | "SINTERCARD"
+                    | "SISMEMBER"
+                    | "SMEMBERS"
+                    | "SMISMEMBER"
+                    | "SORT_RO"
+                    | "SRANDMEMBER"
+                    | "SSCAN"
+                    | "STRLEN"
+                    | "SUBSTR"
+                    | "SUNION"
+                    | "TIME"
+                    | "TTL"
+                    | "TYPE"
+                    | "XLEN"
+                    | "XPENDING"
+                    | "XRANGE"
+                    | "XREAD"
+                    | "XREVRANGE"
+                    | "ZCARD"
+                    | "ZCOUNT"
+                    | "ZDIFF"
+                    | "ZINTER"
+                    | "ZINTERCARD"
+                    | "ZLEXCOUNT"
+                    | "ZMSCORE"
+                    | "ZRANDMEMBER"
+                    | "ZRANGE"
+                    | "ZRANGEBYLEX"
+                    | "ZRANGEBYSCORE"
+                    | "ZRANK"
+                    | "ZREVRANGE"
+                    | "ZREVRANGEBYLEX"
+                    | "ZREVRANGEBYSCORE"
+                    | "ZREVRANK"
+                    | "ZSCAN"
+                    | "ZSCORE"
+                    | "ZUNION"
+            ) || command == "SELECT" && args.len() == 2;
+        }
+    };
+    subcommands.contains(&subcommand.as_str())
+}
+
 pub struct RedisDriver {
     label: String,
     read_only: bool,
@@ -877,6 +992,9 @@ impl DatabaseDriver for RedisDriver {
         if args.is_empty() {
             return Ok(QueryResult::empty(0));
         }
+        if self.read_only && !is_read_command(&args) {
+            return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+        }
         let cmd_upper = args[0].to_ascii_uppercase();
         if cmd_upper == "SELECT" && args.len() == 2 {
             if let Ok(idx) = args[1].parse::<u8>() {
@@ -1025,6 +1143,49 @@ impl DatabaseDriver for RedisDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_connections_allow_only_read_commands() {
+        let read = |line: &str| is_read_command(&parse_command_args(line));
+        for line in [
+            "get k",
+            "HGETALL h",
+            "SCAN 0 MATCH a*",
+            "CONFIG GET maxmemory",
+            "info",
+        ] {
+            assert!(read(line), "{line}");
+        }
+        for line in [
+            "SET k v",
+            "DEL k",
+            "FLUSHALL",
+            "EVAL \"return 1\" 0",
+            "CONFIG SET maxmemory 1",
+            "GETDEL k",
+            "GETEX k EX 1",
+            "SORT k STORE d",
+            "SHUTDOWN",
+            "ACL SETUSER x",
+            "UNKNOWNCOMMAND",
+        ] {
+            assert!(!read(line), "{line}");
+        }
+    }
+
+    /// Needs a running Redis, e.g. `OPENGRIP_TEST_REDIS=redis://127.0.0.1:6379/15`.
+    #[tokio::test]
+    #[ignore]
+    async fn redis_read_only_connection_cannot_write() {
+        let url = std::env::var("OPENGRIP_TEST_REDIS").expect("OPENGRIP_TEST_REDIS not set");
+        let mut cfg = ConnectionConfig::from_redis_uri("test", &url).unwrap();
+        cfg.read_only = true;
+        let drv = RedisDriver::connect(&cfg).await.unwrap();
+        let write = drv.execute_query("SET og:readonly written", 10).await;
+        assert!(matches!(write, Err(DbError::ReadOnlyViolation(_))));
+        let exists = drv.execute_query("EXISTS og:readonly", 10).await.unwrap();
+        assert_eq!(exists.rows[0].last().unwrap().display_text(), "0");
+    }
 
     #[test]
     fn encodes_and_parses_resp_commands() {

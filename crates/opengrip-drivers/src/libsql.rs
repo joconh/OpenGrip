@@ -11,7 +11,7 @@ use opengrip_core::{
     EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, SchemaInfo, TableInfo, TableKind,
     quote_ident,
 };
-use opengrip_sql::analyze_sql;
+use opengrip_sql::is_read_only_sql;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;
@@ -346,8 +346,7 @@ impl DatabaseDriver for LibSqlDriver {
             return Ok(QueryResult::empty(0));
         }
         if self.read_only {
-            let analysis = analyze_sql(trimmed, EngineKind::LibSql);
-            if analysis.is_write {
+            if !is_read_only_sql(trimmed, EngineKind::LibSql) {
                 return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
             }
         }

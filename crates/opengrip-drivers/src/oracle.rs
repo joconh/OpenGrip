@@ -6,7 +6,7 @@ use opengrip_core::{
     EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SequenceInfo,
     SessionInfo, TableInfo, TableKind, TriggerInfo, quote_ident,
 };
-use opengrip_sql::analyze_sql;
+use opengrip_sql::is_read_only_sql;
 use oracledb::{Config as OracleConfig, Connection as OracleConnection, Row as OracleRow};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -472,8 +472,7 @@ impl DatabaseDriver for OracleDriver {
         }
 
         if self.read_only {
-            let analysis = analyze_sql(trimmed, EngineKind::Oracle);
-            if analysis.is_write {
+            if !is_read_only_sql(trimmed, EngineKind::Oracle) {
                 return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
             }
         }

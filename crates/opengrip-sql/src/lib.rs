@@ -5,6 +5,7 @@ pub mod explain;
 pub mod formatter;
 pub mod intel;
 pub mod params;
+mod readonly;
 pub mod refactor;
 mod tsql;
 
@@ -25,6 +26,7 @@ pub use intel::{
     extract_cte_columns, find_usages_in_sources, hover_sql, resolve_definition_at_offset,
 };
 pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
+pub use readonly::is_read_only_sql;
 pub use refactor::{
     expand_select_star, extract_subquery_to_cte, qualify_columns, rename_sql_identifier,
 };
@@ -84,14 +86,18 @@ pub fn analyze_sql(sql: &str, engine: EngineKind) -> SqlAnalysis {
     let dialect = dialect_for(engine);
     let Ok(statements) = Parser::parse_sql(dialect.as_ref(), sql) else {
         let upper = sql.trim().to_uppercase();
-        // T-SQL batches the parser cannot read (`DECLARE ...; UPDATE`, `IF ... DELETE`) must
-        // not count as reads, or manual-commit mode would run them outside a transaction.
-        let is_write = (engine == EngineKind::MsSql && !upper.is_empty())
-            || [
-                "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE",
-            ]
-            .iter()
-            .any(|kw| upper.starts_with(kw));
+        // What the parser cannot read (PL/SQL blocks, `DECLARE ...; UPDATE`) must not count
+        // as a read, or manual-commit mode would run it outside a transaction.
+        let is_write = !upper.is_empty()
+            && match engine {
+                // Not SQL: go by the leading word.
+                EngineKind::Redis | EngineKind::MongoDb => [
+                    "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE",
+                ]
+                .iter()
+                .any(|kw| upper.starts_with(kw)),
+                _ => has_executable_sql(sql) && !is_read_only_sql(sql, engine),
+            };
         return SqlAnalysis {
             statement_count: usize::from(!upper.is_empty()),
             is_write,

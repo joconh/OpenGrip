@@ -8,7 +8,7 @@ use opengrip_core::{
     EngineKind, ForeignKeyInfo, IndexInfo, LockInfo, QueryResult, RoleInfo, RoutineInfo,
     SchemaInfo, SessionInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident_for,
 };
-use opengrip_sql::analyze_sql;
+use opengrip_sql::is_read_only_sql;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -61,6 +61,12 @@ impl MySqlDriver {
 
         if ssl_mode == SslMode::Require {
             opts = opts.ssl_opts(Some(SslOpts::default()));
+        }
+
+        if config.read_only {
+            // The server enforces it too, including inside functions called from a `SELECT`.
+            // `setup` runs again whenever the pool resets a connection.
+            opts = opts.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
         }
 
         let pool = Pool::new(opts);
@@ -410,8 +416,7 @@ impl DatabaseDriver for MySqlDriver {
         }
 
         if self.read_only {
-            let analysis = analyze_sql(trimmed, EngineKind::MySql);
-            if analysis.is_write {
+            if !is_read_only_sql(trimmed, EngineKind::MySql) {
                 return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
             }
         }
@@ -874,6 +879,31 @@ mod lock_role_tests {
         let url = std::env::var("OPENGRIP_TEST_MYSQL").expect("OPENGRIP_TEST_MYSQL not set");
         let cfg = ConnectionConfig::from_mysql_uri("test", &url).unwrap();
         MySqlDriver::connect(&cfg).await.unwrap()
+    }
+
+    /// The server must refuse writes even if the client-side check is bypassed.
+    #[tokio::test]
+    #[ignore]
+    async fn mysql_read_only_is_enforced_by_the_server() {
+        let url = std::env::var("OPENGRIP_TEST_MYSQL").expect("OPENGRIP_TEST_MYSQL not set");
+        let mut cfg = ConnectionConfig::from_mysql_uri("test", &url).unwrap();
+        cfg.read_only = true;
+        let drv = MySqlDriver::connect(&cfg).await.unwrap();
+        // Twice, so the second use gets a connection the pool has reset.
+        for _ in 0..2 {
+            let mut conn = drv.pool.get_conn().await.unwrap();
+            let write = conn.query_drop("CREATE DATABASE og_read_only_test").await;
+            let error = write.unwrap_err().to_string();
+            assert!(error.to_ascii_uppercase().contains("READ ONLY"), "{error}");
+        }
+        assert!(drv.execute_query("SELECT 1", 1).await.is_ok());
+        assert!(drv.execute_query("SHOW DATABASES", 100).await.is_ok());
+        assert!(matches!(
+            drv.execute_query("SET SESSION TRANSACTION READ WRITE", 1)
+                .await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(drv.load_schema().await.is_ok());
     }
 
     #[tokio::test]

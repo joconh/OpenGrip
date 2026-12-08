@@ -2,18 +2,18 @@
 
 use crate::{dialect_for, has_executable_sql};
 use opengrip_core::EngineKind;
-use sqlparser::ast::{SetExpr, Statement};
+use sqlparser::ast::Statement;
 use sqlparser::parser::Parser;
 use std::ops::Range;
 
 #[derive(Default)]
-struct Scan {
+pub(crate) struct Scan {
     /// Byte offset just past each `;` outside strings, identifiers and comments.
-    semicolons: Vec<usize>,
+    pub(crate) semicolons: Vec<usize>,
     /// Each `GO` separator line, including its newline.
     separators: Vec<Range<usize>>,
     /// Upper-cased bare words with their offsets.
-    words: Vec<(usize, String)>,
+    pub(crate) words: Vec<(usize, String)>,
 }
 
 /// Whether `line` is a `GO [count]` batch separator, as understood by SSMS and `sqlcmd`.
@@ -27,6 +27,11 @@ pub(crate) fn is_go_line(line: &str) -> bool {
             .next()
             .is_none_or(|count| count.parse::<u32>().is_ok())
         && parts.next().is_none()
+}
+
+/// Bare words and semicolons of `sql`, skipping strings, quoted identifiers and comments.
+pub(crate) fn scan_words(sql: &str) -> Scan {
+    scan(sql)
 }
 
 fn scan(sql: &str) -> Scan {
@@ -68,7 +73,7 @@ fn scan(sql: &str) -> Scan {
         } else if b == b'-' && next == Some(b'-') {
             i = sql[i..].find('\n').map_or(sql.len(), |n| i + n);
             continue;
-        } else if b == b'\'' || b == b'"' {
+        } else if b == b'\'' || b == b'"' || b == b'`' {
             quote = Some(b);
         } else if b == b'[' {
             quote = Some(b']');
@@ -148,59 +153,10 @@ pub(crate) fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-/// Whether a batch only reads. SQL Server has no read-only session mode, so this fails closed:
-/// anything that does not parse as plain queries is treated as a write.
+/// [`crate::is_read_only_sql`] for T-SQL. SQL Server has no read-only session mode, so this is
+/// the only guard there.
 pub fn is_read_only_tsql(sql: &str) -> bool {
-    fn reads(body: &SetExpr) -> bool {
-        match body {
-            SetExpr::Select(select) => select.into.is_none(),
-            SetExpr::Query(query) => reads_query(query),
-            SetExpr::SetOperation { left, right, .. } => reads(left) && reads(right),
-            SetExpr::Values(_) => true,
-            _ => false,
-        }
-    }
-    fn reads_query(query: &sqlparser::ast::Query) -> bool {
-        query
-            .with
-            .as_ref()
-            .is_none_or(|with| with.cte_tables.iter().all(|cte| reads_query(&cte.query)))
-            && reads(&query.body)
-    }
-    // `EXEC` and friends must not slip through as, say, a column alias.
-    let has_write_word = scan(sql).words.iter().any(|(_, word)| {
-        matches!(
-            word.as_str(),
-            "INSERT"
-                | "UPDATE"
-                | "DELETE"
-                | "MERGE"
-                | "DROP"
-                | "ALTER"
-                | "CREATE"
-                | "TRUNCATE"
-                | "EXEC"
-                | "EXECUTE"
-                | "INTO"
-                | "GRANT"
-                | "REVOKE"
-                | "DENY"
-                | "BACKUP"
-                | "RESTORE"
-                | "KILL"
-                | "SHUTDOWN"
-                | "DBCC"
-        )
-    });
-    if has_write_word {
-        return false;
-    }
-    Parser::parse_sql(dialect_for(EngineKind::MsSql).as_ref(), sql).is_ok_and(|statements| {
-        !statements.is_empty()
-            && statements
-                .iter()
-                .all(|stmt| matches!(stmt, Statement::Query(query) if reads_query(query)))
-    })
+    crate::is_read_only_sql(sql, EngineKind::MsSql)
 }
 
 /// Whether `sql` is exactly one `INSERT`, `UPDATE` or `DELETE` that returns no rows, so it can be
