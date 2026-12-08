@@ -734,8 +734,22 @@ async fn run_mysql_query(
         })
         .collect();
 
-    let raw_rows: Vec<Row> = result
-        .collect()
+    // Decode row by row so memory is bounded by `max_rows`, not by the size of the result.
+    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    let mut truncated = false;
+    result
+        .for_each(|row: Row| {
+            if rows.len() < max_rows {
+                rows.push(
+                    row.unwrap_raw()
+                        .into_iter()
+                        .map(|v| v.map(decode_mysql_value).unwrap_or(CellValue::Null))
+                        .collect(),
+                );
+            } else {
+                truncated = true;
+            }
+        })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
@@ -749,18 +763,6 @@ async fn run_mysql_query(
     if warn_count > 0 && !trimmed.to_ascii_uppercase().starts_with("SHOW WARNINGS") {
         messages.extend(collect_mysql_warnings(conn, live_subscribers).await);
     }
-
-    let truncated = raw_rows.len() > max_rows;
-    let rows: Vec<Vec<CellValue>> = raw_rows
-        .into_iter()
-        .take(max_rows)
-        .map(|row| {
-            let vals = row.unwrap_raw();
-            vals.into_iter()
-                .map(|v| v.map(decode_mysql_value).unwrap_or(CellValue::Null))
-                .collect()
-        })
-        .collect();
 
     Ok(QueryResult {
         columns,

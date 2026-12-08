@@ -1,6 +1,7 @@
 use crate::ssh::SshTunnel;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use futures_util::TryStreamExt;
 use opengrip_core::{
     CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
     DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo,
@@ -9,6 +10,7 @@ use opengrip_core::{
 use opengrip_sql::analyze_sql;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -1043,20 +1045,28 @@ impl DatabaseDriver for PostgresDriver {
             })
             .collect();
 
-        let pg_rows = client.query(&stmt, &[]).await.map_err(map_pg_err)?;
+        // Stream so memory is bounded by `max_rows`, not by the size of the result. Rows past
+        // the limit are still read: an error can arrive after them.
+        let stream = client
+            .query_raw(&stmt, std::iter::empty::<i32>())
+            .await
+            .map_err(map_pg_err)?;
+        let mut stream = pin!(stream);
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = stream.try_next().await.map_err(map_pg_err)? {
+            if rows.len() < max_rows {
+                rows.push(
+                    (0..columns.len())
+                        .map(|idx| decode_pg_cell(&row, idx))
+                        .collect(),
+                );
+            } else {
+                truncated = true;
+            }
+        }
         tokio::task::yield_now().await;
         let messages = self.drain_notices();
-
-        let truncated = pg_rows.len() > max_rows;
-        let rows: Vec<Vec<CellValue>> = pg_rows
-            .iter()
-            .take(max_rows)
-            .map(|row| {
-                (0..columns.len())
-                    .map(|idx| decode_pg_cell(row, idx))
-                    .collect()
-            })
-            .collect();
 
         Ok(QueryResult {
             columns,
