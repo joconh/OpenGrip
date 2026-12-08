@@ -1,0 +1,3810 @@
+use super::*;
+
+impl OpenGripWorkspace {
+    pub(super) fn persist_active_connection_id(&self) {
+        let _ = self.store.set_setting(
+            LAST_ACTIVE_CONNECTION_KEY,
+            &self.active_connection_id.to_string(),
+        );
+    }
+
+    pub(super) fn format_elapsed_secs(started: Option<std::time::Instant>) -> String {
+        let secs = started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+        format!("{secs:.1}s")
+    }
+
+    pub(super) fn ensure_conn_timer_running(&mut self, cx: &mut Context<Self>) {
+        if self.conn_timer_running {
+            return;
+        }
+        self.conn_timer_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        let active = ws.is_connecting
+                            || ws.is_switching_database
+                            || ws.is_testing_connection;
+                        if active {
+                            cx.notify();
+                        } else {
+                            ws.conn_timer_running = false;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn start_conn_op(
+        &mut self,
+        label: impl Into<String>,
+        abort: tokio::task::AbortHandle,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if let Some(prev) = self.conn_op_abort.take() {
+            prev.abort();
+        }
+        self.conn_op_generation = self.conn_op_generation.wrapping_add(1);
+        self.conn_op_started_at = Some(std::time::Instant::now());
+        self.conn_op_abort = Some(abort);
+        self.conn_op_label = Some(label.into());
+        self.ensure_conn_timer_running(cx);
+        self.conn_op_generation
+    }
+
+    pub(super) fn finish_conn_op(&mut self, op_gen: u64) -> Option<u64> {
+        if self.conn_op_generation != op_gen {
+            return None;
+        }
+        self.conn_op_abort = None;
+        self.conn_op_label = None;
+        let ms = self
+            .conn_op_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        self.is_connecting = false;
+        self.connecting_connection_id = None;
+        self.is_switching_database = false;
+        self.switching_database_name = None;
+        Some(ms)
+    }
+
+    pub(super) fn cancel_active_conn_op(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.conn_op_abort.take() {
+            abort.abort();
+        }
+        self.conn_op_generation = self.conn_op_generation.wrapping_add(1);
+        let ms = self
+            .conn_op_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let label = self
+            .conn_op_label
+            .take()
+            .unwrap_or_else(|| "CONNECT / SWITCH DATABASE".to_string());
+        self.is_connecting = false;
+        self.connecting_connection_id = None;
+        self.is_switching_database = false;
+        self.switching_database_name = None;
+        self.is_loading_schema = false;
+        for tab in &mut self.tabs {
+            if tab.is_running && tab.active_cancel.is_none() {
+                tab.is_running = false;
+            }
+        }
+        if self.show_connect_modal {
+            self.connect_error = Some("Connection cancelled by user.".to_string());
+        }
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            label,
+            ms,
+            None,
+            Some("Cancelled by user".to_string()),
+        );
+        self.status_notice = Some(format!("Cancelled after {:.1}s", ms as f32 / 1000.0));
+        cx.notify();
+    }
+
+    pub(super) fn start_test_conn_op(
+        &mut self,
+        abort: tokio::task::AbortHandle,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if let Some(prev) = self.test_conn_abort.take() {
+            prev.abort();
+        }
+        self.test_conn_generation = self.test_conn_generation.wrapping_add(1);
+        self.test_conn_started_at = Some(std::time::Instant::now());
+        self.test_conn_abort = Some(abort);
+        self.is_testing_connection = true;
+        self.ensure_conn_timer_running(cx);
+        self.test_conn_generation
+    }
+
+    pub(super) fn finish_test_conn_op(&mut self, op_gen: u64) -> Option<u64> {
+        if self.test_conn_generation != op_gen {
+            return None;
+        }
+        self.test_conn_abort = None;
+        self.is_testing_connection = false;
+        let ms = self
+            .test_conn_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        Some(ms)
+    }
+
+    pub(super) fn cancel_test_connection(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.test_conn_abort.take() {
+            abort.abort();
+        }
+        self.test_conn_generation = self.test_conn_generation.wrapping_add(1);
+        let ms = self
+            .test_conn_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        self.is_testing_connection = false;
+        self.connect_test_result = Some(Err(format!(
+            "Connection test cancelled after {:.1}s",
+            ms as f32 / 1000.0
+        )));
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            "TEST CONNECTION".to_string(),
+            ms,
+            None,
+            Some("Cancelled by user".to_string()),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn connection_by_id(&self, id: Uuid) -> Option<&ConnectionEntry> {
+        self.connections.iter().find(|c| c.config.id == id)
+    }
+
+    pub(super) fn active_entry(&self) -> Option<&ConnectionEntry> {
+        self.connection_by_id(self.active_connection_id)
+    }
+
+    pub(super) fn active_driver(&self) -> Option<Arc<dyn DatabaseDriver>> {
+        self.active_entry().and_then(|c| c.driver.clone())
+    }
+
+    pub(super) fn active_engine(&self) -> EngineKind {
+        self.active_entry()
+            .map(|c| c.config.engine())
+            .unwrap_or(EngineKind::Sqlite)
+    }
+
+    pub(super) fn switch_connection(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
+
+        // Save outgoing connection's active database/schema selection before switching.
+        let prev_id = self.active_connection_id;
+        if let Some(prev) = self.connections.iter_mut().find(|c| c.config.id == prev_id) {
+            if !self.databases.is_empty() {
+                prev.cached_databases = self.databases.clone();
+            }
+            if self.active_database.is_some() {
+                prev.cached_active_database = self.active_database.clone();
+            }
+            if self.active_schema.is_some() {
+                prev.cached_active_schema = self.active_schema.clone();
+            }
+        }
+
+        self.active_connection_id = id;
+        self.persist_active_connection_id();
+        if let Ok(mut guard) = self.shared_engine.write() {
+            *guard = entry.config.engine();
+        }
+        self.ensure_active_tab_for_connection(id, window, cx);
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.refresh(cx);
+        });
+        self.schema_dropdown_pos = None;
+        self.database_dropdown_pos = None;
+        self.connection_dropdown_pos = None;
+        self.expanded_tables.clear();
+        self.selected_table = None;
+
+        let is_connected = entry.driver.is_some();
+        let mut resolved_active_db = entry.cached_active_database.clone();
+        let cached_schemas = resolved_active_db
+            .as_deref()
+            .and_then(|k| entry.cached_schemas_by_db.get(k))
+            .or_else(|| entry.cached_schemas_by_db.get(""))
+            .or_else(|| {
+                entry.cached_schemas_by_db.iter().next().map(|(k, v)| {
+                    if resolved_active_db.is_none() && !k.is_empty() {
+                        resolved_active_db = Some(k.clone());
+                    }
+                    v
+                })
+            })
+            .cloned();
+
+        if cached_schemas.is_some() || !entry.cached_databases.is_empty() {
+            self.databases = entry.cached_databases.clone();
+            self.active_database = resolved_active_db;
+            self.schemas = cached_schemas.unwrap_or_default();
+            self.active_schema = entry.cached_active_schema.clone().or_else(|| {
+                self.schemas
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case("public"))
+                    .or_else(|| self.schemas.first())
+                    .map(|s| s.name.clone())
+            });
+            if let Some(ref db_name) = self.active_database {
+                self.expanded_tables.insert(format!("db:{db_name}"));
+            }
+            if let Some(focus_schema) = self
+                .active_schema
+                .clone()
+                .or_else(|| self.schemas.first().map(|s| s.name.clone()))
+            {
+                self.expanded_tables
+                    .insert(format!("schema:{focus_schema}"));
+                self.expanded_tables
+                    .insert(format!("folder:{focus_schema}:tables"));
+            }
+            self.sync_shared_schemas();
+            let active_id = self.active_tab().id;
+            self.refresh_tab_diagnostics(active_id, cx);
+            self.status_notice = Some(if is_connected {
+                format!("Switched to {} (cached)", entry.config.name)
+            } else {
+                format!(
+                    "Selected {} (offline — loaded from cache)",
+                    entry.config.name
+                )
+            });
+        } else {
+            self.schemas.clear();
+            self.active_schema = None;
+            self.databases.clear();
+            self.active_database = None;
+            self.sync_shared_schemas();
+            let active_id = self.active_tab().id;
+            self.refresh_tab_diagnostics(active_id, cx);
+            if is_connected {
+                self.status_notice = Some(format!("Switched to {}", entry.config.name));
+                self.refresh_schema(cx);
+            } else {
+                self.status_notice = Some(format!(
+                    "Selected {} (offline — click Connect or Refresh to load schemas)",
+                    entry.config.name
+                ));
+            }
+        }
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            format!(
+                "USE CONNECTION {} ({})",
+                entry.config.name,
+                if is_connected { "connected" } else { "offline" }
+            ),
+            0,
+            None,
+            None,
+        );
+        self.reload_history(cx);
+        cx.notify();
+    }
+
+    pub(super) fn connect_and_refresh_active_connection(&mut self, cx: &mut Context<Self>) {
+        let target_id = self.active_connection_id;
+        let _ = self.store.clear_connection_metadata_cache(target_id);
+        if let Some(entry) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.config.id == target_id)
+        {
+            entry.clear_schema_cache();
+        }
+        self.ensure_connection_hydrated(target_id);
+        let Some(entry) = self.connection_by_id(target_id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            if let Ok(driver) = opengrip_drivers::connect_demo() {
+                if let Some(slot) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.config.id == target_id)
+                {
+                    slot.driver = Some(driver);
+                }
+                self.refresh_schema(cx);
+            }
+            return;
+        }
+        let cfg = entry.config.clone();
+        let name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
+        self.is_connecting = true;
+        self.connecting_connection_id = Some(target_id);
+        self.is_loading_schema = true;
+        self.status_notice = Some(format!("Connecting & refreshing {name}..."));
+
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
+            let driver = opengrip_drivers::connect(&cfg).await?;
+            driver.test_connection().await?;
+            let schemas = driver.load_schema().await?;
+            let databases = driver.list_databases().await.unwrap_or_default();
+            let current_db = driver.current_database();
+            Ok::<_, opengrip_core::DbError>((driver, schemas, databases, current_db))
+        });
+        let op_gen = self.start_conn_op(
+            format!("CONNECT & REFRESH {name} ({engine_name})"),
+            abort,
+            cx,
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_conn_op(op_gen);
+                    ws.is_loading_schema = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
+                ws.is_loading_schema = false;
+                match outcome {
+                    Ok((driver, schemas, databases, current_db)) => {
+                        let engine = driver.engine();
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT & REFRESH {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
+                        if let Some(slot) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            slot.driver = Some(driver);
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
+                            slot.cached_databases = databases.clone();
+                            slot.cached_active_database = current_db.clone();
+                            let db_key = current_db.clone().unwrap_or_default();
+                            slot.cached_schemas_by_db.insert(db_key, schemas.clone());
+                        }
+                        if ws.active_connection_id == target_id {
+                            if let Ok(mut guard) = ws.shared_engine.write() {
+                                *guard = engine;
+                            }
+                            ws.databases = databases;
+                            ws.active_database = current_db.clone();
+                            ws.schemas = schemas;
+                            ws.selected_table = None;
+                            ws.expanded_tables.clear();
+                            if let Some(ref db_name) = current_db {
+                                ws.expanded_tables.insert(format!("db:{db_name}"));
+                            }
+                            ws.active_schema = ws
+                                .schemas
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case("public"))
+                                .or_else(|| ws.schemas.first())
+                                .map(|s| s.name.clone());
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                            {
+                                slot.cached_active_schema = ws.active_schema.clone();
+                            }
+                            if let Some(ref focus_schema) = ws.active_schema {
+                                ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                                ws.expanded_tables
+                                    .insert(format!("folder:{focus_schema}:tables"));
+                            }
+                            ws.sync_shared_schemas();
+                            let active_id = ws.active_tab().id;
+                            ws.refresh_tab_diagnostics(active_id, cx);
+                            ws.status_notice = Some(format!("Connected & refreshed {name}"));
+                        }
+                        ws.persist_connection_metadata_cache(target_id);
+                    }
+                    Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT & REFRESH {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        ws.active_tab_mut().last_error =
+                            Some(format!("Failed to connect to {name}: {err}"));
+                        ws.status_notice = Some(format!("Connection failed ({name})"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn persist_connection_metadata_cache(&self, conn_id: Uuid) {
+        let Some(entry) = self.connection_by_id(conn_id) else {
+            return;
+        };
+        if entry.is_demo {
+            return;
+        }
+        let cache = CachedConnectionMetadata {
+            databases: entry.cached_databases.clone(),
+            active_database: entry.cached_active_database.clone(),
+            schemas_by_db: entry.cached_schemas_by_db.clone(),
+            active_schema: entry.cached_active_schema.clone(),
+        };
+        let _ = self.store.save_connection_metadata_cache(conn_id, &cache);
+    }
+
+    pub(super) fn refresh_connection_metadata(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            entry.clear_schema_cache();
+        }
+        let _ = self.store.clear_connection_metadata_cache(id);
+        let is_connected = self
+            .connection_by_id(id)
+            .is_some_and(|e| e.driver.is_some());
+        if !is_connected {
+            self.reconnect_connection(id, window, cx);
+            return;
+        }
+        if self.active_connection_id != id {
+            self.switch_connection(id, window, cx);
+        } else {
+            self.status_notice = Some("Refreshing databases & schemas...".to_string());
+            self.refresh_schema(cx);
+        }
+    }
+
+    pub(super) fn reconnect_active_connection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reconnect_connection(self.active_connection_id, window, cx);
+    }
+
+    pub(super) fn reconnect_connection(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.store.clear_connection_metadata_cache(id);
+        if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) {
+            entry.in_transaction = false;
+            entry.uncommitted_changes = 0;
+            entry.clear_schema_cache();
+            if entry.is_demo {
+                if let Ok(driver) = opengrip_drivers::connect_demo() {
+                    entry.driver = Some(driver);
+                    self.active_connection_id = id;
+                    self.ensure_active_tab_for_connection(id, window, cx);
+                    self.active_tab().editor_state.update(cx, |ed, cx| {
+                        ed.refresh(cx);
+                    });
+                    self.status_notice = Some("Reset built-in Demo SQLite database".to_string());
+                    self.refresh_schema(cx);
+                    self.reload_history(cx);
+                    cx.notify();
+                }
+                return;
+            }
+            entry.driver = None;
+        }
+        self.connect_existing_entry(id, window, cx);
+    }
+
+    pub(super) fn disconnect_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let is_active = self.active_connection_id == id;
+        let saved_dbs = if is_active && !self.databases.is_empty() {
+            Some(self.databases.clone())
+        } else {
+            None
+        };
+        let saved_active_db = if is_active {
+            self.active_database.clone()
+        } else {
+            None
+        };
+        let saved_active_schema = if is_active {
+            self.active_schema.clone()
+        } else {
+            None
+        };
+
+        let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == id) else {
+            return;
+        };
+        let name = entry.config.name.clone();
+        if let Some(dbs) = saved_dbs {
+            entry.cached_databases = dbs;
+        }
+        if saved_active_db.is_some() {
+            entry.cached_active_database = saved_active_db;
+        }
+        if saved_active_schema.is_some() {
+            entry.cached_active_schema = saved_active_schema;
+        }
+        entry.driver = None;
+        entry.in_transaction = false;
+        entry.uncommitted_changes = 0;
+
+        for tab in &mut self.tabs {
+            if tab.connection_id == id {
+                if let Some(cancel) = tab.active_cancel.take() {
+                    cancel.cancel();
+                }
+                tab.is_running = false;
+                tab.running_query = None;
+            }
+        }
+
+        if is_active {
+            self.schema_dropdown_pos = None;
+            self.is_loading_schema = false;
+            self.is_switching_database = false;
+            self.switching_database_name = None;
+            self.database_dropdown_pos = None;
+        }
+
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            format!("DISCONNECT {name}"),
+            0,
+            None,
+            None,
+        );
+        self.status_notice = Some(format!(
+            "Disconnected from {name} (offline — showing cache)"
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn ensure_connection_hydrated(&mut self, id: Uuid) {
+        if let Some(entry) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.config.id == id && !c.is_demo)
+        {
+            let _ = self.store.hydrate_connection_secrets(&mut entry.config);
+        }
+    }
+
+    pub(super) fn connect_existing_entry(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_connection_hydrated(id);
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            if let Ok(driver) = opengrip_drivers::connect_demo() {
+                if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == id) {
+                    slot.driver = Some(driver);
+                    slot.in_transaction = false;
+                    slot.uncommitted_changes = 0;
+                }
+                self.switch_connection(id, window, cx);
+            }
+            return;
+        }
+        let cfg = entry.config.clone();
+        let name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
+        let desired_db = if self.active_connection_id == id {
+            self.active_database.clone()
+        } else {
+            None
+        }
+        .or_else(|| entry.cached_active_database.clone());
+        self.is_connecting = true;
+        self.connecting_connection_id = Some(id);
+        self.status_notice = Some(format!("Connecting to {name}..."));
+
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
+            let driver = opengrip_drivers::connect(&cfg).await?;
+            driver.test_connection().await?;
+            if let Some(ref db) = desired_db {
+                if driver.current_database().as_deref() != Some(db.as_str()) {
+                    let _ = driver.switch_database(db).await;
+                }
+            }
+            Ok::<_, opengrip_core::DbError>(driver)
+        });
+        let op_gen = self.start_conn_op(format!("CONNECT {name} ({engine_name})"), abort, cx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_conn_op(op_gen);
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
+                match outcome {
+                    Ok(driver) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
+                        let driver_db = driver.current_database();
+                        let engine = driver.engine();
+                        let mut restored_cache: Option<(
+                            Vec<String>,
+                            Option<String>,
+                            Vec<SchemaInfo>,
+                            Option<String>,
+                        )> = None;
+                        if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == id) {
+                            slot.driver = Some(driver);
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
+                            let candidate_key = driver_db
+                                .clone()
+                                .or_else(|| slot.cached_active_database.clone())
+                                .unwrap_or_default();
+                            if let Some(schemas) = slot
+                                .cached_schemas_by_db
+                                .get(&candidate_key)
+                                .or_else(|| {
+                                    slot.cached_active_database
+                                        .as_deref()
+                                        .and_then(|k| slot.cached_schemas_by_db.get(k))
+                                })
+                                .or_else(|| slot.cached_schemas_by_db.get(""))
+                                .cloned()
+                            {
+                                restored_cache = Some((
+                                    slot.cached_databases.clone(),
+                                    driver_db.or_else(|| slot.cached_active_database.clone()),
+                                    schemas,
+                                    slot.cached_active_schema.clone(),
+                                ));
+                            }
+                        }
+                        ws.active_connection_id = id;
+                        ws.persist_active_connection_id();
+                        if let Ok(mut guard) = ws.shared_engine.write() {
+                            *guard = engine;
+                        }
+                        ws.ensure_active_tab_for_connection(id, window, cx);
+                        ws.expanded_tables.clear();
+                        ws.selected_table = None;
+                        ws.active_tab_mut().last_error = None;
+                        if let Some((dbs, active_db, schemas, active_schema)) = restored_cache {
+                            ws.databases = dbs;
+                            ws.active_database = active_db.clone();
+                            ws.schemas = schemas;
+                            ws.active_schema = active_schema.or_else(|| {
+                                ws.schemas
+                                    .iter()
+                                    .find(|s| s.name.eq_ignore_ascii_case("public"))
+                                    .or_else(|| ws.schemas.first())
+                                    .map(|s| s.name.clone())
+                            });
+                            if let Some(ref db_name) = active_db {
+                                ws.expanded_tables.insert(format!("db:{db_name}"));
+                            }
+                            if let Some(focus_schema) = ws
+                                .active_schema
+                                .clone()
+                                .or_else(|| ws.schemas.first().map(|s| s.name.clone()))
+                            {
+                                ws.expanded_tables.insert(format!("schema:{focus_schema}"));
+                                ws.expanded_tables
+                                    .insert(format!("folder:{focus_schema}:tables"));
+                            }
+                            ws.sync_shared_schemas();
+                            let active_id = ws.active_tab().id;
+                            ws.refresh_tab_diagnostics(active_id, cx);
+                            ws.status_notice =
+                                Some(format!("Connected to {name} (loaded from cache)"));
+                        } else {
+                            ws.schemas.clear();
+                            ws.databases.clear();
+                            ws.active_database = None;
+                            ws.active_schema = None;
+                            ws.status_notice = Some(format!("Connected to {name}"));
+                            ws.refresh_schema(cx);
+                        }
+                        ws.reload_history(cx);
+                    }
+                    Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        let err_msg = format!("Connection failed: {err}");
+                        ws.active_tab_mut().last_error =
+                            Some(format!("Failed to connect to {name}: {err}"));
+                        ws.status_notice = Some(format!("Connection failed ({name})"));
+                        ws.open_edit_connection_modal(id, window, cx);
+                        ws.connect_error = Some(err_msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn delete_saved_connection(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .connections
+            .iter()
+            .find(|c| c.config.id == id)
+            .is_some_and(|e| e.is_demo)
+        {
+            return;
+        }
+        let _ = self.store.delete_connection(id);
+        let _ = self.store.clear_connection_metadata_cache(id);
+        self.connections.retain(|c| c.config.id != id);
+        for tab in &mut self.tabs {
+            if tab.connection_id == id {
+                if let Some(cancel) = tab.active_cancel.take() {
+                    cancel.cancel();
+                }
+            }
+        }
+        self.tabs.retain(|t| t.connection_id != id);
+        self.active_tab_by_conn.remove(&id);
+        self.next_console_by_conn.remove(&id);
+
+        if self.active_connection_id == id {
+            if let Some(first_id) = self.connections.first().map(|c| c.config.id) {
+                self.switch_connection(first_id, window, cx);
+            }
+        } else {
+            self.ensure_active_tab_for_connection(self.active_connection_id, window, cx);
+        }
+        self.status_notice = Some("Removed saved connection & Keychain entry".to_string());
+        cx.notify();
+    }
+
+    pub(super) fn apply_structured_fields_to_inputs(
+        &mut self,
+        fields: &StructuredConnectionFields,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_host_input.update(cx, |inp, cx| {
+            inp.set_value(fields.host.clone(), window, cx);
+        });
+        self.connect_port_input.update(cx, |inp, cx| {
+            inp.set_value(fields.port.clone(), window, cx);
+        });
+        self.connect_db_input.update(cx, |inp, cx| {
+            inp.set_value(fields.database.clone(), window, cx);
+        });
+        self.connect_user_input.update(cx, |inp, cx| {
+            inp.set_value(fields.user.clone(), window, cx);
+        });
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_value(fields.password.clone(), window, cx);
+        });
+    }
+
+    pub(super) fn sync_url_from_structured_fields(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connect_syncing_fields {
+            return;
+        }
+        let eng = self.connect_engine.to_engine_kind();
+        if eng.is_file_based() {
+            return;
+        }
+        let existing_url = self.connect_uri_input.read(cx).value().to_string();
+        let use_https = existing_url.trim().starts_with("https://");
+        let fields = StructuredConnectionFields {
+            host: self.connect_host_input.read(cx).value().to_string(),
+            port: self.connect_port_input.read(cx).value().to_string(),
+            database: self.connect_db_input.read(cx).value().to_string(),
+            user: self.connect_user_input.read(cx).value().to_string(),
+            password: self.connect_password_input.read(cx).value().to_string(),
+            use_https,
+        };
+        let new_url = if self.connect_url_show_secret {
+            fields.to_url(eng)
+        } else {
+            fields.to_redacted_url(eng)
+        };
+        self.connect_syncing_fields = true;
+        self.connect_uri_input.update(cx, |inp, cx| {
+            inp.set_value(new_url, window, cx);
+        });
+        self.connect_syncing_fields = false;
+    }
+
+    pub(super) fn sync_structured_fields_from_url(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connect_syncing_fields {
+            return;
+        }
+        let eng = self.connect_engine.to_engine_kind();
+        if eng.is_file_based() {
+            return;
+        }
+        let url = self.connect_uri_input.read(cx).value().to_string();
+        if let Some(mut fields) = StructuredConnectionFields::from_url(eng, &url) {
+            let extracted_secret = !fields.password.is_empty();
+            if !extracted_secret {
+                // Keep the password from the masked Password input when editing a redacted URL.
+                fields.password = self.connect_password_input.read(cx).value().to_string();
+            }
+            self.connect_syncing_fields = true;
+            self.apply_structured_fields_to_inputs(&fields, window, cx);
+            if extracted_secret && !self.connect_url_show_secret {
+                let redacted = fields.to_redacted_url(eng);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(redacted, window, cx);
+                });
+            }
+            self.connect_syncing_fields = false;
+        }
+    }
+
+    pub(super) fn switch_connect_engine(
+        &mut self,
+        engine: ConnectFormEngine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_engine = engine;
+        self.connect_error = None;
+        self.connect_syncing_fields = true;
+        let kind = engine.to_engine_kind();
+        let defaults = StructuredConnectionFields::defaults_for(kind);
+        self.apply_structured_fields_to_inputs(&defaults, window, cx);
+        match engine {
+            ConnectFormEngine::Postgres => {
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local Postgres", window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
+            ConnectFormEngine::MySql => {
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local MySQL", window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
+            ConnectFormEngine::Oracle => {
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local Oracle", window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
+            ConnectFormEngine::ClickHouse => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local ClickHouse", window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
+            ConnectFormEngine::LibSql => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Turso LibSQL", window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
+            ConnectFormEngine::MsSql
+            | ConnectFormEngine::Snowflake
+            | ConnectFormEngine::BigQuery
+            | ConnectFormEngine::Redis
+            | ConnectFormEngine::MongoDb => {
+                self.connect_use_ssh = false;
+                let default_name = engine.label();
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value(default_name, window, cx);
+                });
+                let url = defaults.to_url(kind);
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(url, window, cx);
+                });
+            }
+            ConnectFormEngine::DuckDb => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("DuckDB Analytics", window, cx);
+                });
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(":memory:", window, cx);
+                });
+            }
+            ConnectFormEngine::Sqlite => {
+                self.connect_use_ssh = false;
+                self.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value("Local SQLite", window, cx);
+                });
+                self.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value("/tmp/opengrip.sqlite", window, cx);
+                });
+            }
+        }
+        self.connect_syncing_fields = false;
+        cx.notify();
+    }
+
+    pub(super) fn browse_local_db_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_duck = self.connect_engine == ConnectFormEngine::DuckDb;
+        let prompt = if is_duck {
+            "Select DuckDB Database"
+        } else {
+            "Select SQLite Database"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let file_stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| if is_duck { "DuckDB" } else { "SQLite DB" }.to_string());
+            let path_str = path.display().to_string();
+
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.connect_name_input.update(cx, |inp, cx| {
+                    inp.set_value(file_stem, window, cx);
+                });
+                ws.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(path_str, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn browse_ssh_key_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select SSH Private Key".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = path.display().to_string();
+
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.connect_ssh_key_input.update(cx, |inp, cx| {
+                    inp.set_value(path_str, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_analytics_file_with_duckdb(
+        &mut self,
+        path: &std::path::Path,
+        reader_fn: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let escaped_path = path.display().to_string().replace('\'', "''");
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dataset".to_string());
+        let sql = format!(
+            "-- Instant DuckDB local analytics on {file_name}\nSELECT * FROM {reader_fn}('{escaped_path}') LIMIT 200;"
+        );
+
+        let existing_duck = self
+            .connections
+            .iter()
+            .find(|c| c.config.engine() == EngineKind::DuckDb && c.driver.is_some())
+            .map(|c| c.config.id);
+
+        let duck_id = if let Some(id) = existing_duck {
+            id
+        } else {
+            let cfg = ConnectionConfig::duckdb_memory("DuckDB Analytics");
+            let id = cfg.id;
+            match opengrip_drivers::DuckDbDriver::connect(&cfg) {
+                Ok(driver) => {
+                    self.connections.push(ConnectionEntry {
+                        config: cfg,
+                        driver: Some(Arc::new(driver)),
+                        is_demo: false,
+                        auto_commit: true,
+                        in_transaction: false,
+                        uncommitted_changes: 0,
+                        cached_databases: Vec::new(),
+                        cached_active_database: None,
+                        cached_schemas_by_db: HashMap::new(),
+                        cached_active_schema: None,
+                    });
+                    id
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("DuckDB init failed: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        self.active_connection_id = duck_id;
+        let tab = QueryTab::new(
+            file_name,
+            TabKind::Console,
+            duck_id,
+            sql.clone(),
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        let tab_id = tab.id;
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(duck_id, tab_id);
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.refresh_schema(cx);
+        self.execute_statements_in_active_tab(vec![sql], cx);
+    }
+
+    pub(super) fn open_external_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if ext == "sql" {
+            self.open_script_tab(path.to_path_buf(), window, cx);
+            return;
+        }
+
+        if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db" | "db3") {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "SQLite DB".to_string());
+            let cfg = ConnectionConfig::sqlite_file(name, path.to_path_buf());
+            self.connect_and_add(cfg, true, window, cx);
+            return;
+        }
+
+        if matches!(ext.as_str(), "duckdb" | "ddb") {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "DuckDB".to_string());
+            let cfg = ConnectionConfig::duckdb_file(name, path.to_path_buf());
+            self.connect_and_add(cfg, true, window, cx);
+            return;
+        }
+
+        if ext == "parquet" {
+            self.open_analytics_file_with_duckdb(path, "read_parquet", window, cx);
+            return;
+        }
+        if matches!(ext.as_str(), "csv" | "tsv") {
+            self.open_analytics_file_with_duckdb(path, "read_csv_auto", window, cx);
+            return;
+        }
+        if matches!(ext.as_str(), "json" | "jsonl" | "ndjson") {
+            self.open_analytics_file_with_duckdb(path, "read_json_auto", window, cx);
+        }
+    }
+
+    pub(super) fn handle_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(first) = paths.paths().first() {
+            self.open_external_path(first, window, cx);
+        }
+    }
+
+    pub(super) fn open_new_connection_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        self.editing_connection_id = None;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.is_testing_connection = false;
+        self.connect_read_only = false;
+        self.connect_save = true;
+        self.connect_env = EnvironmentTag::Development;
+        self.connect_ssl = SslMode::Prefer;
+        self.connect_use_ssh = false;
+        self.connect_ssh_use_agent = false;
+        self.connect_use_aws_iam = false;
+        self.connect_aws_region_input.update(cx, |inp, cx| {
+            inp.set_value("us-east-1", window, cx);
+        });
+        self.connect_aws_access_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_aws_secret_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_aws_session_token_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_url_show_secret = false;
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+        });
+        self.connect_folder_selected = None;
+        self.connect_folder_dropdown_open = false;
+        self.connect_ssh_host_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.switch_connect_engine(ConnectFormEngine::Postgres, window, cx);
+        self.connect_engine_dropdown_open = false;
+        self.show_connect_modal = true;
+        cx.notify();
+    }
+
+    pub(super) fn copy_connection_template(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            self.status_notice = Some("Built-in Demo SQLite connection cannot be copied".into());
+            cx.notify();
+            return;
+        }
+        let redacted = entry.config.redacted_for_storage();
+        let name = redacted.name.clone();
+        self.copied_connection_template = Some(redacted.clone());
+        if let Ok(json) = serde_json::to_string_pretty(&redacted) {
+            cx.write_to_clipboard(ClipboardItem::new_string(json));
+        }
+        self.status_notice = Some(format!(
+            "Copied '{name}' (password excluded) — press ⌘V in Database Explorer to paste"
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn paste_connection_template(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let template = self.copied_connection_template.clone().or_else(|| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .and_then(|txt| serde_json::from_str::<ConnectionConfig>(&txt).ok())
+        });
+        let Some(cfg) = template else {
+            self.status_notice =
+                Some("No copied connection in clipboard (select a connection and press ⌘C)".into());
+            cx.notify();
+            return;
+        };
+        self.open_new_connection_from_template(cfg, true, window, cx);
+    }
+
+    pub(super) fn open_new_connection_from_template(
+        &mut self,
+        source: ConnectionConfig,
+        append_copy_suffix: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Always strip credentials so passwords are never duplicated/pasted automatically.
+        let mut cfg = source.redacted_for_storage();
+        cfg.id = Uuid::new_v4();
+        if append_copy_suffix && !cfg.name.ends_with(" (Copy)") {
+            cfg.name = format!("{} (Copy)", cfg.name);
+        }
+
+        let engine = ConnectFormEngine::from_engine_kind(cfg.engine());
+        let ssl_mode = match &cfg.target {
+            ConnectionTarget::Postgres { ssl_mode, .. }
+            | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
+            _ => SslMode::Prefer,
+        };
+        let uri_str = cfg.redacted_connection_string();
+        let folder_str = cfg.folder.clone().unwrap_or_default();
+
+        self.close_all_modals();
+        self.editing_connection_id = None;
+        self.connect_engine = engine;
+        self.connect_engine_dropdown_open = false;
+        self.connect_read_only = cfg.read_only;
+        self.connect_save = true;
+        self.connect_env = cfg.environment;
+        self.connect_ssl = ssl_mode;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.is_testing_connection = false;
+        self.connect_url_show_secret = false;
+
+        let mut structured = StructuredConnectionFields::from_config(&cfg);
+        structured.password.clear();
+
+        self.connect_syncing_fields = true;
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+        });
+        self.connect_name_input.update(cx, |inp, cx| {
+            inp.set_value(cfg.name.clone(), window, cx);
+        });
+        self.connect_folder_selected = normalize_folder_path(Some(folder_str.as_str()));
+        self.connect_folder_dropdown_open = false;
+        self.apply_structured_fields_to_inputs(&structured, window, cx);
+        self.connect_uri_input.update(cx, |inp, cx| {
+            inp.set_value(uri_str, window, cx);
+        });
+        self.connect_syncing_fields = false;
+
+        if let Some(ssh) = cfg.ssh_tunnel {
+            self.connect_use_ssh = true;
+            let host_port = format!("{}:{}", ssh.host, ssh.port);
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value(host_port, window, cx);
+            });
+            self.connect_ssh_user_input.update(cx, |inp, cx| {
+                inp.set_value(ssh.username, window, cx);
+            });
+            match ssh.auth {
+                SshAuth::Agent => {
+                    self.connect_ssh_use_agent = true;
+                }
+                SshAuth::KeyFile { path, .. } => {
+                    self.connect_ssh_use_agent = false;
+                    self.connect_ssh_key_input.update(cx, |inp, cx| {
+                        inp.set_value(path.display().to_string(), window, cx);
+                    });
+                }
+                SshAuth::Password(_) => {
+                    self.connect_ssh_use_agent = false;
+                }
+            }
+        } else {
+            self.connect_use_ssh = false;
+            self.connect_ssh_use_agent = false;
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+
+        self.show_connect_modal = true;
+        self.connect_name_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        self.status_notice = Some(
+            "Pre-filled New Connection from copied template (password intentionally blank)".into(),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn open_edit_connection_modal(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_connection_hydrated(id);
+        let Some(entry) = self.connection_by_id(id).cloned() else {
+            return;
+        };
+        if entry.is_demo {
+            self.status_notice = Some("Built-in Demo SQLite connection cannot be edited".into());
+            cx.notify();
+            return;
+        }
+
+        let cfg = entry.config;
+        let engine = ConnectFormEngine::from_engine_kind(cfg.engine());
+        let ssl_mode = match &cfg.target {
+            ConnectionTarget::Postgres { ssl_mode, .. }
+            | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
+            _ => SslMode::Prefer,
+        };
+        let uri_str = cfg.redacted_connection_string();
+        let folder_str = cfg.folder.clone().unwrap_or_default();
+
+        self.close_all_modals();
+        self.editing_connection_id = Some(id);
+        self.connect_engine = engine;
+        self.connect_read_only = cfg.read_only;
+        self.connect_save = true;
+        self.connect_env = cfg.environment;
+        self.connect_ssl = ssl_mode;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.is_testing_connection = false;
+        self.connect_url_show_secret = false;
+
+        let structured = StructuredConnectionFields::from_config(&cfg);
+        self.connect_syncing_fields = true;
+        self.connect_password_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+        });
+        self.connect_name_input.update(cx, |inp, cx| {
+            inp.set_value(cfg.name.clone(), window, cx);
+        });
+        self.connect_folder_selected = normalize_folder_path(Some(folder_str.as_str()));
+        self.connect_folder_dropdown_open = false;
+        self.apply_structured_fields_to_inputs(&structured, window, cx);
+        self.connect_uri_input.update(cx, |inp, cx| {
+            inp.set_value(uri_str, window, cx);
+        });
+        self.connect_syncing_fields = false;
+
+        if let Some(ssh) = cfg.ssh_tunnel {
+            self.connect_use_ssh = true;
+            let host_port = format!("{}:{}", ssh.host, ssh.port);
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value(host_port, window, cx);
+            });
+            self.connect_ssh_user_input.update(cx, |inp, cx| {
+                inp.set_value(ssh.username, window, cx);
+            });
+            match ssh.auth {
+                SshAuth::Agent => {
+                    self.connect_ssh_use_agent = true;
+                }
+                SshAuth::KeyFile { path, .. } => {
+                    self.connect_ssh_use_agent = false;
+                    self.connect_ssh_key_input.update(cx, |inp, cx| {
+                        inp.set_value(path.display().to_string(), window, cx);
+                    });
+                }
+                SshAuth::Password(_) => {
+                    self.connect_ssh_use_agent = false;
+                }
+            }
+        } else {
+            self.connect_use_ssh = false;
+            self.connect_ssh_use_agent = false;
+            self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+
+        if let Some(region) = cfg
+            .enterprise_auth
+            .aws_iam_region
+            .clone()
+            .filter(|r| !r.trim().is_empty())
+        {
+            self.connect_use_aws_iam = true;
+            self.connect_aws_region_input.update(cx, |inp, cx| {
+                inp.set_value(region, window, cx);
+            });
+        } else {
+            self.connect_use_aws_iam = false;
+        }
+        self.connect_engine_dropdown_open = false;
+        self.show_connect_modal = true;
+        cx.notify();
+    }
+
+    pub(super) fn generate_aws_iam_token_in_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self.connect_host_input.read(cx).value().trim().to_string();
+        let port: u16 = self
+            .connect_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(match self.connect_engine {
+                ConnectFormEngine::MySql => 3306,
+                _ => 5432,
+            });
+        let user = self.connect_user_input.read(cx).value().trim().to_string();
+        let region = self
+            .connect_aws_region_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let ak = self
+            .connect_aws_access_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let sk = self
+            .connect_aws_secret_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let st = self
+            .connect_aws_session_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        if host.is_empty() || user.is_empty() || region.is_empty() {
+            self.connect_error = Some(
+                "Enter Host, Username, and AWS Region before generating an RDS IAM token."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        match opengrip_drivers::generate_rds_iam_auth_token_now(
+            &host,
+            port,
+            &region,
+            &user,
+            (!ak.is_empty()).then_some(ak.as_str()),
+            (!sk.is_empty()).then_some(sk.as_str()),
+            (!st.is_empty()).then_some(st.as_str()),
+        ) {
+            Ok(token) => {
+                self.connect_error = None;
+                if self.connect_ssl == SslMode::Disable {
+                    self.connect_ssl = SslMode::Require;
+                }
+                self.connect_password_input.update(cx, |inp, cx| {
+                    inp.set_value(token.clone(), window, cx);
+                });
+                self.sync_url_from_structured_fields(window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(token));
+                self.connect_test_result = Some(Ok(format!(
+                    "Generated 15-min AWS RDS IAM token for {user}@{host} ({region}) — filled into Password & copied."
+                )));
+            }
+            Err(err) => {
+                self.connect_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn build_connection_config_from_form(
+        &self,
+        cx: &App,
+    ) -> Result<ConnectionConfig, String> {
+        let name = self.connect_name_input.read(cx).value().trim().to_string();
+        let folder = self.connect_folder_selected.clone().unwrap_or_default();
+        let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
+
+        if target_str.is_empty() && self.connect_engine != ConnectFormEngine::DuckDb {
+            return Err("Please enter a connection URI or database file path.".into());
+        }
+
+        let display_name = if name.is_empty() {
+            self.connect_engine.label().to_string()
+        } else {
+            name
+        };
+
+        let mut cfg = match self.connect_engine {
+            ConnectFormEngine::Postgres => {
+                let mut c = ConnectionConfig::from_postgres_uri(display_name, &target_str)?;
+                if let ConnectionTarget::Postgres {
+                    ref mut ssl_mode, ..
+                } = c.target
+                {
+                    *ssl_mode = self.connect_ssl;
+                }
+                c
+            }
+            ConnectFormEngine::MySql => {
+                let mut c = ConnectionConfig::from_mysql_uri(display_name, &target_str)?;
+                if let ConnectionTarget::MySql {
+                    ref mut ssl_mode, ..
+                } = c.target
+                {
+                    *ssl_mode = self.connect_ssl;
+                }
+                c
+            }
+            ConnectFormEngine::Oracle => {
+                ConnectionConfig::from_oracle_uri(display_name, &target_str)?
+            }
+            ConnectFormEngine::ClickHouse => {
+                ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::LibSql => {
+                ConnectionConfig::from_libsql_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::MsSql => {
+                ConnectionConfig::from_mssql_uri(display_name, &target_str)?
+            }
+            ConnectFormEngine::Snowflake => {
+                ConnectionConfig::from_snowflake_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::BigQuery => {
+                ConnectionConfig::from_bigquery_url(display_name, &target_str)?
+            }
+            ConnectFormEngine::Redis => {
+                ConnectionConfig::from_redis_uri(display_name, &target_str)?
+            }
+            ConnectFormEngine::MongoDb => {
+                ConnectionConfig::from_mongodb_uri(display_name, &target_str)?
+            }
+            ConnectFormEngine::DuckDb => {
+                if target_str.is_empty() || target_str == ":memory:" {
+                    ConnectionConfig::duckdb_memory(display_name)
+                } else {
+                    ConnectionConfig::duckdb_file(display_name, target_str)
+                }
+            }
+            ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
+        };
+
+        if !self.connect_engine.to_engine_kind().is_file_based() {
+            let form_password = self.connect_password_input.read(cx).value().to_string();
+            cfg.set_db_password(form_password);
+        }
+
+        if let Some(existing_id) = self.editing_connection_id {
+            cfg.id = existing_id;
+        }
+        cfg.read_only = self.connect_read_only;
+        cfg.environment = self.connect_env;
+        cfg.folder = (!folder.is_empty()).then_some(folder);
+        let supports_iam = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        );
+        if supports_iam && self.connect_use_aws_iam {
+            let region = self
+                .connect_aws_region_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            cfg.enterprise_auth.aws_iam_region = (!region.is_empty()).then_some(region);
+        } else {
+            cfg.enterprise_auth.aws_iam_region = None;
+        }
+
+        let supports_ssh = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql | ConnectFormEngine::Oracle
+        );
+        if supports_ssh && self.connect_use_ssh {
+            let ssh_host_raw = self
+                .connect_ssh_host_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            let ssh_user = self
+                .connect_ssh_user_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+
+            if ssh_host_raw.is_empty() || ssh_user.is_empty() {
+                return Err("SSH tunnel requires host and username.".into());
+            }
+
+            let (ssh_host, ssh_port) = match ssh_host_raw.rsplit_once(':') {
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(port) => (h.to_string(), port),
+                    Err(_) => return Err(format!("Invalid SSH port: {p}")),
+                },
+                None => (ssh_host_raw, 22),
+            };
+
+            let auth = if self.connect_ssh_use_agent {
+                SshAuth::Agent
+            } else {
+                let key_path = self
+                    .connect_ssh_key_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                if key_path.is_empty() {
+                    return Err("Provide an SSH key path or enable ssh-agent.".into());
+                }
+                SshAuth::KeyFile {
+                    path: PathBuf::from(key_path),
+                    passphrase: String::new(),
+                }
+            };
+
+            cfg.ssh_tunnel = Some(SshTunnelConfig {
+                host: ssh_host,
+                port: ssh_port,
+                username: ssh_user,
+                auth,
+            });
+        }
+
+        Ok(cfg)
+    }
+
+    pub(super) fn test_connection_from_form(&mut self, cx: &mut Context<Self>) {
+        if self.is_testing_connection {
+            return;
+        }
+        let cfg = match self.build_connection_config_from_form(cx) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.connect_error = Some(msg);
+                self.connect_test_result = None;
+                cx.notify();
+                return;
+            }
+        };
+
+        self.connect_error = None;
+        self.connect_test_result = None;
+
+        let conn_name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
+        let subtitle = cfg.subtitle();
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
+            let started = std::time::Instant::now();
+            let driver = opengrip_drivers::connect(&cfg).await?;
+            driver.test_connection().await?;
+            Ok::<_, opengrip_core::DbError>(started.elapsed().as_millis())
+        });
+        let test_gen = self.start_test_conn_op(abort, cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_test_conn_op(test_gen);
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let Some(elapsed_ms) = ws.finish_test_conn_op(test_gen) else {
+                    return;
+                };
+                match outcome {
+                    Ok(ms) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("TEST CONNECTION {conn_name} ({engine_name})"),
+                            ms as u64,
+                            None,
+                            None,
+                        );
+                        ws.connect_test_result = Some(Ok(format!(
+                            "Succeeded in {ms} ms · {engine_name} ({subtitle})"
+                        )));
+                    }
+                    Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("TEST CONNECTION {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        ws.connect_test_result = Some(Err(format!("Test failed: {err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn submit_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = match self.build_connection_config_from_form(cx) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.connect_error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        let persist = self.connect_save;
+        self.connect_and_add(cfg, persist, window, cx);
+    }
+
+    pub(super) fn connect_and_add(
+        &mut self,
+        cfg: ConnectionConfig,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_connecting = true;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.status_notice = Some(format!("Connecting to {}...", cfg.name));
+
+        let conn_name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
+        let cfg_clone = cfg.clone();
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
+            let driver = opengrip_drivers::connect(&cfg_clone).await?;
+            driver.test_connection().await?;
+            Ok::<_, opengrip_core::DbError>(driver)
+        });
+        let op_gen = self.start_conn_op(format!("CONNECT {conn_name} ({engine_name})"), abort, cx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_conn_op(op_gen);
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
+                match outcome {
+                    Ok(driver) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
+                        if persist {
+                            if let Err(err) = ws.store.save_connection(&cfg) {
+                                tracing::warn!("Failed to persist connection: {err}");
+                            }
+                        }
+                        let target_id = cfg.id;
+                        let name = cfg.name.clone();
+                        let was_edit = if let Some(slot) =
+                            ws.connections.iter_mut().find(|c| c.config.id == target_id)
+                        {
+                            slot.config = cfg;
+                            slot.driver = Some(driver);
+                            slot.in_transaction = false;
+                            slot.uncommitted_changes = 0;
+                            slot.clear_schema_cache();
+                            true
+                        } else {
+                            ws.connections.push(ConnectionEntry {
+                                config: cfg,
+                                driver: Some(driver),
+                                is_demo: false,
+                                auto_commit: true,
+                                in_transaction: false,
+                                uncommitted_changes: 0,
+                                cached_databases: Vec::new(),
+                                cached_active_database: None,
+                                cached_schemas_by_db: HashMap::new(),
+                                cached_active_schema: None,
+                            });
+                            false
+                        };
+                        ws.show_connect_modal = false;
+                        ws.editing_connection_id = None;
+                        ws.connect_error = None;
+                        ws.connect_test_result = None;
+                        ws.switch_connection(target_id, window, cx);
+                        ws.status_notice = Some(if was_edit {
+                            format!("Updated & reconnected to {name}")
+                        } else if persist {
+                            format!("Connected & saved {name} (secrets in macOS Keychain)")
+                        } else {
+                            format!("Connected to {name}")
+                        });
+                    }
+                    Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        ws.connect_error = Some(err.to_string());
+                        ws.status_notice = Some("Connection failed".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_connect_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_editing = self.editing_connection_id.is_some();
+        let supports_ssl = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        );
+        let supports_ssh = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql | ConnectFormEngine::Oracle
+        );
+        let is_file_engine = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Sqlite | ConnectFormEngine::DuckDb
+        );
+        let db_field_label = self.connect_engine.to_engine_kind().database_field_label();
+        let uri_label = match self.connect_engine {
+            ConnectFormEngine::Postgres => "URL (live-synced — supports ?sslmode=...)",
+            ConnectFormEngine::MySql => "URL (live-synced — mysql://user:pass@host:3306/db)",
+            ConnectFormEngine::Oracle => "URL (live-synced — oracle://user:pass@host:1521/service)",
+            ConnectFormEngine::ClickHouse => "URL (live-synced — http(s)://user:pass@host:8123/db)",
+            ConnectFormEngine::LibSql => {
+                "URL (live-synced — libsql://mydb-org.turso.io?authToken=...)"
+            }
+            ConnectFormEngine::MsSql => "URL (live-synced — mssql://sa:pass@localhost:1433/master)",
+            ConnectFormEngine::Snowflake => {
+                "URL (live-synced — snowflake://account.snowflakecomputing.com/DB?warehouse=WH)"
+            }
+            ConnectFormEngine::BigQuery => {
+                "URL (live-synced — bigquery://my-gcp-project/my_dataset)"
+            }
+            ConnectFormEngine::Redis => "URL (live-synced — redis://:pass@localhost:6379/0)",
+            ConnectFormEngine::MongoDb => {
+                "URL (live-synced — mongodb://user:pass@localhost:27017/admin)"
+            }
+            ConnectFormEngine::DuckDb => {
+                "DuckDB File Path (or :memory: — also drop .parquet/.csv/.json!)"
+            }
+            ConnectFormEngine::Sqlite => "SQLite File Path",
+        };
+
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+        let mut engine_menu = v_flex()
+            .id("connect-engine-menu")
+            .absolute()
+            .top(px(34.))
+            .left_0()
+            .w(px(230.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for &eng in ConnectFormEngine::ALL {
+            let is_selected = self.connect_engine == eng;
+            engine_menu = engine_menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("pick-eng-{}", eng.label())))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_selected, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.connect_engine_dropdown_open = false;
+                        ws.connect_test_result = None;
+                        ws.switch_connect_engine(eng, window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(render_engine_icon(eng.to_engine_kind(), 15.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(cx.theme().foreground)
+                                    .child(eng.label()),
+                            ),
+                    )
+                    .when(is_selected, |row| {
+                        row.child(div().text_xs().text_color(cx.theme().primary).child("✓"))
+                    }),
+            );
+        }
+
+        let engine_dropdown = div()
+            .relative()
+            .child(
+                h_flex()
+                    .id("connect-engine-dropdown-trigger")
+                    .w(px(230.))
+                    .h(px(30.))
+                    .px_2p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(if self.connect_engine_dropdown_open {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.connect_engine_dropdown_open = !ws.connect_engine_dropdown_open;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(render_engine_icon(
+                                self.connect_engine.to_engine_kind(),
+                                15.,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.connect_engine.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if self.connect_engine_dropdown_open {
+                                "▴"
+                            } else {
+                                "▾"
+                            }),
+                    ),
+            )
+            .when(self.connect_engine_dropdown_open, |el| {
+                el.child(deferred(engine_menu).with_priority(60))
+            });
+
+        let mut card = v_flex()
+            .id("connect-modal-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .on_click(cx.listener(|ws, _, _, cx| {
+                if ws.connect_engine_dropdown_open {
+                    ws.connect_engine_dropdown_open = false;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Configure target engine, TLS/SSH options, and test connectivity before saving"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Database Engine"),
+                                    )
+                                    .child(engine_dropdown),
+                            )
+                            .child(
+                                Button::new("cycle-env")
+                                    .xsmall()
+                                    .secondary()
+                                    .label(format!("Env: {}", self.connect_env.label()))
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.connect_env = ws.connect_env.next();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Display Name"),
+                                    )
+                                    .child(Input::new(&self.connect_name_input).small()),
+                            )
+                            .child({
+                                let all_folders = self.all_connection_folders();
+                                let selected_label = self
+                                    .connect_folder_selected
+                                    .clone()
+                                    .unwrap_or_else(|| "(Root — No Folder)".to_string());
+                                let dd_open = self.connect_folder_dropdown_open;
+                                v_flex()
+                                    .w(px(210.))
+                                    .gap_1()
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Folder"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("connect-folder-picker-btn")
+                                            .w_full()
+                                            .h(px(28.))
+                                            .px_2()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_1()
+                                            .rounded_md()
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(if dd_open {
+                                                cx.theme().primary
+                                            } else {
+                                                cx.theme().input
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(cx.theme().primary))
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.connect_folder_dropdown_open =
+                                                    !ws.connect_folder_dropdown_open;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .overflow_hidden()
+                                                    .child(render_object_icon(
+                                                        SchemaObjectIcon::Folder,
+                                                        12.,
+                                                        cx.theme().warning_foreground,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(
+                                                                if self
+                                                                    .connect_folder_selected
+                                                                    .is_some()
+                                                                {
+                                                                    cx.theme().foreground
+                                                                } else {
+                                                                    cx.theme().muted_foreground
+                                                                },
+                                                            )
+                                                            .truncate()
+                                                            .child(selected_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("▾"),
+                                            ),
+                                    )
+                                    .when(dd_open, |box_el| {
+                                        let mut list = v_flex()
+                                            .id("connect-folder-dropdown-list")
+                                            .absolute()
+                                            .top(px(50.))
+                                            .left_0()
+                                            .w_full()
+                                            .max_h(px(180.))
+                                            .overflow_y_scroll()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(cx.theme().popover)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .shadow_md()
+                                            .child(
+                                                h_flex()
+                                                    .id("connect-folder-opt-root")
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(
+                                                        self.connect_folder_selected.is_none(),
+                                                        |r| r.bg(cx.theme().sidebar_accent),
+                                                    )
+                                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.connect_folder_selected = None;
+                                                        ws.connect_folder_dropdown_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("(Root — No Folder)"),
+                                                    ),
+                                            );
+                                        for (ix, fpath) in all_folders.into_iter().enumerate() {
+                                            let is_sel = self
+                                                .connect_folder_selected
+                                                .as_deref()
+                                                == Some(fpath.as_str());
+                                            let f_choose = fpath.clone();
+                                            list = list.child(
+                                                h_flex()
+                                                    .id(SharedString::from(format!(
+                                                        "connect-folder-opt-{ix}"
+                                                    )))
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(is_sel, |r| {
+                                                        r.bg(cx.theme().sidebar_accent)
+                                                    })
+                                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                                        ws.connect_folder_selected =
+                                                            Some(f_choose.clone());
+                                                        ws.connect_folder_dropdown_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(render_object_icon(
+                                                        SchemaObjectIcon::Folder,
+                                                        11.,
+                                                        cx.theme().warning_foreground,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().foreground)
+                                                            .truncate()
+                                                            .child(fpath),
+                                                    ),
+                                            );
+                                        }
+                                        box_el.child(deferred(list).with_priority(60))
+                                    })
+                            }),
+                    )
+                    .when(!is_file_engine, |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Host"),
+                                        )
+                                        .child(Input::new(&self.connect_host_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(110.))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Port"),
+                                        )
+                                        .child(Input::new(&self.connect_port_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(db_field_label),
+                                        )
+                                        .child(Input::new(&self.connect_db_input).small()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("User"),
+                                        )
+                                        .child(Input::new(&self.connect_user_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Password"),
+                                        )
+                                        .child(
+                                            Input::new(&self.connect_password_input)
+                                                .small()
+                                                .mask_toggle(),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_end()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(uri_label),
+                                            )
+                                            .when(!is_file_engine, |row| {
+                                                row.child(
+                                                    Button::new("toggle-url-secret")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if self.connect_url_show_secret {
+                                                            "Hide secret in URL"
+                                                        } else {
+                                                            "Show secret in URL"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.connect_url_show_secret =
+                                                                    !ws.connect_url_show_secret;
+                                                                ws.sync_url_from_structured_fields(
+                                                                    window, cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(Input::new(&self.connect_uri_input).small()),
+                            )
+                            .when(is_file_engine, |this| {
+                                this.child(
+                                    Button::new("browse-local-db")
+                                        .small()
+                                        .label("Browse...")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.browse_local_db_file(window, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .when(supports_ssl, |this| {
+                                this.child(
+                                    Button::new("cycle-ssl")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!("SSL: {}", self.connect_ssl.label()))
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.connect_ssl = ws.connect_ssl.next();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(supports_ssh, |this| {
+                                this.child(
+                                    Button::new("toggle-ssh")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if self.connect_use_ssh {
+                                            "☑ SSH Tunnel"
+                                        } else {
+                                            "☐ SSH Tunnel"
+                                        })
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.connect_use_ssh = !ws.connect_use_ssh;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(
+                                matches!(
+                                    self.connect_engine,
+                                    ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+                                ),
+                                |this| {
+                                    this.child(
+                                        Button::new("toggle-aws-iam")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if self.connect_use_aws_iam {
+                                                "☑ AWS RDS IAM"
+                                            } else {
+                                                "☐ AWS RDS IAM"
+                                            })
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.connect_use_aws_iam = !ws.connect_use_aws_iam;
+                                                if ws.connect_use_aws_iam
+                                                    && ws.connect_ssl == SslMode::Disable
+                                                {
+                                                    ws.connect_ssl = SslMode::Require;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("toggle-ro")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if self.connect_read_only {
+                                        "☑ Read-Only"
+                                    } else {
+                                        "☐ Read-Only"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.connect_read_only = !ws.connect_read_only;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("toggle-save")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if self.connect_save {
+                                        "☑ Save (Keychain)"
+                                    } else {
+                                        "☐ Save (Keychain)"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.connect_save = !ws.connect_save;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(
+                        matches!(
+                            self.connect_engine,
+                            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+                        ) && self.connect_use_aws_iam,
+                        |this| {
+                            this.child(
+                                v_flex()
+                                    .w_full()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child("AWS SigV4 RDS IAM Auth (15-min token)"),
+                                            )
+                                            .child(
+                                                Button::new("generate-aws-iam-token")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Generate IAM Token")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.generate_aws_iam_token_in_modal(
+                                                            window, cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(140.))
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("AWS Region"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.connect_aws_region_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Access Key ID (optional)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(
+                                                            &self.connect_aws_access_key_input,
+                                                        )
+                                                        .small(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Secret Access Key (optional)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(
+                                                            &self.connect_aws_secret_key_input,
+                                                        )
+                                                        .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Session Token (optional)"),
+                                                    )
+                                                    .child(
+                                                        Input::new(
+                                                            &self.connect_aws_session_token_input,
+                                                        )
+                                                        .small(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(supports_ssh && self.connect_use_ssh, |this| {
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_end()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("SSH Host:Port"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.connect_ssh_host_input)
+                                                        .small(),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .w(px(160.))
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("SSH User"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.connect_ssh_user_input)
+                                                        .small(),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("toggle-ssh-agent")
+                                                .small()
+                                                .ghost()
+                                                .label(if self.connect_ssh_use_agent {
+                                                    "☑ ssh-agent"
+                                                } else {
+                                                    "☐ ssh-agent"
+                                                })
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.connect_ssh_use_agent =
+                                                        !ws.connect_ssh_use_agent;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(!self.connect_ssh_use_agent, |box_el| {
+                                    box_el.child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .items_end()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("SSH Private Key Path"),
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.connect_ssh_key_input)
+                                                            .small(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("browse-ssh-key")
+                                                    .small()
+                                                    .label("Browse Key...")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.browse_ssh_key_file(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                        )
+                    }),
+            );
+
+        if let Some(res) = &self.connect_test_result {
+            card = card.child(match res {
+                Ok(msg) => div()
+                    .mx_4()
+                    .mb_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(cx.theme().sidebar)
+                    .border_1()
+                    .border_color(cx.theme().success)
+                    .text_xs()
+                    .text_color(cx.theme().success)
+                    .child(format!("✓ {msg}")),
+                Err(err) => {
+                    let tokens = DataGripTokens::for_theme(cx);
+                    div()
+                        .mx_4()
+                        .mb_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(tokens.error_bg)
+                        .border_1()
+                        .border_color(tokens.error_border)
+                        .text_xs()
+                        .text_color(tokens.error_fg)
+                        .child(err.clone())
+                }
+            });
+        }
+
+        if let Some(err) = &self.connect_error {
+            let tokens = DataGripTokens::for_theme(cx);
+            card = card.child(
+                div()
+                    .mx_4()
+                    .mb_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(tokens.error_bg)
+                    .border_1()
+                    .border_color(tokens.error_border)
+                    .text_xs()
+                    .text_color(tokens.error_fg)
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_3()
+                .justify_between()
+                .items_center()
+                .bg(cx.theme().status_bar)
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new("test-connect-btn")
+                                .secondary()
+                                .small()
+                                .label(if self.is_testing_connection {
+                                    format!(
+                                        "Testing… {}",
+                                        Self::format_elapsed_secs(self.test_conn_started_at)
+                                    )
+                                } else {
+                                    "Test Connection".to_string()
+                                })
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.test_connection_from_form(cx);
+                                })),
+                        )
+                        .when(self.is_testing_connection, |row| {
+                            row.child(
+                                Button::new("cancel-test-connect-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.cancel_test_connection(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("cancel-connect-btn")
+                                .ghost()
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    if ws.is_connecting {
+                                        ws.cancel_active_conn_op(cx);
+                                    } else {
+                                        if ws.is_testing_connection {
+                                            ws.cancel_test_connection(cx);
+                                        }
+                                        ws.show_connect_modal = false;
+                                        ws.editing_connection_id = None;
+                                        ws.connect_error = None;
+                                        ws.connect_test_result = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("submit-connect")
+                                .primary()
+                                .small()
+                                .label(if self.is_connecting {
+                                    format!(
+                                        "Connecting… {}",
+                                        Self::format_elapsed_secs(self.conn_op_started_at)
+                                    )
+                                } else if is_editing {
+                                    "Save & Connect".to_string()
+                                } else {
+                                    "Connect".to_string()
+                                })
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    if !ws.is_connecting {
+                                        ws.submit_new_connection(window, cx);
+                                    }
+                                })),
+                        ),
+                ),
+        );
+
+        card
+    }
+
+    pub(super) fn all_connection_folders(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for f in &self.connection_folders {
+            if let Some(norm) = normalize_folder_path(Some(f.as_str())) {
+                let mut acc = String::new();
+                for seg in norm.split('/') {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    set.insert(acc.clone());
+                }
+            }
+        }
+        for entry in &self.connections {
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                let mut acc = String::new();
+                for seg in norm.split('/') {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    set.insert(acc.clone());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub(super) fn persist_connection_folders(&self) {
+        if let Ok(json) = serde_json::to_string(&self.connection_folders) {
+            let _ = self.store.set_setting("connection_folders", &json);
+        }
+    }
+
+    pub(super) fn open_new_connection_modal_in_folder(
+        &mut self,
+        folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_connection_modal(window, cx);
+        self.connect_folder_selected = normalize_folder_path(folder.as_deref());
+        cx.notify();
+    }
+
+    pub(super) fn open_new_folder_modal(
+        &mut self,
+        parent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        self.new_folder_parent = normalize_folder_path(parent.as_deref());
+        self.new_folder_error = None;
+        self.new_folder_name_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.show_new_folder_modal = true;
+        cx.notify();
+    }
+
+    pub(super) fn submit_new_folder_modal(&mut self, cx: &mut Context<Self>) {
+        let raw_name = self
+            .new_folder_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw_name.is_empty() {
+            self.new_folder_error = Some("Please enter a folder name.".to_string());
+            cx.notify();
+            return;
+        }
+        if raw_name.contains('/') || raw_name.contains('\\') {
+            self.new_folder_error =
+                Some("Folder name cannot contain '/' or '\\' characters.".to_string());
+            cx.notify();
+            return;
+        }
+        let full_path = match &self.new_folder_parent {
+            Some(parent) => format!("{parent}/{raw_name}"),
+            None => raw_name,
+        };
+        if !self.connection_folders.iter().any(|f| f == &full_path) {
+            self.connection_folders.push(full_path.clone());
+            self.connection_folders.sort();
+            self.connection_folders.dedup();
+            self.persist_connection_folders();
+        }
+        if let Some(ref parent) = self.new_folder_parent {
+            self.expanded_tables
+                .remove(&format!("conn-folder-collapsed:{parent}"));
+        }
+        self.expanded_tables
+            .remove(&format!("conn-folder-collapsed:{full_path}"));
+        self.show_new_folder_modal = false;
+        self.new_folder_parent = None;
+        self.new_folder_error = None;
+        self.status_notice = Some(format!("Created folder '{full_path}'"));
+        cx.notify();
+    }
+
+    pub(super) fn delete_connection_folder(&mut self, folder_path: &str, cx: &mut Context<Self>) {
+        let Some(target) = normalize_folder_path(Some(folder_path)) else {
+            return;
+        };
+        let prefix = format!("{target}/");
+        let parent_folder = target.rsplit_once('/').map(|(p, _)| p.to_string());
+
+        self.connection_folders
+            .retain(|f| f != &target && !f.starts_with(&prefix));
+        self.persist_connection_folders();
+
+        let mut affected_ids = Vec::new();
+        for entry in &self.connections {
+            if entry.is_demo {
+                continue;
+            }
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                if norm == target || norm.starts_with(&prefix) {
+                    affected_ids.push(entry.config.id);
+                }
+            }
+        }
+        let moved_count = affected_ids.len();
+        for cid in affected_ids {
+            self.ensure_connection_hydrated(cid);
+            if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == cid) {
+                entry.config.folder = parent_folder.clone();
+                let cfg_clone = entry.config.clone();
+                let _ = self.store.save_connection(&cfg_clone);
+            }
+        }
+
+        self.status_notice = Some(if moved_count > 0 {
+            format!(
+                "Deleted folder '{target}' ({moved_count} connection(s) moved to {})",
+                parent_folder.as_deref().unwrap_or("Root")
+            )
+        } else {
+            format!("Deleted folder '{target}'")
+        });
+        cx.notify();
+    }
+
+    pub(super) fn copy_folder_template(&mut self, folder_path: &str, cx: &mut Context<Self>) {
+        let Some(norm) = normalize_folder_path(Some(folder_path)) else {
+            return;
+        };
+        self.copied_folder_path = Some(norm.clone());
+        self.status_notice = Some(format!(
+            "Copied folder '{norm}' — right-click a folder or empty space to paste"
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn duplicate_connection_folder(
+        &mut self,
+        src_path: &str,
+        target_parent: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src) = normalize_folder_path(Some(src_path)) else {
+            return;
+        };
+        let dest_parent = normalize_folder_path(target_parent);
+        let leaf = src.rsplit('/').next().unwrap_or(&src);
+        let existing = self.all_connection_folders();
+        let make_candidate = |name: &str| match &dest_parent {
+            Some(p) => format!("{p}/{name}"),
+            None => name.to_string(),
+        };
+        let mut new_root = make_candidate(&format!("{leaf} (Copy)"));
+        if existing.iter().any(|f| f == &new_root) {
+            let mut n = 2usize;
+            loop {
+                let cand = make_candidate(&format!("{leaf} (Copy {n})"));
+                if !existing.iter().any(|f| f == &cand) {
+                    new_root = cand;
+                    break;
+                }
+                n += 1;
+            }
+        }
+
+        let src_prefix = format!("{src}/");
+        let mut new_folders = vec![new_root.clone()];
+        for f in &existing {
+            if let Some(suffix) = f.strip_prefix(&src_prefix) {
+                new_folders.push(format!("{new_root}/{suffix}"));
+            }
+        }
+        for nf in new_folders {
+            if !self.connection_folders.iter().any(|f| f == &nf) {
+                self.connection_folders.push(nf);
+            }
+        }
+        self.connection_folders.sort();
+        self.connection_folders.dedup();
+        self.persist_connection_folders();
+
+        let mut cloned_configs = Vec::new();
+        for entry in &self.connections {
+            if entry.is_demo {
+                continue;
+            }
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
+                let new_folder = if norm == src {
+                    Some(new_root.clone())
+                } else if let Some(suffix) = norm.strip_prefix(&src_prefix) {
+                    Some(format!("{new_root}/{suffix}"))
+                } else {
+                    None
+                };
+                if let Some(nf) = new_folder {
+                    let mut cfg = entry.config.redacted_for_storage();
+                    cfg.id = Uuid::new_v4();
+                    cfg.folder = Some(nf);
+                    cloned_configs.push(cfg);
+                }
+            }
+        }
+        let cloned_count = cloned_configs.len();
+        for cfg in cloned_configs {
+            let _ = self.store.save_connection(&cfg);
+            self.connections.push(ConnectionEntry {
+                config: cfg,
+                driver: None,
+                is_demo: false,
+                auto_commit: true,
+                in_transaction: false,
+                uncommitted_changes: 0,
+                cached_databases: Vec::new(),
+                cached_active_database: None,
+                cached_schemas_by_db: HashMap::new(),
+                cached_active_schema: None,
+            });
+        }
+        self.status_notice = Some(format!(
+            "Created folder '{new_root}' ({cloned_count} connection(s) copied)"
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn render_new_folder_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let parent_label = self
+            .new_folder_parent
+            .clone()
+            .unwrap_or_else(|| "Root".to_string());
+        v_flex()
+            .size_full()
+            .bg(cx.theme().popover)
+            .p_4()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(render_object_icon(
+                                SchemaObjectIcon::Folder,
+                                15.,
+                                cx.theme().warning_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Location: {parent_label}")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Folder Name"),
+                            )
+                            .child(Input::new(&self.new_folder_name_input).small()),
+                    )
+                    .when_some(self.new_folder_error.as_ref(), |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err.clone()),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("new-folder-cancel")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_new_folder_modal = false;
+                                ws.new_folder_parent = None;
+                                ws.new_folder_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("new-folder-create")
+                            .primary()
+                            .small()
+                            .label("Create Folder")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.submit_new_folder_modal(cx);
+                            })),
+                    ),
+            )
+    }
+
+    pub(super) fn render_connection_dropdown(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let menu_w = px(280.);
+        let menu_left = (pos.x - px(40.)).max(px(12.));
+        let menu_top = (pos.y + px(14.)).max(px(40.));
+
+        let visible_conns: Vec<&ConnectionEntry> = self
+            .connections
+            .iter()
+            .filter(|e| !e.is_demo || self.show_demo_connection)
+            .collect();
+
+        let mut menu = v_flex()
+            .id("connection-dropdown-card")
+            .absolute()
+            .left(menu_left)
+            .top(menu_top)
+            .w(menu_w)
+            .max_h(px(380.))
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("CONNECTIONS ({})", visible_conns.len())),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+
+        for entry in visible_conns {
+            let conn_id = entry.config.id;
+            let conn_name = entry.config.name.clone();
+            let engine = entry.config.engine();
+            let is_active = conn_id == self.active_connection_id;
+            let is_connected = entry.driver.is_some();
+            let env_tag = entry.config.environment;
+            let (env_bg, env_fg) = match env_tag {
+                EnvironmentTag::Production => (cx.theme().danger, cx.theme().background),
+                EnvironmentTag::Staging => (cx.theme().warning, cx.theme().background),
+                EnvironmentTag::Local | EnvironmentTag::Development => {
+                    (cx.theme().secondary, cx.theme().muted_foreground)
+                }
+            };
+
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("conn-dd-opt-{conn_id}")))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.connection_dropdown_pos = None;
+                        if ws.active_connection_id != conn_id {
+                            ws.switch_connection(conn_id, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().w(px(6.)).h(px(6.)).rounded_full().flex_shrink_0().bg(
+                                if is_connected {
+                                    tokens.run_green
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.35)
+                                },
+                            ))
+                            .child(render_engine_icon(engine, 13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(conn_name),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(env_bg)
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(env_fg)
+                                    .child(env_tag.label()),
+                            )
+                            .when(is_active, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().primary)
+                                        .child("✓"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        menu = menu
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("conn-dd-new-connection")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.connection_dropdown_pos = None;
+                        ws.open_new_connection_modal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().primary)
+                            .child("+ New Connection..."),
+                    ),
+            );
+
+        div()
+            .id("connection-dropdown-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.connection_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.connection_dropdown_pos = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    pub(super) fn exportable_connections(&self) -> Vec<ConnectionConfig> {
+        self.connections
+            .iter()
+            .filter(|e| !e.is_demo)
+            .map(|e| e.config.clone())
+            .collect()
+    }
+
+    pub(super) fn export_connections_to_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let configs = self.exportable_connections();
+        if configs.is_empty() {
+            self.transfer_status = Some(Err("No saved connections to export yet.".to_string()));
+            cx.notify();
+            return;
+        }
+        let json = match export_connections_json(&configs) {
+            Ok(j) => j,
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("Export failed: {err}")));
+                cx.notify();
+                return;
+            }
+        };
+        let count = configs.len();
+        let default_dir = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Desktop"))
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.scripts_dir.clone());
+        let rx = cx.prompt_for_new_path(&default_dir, Some("opengrip-connections.json"));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let write_res = std::fs::write(&path, &json);
+            let _ = this.update(cx, |ws, cx| {
+                match write_res {
+                    Ok(()) => {
+                        let msg = format!(
+                            "Exported {count} connection(s) (passwords redacted) to {}",
+                            path.display()
+                        );
+                        ws.transfer_status = Some(Ok(msg.clone()));
+                        ws.status_notice = Some(msg);
+                    }
+                    Err(err) => {
+                        ws.transfer_status =
+                            Some(Err(format!("Failed to write export file: {err}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_connections_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let configs = self.exportable_connections();
+        if configs.is_empty() {
+            self.transfer_status = Some(Err("No saved connections to copy yet.".to_string()));
+            cx.notify();
+            return;
+        }
+        match export_connections_json(&configs) {
+            Ok(json) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                let msg = format!(
+                    "Copied {} connection(s) as JSON to clipboard (passwords redacted)",
+                    configs.len()
+                );
+                self.transfer_status = Some(Ok(msg.clone()));
+                self.status_notice = Some(msg);
+            }
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("Export failed: {err}")));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_imported_connections(
+        &mut self,
+        imported: Vec<ConnectionConfig>,
+        imported_consoles: Vec<SavedConsole>,
+        source_label: &str,
+        skipped: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut added_conns = 0usize;
+        for cfg in imported {
+            if let Err(err) = self.store.save_connection(&cfg) {
+                tracing::warn!("Failed to persist imported connection {}: {err}", cfg.name);
+            }
+            self.connections.push(ConnectionEntry {
+                config: cfg,
+                driver: None,
+                is_demo: false,
+                auto_commit: true,
+                in_transaction: false,
+                uncommitted_changes: 0,
+                cached_databases: Vec::new(),
+                cached_active_database: None,
+                cached_schemas_by_db: HashMap::new(),
+                cached_active_schema: None,
+            });
+            added_conns += 1;
+        }
+
+        let mut added_consoles = 0usize;
+        for console in imported_consoles {
+            if let Err(err) = self.store.save_console(&console) {
+                tracing::warn!(
+                    "Failed to persist imported console {}: {err}",
+                    console.title
+                );
+            }
+            let mut tab = QueryTab::new(
+                console.title.clone(),
+                TabKind::Console,
+                console.connection_id,
+                console.sql,
+                console.file_path,
+                None,
+                self.sql_lsp.clone(),
+                window,
+                cx,
+            );
+            tab.id = console.id;
+            if console.is_active || !self.active_tab_by_conn.contains_key(&console.connection_id) {
+                self.active_tab_by_conn
+                    .insert(console.connection_id, tab.id);
+            }
+            self.tabs.push(tab);
+            let new_idx = self.tabs.len() - 1;
+            self.subscribe_tab_events(new_idx, window, cx);
+            added_consoles += 1;
+        }
+
+        let skip_note = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(" · skipped {}", skipped.len())
+        };
+        let console_note = if added_consoles > 0 {
+            format!(" and {added_consoles} console(s)")
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "Imported {added_conns} connection(s){console_note} from {source_label}{skip_note}"
+        );
+        self.transfer_status = Some(Ok(msg.clone()));
+        self.status_notice = Some(msg);
+        cx.notify();
+    }
+
+    pub(super) fn import_connections_from_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select OpenGrip Connections JSON".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read_res = std::fs::read_to_string(&path);
+            let _ = this.update_in(cx, |ws, window, cx| match read_res {
+                Ok(raw) => {
+                    let existing: HashSet<Uuid> =
+                        ws.connections.iter().map(|c| c.config.id).collect();
+                    match import_connections_json(&raw, &existing) {
+                        Ok(list) => {
+                            let label = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "JSON file".to_string());
+                            ws.apply_imported_connections(
+                                list,
+                                Vec::new(),
+                                &label,
+                                &[],
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            ws.transfer_status = Some(Err(format!("Import failed: {err}")));
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    ws.transfer_status = Some(Err(format!("Failed to read file: {err}")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn import_connections_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.transfer_status = Some(Err("Clipboard does not contain text JSON.".to_string()));
+            cx.notify();
+            return;
+        };
+        let existing: HashSet<Uuid> = self.connections.iter().map(|c| c.config.id).collect();
+        match import_connections_json(&raw, &existing) {
+            Ok(list) => {
+                self.apply_imported_connections(list, Vec::new(), "clipboard", &[], window, cx);
+            }
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("Clipboard import failed: {err}")));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn import_datagrip_from_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match import_from_datagrip_path(&path) {
+            Ok(res) => {
+                if res.connections.is_empty() && res.consoles.is_empty() {
+                    let detail = if res.skipped.is_empty() {
+                        "No supported connections found in dataSources.xml.".to_string()
+                    } else {
+                        format!(
+                            "No supported connections imported (skipped: {})",
+                            res.skipped.join("; ")
+                        )
+                    };
+                    self.transfer_status = Some(Err(detail));
+                    cx.notify();
+                    return;
+                }
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "DataGrip".to_string());
+                self.apply_imported_connections(
+                    res.connections,
+                    res.consoles,
+                    &format!("DataGrip ({label})"),
+                    &res.skipped,
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.transfer_status = Some(Err(format!("DataGrip import failed: {err}")));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn browse_and_import_datagrip(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select DataGrip dataSources.xml or DataGrip Config Folder".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.import_datagrip_from_path(path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_delete_connection_confirm_modal(
+        &self,
+        conn_id: Uuid,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(entry) = self.connection_by_id(conn_id) else {
+            return div().into_any_element();
+        };
+        let conn_name = entry.config.name.clone();
+        let conn_sub = entry.config.subtitle();
+
+        let card = v_flex()
+            .id("confirm-delete-conn-card")
+            .size_full()
+            .justify_between()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child({
+                let tokens = DataGripTokens::for_theme(cx);
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .items_center()
+                    .bg(tokens.error_bg)
+                    .border_b_1()
+                    .border_color(tokens.error_border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.error_title)
+                            .child("Permanent Action"),
+                    )
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "Are you sure you want to permanently delete \"{conn_name}\"?"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(conn_sub),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("This will also remove its Keychain credentials, query history, and saved consoles."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("cancel-del-conn")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.confirm_delete_connection = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("confirm-del-conn")
+                            .danger()
+                            .small()
+                            .label("Delete Connection")
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.confirm_delete_connection = None;
+                                ws.delete_saved_connection(conn_id, window, cx);
+                            })),
+                    ),
+            );
+
+        card.into_any_element()
+    }
+}

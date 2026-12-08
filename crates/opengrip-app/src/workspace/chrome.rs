@@ -1,0 +1,3105 @@
+use super::*;
+
+impl OpenGripWorkspace {
+    pub(crate) fn persist_window_size(&self, size: Size<Pixels>) {
+        let width = f32::from(size.width).round().clamp(960.0, 2560.0);
+        let height = f32::from(size.height).round().clamp(640.0, 1600.0);
+        let _ = self
+            .store
+            .set_setting(WINDOW_WIDTH_KEY, &format!("{width:.0}"));
+        let _ = self
+            .store
+            .set_setting(WINDOW_HEIGHT_KEY, &format!("{height:.0}"));
+    }
+
+    pub(super) fn has_open_modal(&self) -> bool {
+        self.show_palette || self.active_dialog_kind().is_some()
+    }
+
+    pub(super) fn active_dialog_kind(&self) -> Option<NativeDialogKind> {
+        if self.confirm_delete_connection.is_some() {
+            Some(NativeDialogKind::DeleteConnectionConfirm)
+        } else if self.show_prod_confirm_modal {
+            Some(NativeDialogKind::ProdConfirm)
+        } else if self.show_params_modal {
+            Some(NativeDialogKind::Params)
+        } else if self.history_detail_entry.is_some() {
+            Some(NativeDialogKind::HistoryDetail)
+        } else if self.show_connect_modal {
+            Some(NativeDialogKind::Connect)
+        } else if self.show_settings_modal {
+            Some(NativeDialogKind::Settings)
+        } else if self.show_about_modal {
+            Some(NativeDialogKind::About)
+        } else if self.show_export_modal {
+            Some(NativeDialogKind::Export)
+        } else if self.show_transfer_modal {
+            Some(NativeDialogKind::Transfer)
+        } else if self.show_er_modal {
+            Some(NativeDialogKind::ErDiagram)
+        } else if self.show_ddl_modal {
+            Some(NativeDialogKind::Ddl)
+        } else if self.show_schema_diff_modal {
+            Some(NativeDialogKind::SchemaDiff)
+        } else if self.show_diff_modal {
+            Some(NativeDialogKind::SqlDiff)
+        } else if self.show_insert_modal {
+            Some(NativeDialogKind::InsertRow)
+        } else if self.show_data_compare_modal {
+            Some(NativeDialogKind::DataCompare)
+        } else if self.show_db_search_modal {
+            Some(NativeDialogKind::DbSearch)
+        } else if self.show_table_designer_modal {
+            Some(NativeDialogKind::TableDesigner)
+        } else if self.show_dump_modal {
+            Some(NativeDialogKind::DumpRestore)
+        } else if self.show_import_wizard_modal {
+            Some(NativeDialogKind::ImportWizard)
+        } else if self.show_sessions_modal {
+            Some(NativeDialogKind::Sessions)
+        } else if self.show_usages_modal {
+            Some(NativeDialogKind::FindUsages)
+        } else if self.show_copy_table_modal {
+            Some(NativeDialogKind::CopyTable)
+        } else if self.show_new_folder_modal {
+            Some(NativeDialogKind::NewFolder)
+        } else if self.show_manage_databases_modal {
+            Some(NativeDialogKind::ManageDatabases)
+        } else if self.show_manage_schemas_modal {
+            Some(NativeDialogKind::ManageSchemas)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn native_dialog_spec(
+        &self,
+        kind: NativeDialogKind,
+    ) -> (String, Size<Pixels>, bool) {
+        match kind {
+            NativeDialogKind::Connect => {
+                let title = if self.editing_connection_id.is_some() {
+                    "Edit Database Connection"
+                } else {
+                    "New Database Connection"
+                };
+                (title.to_string(), size(px(720.), px(640.)), true)
+            }
+            NativeDialogKind::About => (
+                "About OpenGrip".to_string(),
+                size(px(400.), px(420.)),
+                false,
+            ),
+            NativeDialogKind::Settings => ("Settings".to_string(), size(px(860.), px(620.)), true),
+            NativeDialogKind::HistoryDetail => {
+                let title = self
+                    .history_detail_entry
+                    .as_ref()
+                    .map(|e| format!("Query Execution Details — {}", e.connection_name))
+                    .unwrap_or_else(|| "Query Execution Details".to_string());
+                (title, size(px(700.), px(540.)), true)
+            }
+            NativeDialogKind::Params => (
+                "Query Parameters".to_string(),
+                size(px(480.), px(340.)),
+                false,
+            ),
+            NativeDialogKind::Export => {
+                let (_, table_name) = self.active_export_table_meta();
+                (
+                    format!("Export Data — {table_name}"),
+                    size(px(740.), px(580.)),
+                    true,
+                )
+            }
+            NativeDialogKind::ErDiagram => {
+                ("ER Diagram".to_string(), size(px(920.), px(640.)), true)
+            }
+            NativeDialogKind::Ddl => {
+                let obj = self
+                    .ddl_object_title
+                    .clone()
+                    .or_else(|| self.ddl_table.as_ref().map(TableInfo::qualified_name))
+                    .unwrap_or_else(|| "Object".to_string());
+                (
+                    format!("DDL Inspector — {obj}"),
+                    size(px(700.), px(480.)),
+                    true,
+                )
+            }
+            NativeDialogKind::SchemaDiff => (
+                "Schema Diff & Migration Generator".to_string(),
+                size(px(820.), px(560.)),
+                true,
+            ),
+            NativeDialogKind::SqlDiff => {
+                let count = self.active_tab().pending_edits_count();
+                (
+                    format!("SQL Diff Preview — {count} pending change(s)"),
+                    size(px(680.), px(420.)),
+                    true,
+                )
+            }
+            NativeDialogKind::InsertRow => {
+                let table_name = self
+                    .active_tab()
+                    .table_info
+                    .as_ref()
+                    .map(TableInfo::qualified_name)
+                    .unwrap_or_else(|| "table".to_string());
+                (
+                    format!("Insert Row — {table_name}"),
+                    size(px(560.), px(390.)),
+                    true,
+                )
+            }
+            NativeDialogKind::Transfer => (
+                "Import / Export Connections".to_string(),
+                size(px(640.), px(540.)),
+                true,
+            ),
+            NativeDialogKind::DeleteConnectionConfirm => (
+                "Delete Connection?".to_string(),
+                size(px(440.), px(225.)),
+                false,
+            ),
+            NativeDialogKind::DataCompare => (
+                "Data Compare — Row-Level Diff".to_string(),
+                size(px(820.), px(560.)),
+                true,
+            ),
+            NativeDialogKind::DbSearch => (
+                "Find in Database".to_string(),
+                size(px(640.), px(500.)),
+                true,
+            ),
+            NativeDialogKind::TableDesigner => {
+                let title = if let Some(tbl) = &self.designer_alter_target {
+                    format!("Modify Table (ALTER) — {}", tbl.qualified_name())
+                } else {
+                    "Visual Table Designer (CREATE TABLE)".to_string()
+                };
+                (title, size(px(780.), px(620.)), true)
+            }
+            NativeDialogKind::DumpRestore => (
+                "Database Dump & SQL Restore".to_string(),
+                size(px(560.), px(380.)),
+                false,
+            ),
+            NativeDialogKind::ImportWizard => (
+                "Data Import Wizard".to_string(),
+                size(px(620.), px(440.)),
+                false,
+            ),
+            NativeDialogKind::ProdConfirm => (
+                "Production Destructive Query Guard".to_string(),
+                size(px(500.), px(330.)),
+                false,
+            ),
+            NativeDialogKind::Sessions => (
+                "Live Server Session Monitor".to_string(),
+                size(px(760.), px(520.)),
+                true,
+            ),
+            NativeDialogKind::FindUsages => (
+                format!("Find Usages — {}", self.usages_symbol),
+                size(px(640.), px(460.)),
+                true,
+            ),
+            NativeDialogKind::CopyTable => (
+                "Copy Table to Another Connection".to_string(),
+                size(px(560.), px(360.)),
+                false,
+            ),
+            NativeDialogKind::NewFolder => {
+                let title = if self.new_folder_parent.is_some() {
+                    "New Subfolder"
+                } else {
+                    "New Folder"
+                };
+                (title.to_string(), size(px(420.), px(230.)), false)
+            }
+            NativeDialogKind::ManageDatabases => (
+                "Manage Databases".to_string(),
+                size(px(460.), px(480.)),
+                true,
+            ),
+            NativeDialogKind::ManageSchemas => {
+                ("Manage Schemas".to_string(), size(px(460.), px(500.)), true)
+            }
+        }
+    }
+
+    pub(super) fn close_native_dialog(
+        &mut self,
+        kind: NativeDialogKind,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            NativeDialogKind::Connect => {
+                self.show_connect_modal = false;
+                self.connect_engine_dropdown_open = false;
+                self.connect_folder_dropdown_open = false;
+                self.editing_connection_id = None;
+                self.connect_error = None;
+                self.connect_test_result = None;
+            }
+            NativeDialogKind::About => self.show_about_modal = false,
+            NativeDialogKind::Settings => {
+                self.show_settings_modal = false;
+                self.ollama_dropdown_open_settings = false;
+            }
+            NativeDialogKind::HistoryDetail => self.history_detail_entry = None,
+            NativeDialogKind::Params => {
+                self.show_params_modal = false;
+                self.pending_param_statements.clear();
+                self.param_inputs.clear();
+            }
+            NativeDialogKind::Export => self.show_export_modal = false,
+            NativeDialogKind::ErDiagram => self.show_er_modal = false,
+            NativeDialogKind::Ddl => self.show_ddl_modal = false,
+            NativeDialogKind::SchemaDiff => self.show_schema_diff_modal = false,
+            NativeDialogKind::SqlDiff => self.show_diff_modal = false,
+            NativeDialogKind::InsertRow => self.show_insert_modal = false,
+            NativeDialogKind::Transfer => self.show_transfer_modal = false,
+            NativeDialogKind::DeleteConnectionConfirm => self.confirm_delete_connection = None,
+            NativeDialogKind::DataCompare => self.show_data_compare_modal = false,
+            NativeDialogKind::DbSearch => self.show_db_search_modal = false,
+            NativeDialogKind::TableDesigner => {
+                self.show_table_designer_modal = false;
+                self.designer_alter_target = None;
+                self.designer_alter_ops.clear();
+            }
+            NativeDialogKind::DumpRestore => self.show_dump_modal = false,
+            NativeDialogKind::ImportWizard => self.show_import_wizard_modal = false,
+            NativeDialogKind::ProdConfirm => {
+                self.show_prod_confirm_modal = false;
+                self.prod_confirm_statements.clear();
+                if let Some(w) = window {
+                    self.prod_confirm_input
+                        .update(cx, |i, cx| i.set_value("", w, cx));
+                }
+            }
+            NativeDialogKind::Sessions => self.show_sessions_modal = false,
+            NativeDialogKind::FindUsages => self.show_usages_modal = false,
+            NativeDialogKind::CopyTable => {
+                self.show_copy_table_modal = false;
+                self.copy_table_source = None;
+                self.copy_table_status = None;
+            }
+            NativeDialogKind::NewFolder => {
+                self.show_new_folder_modal = false;
+                self.new_folder_parent = None;
+                self.new_folder_error = None;
+            }
+            NativeDialogKind::ManageDatabases => {
+                self.show_manage_databases_modal = false;
+                self.manage_target_conn_id = None;
+            }
+            NativeDialogKind::ManageSchemas => {
+                self.show_manage_schemas_modal = false;
+                self.manage_target_conn_id = None;
+            }
+        }
+        if matches!(
+            self.dialog_window_state,
+            DialogWindowState::Open(k, _) | DialogWindowState::Opening(k) if k == kind
+        ) {
+            self.dialog_window_state = DialogWindowState::Closed;
+        }
+        cx.notify();
+    }
+
+    pub fn close_open_dialog_window(&mut self, cx: &mut Context<Self>) {
+        if let DialogWindowState::Open(_, handle) = self.dialog_window_state {
+            self.dialog_window_state = DialogWindowState::Closed;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        } else {
+            self.dialog_window_state = DialogWindowState::Closed;
+        }
+    }
+
+    pub(super) fn sync_native_dialog_window(&mut self, cx: &mut Context<Self>) {
+        let desired = self.active_dialog_kind();
+        let current = match self.dialog_window_state {
+            DialogWindowState::Closed => None,
+            DialogWindowState::Opening(k) | DialogWindowState::Open(k, _) => Some(k),
+        };
+        if desired == current {
+            return;
+        }
+
+        if let DialogWindowState::Open(_, old_handle) = self.dialog_window_state {
+            cx.defer(move |cx| {
+                let _ = old_handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+
+        match desired {
+            None => {
+                self.dialog_window_state = DialogWindowState::Closed;
+            }
+            Some(kind) => {
+                self.dialog_window_state = DialogWindowState::Opening(kind);
+                let entity = cx.entity();
+                cx.defer(move |cx| {
+                    Self::spawn_native_dialog_window(entity, kind, cx);
+                });
+            }
+        }
+    }
+
+    pub(super) fn spawn_native_dialog_window(
+        workspace: Entity<Self>,
+        kind: NativeDialogKind,
+        cx: &mut App,
+    ) {
+        let spec = {
+            let ws = workspace.read(cx);
+            if ws.active_dialog_kind() != Some(kind) {
+                None
+            } else {
+                Some(ws.native_dialog_spec(kind))
+            }
+        };
+        let Some((title, win_size, resizable)) = spec else {
+            workspace.update(cx, |ws, _| {
+                if matches!(ws.dialog_window_state, DialogWindowState::Opening(k) if k == kind) {
+                    ws.dialog_window_state = DialogWindowState::Closed;
+                }
+            });
+            return;
+        };
+
+        let bounds = Bounds::centered(None, win_size, cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from(title)),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Floating,
+            is_movable: true,
+            is_resizable: resizable,
+            is_minimizable: false,
+            ..Default::default()
+        };
+
+        let ws_for_window = workspace.clone();
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            let ws_for_close = ws_for_window.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                ws_for_close.update(cx, |ws, cx| {
+                    ws.close_native_dialog(kind, Some(window), cx);
+                });
+                true
+            });
+            cx.new(|cx| NativeDialogWindow::new(kind, ws_for_window, window, cx))
+        }) {
+            Ok((handle, _)) => {
+                workspace.update(cx, |ws, cx| {
+                    ws.dialog_window_state = DialogWindowState::Open(kind, handle);
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                tracing::error!("Failed to open native dialog window {kind:?}: {err}");
+                workspace.update(cx, |ws, cx| {
+                    ws.dialog_window_state = DialogWindowState::Closed;
+                    ws.close_native_dialog(kind, None, cx);
+                });
+            }
+        }
+    }
+
+    pub(super) fn render_native_dialog_body(
+        &self,
+        kind: NativeDialogKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match kind {
+            NativeDialogKind::Connect => self.render_connect_modal(cx).into_any_element(),
+            NativeDialogKind::About => self.render_about_modal(cx).into_any_element(),
+            NativeDialogKind::Settings => self.render_settings_modal(cx).into_any_element(),
+            NativeDialogKind::HistoryDetail => self
+                .history_detail_entry
+                .as_ref()
+                .map(|entry| {
+                    self.render_history_detail_modal(entry, cx)
+                        .into_any_element()
+                })
+                .unwrap_or_else(|| div().into_any_element()),
+            NativeDialogKind::Params => self.render_params_modal(cx).into_any_element(),
+            NativeDialogKind::Export => self.render_export_modal(cx).into_any_element(),
+            NativeDialogKind::ErDiagram => self.render_er_modal(cx).into_any_element(),
+            NativeDialogKind::Ddl => self.render_ddl_modal(cx).into_any_element(),
+            NativeDialogKind::SchemaDiff => self.render_schema_diff_modal(cx).into_any_element(),
+            NativeDialogKind::SqlDiff => self.render_diff_modal(cx).into_any_element(),
+            NativeDialogKind::InsertRow => self.render_insert_modal(cx).into_any_element(),
+            NativeDialogKind::Transfer => self.render_transfer_modal(cx).into_any_element(),
+            NativeDialogKind::DeleteConnectionConfirm => self
+                .confirm_delete_connection
+                .map(|conn_id| {
+                    self.render_delete_connection_confirm_modal(conn_id, cx)
+                        .into_any_element()
+                })
+                .unwrap_or_else(|| div().into_any_element()),
+            NativeDialogKind::DataCompare => self.render_data_compare_modal(cx).into_any_element(),
+            NativeDialogKind::DbSearch => self.render_db_search_modal(cx).into_any_element(),
+            NativeDialogKind::TableDesigner => {
+                self.render_table_designer_modal(cx).into_any_element()
+            }
+            NativeDialogKind::DumpRestore => self.render_dump_modal(cx).into_any_element(),
+            NativeDialogKind::ImportWizard => {
+                self.render_import_wizard_modal(cx).into_any_element()
+            }
+            NativeDialogKind::ProdConfirm => self.render_prod_confirm_modal(cx).into_any_element(),
+            NativeDialogKind::Sessions => self.render_sessions_modal(cx).into_any_element(),
+            NativeDialogKind::FindUsages => self.render_usages_modal(cx).into_any_element(),
+            NativeDialogKind::CopyTable => self.render_copy_table_modal(cx).into_any_element(),
+            NativeDialogKind::NewFolder => self.render_new_folder_modal(cx).into_any_element(),
+            NativeDialogKind::ManageDatabases => {
+                self.render_manage_databases_modal(cx).into_any_element()
+            }
+            NativeDialogKind::ManageSchemas => {
+                self.render_manage_schemas_modal(cx).into_any_element()
+            }
+        }
+    }
+
+    pub(super) fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
+        self.update_check_status = Some("Checking GitHub Releases...".to_string());
+        cx.notify();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let task = runtime::runtime().spawn(async move {
+            use http_body_util::{BodyExt, Empty};
+            use hyper::body::Bytes;
+            use hyper::{Method, Request};
+            use hyper_rustls::HttpsConnectorBuilder;
+            use hyper_util::client::legacy::Client;
+            use hyper_util::rt::TokioExecutor;
+
+            let https = HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .map_err(|e| format!("TLS error: {e}"))?
+                .https_or_http()
+                .enable_http1()
+                .build();
+            let client: Client<_, Empty<Bytes>> =
+                Client::builder(TokioExecutor::new()).build(https);
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("https://api.github.com/repos/joaquinocon/OpenGrip/releases/latest")
+                .header("User-Agent", format!("OpenGrip/{current}"))
+                .header("Accept", "application/vnd.github+json")
+                .body(Empty::new())
+                .map_err(|e| format!("Request error: {e}"))?;
+            let resp = client
+                .request(req)
+                .await
+                .map_err(|e| format!("Network unavailable: {e}"))?;
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format!("Read error: {e}"))?
+                .to_bytes();
+            let body = String::from_utf8_lossy(&bytes);
+            parse_github_release_json(&current, &body)
+                .map(|r| r.summary)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_check_status = Some(match res {
+                    Ok(Ok(summary)) => summary,
+                    Ok(Err(e)) => format!("Update check: {e}"),
+                    Err(e) => format!("Update check failed: {e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn has_transient_menu(&self) -> bool {
+        self.editor_context_menu.is_some()
+            || self.tab_context_menu.is_some()
+            || self.result_tab_context_menu.is_some()
+            || self.history_context_menu.is_some()
+            || self.conn_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.sidebar_empty_context_menu.is_some()
+            || self.new_explorer_menu_pos.is_some()
+            || self.table_context_menu.is_some()
+            || self.copy_format_menu_pos.is_some()
+            || self.database_dropdown_pos.is_some()
+            || self.connection_dropdown_pos.is_some()
+            || self.schema_dropdown_pos.is_some()
+    }
+
+    pub(super) fn close_all_modals(&mut self) {
+        self.show_palette = false;
+        self.show_diff_modal = false;
+        self.show_insert_modal = false;
+        self.show_er_modal = false;
+        self.show_ddl_modal = false;
+        self.show_schema_diff_modal = false;
+        self.show_connect_modal = false;
+        self.connect_folder_dropdown_open = false;
+        self.editing_connection_id = None;
+        self.show_settings_modal = false;
+        self.show_about_modal = false;
+        self.show_export_modal = false;
+        self.show_transfer_modal = false;
+        self.show_params_modal = false;
+        self.show_data_compare_modal = false;
+        self.show_db_search_modal = false;
+        self.show_table_designer_modal = false;
+        self.show_dump_modal = false;
+        self.show_import_wizard_modal = false;
+        self.show_prod_confirm_modal = false;
+        self.show_sessions_modal = false;
+        self.show_usages_modal = false;
+        self.show_copy_table_modal = false;
+        self.show_new_folder_modal = false;
+        self.show_manage_databases_modal = false;
+        self.show_manage_schemas_modal = false;
+        self.manage_target_conn_id = None;
+        self.new_folder_parent = None;
+        self.new_folder_error = None;
+        self.folder_context_menu = None;
+        self.sidebar_empty_context_menu = None;
+        self.new_explorer_menu_pos = None;
+        self.designer_alter_target = None;
+        self.designer_alter_ops.clear();
+        self.confirm_delete_connection = None;
+        self.history_detail_entry = None;
+        // Also close any transient menus, popovers, or inline cell editors
+        self.connect_engine_dropdown_open = false;
+        self.ollama_dropdown_open_settings = false;
+        self.ollama_dropdown_open_sidebar = false;
+        self.conn_context_menu = None;
+        self.table_context_menu = None;
+        self.editor_context_menu = None;
+        self.tab_context_menu = None;
+        self.history_context_menu = None;
+        self.database_dropdown_pos = None;
+        self.connection_dropdown_pos = None;
+        self.schema_dropdown_pos = None;
+        self.copy_format_menu_pos = None;
+        self.renaming_tab_id = None;
+        self.renaming_result_id = None;
+        self.result_tab_context_menu = None;
+        self.date_picker_open = false;
+        self.inline_edit_active = false;
+    }
+
+    pub(super) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.show_settings_modal = true;
+        if self.settings_category == SettingsCategory::AiAssistant
+            && self.ai_enabled
+            && self.ai_provider == AiProvider::Ollama
+        {
+            self.refresh_ollama_models(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_settings_at(&mut self, category: SettingsCategory, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.settings_category = category;
+        self.show_settings_modal = true;
+        if category == SettingsCategory::AiAssistant
+            && self.ai_enabled
+            && self.ai_provider == AiProvider::Ollama
+        {
+            self.refresh_ollama_models(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.editor_font_size = size.clamp(10.0, 22.0);
+        let _ = self
+            .store
+            .set_setting(EDITOR_FONT_SIZE_KEY, &format!("{}", self.editor_font_size));
+        Theme::global_mut(cx).mono_font_size = px(self.editor_font_size);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(super) fn set_grid_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.grid_font_size = size.clamp(10.0, 20.0);
+        let _ = self
+            .store
+            .set_setting(GRID_FONT_SIZE_KEY, &format!("{}", self.grid_font_size));
+        let grid_sz = self.grid_font_size;
+        for tab in &self.tabs {
+            tab.set_grid_font_size(grid_sz, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_compact_rows(&mut self, cx: &mut Context<Self>) {
+        self.compact_rows = !self.compact_rows;
+        let _ = self.store.set_setting(
+            COMPACT_ROWS_KEY,
+            if self.compact_rows { "true" } else { "false" },
+        );
+        cx.notify();
+    }
+
+    pub(super) fn toggle_show_demo_connection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_demo_connection = !self.show_demo_connection;
+        let _ = self.store.set_setting(
+            SHOW_DEMO_CONNECTION_KEY,
+            if self.show_demo_connection {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        if !self.show_demo_connection {
+            if self.active_entry().is_some_and(|e| e.is_demo) {
+                if let Some(other_id) = self
+                    .connections
+                    .iter()
+                    .find(|c| !c.is_demo)
+                    .map(|c| c.config.id)
+                {
+                    self.switch_connection(other_id, window, cx);
+                } else {
+                    self.schemas.clear();
+                    self.databases.clear();
+                    self.active_database = None;
+                    self.active_schema = None;
+                    self.sync_shared_schemas();
+                }
+            }
+            self.status_notice = Some("Sample Demo SQLite database hidden".to_string());
+        } else {
+            self.status_notice = Some("Sample Demo SQLite database visible".to_string());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_palette_items(&mut self, cx: &mut Context<Self>) {
+        let query = self.palette_input.read(cx).value().to_string();
+        let configs: Vec<ConnectionConfig> =
+            self.connections.iter().map(|c| c.config.clone()).collect();
+        self.palette_items =
+            build_palette_items(&query, &configs, &self.schemas, &self.saved_scripts);
+        self.palette_selected = 0;
+        cx.notify();
+    }
+
+    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.show_palette = true;
+        self.palette_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        self.refresh_palette_items(cx);
+    }
+
+    pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_palette = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_palette_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.palette_items.get(self.palette_selected).cloned() else {
+            return;
+        };
+        self.close_palette(window, cx);
+        self.execute_palette_action(item.action, window, cx);
+    }
+
+    pub(super) fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::PreviewTable(table) => self.preview_table(&table, window, cx),
+            PaletteAction::SwitchConnection(id) => self.switch_connection(id, window, cx),
+            PaletteAction::OpenScript(path) => self.open_script_tab(path, window, cx),
+            PaletteAction::NewTab => self.new_console_tab(window, cx),
+            PaletteAction::RunScript => self.run_active_tab_full_script(cx),
+            PaletteAction::ExplainQuery => self.explain_active_query(cx),
+            PaletteAction::FormatSql => self.format_active_sql(window, cx),
+            PaletteAction::ExpandSelectStar => self.refactor_expand_select_star(window, cx),
+            PaletteAction::QualifyColumns => self.refactor_qualify_columns(window, cx),
+            PaletteAction::ExtractCte => self.refactor_extract_cte(window, cx),
+            PaletteAction::OpenErDiagram => {
+                self.close_all_modals();
+                self.show_er_modal = true;
+                cx.notify();
+            }
+            PaletteAction::OpenSchemaDiff => self.open_schema_diff_modal(cx),
+            PaletteAction::OpenDataCompare => self.open_data_compare_modal(cx),
+            PaletteAction::OpenDbSearch => self.open_db_search_modal(window, cx),
+            PaletteAction::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                cx.notify();
+            }
+            PaletteAction::ToggleResultsLayout => self.toggle_results_layout(cx),
+            PaletteAction::ToggleTranspose => self.toggle_transpose_active_grid(cx),
+            PaletteAction::ToggleChartView => {
+                self.show_chart_view = !self.show_chart_view;
+                cx.notify();
+            }
+            PaletteAction::ToggleVimMode => {
+                self.toggle_vim_mode(cx);
+            }
+            PaletteAction::OpenSessionMonitor => {
+                self.open_sessions_modal(cx);
+            }
+            PaletteAction::OpenAiAssistant => {
+                self.show_ai_sidebar = true;
+                self.ai_error = None;
+                if self.ai_provider == AiProvider::Ollama {
+                    self.refresh_ollama_models(cx);
+                }
+                cx.notify();
+            }
+            PaletteAction::InspectTableDdl => {
+                if let Some(tbl) = self
+                    .active_tab()
+                    .table_info
+                    .clone()
+                    .or_else(|| self.schemas.first().and_then(|s| s.tables.first().cloned()))
+                {
+                    self.open_ddl_modal(tbl, window, cx);
+                }
+            }
+            PaletteAction::OpenTableDesigner => {
+                self.close_all_modals();
+                self.show_table_designer_modal = true;
+                cx.notify();
+            }
+            PaletteAction::OpenDumpRestore => {
+                self.close_all_modals();
+                self.dump_tools = detect_native_dump_tools();
+                self.dump_status = None;
+                self.show_dump_modal = true;
+                cx.notify();
+            }
+            PaletteAction::OpenImportWizard => {
+                self.close_all_modals();
+                self.import_wizard_status = None;
+                self.show_import_wizard_modal = true;
+                cx.notify();
+            }
+            PaletteAction::SaveScript => self.save_active_tab_script(window, cx),
+            PaletteAction::ToggleConnect => {
+                if self.show_connect_modal {
+                    self.show_connect_modal = false;
+                    cx.notify();
+                } else {
+                    self.open_new_connection_modal(window, cx);
+                }
+            }
+            PaletteAction::RefreshSchema => self.refresh_schema(cx),
+            PaletteAction::ReconnectActive => self.reconnect_active_connection(window, cx),
+            PaletteAction::ShowHistory => {
+                self.bottom_tab = BottomTab::History;
+                self.reload_history(cx);
+            }
+            PaletteAction::ToggleInspector => {
+                if self.show_inspector {
+                    self.show_inspector = false;
+                    cx.notify();
+                } else {
+                    self.open_inspector_focused(window, cx);
+                }
+            }
+            PaletteAction::OpenDiffPreview => self.open_diff_modal(window, cx),
+            PaletteAction::OpenInsertRow => self.open_insert_modal(window, cx),
+            PaletteAction::OpenExportDialog => self.open_export_modal(window, cx),
+            PaletteAction::OpenTransferConnections => self.open_transfer_modal(cx),
+            PaletteAction::CopySelection => self.copy_selection_formatted(cx),
+            PaletteAction::ExportFile(fmt) => self.export_results_to_file(fmt, window, cx),
+            PaletteAction::ImportCsv => self.import_csv_into_active_table(window, cx),
+            PaletteAction::OpenSettings => {
+                self.open_settings_modal(cx);
+            }
+            PaletteAction::SetTheme(preset) => self.apply_theme_preset(preset, window, cx),
+            PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
+        }
+    }
+
+    pub(super) fn apply_theme_preset(
+        &mut self,
+        preset: ThemePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_preset = preset;
+        self.active_custom_theme_id = None;
+        preset.apply(Some(window), cx);
+        Theme::global_mut(cx).mono_font_size = px(self.editor_font_size);
+        let _ = self.store.set_setting(THEME_SETTING_KEY, preset.id());
+        self.status_notice = Some(format!("Theme switched to {}", preset.label()));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.theme_preset.next();
+        self.apply_theme_preset(next, window, cx);
+    }
+
+    pub(super) fn env_colors(&self, env: EnvironmentTag, cx: &App) -> (Hsla, Hsla) {
+        match env {
+            EnvironmentTag::Production => (cx.theme().danger, cx.theme().danger_foreground),
+            EnvironmentTag::Staging => (cx.theme().warning, cx.theme().background),
+            EnvironmentTag::Development => (cx.theme().info, cx.theme().background),
+            EnvironmentTag::Local => (cx.theme().muted, cx.theme().muted_foreground),
+        }
+    }
+
+    pub(super) fn render_toolbar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.active_entry();
+        let active_name = active
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Disconnected".to_string());
+        let env_tag = active
+            .map(|e| e.config.environment)
+            .unwrap_or(EnvironmentTag::Local);
+        let is_read_only = active.is_some_and(|e| e.config.read_only);
+        let has_ssh = active.is_some_and(|e| e.config.ssh_tunnel.is_some());
+        let (env_bg, env_fg) = self.env_colors(env_tag, cx);
+        let is_fullscreen = window.is_fullscreen();
+
+        h_flex()
+            .id("macos-header-bar")
+            .w_full()
+            .h(px(38.))
+            .pl(if is_fullscreen { px(10.) } else { px(76.) })
+            .pr_2p5()
+            .gap_2()
+            .items_center()
+            .bg(cx.theme().title_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .window_control_area(WindowControlArea::Drag)
+            .on_click(cx.listener(|_ws, ev: &ClickEvent, window, _cx| {
+                if ev.click_count() >= 2 {
+                    window.zoom_window();
+                }
+            }))
+            .child(
+                h_flex()
+                    .id("header-left-cluster")
+                    .gap_1p5()
+                    .items_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .id("header-conn-pill")
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(self.connection_dropdown_pos.is_some(), |el| {
+                                el.bg(cx.theme().sidebar_accent)
+                            })
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(|ws, ev: &ClickEvent, _, cx| {
+                                if ws.connection_dropdown_pos.is_some() {
+                                    ws.connection_dropdown_pos = None;
+                                } else {
+                                    ws.database_dropdown_pos = None;
+                                    ws.schema_dropdown_pos = None;
+                                    ws.connection_dropdown_pos = Some(ev.position());
+                                }
+                                cx.notify();
+                            }))
+                            .when_some(active.map(|e| e.config.engine()), |row, eng| {
+                                row.child(render_engine_icon(eng, 14.))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(active_name),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(env_bg)
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(env_fg)
+                                    .child(env_tag.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("▾"),
+                            ),
+                    )
+                    .when(has_ssh, |this| {
+                        this.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .text_size(px(10.))
+                                .text_color(cx.theme().info)
+                                .child("SSH"),
+                        )
+                    })
+                    .when(is_read_only, |this| {
+                        this.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().warning)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().background)
+                                .child("READ-ONLY"),
+                        )
+                    })
+                    .when(self.is_connecting || self.is_switching_database, |this| {
+                        let elapsed = Self::format_elapsed_secs(self.conn_op_started_at);
+                        let loader_text = if self.is_switching_database {
+                            if let Some(ref db) = self.switching_database_name {
+                                format!("Switching to '{db}'… {elapsed}")
+                            } else {
+                                format!("Switching database… {elapsed}")
+                            }
+                        } else if let Some(cid) = self.connecting_connection_id {
+                            let cname = self
+                                .connection_by_id(cid)
+                                .map(|c| c.config.name.as_str())
+                                .unwrap_or("server");
+                            format!("Connecting to {cname}… {elapsed}")
+                        } else {
+                            format!("Connecting… {elapsed}")
+                        };
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(jb_loader_pill("header-conn-loader", loader_text, cx))
+                                .child(
+                                    div()
+                                        .id("header-conn-cancel-btn")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().danger.opacity(0.16))
+                                        .hover(|s| s.bg(cx.theme().danger.opacity(0.28)))
+                                        .cursor_pointer()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().danger)
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.cancel_active_conn_op(cx);
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        )
+                    }),
+            )
+            .child(div().flex_1().h_full())
+            .child(
+                h_flex()
+                    .id("header-right-cluster")
+                    .gap_1()
+                    .items_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        jb_icon_btn(
+                            "er-diagram-btn",
+                            UiIcon::ErDiagram,
+                            14.,
+                            false,
+                            None,
+                            "ER Diagram",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.close_all_modals();
+                            ws.show_er_modal = true;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        jb_icon_btn(
+                            "schema-diff-btn",
+                            UiIcon::Diff,
+                            14.,
+                            false,
+                            None,
+                            "Schema Diff",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
+                    )
+                    .child(
+                        jb_icon_btn(
+                            "data-compare-btn",
+                            UiIcon::Transfer,
+                            14.,
+                            false,
+                            None,
+                            "Data Compare",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.open_data_compare_modal(cx))),
+                    )
+                    .child(
+                        jb_icon_btn(
+                            "layout-toggle-btn",
+                            if self.results_on_right {
+                                UiIcon::DockRight
+                            } else {
+                                UiIcon::DockBottom
+                            },
+                            14.,
+                            false,
+                            None,
+                            if self.results_on_right {
+                                "Dock Results Bottom"
+                            } else {
+                                "Dock Results Right"
+                            },
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| ws.toggle_results_layout(cx))),
+                    )
+                    .child(jb_hairline_v(cx))
+                    .child(
+                        h_flex()
+                            .id("palette-btn")
+                            .h(px(24.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .tooltip(|_, cx| JbTooltip::build("Search Everywhere", Some("⌘K"), cx))
+                            .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
+                            .child(render_ui_icon(
+                                UiIcon::Search,
+                                12.,
+                                cx.theme().muted_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Search ⌘K"),
+                            ),
+                    ),
+            )
+    }
+
+    /// 40px JetBrains New UI vertical Tool Window Rail on the far-left edge.
+    pub(super) fn render_tool_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let db_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Database;
+        let files_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Files;
+        let sessions_active = self.show_sessions_modal;
+
+        v_flex()
+            .w(px(40.))
+            .h_full()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .bg(tokens.rail_bg)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .flex_shrink_0()
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        jb_rail_btn(
+                            "rail-db",
+                            UiIcon::DatabaseExplorer,
+                            db_active,
+                            "Database Explorer",
+                            Some("⌘B"),
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Database {
+                                ws.show_sidebar = false;
+                            } else {
+                                ws.show_sidebar = true;
+                                ws.left_tool_window = LeftToolWindow::Database;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        jb_rail_btn(
+                            "rail-files",
+                            UiIcon::Files,
+                            files_active,
+                            "Files (.sql Scripts)",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Files {
+                                ws.show_sidebar = false;
+                            } else {
+                                ws.show_sidebar = true;
+                                ws.left_tool_window = LeftToolWindow::Files;
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        jb_rail_btn(
+                            "rail-sessions",
+                            UiIcon::Services,
+                            sessions_active,
+                            "Live Server Sessions",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.open_sessions_modal(cx);
+                        })),
+                    ),
+            )
+    }
+
+    /// 40px JetBrains New UI vertical Tool Window Rail on the far-right edge (AI Assistant).
+    pub(super) fn render_right_tool_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        v_flex()
+            .w(px(40.))
+            .h_full()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .bg(tokens.rail_bg)
+            .border_l_1()
+            .border_color(cx.theme().sidebar_border)
+            .flex_shrink_0()
+            .child(
+                v_flex().gap_1p5().items_center().child(
+                    jb_rail_btn(
+                        "rail-ai-right",
+                        UiIcon::AiSpark,
+                        self.show_ai_sidebar,
+                        "AI SQL Assistant",
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.show_ai_sidebar = !ws.show_ai_sidebar;
+                        ws.ai_error = None;
+                        if ws.show_ai_sidebar {
+                            if ws.ai_provider == AiProvider::Ollama {
+                                ws.refresh_ollama_models(cx);
+                            }
+                            ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+                ),
+            )
+    }
+
+    pub(super) fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let engines = [
+            "PostgreSQL",
+            "MySQL / MariaDB",
+            "SQLite",
+            "DuckDB",
+            "ClickHouse",
+            "Oracle",
+            "LibSQL / Turso",
+        ];
+
+        let prism_badge = div()
+            .w(px(72.))
+            .h(px(72.))
+            .rounded(px(16.))
+            .p(px(9.))
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(rgb(0x21D789), 0.0),
+                linear_color_stop(rgb(0x7B5CFF), 1.0),
+            ))
+            .border_1()
+            .border_color(hsla(0., 0., 1., 0.25))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .size_full()
+                    .rounded(px(10.))
+                    .bg(rgb(0x16181F))
+                    .border_1()
+                    .border_color(hsla(0., 0., 1., 0.12))
+                    .px(px(7.))
+                    .py(px(6.))
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("OG"),
+                    )
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .h(px(3.5))
+                            .rounded_full()
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(rgb(0x21D789), 0.0),
+                                linear_color_stop(rgb(0x3574F0), 1.0),
+                            )),
+                    ),
+            );
+
+        v_flex()
+            .id("about-card")
+            .size_full()
+            .justify_between()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .w_full()
+                    .px_6()
+                    .pt_5()
+                    .pb_4()
+                    .gap_3()
+                            .items_center()
+                            .child(prism_badge)
+                            .child(
+                                v_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("OpenGrip"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "Version {} · macOS Native SQL IDE",
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(cx.theme().secondary)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("100% Rust · GPUI (Metal) · Zero JVM"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .pt_1()
+                                    .children(engines.into_iter().map(|eng| {
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().sidebar)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_size(px(10.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(eng)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pt_1()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Double-click the title bar to fill screen (Zoom) · ⌃⌘F for Full Screen",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().sidebar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("MIT License · Local-First · Keychain Protected"),
+                            )
+                            .child(
+                                Button::new("about-close-btn")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Close")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.show_about_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+    }
+
+    pub(super) fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let nav_tree = v_flex()
+            .w(px(215.))
+            .h_full()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .p_2()
+            .justify_between()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("PREFERENCES"),
+                    )
+                    .children(SettingsCategory::ALL.iter().copied().map(|cat| {
+                        let active = self.settings_category == cat;
+                        h_flex()
+                            .id(SharedString::from(format!("settings-nav-{cat:?}")))
+                            .w_full()
+                            .h(px(30.))
+                            .px_2p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if active {
+                                cx.theme().primary
+                            } else {
+                                hsla(0., 0., 0., 0.)
+                            })
+                            .bg(if active {
+                                cx.theme().sidebar_accent
+                            } else {
+                                hsla(0., 0., 0., 0.)
+                            })
+                            .hover(|s| {
+                                if active {
+                                    s
+                                } else {
+                                    s.bg(cx.theme().list_hover)
+                                }
+                            })
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.settings_category = cat;
+                                ws.ollama_dropdown_open_settings = false;
+                                if cat == SettingsCategory::AiAssistant
+                                    && ws.ai_enabled
+                                    && ws.ai_provider == AiProvider::Ollama
+                                {
+                                    ws.refresh_ollama_models(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(render_ui_icon(
+                                cat.icon(),
+                                13.,
+                                if active {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(cx.theme().foreground)
+                                    .child(cat.label()),
+                            )
+                    })),
+            );
+
+        // Right pane content for the active JetBrains Settings category
+        let mut detail_body = v_flex()
+            .id("settings-detail-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p_4()
+            .gap_4()
+            .overflow_y_scroll();
+
+        match self.settings_category {
+            SettingsCategory::Appearance => {
+                let mut theme_list = v_flex().w_full().gap_1p5();
+                for &preset in ThemePreset::ALL {
+                    let is_active = self.theme_preset == preset;
+                    let swatches = preset.preview_swatches();
+                    theme_list = theme_list.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "settings-theme-{}",
+                                preset.id()
+                            )))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if is_active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border
+                            })
+                            .bg(if is_active {
+                                cx.theme().sidebar_accent
+                            } else {
+                                cx.theme().sidebar
+                            })
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.apply_theme_preset(preset, window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .p_1()
+                                            .rounded_sm()
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .children(swatches.into_iter().map(|hex| {
+                                                div()
+                                                    .w(px(12.))
+                                                    .h(px(12.))
+                                                    .rounded_full()
+                                                    .bg(rgb(hex))
+                                            })),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(preset.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(preset.description()),
+                                            ),
+                                    ),
+                            )
+                            .when(is_active, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().primary)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().primary_foreground)
+                                        .child("Active"),
+                                )
+                            }),
+                    );
+                }
+
+                detail_body = detail_body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Color Theme"),
+                            )
+                            .child(theme_list),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Typography & Workspace Layout"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "SQL Editor Font ({:.0}px) · Results Grid Font ({:.0}px)",
+                                                self.editor_font_size, self.grid_font_size
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("ed-font-dec")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Ed −")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.set_editor_font_size(
+                                                            ws.editor_font_size - 1.0,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("ed-font-inc")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Ed +")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.set_editor_font_size(
+                                                            ws.editor_font_size + 1.0,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("grid-font-dec")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Grid −")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.set_grid_font_size(
+                                                            ws.grid_font_size - 1.0,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("grid-font-inc")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Grid +")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.set_grid_font_size(
+                                                            ws.grid_font_size + 1.0,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Grid Row Density & Results Dock"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("toggle-row-density")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label(if self.compact_rows {
+                                                        "Density: Compact"
+                                                    } else {
+                                                        "Density: Comfortable"
+                                                    })
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.toggle_compact_rows(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("settings-dock-bottom")
+                                                    .xsmall()
+                                                    .with_variant(if !self.results_on_right {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .label("Dock Bottom")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        if ws.results_on_right {
+                                                            ws.toggle_results_layout(cx);
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("settings-dock-right")
+                                                    .xsmall()
+                                                    .with_variant(if self.results_on_right {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .label("Dock Right")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        if !ws.results_on_right {
+                                                            ws.toggle_results_layout(cx);
+                                                        }
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Sample Data (OpenGrip Demo SQLite)"),
+                                    )
+                                    .child(
+                                        Button::new("toggle-show-demo-conn")
+                                            .xsmall()
+                                            .with_variant(if self.show_demo_connection {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label(if self.show_demo_connection {
+                                                "Show Sample Data: ON"
+                                            } else {
+                                                "Show Sample Data: OFF"
+                                            })
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.toggle_show_demo_connection(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!(
+                                                "Custom External Themes ({})",
+                                                self.custom_themes.len()
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("export-theme-json")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Export Active JSON")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.export_active_theme_to_disk(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("reload-custom-themes")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("↻ Reload")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.reload_custom_themes_from_disk(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Drop *.json files in {}",
+                                        custom_themes_dir().display()
+                                    )),
+                            )
+                            .when(!self.custom_themes.is_empty(), |col| {
+                                let mut row = h_flex().flex_wrap().gap_1p5();
+                                for theme_def in self.custom_themes.clone() {
+                                    let active = self.active_custom_theme_id.as_deref()
+                                        == Some(theme_def.id.as_str());
+                                    let tid = theme_def.id.clone();
+                                    let tname = theme_def.name.clone();
+                                    row = row.child(
+                                        Button::new(SharedString::from(format!(
+                                            "custom-theme-{tid}"
+                                        )))
+                                        .xsmall()
+                                        .with_variant(if active {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label(tname)
+                                        .on_click(cx.listener(move |ws, _, window, cx| {
+                                            ws.apply_custom_theme(theme_def.clone(), window, cx);
+                                        })),
+                                    );
+                                }
+                                col.child(row)
+                            }),
+                    );
+            }
+            SettingsCategory::EditorData => {
+                let mut copy_fmt_pills = h_flex().flex_wrap().gap_1();
+                for &fmt in DataExtractorFormat::ALL {
+                    let is_active = self.copy_format == fmt;
+                    copy_fmt_pills = copy_fmt_pills.child(
+                        Button::new(SharedString::from(format!("settings-copy-fmt-{fmt:?}")))
+                            .xsmall()
+                            .with_variant(if is_active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(fmt.short_label())
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.set_copy_format(fmt, cx);
+                            })),
+                    );
+                }
+
+                let shortcuts = [
+                    ("⌘↵", "Run statement at caret / selection"),
+                    ("⌘⇧↵", "Run full SQL script"),
+                    ("⌘E", "Explain active query plan"),
+                    ("⌘K", "Open Command Palette"),
+                    ("⌘⇧F", "Find in Database objects"),
+                    ("⌘B", "Toggle Database Explorer sidebar"),
+                    ("⌘,", "Open Settings"),
+                ];
+
+                detail_body = detail_body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Query Execution · Page Size"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Default rows fetched per page in Results grid"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(div().w(px(110.)).child(
+                                                Input::new(&self.settings_max_rows_input).small(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("rows (default 500)"),
+                                            ),
+                                    ),
+                            )
+                            .when_some(self.settings_max_rows_error.clone(), |v, err| {
+                                v.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                            }),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Data Extractor · Default Copy Format"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Format used by ⌘C when copying cells or rows from Results",
+                                    ),
+                            )
+                            .child(copy_fmt_pills),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Keymap & Editor Mode"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Active keymap preset and modal editing"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("keymap-macos")
+                                                    .xsmall()
+                                                    .with_variant(
+                                                        if self.keymap_preset == "macos" {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                    )
+                                                    .label("macOS Native")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.set_keymap_preset("macos", cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("keymap-datagrip")
+                                                    .xsmall()
+                                                    .with_variant(
+                                                        if self.keymap_preset == "datagrip" {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                    )
+                                                    .label("DataGrip")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.set_keymap_preset("datagrip", cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("settings-vim-toggle")
+                                                    .xsmall()
+                                                    .with_variant(if self.vim_mode {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .label(if self.vim_mode {
+                                                        "Vim: ON"
+                                                    } else {
+                                                        "Vim: OFF"
+                                                    })
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.toggle_vim_mode(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .p_2p5()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .children(shortcuts.into_iter().map(|(keys, desc)| {
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(desc),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(cx.theme().background)
+                                                    .border_1()
+                                                    .border_color(cx.theme().border)
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(keys),
+                                            )
+                                    })),
+                            ),
+                    );
+            }
+            SettingsCategory::Security => {
+                detail_body = detail_body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Password Storage Backend"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new("settings-vault-local")
+                                            .xsmall()
+                                            .with_variant(
+                                                if self.store.password_storage_backend()
+                                                    == PasswordStorageBackend::LocalVault
+                                                {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                },
+                                            )
+                                            .label("Local Encrypted Vault (No Prompts)")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                let _ = ws.store.set_password_storage_backend(
+                                                    PasswordStorageBackend::LocalVault,
+                                                );
+                                                ws.status_notice = Some(
+                                                    "Password storage: Local AES-256-GCM Vault (no Keychain prompts)"
+                                                        .into(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("settings-vault-keychain")
+                                            .xsmall()
+                                            .with_variant(
+                                                if self.store.password_storage_backend()
+                                                    == PasswordStorageBackend::MacOsKeychain
+                                                {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                },
+                                            )
+                                            .label("macOS Keychain (Lazy)")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                let _ = ws.store.set_password_storage_backend(
+                                                    PasswordStorageBackend::MacOsKeychain,
+                                                );
+                                                ws.status_notice = Some(
+                                                    "Password storage: macOS Keychain (loaded lazily on connect)"
+                                                        .into(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if self.store.password_storage_backend()
+                                        == PasswordStorageBackend::LocalVault
+                                    {
+                                        format!(
+                                            "AES-256-GCM encrypted file (chmod 600): {}",
+                                            self.store.vault_path().display()
+                                        )
+                                    } else {
+                                        "Credentials are loaded lazily from macOS Keychain only when connecting or editing."
+                                            .to_string()
+                                    }),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Saved SQL Scripts Folder"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Default directory shown in the Files explorer and Save Script dialogs"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(cx.theme().sidebar)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(self.scripts_dir.display().to_string()),
+                                    )
+                                    .child(
+                                        Button::new("settings-choose-scripts-dir")
+                                            .secondary()
+                                            .small()
+                                            .label("Choose Folder...")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.choose_scripts_folder(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    );
+            }
+            SettingsCategory::AiAssistant => {
+                if !self.ai_enabled {
+                    detail_body = detail_body.child(
+                        v_flex()
+                            .w_full()
+                            .p_5()
+                            .gap_3()
+                            .items_center()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(render_ui_icon(UiIcon::AiSpark, 22., cx.theme().primary))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("AI SQL Assistant is Disabled"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Strictly opt-in. Sends schema metadata only — never table rows. Zero telemetry."),
+                            )
+                            .child(
+                                Button::new("settings-ai-enable-only-btn")
+                                    .primary()
+                                    .small()
+                                    .label("Enable AI Assistant")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.ai_enabled = true;
+                                        let _ = ws.store.set_setting(AI_ENABLED_KEY, "true");
+                                        ws.ai_error = None;
+                                        if ws.ai_provider == AiProvider::Ollama {
+                                            ws.refresh_ollama_models(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                } else {
+                    detail_body = detail_body
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .p_3()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child("AI SQL Assistant is Enabled"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Sends active schema DDL & column names only — never table rows."),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .when(!self.show_ai_sidebar, |row| {
+                                            row.child(
+                                                Button::new("settings-ai-open-sidebar")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Open Sidebar")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.show_settings_modal = false;
+                                                        ws.ollama_dropdown_open_settings = false;
+                                                        ws.show_ai_sidebar = true;
+                                                        if ws.ai_provider == AiProvider::Ollama {
+                                                            ws.refresh_ollama_models(cx);
+                                                        }
+                                                        ws.ai_prompt_input
+                                                            .update(cx, |i, cx| i.focus(window, cx));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("settings-ai-disable-btn")
+                                                .secondary()
+                                                .xsmall()
+                                                .label("Disable")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.ai_enabled = false;
+                                                    ws.ollama_dropdown_open_settings = false;
+                                                    let _ = ws
+                                                        .store
+                                                        .set_setting(AI_ENABLED_KEY, "false");
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child("Provider"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new("ai-settings-prov-ollama")
+                                                .small()
+                                                .with_variant(
+                                                    if self.ai_provider == AiProvider::Ollama {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    },
+                                                )
+                                                .label(AiProvider::Ollama.label())
+                                                .on_click(cx.listener(|ws, _, window, cx| {
+                                                    ws.set_ai_provider(
+                                                        AiProvider::Ollama,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ai-settings-prov-openai")
+                                                .small()
+                                                .with_variant(
+                                                    if self.ai_provider
+                                                        == AiProvider::OpenAiCompatible
+                                                    {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    },
+                                                )
+                                                .label(AiProvider::OpenAiCompatible.label())
+                                                .on_click(cx.listener(|ws, _, window, cx| {
+                                                    ws.set_ai_provider(
+                                                        AiProvider::OpenAiCompatible,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child("Endpoint URL"),
+                                )
+                                .child(Input::new(&self.ai_endpoint_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(if self.ai_provider == AiProvider::Ollama {
+                                            "Ollama Model (Detected from /api/tags)"
+                                        } else {
+                                            "Model Name"
+                                        }),
+                                )
+                                .child(if self.ai_provider == AiProvider::Ollama {
+                                    self.render_ollama_model_picker("ai-settings-ollama", true, cx)
+                                        .into_any_element()
+                                } else {
+                                    Input::new(&self.ai_model_input)
+                                        .small()
+                                        .into_any_element()
+                                }),
+                        )
+                        .when(self.ai_provider == AiProvider::OpenAiCompatible, |col| {
+                            col.child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("API Key"),
+                                    )
+                                    .child(Input::new(&self.ai_key_input).small().mask_toggle()),
+                            )
+                        });
+                }
+            }
+            SettingsCategory::PluginsUpdates => {
+                let plugins_dir = default_plugins_dir();
+                let mut plugin_cards = v_flex().w_full().gap_1p5();
+                if self.loaded_plugins.is_empty() {
+                    plugin_cards = plugin_cards.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No custom plugins loaded yet. Click 'Create Sample Plugin' to generate a starter JSON pack."),
+                    );
+                } else {
+                    for p in &self.loaded_plugins {
+                        plugin_cards = plugin_cards.child(
+                            v_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_0p5()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!("{} v{}", p.name, p.version)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().primary)
+                                                .child(format!(
+                                                    "{} template(s) · {} dialect(s)",
+                                                    p.export_templates.len(),
+                                                    p.dialect_extensions.len()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(p.description.clone()),
+                                ),
+                        );
+                    }
+                }
+
+                detail_body = detail_body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Export Templates & Dialect Plugins"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Folder: {}", plugins_dir.display())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("plugins-create-sample")
+                                            .secondary()
+                                            .small()
+                                            .label("Create Sample Plugin")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                let dir = default_plugins_dir();
+                                                match install_sample_plugin(&dir) {
+                                                    Ok(path) => {
+                                                        ws.loaded_plugins = load_plugins(&dir);
+                                                        ws.status_notice = Some(format!(
+                                                            "Installed sample plugin: {}",
+                                                            path.display()
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        ws.status_notice =
+                                                            Some(format!("Plugin install failed: {e}"));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("plugins-reload")
+                                            .ghost()
+                                            .small()
+                                            .label("Reload Plugins")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.loaded_plugins =
+                                                    load_plugins(&default_plugins_dir());
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(plugin_cards),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "Software Updates (Current: v{})",
+                                        env!("CARGO_PKG_VERSION")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Opt-in manual check against GitHub Releases (zero background telemetry)."),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("check-updates-btn")
+                                            .primary()
+                                            .small()
+                                            .label("Check for Updates")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.check_for_updates_now(cx);
+                                            })),
+                                    )
+                                    .when_some(self.update_check_status.clone(), |row, msg| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .child(msg),
+                                        )
+                                    }),
+                            ),
+                    );
+            }
+        }
+
+        v_flex()
+            .id("settings-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            // Two-Pane JetBrains Body (Left Category Tree + Right Detail Pane)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(nav_tree)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .bg(cx.theme().popover)
+                            .overflow_hidden()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_3()
+                                    .gap_0p5()
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!(
+                                                "Settings  ›  {}",
+                                                self.settings_category.label()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(self.settings_category.subtitle()),
+                                    ),
+                            )
+                            .child(detail_body),
+                    ),
+            )
+            // JetBrains-style Footer Bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Changes are saved automatically"),
+                    )
+                    .child(
+                        Button::new("settings-done-btn")
+                            .primary()
+                            .small()
+                            .label("OK")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_settings_modal = false;
+                                ws.ollama_dropdown_open_settings = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    pub(super) fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let mut list = v_flex().w_full().gap_0p5().p_1p5();
+        if self.palette_items.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No matching tables, connections, scripts, or actions."),
+            );
+        } else {
+            for (idx, item) in self.palette_items.iter().enumerate() {
+                let is_selected = idx == self.palette_selected;
+                let action = item.action.clone();
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("pal-item-{idx}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .when(is_selected, |el| el.bg(tokens.selection_bg))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.close_palette(window, cx);
+                            ws.execute_palette_action(action.clone(), window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(58.))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(item.category),
+                                )
+                                .child(
+                                    v_flex()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(item.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(item.subtitle.clone()),
+                                        ),
+                                ),
+                        )
+                        .when_some(item.shortcut, |row, sc| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().secondary)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(sc),
+                            )
+                        }),
+                );
+            }
+        }
+
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.45))
+            .flex()
+            .justify_center()
+            .pt(px(72.))
+            .on_click(cx.listener(|ws, _, window, cx| ws.close_palette(window, cx)))
+            .child(
+                v_flex()
+                    .id("palette-card")
+                    .key_context("CommandPalette")
+                    .w(px(640.))
+                    .max_h(px(470.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(tokens.modal_border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(28.))
+                            .px_3()
+                            .items_center()
+                            .justify_between()
+                            .bg(cx.theme().tab_bar)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(render_ui_icon(UiIcon::Search, 12., cx.theme().primary))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("Search Everywhere"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("All · Tables · Connections · Scripts · Actions"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(Input::new(&self.palette_input)),
+                    )
+                    .child(
+                        v_flex()
+                            .id("palette-scroll")
+                            .flex_1()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .justify_between()
+                            .bg(cx.theme().status_bar)
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("↑↓ Navigate · ↵ Select · Esc Close"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} matches", self.palette_items.len())),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active_entry();
+        let conn_name = active
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Disconnected".to_string());
+        let engine_label = active
+            .map(|e| e.config.engine().display_name())
+            .unwrap_or("SQL");
+        let notice = self
+            .status_notice
+            .clone()
+            .unwrap_or_else(|| "Ready".to_string());
+        let tab = self.active_tab();
+        let agg_stats = {
+            let tbl = tab.table_state.read(cx);
+            let del = tbl.delegate();
+            CellSelectionStats::compute(del.current_result(), del.selection())
+                .map(|s| s.format_bar())
+        };
+        let mut crumb = conn_name;
+        if let Some(ref db) = self.active_database {
+            crumb.push_str(&format!(" › {db}"));
+        }
+        if let Some(ref sch) = self.active_schema {
+            crumb.push_str(&format!(" › {sch}"));
+        }
+
+        h_flex()
+            .w_full()
+            .h(px(24.))
+            .px_2p5()
+            .items_center()
+            .justify_between()
+            .bg(cx.theme().status_bar)
+            .border_t_1()
+            .border_color(cx.theme().status_bar_border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(
+                        if tab.last_error.is_some() {
+                            cx.theme().danger
+                        } else if tab.is_running
+                            || self.is_connecting
+                            || self.is_testing_connection
+                            || self.is_committing
+                            || self.is_switching_database
+                        {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().success
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(crumb),
+                    )
+                    .child(div().w(px(1.)).h(px(10.)).bg(cx.theme().border))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(notice),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_shrink_0()
+                    .when_some(agg_stats, |row, stats| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().primary)
+                                .child(stats),
+                        )
+                        .child(div().w(px(1.)).h(px(10.)).bg(cx.theme().border))
+                    })
+                    .when(self.vim_mode, |row| {
+                        row.child(
+                            div()
+                                .id("status-vim-pill")
+                                .px_1p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(if self.vim_insert {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().warning
+                                })
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().primary_foreground)
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.vim_insert = !ws.vim_insert;
+                                    cx.notify();
+                                }))
+                                .child(if self.vim_insert {
+                                    "VIM INSERT"
+                                } else {
+                                    "VIM NORMAL"
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(engine_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("UTF-8"),
+                    ),
+            )
+    }
+
+    pub(super) fn set_keymap_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        self.keymap_preset = preset.to_string();
+        let _ = self.store.set_setting(KEYMAP_PRESET_KEY, preset);
+        self.status_notice = Some(format!("Keymap preset set to {preset}"));
+        cx.notify();
+    }
+
+    pub(super) fn render_prod_confirm_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let conn_name = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "PRODUCTION".to_string());
+        let typed = self.prod_confirm_input.read(cx).value().trim().to_string();
+        let matches_name = typed == conn_name;
+        let warnings_text = self.prod_confirm_warnings.join(" · ");
+
+        let tokens = DataGripTokens::for_theme(cx);
+        let card = v_flex()
+            .id("prod-confirm-card")
+            .size_full()
+            .justify_between()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .items_center()
+                    .bg(tokens.error_bg)
+                    .border_b_1()
+                    .border_color(tokens.error_border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(tokens.error_title)
+                            .child("⚠ Production Destructive Query Guard"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(format!("Detected: {warnings_text}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Type the exact production connection name \"{conn_name}\" to proceed:"
+                            )),
+                    )
+                    .child(Input::new(&self.prod_confirm_input).small()),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("cancel-prod-guard")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.show_prod_confirm_modal = false;
+                                ws.prod_confirm_statements.clear();
+                                ws.prod_confirm_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .when(matches_name, |row| {
+                        row.child(
+                            Button::new("confirm-prod-guard")
+                                .danger()
+                                .small()
+                                .label("Execute on PROD")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    let stmts = std::mem::take(&mut ws.prod_confirm_statements);
+                                    ws.show_prod_confirm_modal = false;
+                                    ws.prod_confirm_input
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    ws.execute_statements_checked_params(stmts, cx);
+                                })),
+                        )
+                    }),
+            );
+
+        card
+    }
+
+    // =========================================================================
+    // P3 (v0.12.0): Vim Mode, Custom Themes, Charts SVG, Session Monitor & AI
+    // =========================================================================
+
+    pub(super) fn apply_custom_theme(
+        &mut self,
+        def: CustomThemeDef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        def.apply(Some(window), cx);
+        Theme::global_mut(cx).mono_font_size = px(self.editor_font_size);
+        self.active_custom_theme_id = Some(def.id.clone());
+        self.status_notice = Some(format!("Applied custom theme '{}'", def.name));
+        cx.notify();
+    }
+
+    pub(super) fn reload_custom_themes_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.custom_themes = load_custom_themes();
+        self.status_notice = Some(format!(
+            "Loaded {} custom theme(s) from {}",
+            self.custom_themes.len(),
+            custom_themes_dir().display()
+        ));
+        cx.notify();
+    }
+}

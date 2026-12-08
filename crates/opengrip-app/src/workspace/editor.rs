@@ -1,0 +1,5023 @@
+use super::*;
+
+impl OpenGripWorkspace {
+    pub(super) fn subscribe_tab_events(
+        &mut self,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs[tab_idx].set_grid_font_size(self.grid_font_size, cx);
+        let tab_id = self.tabs[tab_idx].id;
+        let table_state = self.tabs[tab_idx].table_state.clone();
+        let editor_state = self.tabs[tab_idx].editor_state.clone();
+        let where_input = self.tabs[tab_idx].filter_where_input.clone();
+        let order_input = self.tabs[tab_idx].filter_order_input.clone();
+
+        let editor_sub = cx.subscribe(&editor_state, move |ws, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                ws.refresh_tab_diagnostics(tab_id, cx);
+                ws.persist_single_console(tab_id, cx);
+            }
+        });
+        let table_sub = cx.subscribe_in(
+            &table_state,
+            window,
+            move |ws, _, ev: &TableEvent, window, cx| match *ev {
+                TableEvent::SelectCell(row_ix, col_ix) => {
+                    ws.on_cell_selected(tab_id, row_ix, col_ix, false, window, cx);
+                }
+                TableEvent::DoubleClickedCell(row_ix, col_ix) => {
+                    ws.on_cell_selected(tab_id, row_ix, col_ix, true, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let where_sub = cx.subscribe_in(
+            &where_input,
+            window,
+            move |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    ws.apply_table_filters(true, window, cx);
+                }
+            },
+        );
+        let order_sub = cx.subscribe_in(
+            &order_input,
+            window,
+            move |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    ws.apply_table_filters(true, window, cx);
+                }
+            },
+        );
+
+        self._subscriptions.push(editor_sub);
+        self._subscriptions.push(table_sub);
+        self._subscriptions.push(where_sub);
+        self._subscriptions.push(order_sub);
+    }
+
+    pub(super) fn refresh_tab_diagnostics(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(idx) = self.tab_idx_by_id(tab_id) else {
+            return;
+        };
+        let engine = self
+            .connection_by_id(self.tabs[idx].connection_id)
+            .map(|c| c.config.engine())
+            .unwrap_or(EngineKind::Sqlite);
+        let schemas = self.schemas.clone();
+        self.tabs[idx].editor_state.update(cx, |ed, _| {
+            sync_editor_diagnostics(ed, engine, &schemas);
+        });
+    }
+
+    pub(super) fn format_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (raw, prev_pos) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor_position())
+        };
+        let formatted = format_sql(&raw);
+        let tab_id = self.active_tab().id;
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.replace_all(formatted, window, cx);
+            ed.set_cursor_position(prev_pos, window, cx);
+        });
+        self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
+        self.status_notice = Some("Formatted SQL query".to_string());
+        cx.notify();
+    }
+
+    pub(super) fn open_sql_in_new_tab(
+        &mut self,
+        title: impl Into<String>,
+        sql: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = QueryTab::new(
+            title,
+            TabKind::Console,
+            self.active_connection_id,
+            sql,
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        let tab_id = tab.id;
+        let conn_id = self.active_connection_id;
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(conn_id, tab_id);
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.persist_consoles_for_connection(conn_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn persist_single_console(&self, tab_id: Uuid, cx: &App) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.kind != TabKind::Console {
+            return;
+        }
+        let conn_id = tab.connection_id;
+        let position = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == conn_id && t.kind == TabKind::Console)
+            .position(|t| t.id == tab_id)
+            .unwrap_or(0);
+        let is_active = self.active_tab_by_conn.get(&conn_id) == Some(&tab_id);
+        let sql = tab.editor_state.read(cx).value().to_string();
+        let _ = self.store.save_console(&SavedConsole {
+            id: tab.id,
+            connection_id: conn_id,
+            title: tab.title.clone(),
+            sql,
+            file_path: tab.file_path.clone(),
+            position,
+            is_active,
+        });
+    }
+
+    pub(super) fn persist_consoles_for_connection(&self, conn_id: Uuid, cx: &App) {
+        let active_id = self.active_tab_by_conn.get(&conn_id).copied();
+        let consoles: Vec<SavedConsole> = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == conn_id && t.kind == TabKind::Console)
+            .enumerate()
+            .map(|(position, tab)| SavedConsole {
+                id: tab.id,
+                connection_id: conn_id,
+                title: tab.title.clone(),
+                sql: tab.editor_state.read(cx).value().to_string(),
+                file_path: tab.file_path.clone(),
+                position,
+                is_active: active_id == Some(tab.id),
+            })
+            .collect();
+        let _ = self
+            .store
+            .replace_consoles_for_connection(conn_id, &consoles);
+    }
+
+    pub(crate) fn persist_all_consoles(&self, cx: &App) {
+        for entry in &self.connections {
+            self.persist_consoles_for_connection(entry.config.id, cx);
+        }
+        self.persist_active_connection_id();
+    }
+
+    pub(super) fn explain_active_query(&mut self, cx: &mut Context<Self>) {
+        let (selected, full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (
+                ed.selected_text().to_string(),
+                ed.value().to_string(),
+                ed.cursor(),
+            )
+        };
+        let target_sql = if !selected.trim().is_empty() {
+            selected.trim().to_string()
+        } else {
+            statement_at_offset(&full_sql, cursor).to_string()
+        };
+        if target_sql.is_empty() {
+            return;
+        }
+
+        let tab_id = self.active_tab().id;
+        let conn_id = self.active_tab().connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        let Some(driver) = entry.driver else {
+            self.status_notice = Some("Connect to a database first to run EXPLAIN".to_string());
+            cx.notify();
+            return;
+        };
+
+        let engine = entry.config.engine();
+        let explain_sql = build_explain_sql(&target_sql, engine);
+        self.active_tab_mut().is_running = true;
+        self.active_tab_mut().last_error = None;
+        self.bottom_tab = BottomTab::Output;
+        self.status_notice = Some(format!(
+            "Profiling query plan ({})...",
+            engine.display_name()
+        ));
+        cx.notify();
+
+        let max_rows = self.max_rows;
+        let rx =
+            runtime::spawn_db(async move { driver.execute_query(&explain_sql, max_rows).await });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                    ws.tabs[idx].is_running = false;
+                    match outcome {
+                        Ok(res) => {
+                            let plan = parse_explain_result(&target_sql, engine, &res);
+                            let nodes = plan.node_count();
+                            let bnecks = plan.bottleneck_count();
+                            let table_hint = ws
+                                .resolve_table_for_select(&target_sql, engine)
+                                .map(|t| t.name);
+                            let label = match table_hint {
+                                Some(t) => format!("Explain · {t}"),
+                                None => "Explain".to_string(),
+                            };
+                            ws.tabs[idx].push_replacing_unpinned(vec![
+                                StatementResult::new_explain(label, target_sql, plan),
+                            ]);
+                            ws.bottom_tab = BottomTab::Output;
+                            ws.status_notice = Some(format!(
+                                "EXPLAIN complete — {nodes} plan node(s), {bnecks} bottleneck(s)"
+                            ));
+                        }
+                        Err(err) => {
+                            ws.tabs[idx].last_error = Some(format!("EXPLAIN failed: {err}"));
+                            ws.bottom_tab = BottomTab::Output;
+                            ws.status_notice = Some("EXPLAIN failed".to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn record_audit_log(
+        &mut self,
+        category: SqlAuditCategory,
+        sql: String,
+        elapsed_ms: u64,
+        row_count: Option<usize>,
+        error: Option<String>,
+    ) {
+        let id = self.next_audit_id;
+        self.next_audit_id += 1;
+        let conn_name = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Workspace".to_string());
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ts = format!(
+            "{:02}:{:02}:{:02}",
+            (secs / 3600) % 24,
+            (secs / 60) % 60,
+            secs % 60
+        );
+        self.audit_log.insert(
+            0,
+            SqlAuditEntry {
+                id,
+                timestamp: ts,
+                connection_name: conn_name,
+                category,
+                sql,
+                elapsed_ms,
+                row_count,
+                error,
+            },
+        );
+        if self.audit_log.len() > 500 {
+            self.audit_log.truncate(500);
+        }
+        if self.bottom_tab == BottomTab::AuditLog {
+            self.pending_scroll_audit_log_bottom = true;
+        }
+    }
+
+    /// Render a single DataGrip-style monospace terminal log line with colored `[TAG]` prefix.
+    pub(super) fn render_terminal_log_line(
+        id: SharedString,
+        timestamp: Option<String>,
+        msg: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let (tag_opt, body) = if msg.starts_with('[') {
+            if let Some(close) = msg.find(']') {
+                (Some(&msg[..=close]), msg[close + 1..].trim_start())
+            } else {
+                (None, msg)
+            }
+        } else {
+            (None, msg)
+        };
+
+        let tag_color = match tag_opt {
+            Some(t) if t.contains("ERR") => cx.theme().danger,
+            Some(t) if t.contains("WARN") => cx.theme().warning_foreground,
+            Some(t)
+                if t.contains("NOTICE")
+                    || t.contains("INFO")
+                    || t.contains("PRINT")
+                    || t.contains("DBMS_OUTPUT")
+                    || t.contains("NOTIFY") =>
+            {
+                cx.theme().info
+            }
+            _ => cx.theme().primary,
+        };
+        let body_color = match tag_opt {
+            Some(t) if t.contains("ERR") => cx.theme().danger,
+            Some(t) if t.contains("WARN") => cx.theme().warning_foreground,
+            _ => cx.theme().foreground,
+        };
+
+        h_flex()
+            .id(id)
+            .w_full()
+            .gap_2()
+            .items_start()
+            .font_family(mono)
+            .text_size(px(12.))
+            .when_some(timestamp, |row, ts| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(ts),
+                )
+            })
+            .when_some(tag_opt, |row, tag| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tag_color)
+                        .child(tag.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(body_color)
+                    .child(body.to_string()),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_audit_log_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let conn_label = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "OpenGrip".to_string());
+
+        // Render oldest -> newest like a real DataGrip Output terminal
+        let chronological: Vec<&SqlAuditEntry> = self.audit_log.iter().take(300).rev().collect();
+        let full_transcript = chronological
+            .iter()
+            .map(|e| {
+                if e.category == SqlAuditCategory::ServerLog {
+                    format!("{}  {}", e.timestamp, e.sql)
+                } else {
+                    let single_line = e.sql.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                    let suffix = if let Some(ref err) = e.error {
+                        format!(" -- ERROR: {err}")
+                    } else if let Some(rc) = e.row_count {
+                        format!(" -- {rc} rows in {} ms", e.elapsed_ms)
+                    } else {
+                        format!(" -- OK in {} ms", e.elapsed_ms)
+                    };
+                    format!(
+                        "{}  {}> {single_line}{suffix}",
+                        e.timestamp, e.connection_name
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut terminal_lines = v_flex().w_full().px_3().py_2().gap_0p5();
+        if chronological.is_empty() {
+            terminal_lines = terminal_lines.child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{conn_label}> Waiting for SQL statements and server logs..."
+                    )),
+            );
+        } else {
+            for entry in chronological {
+                if entry.category == SqlAuditCategory::ServerLog {
+                    terminal_lines = terminal_lines.child(Self::render_terminal_log_line(
+                        SharedString::from(format!("term-log-{}", entry.id)),
+                        Some(entry.timestamp.clone()),
+                        &entry.sql,
+                        cx,
+                    ));
+                } else {
+                    let single_line = entry
+                        .sql
+                        .lines()
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let is_err = entry.error.is_some();
+                    let status_txt = if let Some(err) = &entry.error {
+                        format!("ERROR: {}", err.chars().take(120).collect::<String>())
+                    } else if let Some(rc) = entry.row_count {
+                        format!("{rc} rows in {} ms", entry.elapsed_ms)
+                    } else {
+                        format!("completed in {} ms", entry.elapsed_ms)
+                    };
+                    terminal_lines = terminal_lines.child(
+                        v_flex()
+                            .id(SharedString::from(format!("term-stmt-{}", entry.id)))
+                            .w_full()
+                            .pt_1()
+                            .gap_0p5()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(entry.timestamp.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().primary)
+                                            .child(format!("{}>", entry.connection_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_color(cx.theme().foreground)
+                                            .child(single_line),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(68.))
+                                    .text_size(px(11.))
+                                    .text_color(if is_err {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(format!("  └ {status_txt}")),
+                            ),
+                    );
+                }
+            }
+        }
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("{conn_label} · Console Output")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} line(s)", self.audit_log.len())),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("copy-audit-terminal")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy All")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            full_transcript.clone(),
+                                        ));
+                                        ws.status_notice =
+                                            Some("Copied console output to clipboard".to_string());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("clear-audit-log")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.audit_log.clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("audit-log-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.audit_log_scroll_handle)
+                    .child(terminal_lines),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn go_to_definition_at_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let Some(target) = resolve_definition_at_offset(&sql, cursor, &self.schemas) else {
+            self.status_notice =
+                Some("No matching schema definition under editor cursor".to_string());
+            cx.notify();
+            return;
+        };
+        match target {
+            DefinitionTarget::Table { schema, name }
+            | DefinitionTarget::Column {
+                schema,
+                table: name,
+                ..
+            } => {
+                if let Some(tbl) = find_table_in_schemas(&self.schemas, &schema, &name).cloned() {
+                    self.selected_table = Some(tbl.qualified_name());
+                    self.expanded_tables.insert(tbl.qualified_name());
+                    self.open_ddl_modal(tbl, window, cx);
+                }
+            }
+            DefinitionTarget::Routine { schema, name } => {
+                self.open_object_ddl_modal(schema, name, "ROUTINE".to_string(), window, cx);
+            }
+            DefinitionTarget::Sequence { schema, name } => {
+                self.open_object_ddl_modal(schema, name, "SEQUENCE".to_string(), window, cx);
+            }
+        }
+    }
+
+    pub(super) fn find_usages_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let (sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let bytes = sql.as_bytes();
+        let mut c = cursor.min(sql.len());
+        while c > 0 && !sql.is_char_boundary(c) {
+            c -= 1;
+        }
+        let mut s = c;
+        while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') {
+            s -= 1;
+        }
+        let mut e = c;
+        while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
+            e += 1;
+        }
+        let ident = sql[s..e].trim().to_string();
+        if ident.is_empty() {
+            self.status_notice = Some("Place cursor on an identifier to Find Usages".to_string());
+            cx.notify();
+            return;
+        }
+        let mut sources: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.title.clone(), t.editor_state.read(cx).value().to_string()))
+            .collect();
+        for sc in &self.saved_scripts {
+            if let Ok(content) = read_script(&sc.path) {
+                sources.push((sc.name.clone(), content));
+            }
+        }
+        self.usages_symbol = ident.clone();
+        self.usages_results = find_usages_in_sources(&ident, &sources);
+        self.close_all_modals();
+        self.show_usages_modal = true;
+        cx.notify();
+    }
+
+    pub(super) fn render_usages_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().w_full().gap_1().p_3();
+        if self.usages_results.is_empty() {
+            list = list.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "No usages of \"{}\" found across open consoles or saved scripts.",
+                        self.usages_symbol
+                    )),
+            );
+        } else {
+            for (idx, u) in self.usages_results.iter().enumerate() {
+                list = list.child(
+                    v_flex()
+                        .id(SharedString::from(format!("usage-row-{idx}")))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_0p5()
+                        .rounded_md()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().primary)
+                                        .child(u.source_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Line {}:{}", u.line, u.col)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(u.snippet.clone()),
+                        ),
+                );
+            }
+        }
+
+        v_flex()
+            .id("usages-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{} usage(s) of \"{}\" across open consoles & saved scripts",
+                                self.usages_results.len(),
+                                self.usages_symbol
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("usages-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+    }
+
+    pub(super) fn submit_query_params_and_run(&mut self, cx: &mut Context<Self>) {
+        let mut values = HashMap::new();
+        for (name, inp) in &self.param_inputs {
+            let val = inp.read(cx).value().to_string();
+            self.recent_param_values.insert(name.clone(), val.clone());
+            values.insert(name.clone(), val);
+        }
+        let stmts: Vec<String> = self
+            .pending_param_statements
+            .drain(..)
+            .map(|s| bind_query_params(&s, &values))
+            .collect();
+        self.show_params_modal = false;
+        self.param_inputs.clear();
+        if !stmts.is_empty() {
+            self.execute_statements_in_active_tab_direct(stmts, cx);
+        }
+    }
+
+    pub(super) fn active_tab(&self) -> &QueryTab {
+        &self.tabs[self.active_tab_idx]
+    }
+
+    pub(super) fn active_tab_mut(&mut self) -> &mut QueryTab {
+        &mut self.tabs[self.active_tab_idx]
+    }
+
+    pub(super) fn tab_idx_by_id(&self, tab_id: Uuid) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == tab_id)
+    }
+
+    pub(super) fn reload_scripts(&mut self, cx: &mut Context<Self>) {
+        self.saved_scripts = list_scripts(&self.scripts_dir).unwrap_or_default();
+        cx.notify();
+    }
+
+    pub(super) fn reload_history(&mut self, cx: &mut Context<Self>) {
+        let query = self.history_search_input.read(cx).value().to_string();
+        let filter = (!query.trim().is_empty()).then_some(query.as_str());
+        if let Ok(entries) = self
+            .store
+            .list_history(Some(self.active_connection_id), filter, 100)
+        {
+            self.history_entries = entries;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn next_console_title_for(&mut self, conn_id: Uuid) -> String {
+        let num = self.next_console_by_conn.entry(conn_id).or_insert(1);
+        let title = format!("console-{}.sql", *num);
+        *num += 1;
+        title
+    }
+
+    pub(super) fn ensure_active_tab_for_connection(
+        &mut self,
+        conn_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(&tab_id) = self.active_tab_by_conn.get(&conn_id) {
+            if let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id && t.connection_id == conn_id)
+            {
+                self.active_tab_idx = idx;
+                return;
+            }
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.connection_id == conn_id) {
+            self.active_tab_idx = idx;
+            let tab_id = self.tabs[idx].id;
+            self.active_tab_by_conn.insert(conn_id, tab_id);
+            return;
+        }
+
+        let title = self.next_console_title_for(conn_id);
+        let tab = QueryTab::new(
+            title,
+            TabKind::Console,
+            conn_id,
+            "",
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        let tab_id = tab.id;
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(conn_id, tab_id);
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.persist_consoles_for_connection(conn_id, cx);
+    }
+
+    pub(super) fn new_console_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let title = self.next_console_title_for(conn_id);
+        let tab = QueryTab::new(
+            title,
+            TabKind::Console,
+            conn_id,
+            "",
+            None,
+            None,
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        let tab_id = tab.id;
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.active_tab_by_conn.insert(conn_id, tab_id);
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.persist_consoles_for_connection(conn_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let tab_conn = self.tabs[idx].connection_id;
+        let conn_tab_count = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == tab_conn)
+            .count();
+        if conn_tab_count <= 1 {
+            return;
+        }
+        if let Some(cancel) = self.tabs[idx].active_cancel.take() {
+            cancel.cancel();
+        }
+        let removed_id = self.tabs[idx].id;
+        self.tabs.remove(idx);
+
+        if self.active_tab_by_conn.get(&tab_conn) == Some(&removed_id) {
+            self.active_tab_by_conn.remove(&tab_conn);
+        }
+
+        if let Some(next_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.connection_id == self.active_connection_id)
+        {
+            self.active_tab_idx = next_idx;
+            let next_id = self.tabs[next_idx].id;
+            self.active_tab_by_conn
+                .insert(self.active_connection_id, next_id);
+        } else if self.active_tab_idx >= self.tabs.len() {
+            self.active_tab_idx = self.tabs.len().saturating_sub(1);
+        }
+        self.persist_consoles_for_connection(tab_conn, cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active_tab_idx = idx;
+        let tab_conn = self.tabs[idx].connection_id;
+        let tab_id = self.tabs[idx].id;
+        self.active_tab_by_conn.insert(tab_conn, tab_id);
+        self.persist_consoles_for_connection(tab_conn, cx);
+        if tab_conn != self.active_connection_id {
+            self.active_connection_id = tab_conn;
+            self.refresh_schema(cx);
+            self.reload_history(cx);
+        }
+        if self.show_inspector {
+            self.load_selected_cell_into_inspector(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_script_tab(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conn_id = self.active_connection_id;
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.connection_id == conn_id && t.file_path.as_ref() == Some(&path))
+        {
+            self.select_tab(existing_idx, window, cx);
+            return;
+        }
+
+        match read_script(&path) {
+            Ok(contents) => {
+                let title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "script.sql".to_string());
+                let tab = QueryTab::new(
+                    title,
+                    TabKind::Console,
+                    conn_id,
+                    contents,
+                    Some(path.clone()),
+                    None,
+                    self.sql_lsp.clone(),
+                    window,
+                    cx,
+                );
+                let tab_id = tab.id;
+                self.tabs.push(tab);
+                let new_idx = self.tabs.len() - 1;
+                self.active_tab_idx = new_idx;
+                self.active_tab_by_conn.insert(conn_id, tab_id);
+                self.subscribe_tab_events(new_idx, window, cx);
+                self.persist_consoles_for_connection(conn_id, cx);
+                self.status_notice = Some(format!("Opened {}", path.display()));
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed to open script: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn save_active_tab_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        let contents = self.active_tab().editor_state.read(cx).value().to_string();
+        if let Some(existing_path) = self.active_tab().file_path.clone() {
+            match write_script(&existing_path, &contents) {
+                Ok(()) => {
+                    self.status_notice = Some(format!("Saved {}", existing_path.display()));
+                    self.reload_scripts(cx);
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let suggested = self.active_tab().title.clone();
+        let dir = self.scripts_dir.clone();
+        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = rx.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("sql");
+            }
+            let write_res = write_script(&path, &contents);
+            let _ = this.update(cx, |ws, cx| match write_res {
+                Ok(()) => {
+                    if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "script.sql".to_string());
+                        ws.tabs[idx].title = name;
+                        ws.tabs[idx].file_path = Some(path.clone());
+                        ws.persist_single_console(tab_id, cx);
+                    }
+                    ws.status_notice = Some(format!("Saved {}", path.display()));
+                    ws.reload_scripts(cx);
+                }
+                Err(err) => {
+                    ws.status_notice = Some(format!("Save failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn choose_scripts_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose SQL Scripts Folder (Git-friendly)".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.scripts_dir = dir.clone();
+                let _ = ws
+                    .store
+                    .set_setting(SCRIPTS_DIR_SETTING_KEY, &dir.display().to_string());
+                ws.status_notice = Some(format!("Scripts folder: {}", dir.display()));
+                ws.reload_scripts(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn run_active_tab_smart(&mut self, cx: &mut Context<Self>) {
+        let (selected, full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (
+                ed.selected_text().to_string(),
+                ed.value().to_string(),
+                ed.cursor(),
+            )
+        };
+
+        let target_sql = if !selected.trim().is_empty() {
+            selected.trim().to_string()
+        } else {
+            statement_at_offset(&full_sql, cursor).to_string()
+        };
+
+        if !target_sql.is_empty() {
+            self.execute_statements_in_active_tab(vec![target_sql], cx);
+        }
+    }
+
+    pub(super) fn run_active_tab_full_script(&mut self, cx: &mut Context<Self>) {
+        let full_sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let statements: Vec<String> = split_statements(&full_sql)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if statements.is_empty() {
+            return;
+        }
+        self.execute_statements_in_active_tab(statements, cx);
+    }
+
+    pub(super) fn execute_statements_in_active_tab(
+        &mut self,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Production safety guard: require typing connection name for destructive statements on PROD
+        if let Some(entry) = self.active_entry() {
+            if entry.config.environment == EnvironmentTag::Production {
+                let engine = entry.config.engine();
+                let mut warnings = Vec::new();
+                for s in &statements {
+                    for w in analyze_sql(s, engine).warnings {
+                        warnings.push(w.message());
+                    }
+                }
+                if !warnings.is_empty() {
+                    self.close_all_modals();
+                    self.prod_confirm_statements = statements;
+                    self.prod_confirm_warnings = warnings;
+                    self.show_prod_confirm_modal = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.execute_statements_checked_params(statements, cx);
+    }
+
+    pub(super) fn execute_statements_checked_params(
+        &mut self,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Detect DataGrip-style query parameters (`:name`, `$1`, `?`) and prompt user before executing.
+        let joined = statements.join("\n;\n");
+        let params = unique_param_names(&joined);
+        if !params.is_empty() {
+            self.close_all_modals();
+            self.pending_param_statements = statements;
+            self.param_inputs.clear();
+            self.show_params_modal = true;
+            self.status_notice = Some(format!(
+                "Query requires {} parameter(s): {}",
+                params.len(),
+                params.join(", ")
+            ));
+            cx.notify();
+            return;
+        }
+        self.execute_statements_in_active_tab_direct(statements, cx);
+    }
+
+    pub(super) fn execute_statements_in_active_tab_direct(
+        &mut self,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.active_tab().id;
+        let conn_id = self.active_tab().connection_id;
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            self.active_tab_mut().last_error = Some("No active database connection".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(driver) = entry.driver else {
+            // Connection is offline — auto-connect and then execute the queued statements.
+            self.ensure_connection_hydrated(conn_id);
+            let Some(hydrated) = self.connection_by_id(conn_id).cloned() else {
+                return;
+            };
+            let cfg = hydrated.config.clone();
+            let conn_name = cfg.name.clone();
+            let desired_db = if self.active_connection_id == conn_id {
+                self.active_database.clone()
+            } else {
+                None
+            }
+            .or_else(|| hydrated.cached_active_database.clone());
+
+            self.is_connecting = true;
+            self.connecting_connection_id = Some(conn_id);
+            self.active_tab_mut().is_running = true;
+            self.active_tab_mut().last_error = None;
+            self.status_notice = Some(format!("Connecting to {conn_name} to run query..."));
+
+            let engine_name = cfg.engine().display_name();
+            let (rx, abort) = runtime::spawn_db_abortable(async move {
+                let driver = opengrip_drivers::connect(&cfg).await?;
+                driver.test_connection().await?;
+                if let Some(ref db) = desired_db {
+                    if driver.current_database().as_deref() != Some(db.as_str()) {
+                        let _ = driver.switch_database(db).await;
+                    }
+                }
+                Ok::<_, opengrip_core::DbError>(driver)
+            });
+            let op_gen =
+                self.start_conn_op(format!("CONNECT {conn_name} ({engine_name})"), abort, cx);
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let Ok(outcome) = rx.await else {
+                    let _ = this.update(cx, |ws, cx| {
+                        let _ = ws.finish_conn_op(op_gen);
+                        if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.is_running = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                };
+                let _ = this.update(cx, |ws, cx| {
+                    let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(driver) => {
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                            {
+                                slot.driver = Some(driver);
+                                slot.in_transaction = false;
+                                slot.uncommitted_changes = 0;
+                            }
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CONNECT {conn_name} ({engine_name})"),
+                                elapsed_ms,
+                                None,
+                                None,
+                            );
+                            if ws.active_tab().id == tab_id {
+                                ws.execute_statements_in_active_tab_direct(statements, cx);
+                            } else if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.is_running = false;
+                            }
+                        }
+                        Err(err) => {
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CONNECT {conn_name} ({engine_name})"),
+                                elapsed_ms,
+                                None,
+                                Some(err.to_string()),
+                            );
+                            if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.is_running = false;
+                                tab.last_error =
+                                    Some(format!("Failed to connect to {conn_name}: {err}"));
+                            }
+                            ws.status_notice = Some(format!("Connection failed ({conn_name})"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        };
+
+        let engine = entry.config.engine();
+        let conn_name = entry.config.name.clone();
+        let manual_mode = !entry.auto_commit && driver.supports_transactions();
+        let mut in_tx_now = entry.in_transaction;
+        let mut combined_warnings = Vec::new();
+        let mut any_write = false;
+        let mut stmt_is_write = Vec::with_capacity(statements.len());
+        for sql in &statements {
+            let analysis = analyze_sql(sql, engine);
+            any_write |= analysis.is_write;
+            stmt_is_write.push(analysis.is_write);
+            combined_warnings.extend(analysis.warnings);
+        }
+
+        let is_table_viewer_tab = self.active_tab().kind == TabKind::TableViewer;
+        let table_page_index = self.active_tab().page_index;
+        let page_size = if is_table_viewer_tab {
+            self.active_tab().page_size.max(1)
+        } else {
+            self.max_rows.max(1)
+        };
+
+        let running_preview_sql = statements
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "SQL Query".to_string());
+        let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
+        let abort_slot = Arc::new(Mutex::new(Some(abort_tx)));
+        let driver_cancel = driver.cancel_handle();
+        let combined_cancel = opengrip_core::CancelHandle::new(move || {
+            if let Some(ref c) = driver_cancel {
+                c.cancel();
+            }
+            if let Ok(mut guard) = abort_slot.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        let stmt_count = statements.len();
+        let live_msg_rx = driver.subscribe_server_messages();
+        {
+            let tab = self.active_tab_mut();
+            tab.safety_warnings = combined_warnings;
+            tab.is_running = true;
+            tab.last_error = None;
+            tab.live_messages.clear();
+            tab.active_cancel = Some(combined_cancel);
+            tab.running_query = Some(RunningQueryInfo {
+                sql: running_preview_sql,
+                connection_name: conn_name.clone(),
+                engine,
+                started_at: Instant::now(),
+            });
+        }
+        // Open History tab immediately so the user sees the running query & Stop button.
+        self.bottom_tab = BottomTab::History;
+        self.status_notice = Some(if stmt_count > 1 {
+            format!("Running {stmt_count} statements...")
+        } else {
+            "Running query...".to_string()
+        });
+        self.spawn_running_timer_ticker(tab_id, live_msg_rx, cx);
+        cx.notify();
+
+        let rx = runtime::spawn_db(async move {
+            let mut outcomes = Vec::with_capacity(statements.len());
+            let mut tx_delta_writes: usize = 0;
+            let mut ended_tx = false;
+            let mut was_cancelled = false;
+
+            for (idx, (sql, is_write)) in statements
+                .into_iter()
+                .zip(stmt_is_write.into_iter())
+                .enumerate()
+            {
+                let upper = sql.trim().to_ascii_uppercase();
+                let is_commit_cmd = upper.starts_with("COMMIT");
+                let is_rollback_cmd = upper.starts_with("ROLLBACK");
+                let is_begin_cmd =
+                    upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION");
+
+                if is_commit_cmd && in_tx_now {
+                    match driver.commit_transaction().await {
+                        Ok(()) => {
+                            in_tx_now = false;
+                            tx_delta_writes = 0;
+                            ended_tx = true;
+                            outcomes.push((
+                                idx + 1,
+                                sql,
+                                false,
+                                Ok(opengrip_core::QueryResult::command_ok(0, 0)),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            outcomes.push((idx + 1, sql, false, Err(err.to_string())));
+                            break;
+                        }
+                    }
+                }
+                if is_rollback_cmd && in_tx_now {
+                    match driver.rollback_transaction().await {
+                        Ok(()) => {
+                            in_tx_now = false;
+                            tx_delta_writes = 0;
+                            ended_tx = true;
+                            outcomes.push((
+                                idx + 1,
+                                sql,
+                                false,
+                                Ok(opengrip_core::QueryResult::command_ok(0, 0)),
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            outcomes.push((idx + 1, sql, false, Err(err.to_string())));
+                            break;
+                        }
+                    }
+                }
+
+                if manual_mode && is_write && !is_begin_cmd && !in_tx_now {
+                    if let Err(err) = driver.begin_transaction().await {
+                        outcomes.push((idx + 1, sql, false, Err(err.to_string())));
+                        break;
+                    }
+                    in_tx_now = true;
+                }
+
+                let (exec_sql, can_paginate) = if is_table_viewer_tab {
+                    (sql.clone(), true)
+                } else if let Some(wrapped) = wrap_paginated_select(&sql, engine, page_size, 0) {
+                    (wrapped, true)
+                } else {
+                    (sql.clone(), false)
+                };
+
+                let exec_res = tokio::select! {
+                    biased;
+                    _ = &mut abort_rx => {
+                        was_cancelled = true;
+                        Err(opengrip_core::DbError::Cancelled)
+                    }
+                    res = driver.execute_query(&exec_sql, page_size) => res,
+                };
+
+                match exec_res {
+                    Ok(res) => {
+                        if is_begin_cmd {
+                            in_tx_now = true;
+                        } else if in_tx_now && is_write {
+                            tx_delta_writes += 1;
+                        }
+                        outcomes.push((idx + 1, sql, can_paginate, Ok(res)));
+                    }
+                    Err(opengrip_core::DbError::Cancelled) => {
+                        was_cancelled = true;
+                        outcomes.push((
+                            idx + 1,
+                            sql,
+                            can_paginate,
+                            Err("Query stopped by user".to_string()),
+                        ));
+                        break;
+                    }
+                    Err(err) => {
+                        outcomes.push((idx + 1, sql, can_paginate, Err(err.to_string())));
+                        break;
+                    }
+                }
+            }
+            (
+                outcomes,
+                in_tx_now,
+                tx_delta_writes,
+                ended_tx,
+                was_cancelled,
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((outcomes, final_in_tx, tx_delta_writes, ended_tx, was_cancelled)) = rx.await
+            else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == conn_id) {
+                    slot.in_transaction = final_in_tx;
+                    if ended_tx || !final_in_tx {
+                        slot.uncommitted_changes = 0;
+                    } else if tx_delta_writes > 0 {
+                        slot.uncommitted_changes += tx_delta_writes;
+                    }
+                }
+
+                let tab_is_table_viewer = ws
+                    .tab_idx_by_id(tab_id)
+                    .is_some_and(|i| ws.tabs[i].kind == TabKind::TableViewer);
+                let existing_table_info = ws
+                    .tab_idx_by_id(tab_id)
+                    .and_then(|i| ws.tabs[i].table_info.clone());
+
+                let mut remaining_streamed_to_skip = ws
+                    .tab_idx_by_id(tab_id)
+                    .map(|i| ws.tabs[i].live_messages.len())
+                    .unwrap_or(0);
+
+                let mut results = Vec::new();
+                let mut total_ms = 0u64;
+                let mut err_out: Option<String> = None;
+
+                for (num, sql, can_paginate, res) in outcomes {
+                    match res {
+                        Ok(qres) => {
+                            total_ms += qres.elapsed_ms;
+                            let row_count =
+                                qres.rows_affected.or_else(|| Some(qres.rows.len() as u64));
+                            let _ = ws.store.record_history(&NewHistoryEntry {
+                                connection_id: conn_id,
+                                connection_name: conn_name.clone(),
+                                engine,
+                                sql: sql.clone(),
+                                elapsed_ms: qres.elapsed_ms,
+                                row_count,
+                                succeeded: true,
+                                error_message: None,
+                            });
+                            let up = sql.trim_start().to_ascii_uppercase();
+                            let cat = if up.starts_with("CREATE")
+                                || up.starts_with("ALTER")
+                                || up.starts_with("DROP")
+                            {
+                                SqlAuditCategory::Ddl
+                            } else {
+                                SqlAuditCategory::UserQuery
+                            };
+                            ws.record_audit_log(
+                                cat,
+                                sql.clone(),
+                                qres.elapsed_ms,
+                                Some(qres.rows.len()),
+                                None,
+                            );
+                            for msg in &qres.messages {
+                                if remaining_streamed_to_skip > 0 {
+                                    remaining_streamed_to_skip -= 1;
+                                } else {
+                                    ws.record_audit_log(
+                                        SqlAuditCategory::ServerLog,
+                                        msg.clone(),
+                                        qres.elapsed_ms,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                            let resolved_table = if tab_is_table_viewer {
+                                existing_table_info.clone()
+                            } else if !qres.columns.is_empty() {
+                                ws.resolve_table_for_select(&sql, engine)
+                            } else {
+                                None
+                            };
+                            let label = match (&resolved_table, stmt_count) {
+                                (Some(ti), 1) => ti.name.clone(),
+                                (Some(ti), _) => format!("{num}: {}", ti.name),
+                                (None, 1) => "Result".to_string(),
+                                (None, _) => format!("Result {num}"),
+                            };
+                            let has_next_page = qres.truncated;
+                            let initial_page = if tab_is_table_viewer {
+                                table_page_index
+                            } else {
+                                0
+                            };
+                            results.push(StatementResult::new_query_paged(
+                                label,
+                                sql,
+                                qres,
+                                resolved_table,
+                                initial_page,
+                                page_size,
+                                has_next_page,
+                                can_paginate,
+                            ));
+                        }
+                        Err(err_str) => {
+                            let _ = ws.store.record_history(&NewHistoryEntry {
+                                connection_id: conn_id,
+                                connection_name: conn_name.clone(),
+                                engine,
+                                sql,
+                                elapsed_ms: 0,
+                                row_count: None,
+                                succeeded: false,
+                                error_message: Some(err_str.clone()),
+                            });
+                            err_out = Some(err_str);
+                        }
+                    }
+                }
+
+                if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
+                    let tab = &mut ws.tabs[tab_idx];
+                    tab.is_running = false;
+                    tab.running_query = None;
+                    tab.active_cancel = None;
+                    tab.last_error = if was_cancelled { None } else { err_out.clone() };
+                    if !was_cancelled {
+                        tab.live_messages.clear();
+                    }
+                    if !results.is_empty() {
+                        tab.push_replacing_unpinned(results);
+                        tab.sync_active_result_to_table(cx);
+                    }
+                }
+
+                if was_cancelled {
+                    ws.status_notice = Some("Query stopped by user".to_string());
+                } else {
+                    // Show the Results tab when the query finishes, but keep keyboard focus
+                    // in the SQL console editor (only focus the grid for TableViewer tabs).
+                    ws.bottom_tab = BottomTab::Output;
+                    if ws
+                        .tab_idx_by_id(tab_id)
+                        .is_some_and(|idx| ws.tabs[idx].kind == TabKind::TableViewer)
+                    {
+                        ws.pending_focus_results = true;
+                    }
+
+                    if let Some(err) = err_out {
+                        ws.status_notice = Some(format!("Query failed: {err}"));
+                    } else if let Some(tab_idx) = ws.tab_idx_by_id(tab_id) {
+                        let count = ws.tabs[tab_idx].results.len();
+                        if count > 1 {
+                            ws.status_notice =
+                                Some(format!("Executed {count} statements in {total_ms} ms"));
+                        } else if let Some(res) = ws.tabs[tab_idx].active_result() {
+                            let msg_suffix = if res.messages.is_empty() {
+                                String::new()
+                            } else if res.messages.len() == 1 {
+                                " · 1 server message".to_string()
+                            } else {
+                                format!(" · {} server messages", res.messages.len())
+                            };
+                            ws.status_notice = Some(if let Some(affected) = res.rows_affected {
+                                format!(
+                                    "Executed OK — {affected} row(s) affected in {} ms{msg_suffix}",
+                                    res.elapsed_ms
+                                )
+                            } else if res.truncated {
+                                format!(
+                                    "Showing {} rows (more pages available) · {} ms{msg_suffix}",
+                                    res.rows.len(),
+                                    res.elapsed_ms
+                                )
+                            } else {
+                                format!(
+                                    "{} row(s) · {} col(s) · {} ms",
+                                    res.rows.len(),
+                                    res.columns.len(),
+                                    res.elapsed_ms
+                                )
+                            });
+                        }
+                        if any_write {
+                            ws.refresh_schema(cx);
+                        }
+                    }
+                }
+
+                ws.reload_history(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn spawn_running_timer_ticker(
+        &self,
+        tab_id: Uuid,
+        live_rx: Option<std::sync::mpsc::Receiver<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let mut live_rx = live_rx;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let mut batch = Vec::new();
+                if let Some(rx) = live_rx.as_mut() {
+                    while let Ok(msg) = rx.try_recv() {
+                        batch.push(msg);
+                    }
+                }
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        let Some(idx) = ws.tab_idx_by_id(tab_id) else {
+                            return false;
+                        };
+                        let running = ws.tabs[idx].is_running;
+                        if !running {
+                            return false;
+                        }
+                        if !batch.is_empty() {
+                            let was_empty = ws.tabs[idx].live_messages.is_empty();
+                            for msg in batch {
+                                ws.tabs[idx].live_messages.push(msg.clone());
+                                ws.record_audit_log(
+                                    SqlAuditCategory::ServerLog,
+                                    msg,
+                                    0,
+                                    None,
+                                    None,
+                                );
+                            }
+                            let count = ws.tabs[idx].live_messages.len();
+                            if was_empty && ws.active_tab().id == tab_id {
+                                ws.bottom_tab = BottomTab::Output;
+                            }
+                            ws.pending_scroll_live_output_bottom = true;
+                            if running {
+                                ws.status_notice = Some(format!(
+                                    "Running… ({count} server {})",
+                                    if count == 1 { "message" } else { "messages" }
+                                ));
+                            }
+                            cx.notify();
+                        } else if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_query_for_tab(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tab_idx_by_id(tab_id) {
+            if let Some(cancel) = self.tabs[idx].active_cancel.take() {
+                cancel.cancel();
+                self.status_notice = Some("Stopping query...".to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn cancel_active_query(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.active_tab().id;
+        self.cancel_query_for_tab(active_id, cx);
+    }
+
+    pub(super) fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let active_entry = self.active_entry();
+        let active_tab = self.active_tab();
+        let active_conn_id = self.active_connection_id;
+        let conn_tabs: Vec<(usize, &QueryTab)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.connection_id == active_conn_id)
+            .collect();
+        let can_close = conn_tabs.len() > 1;
+
+        let supports_tx = active_entry
+            .and_then(|e| e.driver.as_ref())
+            .is_some_and(|d| d.supports_transactions());
+        let auto_commit = active_entry.is_none_or(|e| e.auto_commit);
+        let uncommitted_count = active_entry
+            .filter(|e| e.in_transaction)
+            .map(|e| e.uncommitted_changes)
+            .unwrap_or(0);
+        let has_uncommitted_tx = uncommitted_count > 0;
+        let has_databases = !self.databases.is_empty();
+        let db_label = if self.is_switching_database {
+            "Switching...".to_string()
+        } else {
+            self.active_database
+                .clone()
+                .unwrap_or_else(|| "postgres".to_string())
+        };
+        let has_schemas = !self.schemas.is_empty();
+        let schema_label = self
+            .active_schema
+            .clone()
+            .unwrap_or_else(|| "All Schemas".to_string());
+
+        let mut tab_strip = h_flex().h_full().items_center().overflow_hidden();
+        for (idx, tab) in conn_tabs {
+            let tab_id = tab.id;
+            let is_active = idx == self.active_tab_idx;
+            let is_renaming = self.renaming_tab_id == Some(tab_id);
+            let env_tag = self
+                .connection_by_id(tab.connection_id)
+                .map(|c| c.config.environment)
+                .unwrap_or(EnvironmentTag::Local);
+            let (dot_color, _) = self.env_colors(env_tag, cx);
+            let pending_n = tab.pending_edits_count();
+
+            tab_strip = tab_strip
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("editor-tab-{}", tab.id)))
+                        .h_full()
+                        .px_2p5()
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(if is_active {
+                            cx.theme().tab_active
+                        } else {
+                            cx.theme().tab
+                        })
+                        .border_b_2()
+                        .border_color(if is_active {
+                            tokens.tab_underline
+                        } else {
+                            cx.theme().transparent
+                        })
+                        .hover(|s| {
+                            if is_active {
+                                s
+                            } else {
+                                s.bg(cx.theme().list_hover)
+                            }
+                        })
+                        .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                ws.start_rename_tab(tab_id, window, cx);
+                            } else {
+                                ws.select_tab(idx, window, cx);
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                ws.tab_context_menu = Some((tab_id, ev.position));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
+                        .child(if tab.kind == TabKind::TableViewer {
+                            render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
+                                .into_any_element()
+                        } else {
+                            render_ui_icon(UiIcon::SqlFile, 12., cx.theme().info).into_any_element()
+                        })
+                        .child(if is_renaming {
+                            div()
+                                .id(SharedString::from(format!("rename-tab-box-{}", tab.id)))
+                                .w(px(130.))
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(Input::new(&self.tab_rename_input).xsmall())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    cx.theme().tab_active_foreground
+                                } else {
+                                    cx.theme().tab_foreground
+                                })
+                                .child(tab.title.clone())
+                                .into_any_element()
+                        })
+                        .when(pending_n > 0, |el| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .rounded_full()
+                                    .bg(cx.theme().primary)
+                                    .text_size(px(9.))
+                                    .text_color(cx.theme().primary_foreground)
+                                    .child(format!("{pending_n}")),
+                            )
+                        })
+                        .when(can_close, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("close-tab-{}", tab.id)))
+                                    .px_0p5()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.text_color(cx.theme().foreground).bg(cx.theme().secondary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |ws, _, _, cx| {
+                                            ws.close_tab(idx, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child("×"),
+                            )
+                        }),
+                )
+                .child(jb_tab_divider(cx));
+        }
+
+        tab_strip = tab_strip.child(
+            div().pl_1().child(
+                jb_icon_btn(
+                    "add-console-tab",
+                    UiIcon::Plus,
+                    13.,
+                    false,
+                    None,
+                    "New SQL Console",
+                    Some("⌘T"),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
+            ),
+        );
+
+        let active_sql_text = active_tab.editor_state.read(cx).value().to_string();
+        let all_stmts = split_statements(&active_sql_text);
+        let stmt_count = all_stmts.len();
+        let quick_stmts: Vec<String> = all_stmts.into_iter().take(6).map(str::to_string).collect();
+        let split_tab_editor = self.split_editor_tab_id.and_then(|sid| {
+            self.tabs
+                .iter()
+                .find(|t| t.id == sid && t.id != active_tab.id)
+                .map(|t| (t.title.clone(), t.editor_state.clone()))
+        });
+
+        let mut stmt_run_strip = h_flex().gap_0p5().items_center();
+        if quick_stmts.len() > 1 {
+            for (sidx, stmt_sql) in quick_stmts.into_iter().enumerate() {
+                stmt_run_strip = stmt_run_strip.child(
+                    h_flex()
+                        .id(SharedString::from(format!("run-stmt-pill-{sidx}")))
+                        .h(px(20.))
+                        .px_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .items_center()
+                        .gap_0p5()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.execute_statements_in_active_tab(vec![stmt_sql.clone()], cx);
+                        }))
+                        .child(render_ui_icon(UiIcon::Play, 9., tokens.run_green))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{}", sidx + 1)),
+                        ),
+                );
+            }
+        }
+
+        let conn_crumb = active_entry
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Disconnected".to_string());
+        let mut breadcrumb_parts = vec![conn_crumb];
+        if let Some(ref db) = self.active_database {
+            breadcrumb_parts.push(db.clone());
+        }
+        if let Some(ref sch) = self.active_schema {
+            breadcrumb_parts.push(sch.clone());
+        }
+        breadcrumb_parts.push(active_tab.title.clone());
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            // 1. JetBrains New UI 34px Editor Tab Strip (2px #3574F0 active underline)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(34.))
+                    .pr_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().tab_bar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(tab_strip),
+            )
+            // 2. DataGrip 30px Console Action Strip (Run, Stop, Explain, Tx, DB/Schema, Refactor)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(30.))
+                    .px_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                jb_icon_btn(
+                                    "run-smart",
+                                    UiIcon::Play,
+                                    13.,
+                                    false,
+                                    Some(tokens.run_green),
+                                    "Run Statement",
+                                    Some("⌘↵"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "run-all",
+                                    UiIcon::PlayAll,
+                                    13.,
+                                    false,
+                                    Some(tokens.run_green),
+                                    "Run Full Script",
+                                    Some("⌘⇧↵"),
+                                    cx,
+                                )
+                                .on_click(
+                                    cx.listener(|ws, _, _, cx| ws.run_active_tab_full_script(cx)),
+                                ),
+                            )
+                            .when(active_tab.is_running, |row| {
+                                row.child(
+                                    jb_icon_btn(
+                                        "cancel-query",
+                                        UiIcon::Stop,
+                                        12.,
+                                        false,
+                                        Some(tokens.stop_red),
+                                        "Stop Running Query",
+                                        Some("⌘."),
+                                        cx,
+                                    )
+                                    .on_click(
+                                        cx.listener(|ws, _, _, cx| ws.cancel_active_query(cx)),
+                                    ),
+                                )
+                            })
+                            .child(
+                                jb_icon_btn(
+                                    "explain-btn",
+                                    UiIcon::Explain,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Explain Query Plan",
+                                    Some("⌘E"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
+                            )
+                            .child(jb_hairline_v(cx))
+                            .child(
+                                h_flex()
+                                    .id("tx-mode-toggle")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if !auto_commit && supports_tx {
+                                        tokens.rail_active_bg
+                                    } else {
+                                        cx.theme().transparent
+                                    })
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build(
+                                            "Toggle Transaction Mode (Auto / Manual)",
+                                            None,
+                                            cx,
+                                        )
+                                    })
+                                    .text_size(px(11.))
+                                    .text_color(if has_uncommitted_tx {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.toggle_auto_commit(window, cx);
+                                    }))
+                                    .child(if !supports_tx || auto_commit {
+                                        "Tx: Auto"
+                                    } else if has_uncommitted_tx {
+                                        "Tx: Manual ●"
+                                    } else {
+                                        "Tx: Manual"
+                                    }),
+                            )
+                            .when(has_uncommitted_tx, |row| {
+                                row.child(
+                                    jb_icon_btn(
+                                        "tx-commit-btn",
+                                        UiIcon::Commit,
+                                        13.,
+                                        false,
+                                        Some(tokens.run_green),
+                                        "Commit Transaction",
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.commit_manual_transaction(window, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    jb_icon_btn(
+                                        "tx-rollback-btn",
+                                        UiIcon::Rollback,
+                                        13.,
+                                        false,
+                                        Some(tokens.stop_red),
+                                        "Rollback Transaction",
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.rollback_manual_transaction(window, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(has_databases || has_schemas, |row| {
+                                row.child(jb_hairline_v(cx))
+                            })
+                            .when(has_databases, |row| {
+                                row.child(
+                                    h_flex()
+                                        .id("toolbar-database-dropdown")
+                                        .h(px(22.))
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(if self.database_dropdown_pos.is_some() {
+                                            tokens.rail_active_bg
+                                        } else {
+                                            cx.theme().transparent
+                                        })
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                                ws.schema_dropdown_pos = None;
+                                                if ws.database_dropdown_pos.is_some() {
+                                                    ws.database_dropdown_pos = None;
+                                                } else {
+                                                    ws.database_dropdown_pos = Some(ev.position);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(render_object_icon(
+                                            SchemaObjectIcon::Database,
+                                            11.,
+                                            cx.theme().primary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .child(db_label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("▾"),
+                                        ),
+                                )
+                            })
+                            .when(has_schemas, |row| {
+                                row.child(
+                                    h_flex()
+                                        .id("toolbar-schema-dropdown")
+                                        .h(px(22.))
+                                        .gap_1()
+                                        .items_center()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(if self.schema_dropdown_pos.is_some() {
+                                            tokens.rail_active_bg
+                                        } else {
+                                            cx.theme().transparent
+                                        })
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                                ws.database_dropdown_pos = None;
+                                                if ws.schema_dropdown_pos.is_some() {
+                                                    ws.schema_dropdown_pos = None;
+                                                } else {
+                                                    ws.schema_dropdown_pos = Some(ev.position);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(render_object_icon(
+                                            SchemaObjectIcon::Schema,
+                                            11.,
+                                            cx.theme().info,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .child(schema_label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("▾"),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(stmt_run_strip)
+                            .child(
+                                h_flex()
+                                    .id("refactor-expand-star")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.refactor_expand_select_star(window, cx);
+                                    }))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build("Expand SELECT *", Some("⌥⌘E"), cx)
+                                    })
+                                    .child("Expand *"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("refactor-qualify")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.refactor_qualify_columns(window, cx);
+                                    }))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build("Qualify Columns", Some("⌥⌘Q"), cx)
+                                    })
+                                    .child("Qualify"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("refactor-cte")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.refactor_extract_cte(window, cx);
+                                    }))
+                                    .tooltip(|_, cx| {
+                                        JbTooltip::build("Extract Subquery to CTE", Some("⌥⌘C"), cx)
+                                    })
+                                    .child("→ CTE"),
+                            )
+                            .child(jb_hairline_v(cx))
+                            .child(
+                                jb_icon_btn(
+                                    "split-editor-btn",
+                                    UiIcon::Split,
+                                    13.,
+                                    self.split_editor_tab_id.is_some(),
+                                    None,
+                                    "Split Editor",
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.toggle_split_editor(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "format-sql-btn",
+                                    UiIcon::Format,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Format SQL",
+                                    Some("⌘⌥L"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.format_active_sql(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "save-script-btn",
+                                    UiIcon::Save,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Save SQL Script",
+                                    Some("⌘S"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.save_active_tab_script(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .when(!active_tab.safety_warnings.is_empty(), |this| {
+                let warning_text = active_tab
+                    .safety_warnings
+                    .iter()
+                    .map(SafetyWarning::message)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                this.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .bg(cx.theme().warning)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().background)
+                        .child(format!("⚠ Safety notice: {warning_text}")),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("sql-editor-surface")
+                            .flex_1()
+                            .h_full()
+                            .p_1()
+                            .overflow_hidden()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                    ws.editor_context_menu = Some(ev.position);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                Editor::new(&active_tab.editor_state)
+                                    .bordered(false)
+                                    .h(relative(1.))
+                                    .text_size(px(self.editor_font_size))
+                                    .gutter_style(
+                                        GutterStyle::default().with_line_number_font_size(px(
+                                            (self.editor_font_size - 1.0).max(9.0),
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .when_some(split_tab_editor, |row, (split_title, split_ed)| {
+                        row.child(div().w(px(1.)).h_full().bg(cx.theme().border))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_2()
+                                            .py_0p5()
+                                            .justify_between()
+                                            .items_center()
+                                            .bg(cx.theme().sidebar)
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!("Split · {split_title}")),
+                                            )
+                                            .child(
+                                                Button::new("close-split-editor")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("×")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.split_editor_tab_id = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex_1().w_full().p_1().overflow_hidden().child(
+                                            Editor::new(&split_ed)
+                                                .bordered(false)
+                                                .h(relative(1.))
+                                                .text_size(px(self.editor_font_size))
+                                                .gutter_style(
+                                                    GutterStyle::default()
+                                                        .with_line_number_font_size(px((self
+                                                            .editor_font_size
+                                                            - 1.0)
+                                                            .max(9.0))),
+                                                ),
+                                        ),
+                                    ),
+                            )
+                    }),
+            )
+            // 3. 22px JetBrains Editor Breadcrumb Bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(22.))
+                    .px_2p5()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().background)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(breadcrumb_parts.join("  ›  ")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if stmt_count == 1 {
+                                "1 statement · ⌘↵ Run".to_string()
+                            } else {
+                                format!("{stmt_count} statements · ⌘↵ Run · ⌘⇧↵ Script")
+                            }),
+                    ),
+            )
+    }
+
+    pub(super) fn render_history_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running_tabs: Vec<(Uuid, RunningQueryInfo)> = self
+            .tabs
+            .iter()
+            .filter(|t| t.connection_id == self.active_connection_id && t.is_running)
+            .filter_map(|t| t.running_query.clone().map(|info| (t.id, info)))
+            .collect();
+
+        let mut rows = v_flex().w_full().gap_1p5().p_2();
+
+        for (tab_id, running) in &running_tabs {
+            let elapsed_sec = running.started_at.elapsed().as_secs_f32();
+            let elapsed_label = if elapsed_sec < 1.0 {
+                format!("{} ms", running.started_at.elapsed().as_millis())
+            } else {
+                format!("{elapsed_sec:.1}s")
+            };
+            let snippet: String = running
+                .sql
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let stop_tab_id = *tab_id;
+            rows = rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("hist-running-{tab_id}")))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(cx.theme().warning.opacity(0.14))
+                    .border_1()
+                    .border_color(cx.theme().warning.opacity(0.65))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().warning)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().background)
+                                            .child(format!("● RUNNING · {elapsed_label}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(snippet),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · {} · Executing query...",
+                                        running.engine.display_name(),
+                                        running.connection_name
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("hist-stop-{tab_id}")))
+                            .danger()
+                            .small()
+                            .label("■ Stop")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.cancel_query_for_tab(stop_tab_id, cx);
+                            })),
+                    ),
+            );
+        }
+
+        if self.history_entries.is_empty() && running_tabs.is_empty() {
+            rows = rows.child(
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No matching queries in history yet."),
+            );
+        } else {
+            for item in &self.history_entries {
+                let entry_id = item.id;
+                let entry_for_dblclick = item.clone();
+                let sql_run = item.sql.clone();
+                let snippet: String = item
+                    .sql
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let meta = if item.succeeded {
+                    format!(
+                        "{} · {} · {} ms · {} rows",
+                        item.engine.display_name(),
+                        item.connection_name,
+                        item.elapsed_ms,
+                        item.row_count.unwrap_or(0)
+                    )
+                } else {
+                    format!(
+                        "{} · {} · ERROR: {}",
+                        item.engine.display_name(),
+                        item.connection_name,
+                        item.error_message.as_deref().unwrap_or("failed")
+                    )
+                };
+
+                rows = rows.child(
+                    h_flex()
+                        .id(SharedString::from(format!("hist-{}", item.id)))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                            if ev.click_count() >= 2 {
+                                ws.open_history_detail_modal(
+                                    entry_for_dblclick.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                ws.history_context_menu = Some((entry_id, ev.position));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .overflow_hidden()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(snippet),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if item.succeeded {
+                                            cx.theme().muted_foreground
+                                        } else {
+                                            cx.theme().danger
+                                        })
+                                        .truncate()
+                                        .child(meta),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("hist-actions-{}", item.id)))
+                                .gap_1()
+                                .flex_shrink_0()
+                                .items_center()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "hist-run-{}",
+                                        item.id
+                                    )))
+                                    .primary()
+                                    .xsmall()
+                                    .label("▶ Run")
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        ws.open_sql_in_new_tab(
+                                            "history_query.sql",
+                                            sql_run.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                        ws.execute_statements_in_active_tab(
+                                            vec![sql_run.clone()],
+                                            cx,
+                                        );
+                                    })),
+                                )
+                                .child(
+                                    jb_icon_btn(
+                                        SharedString::from(format!("hist-del-{}", item.id)),
+                                        UiIcon::Minus,
+                                        12.,
+                                        false,
+                                        Some(cx.theme().danger),
+                                        "Delete History Entry",
+                                        None,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |ws, _, _, cx| {
+                                            ws.delete_history_entry(entry_id, cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.history_search_input).small()),
+                    )
+                    .child(
+                        Button::new("hist-clear")
+                            .ghost()
+                            .small()
+                            .label("Clear")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                let conn_id = ws.active_connection_id;
+                                let conn_name = ws
+                                    .active_entry()
+                                    .map(|e| e.config.name.clone())
+                                    .unwrap_or_else(|| "connection".to_string());
+                                let _ = ws.store.clear_history_for_connection(conn_id);
+                                ws.history_entries.clear();
+                                ws.status_notice =
+                                    Some(format!("Cleared query history for {conn_name}"));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("history-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn start_rename_tab(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.title.clone())
+        else {
+            return;
+        };
+        self.renaming_tab_id = Some(tab_id);
+        self.tab_rename_input.update(cx, |inp, cx| {
+            inp.set_value(title, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn start_rename_result_tab(
+        &mut self,
+        result_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_label) = self
+            .active_tab()
+            .results
+            .iter()
+            .find(|r| r.id == result_id)
+            .map(|r| r.label.clone())
+        else {
+            return;
+        };
+        self.renaming_result_id = Some(result_id);
+        self.result_rename_input.update(cx, |inp, cx| {
+            inp.set_value(current_label, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_result_tab_context_menu(
+        &self,
+        result_id: Uuid,
+        ridx: usize,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_pinned = self
+            .active_tab()
+            .results
+            .get(ridx)
+            .is_some_and(|r| r.pinned);
+        let menu =
+            v_flex()
+                .id("result-tab-ctx-menu")
+                .w(px(180.))
+                .py_1()
+                .rounded_md()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    h_flex()
+                        .id("ctx-res-rename")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.result_tab_context_menu = None;
+                            ws.start_rename_result_tab(result_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("✎ Rename Result Tab…"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("ctx-res-pin")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.result_tab_context_menu = None;
+                            if let Some(pinned) = ws.active_tab_mut().toggle_pin_result(ridx) {
+                                ws.status_notice = Some(if pinned {
+                                    "Pinned result tab (preserved across new runs)".into()
+                                } else {
+                                    "Unpinned result tab".into()
+                                });
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().text_xs().text_color(cx.theme().foreground).child(
+                            if is_pinned {
+                                "📌 Unpin Tab"
+                            } else {
+                                "📌 Pin Tab"
+                            },
+                        )),
+                )
+                .when(!is_pinned, |m| {
+                    m.child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-res-close")
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    ws.result_tab_context_menu = None;
+                                    ws.active_tab_mut().close_result_tab(ridx);
+                                    ws.active_tab().sync_active_result_to_table(cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child("× Close Tab"),
+                                ),
+                        )
+                });
+
+        div()
+            .id("result-tab-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.result_tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.result_tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+    }
+
+    pub(super) fn duplicate_tab(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((title, sql)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| (t.title.clone(), t.editor_state.read(cx).value().to_string()))
+        else {
+            return;
+        };
+        let copy_title = if let Some(stem) = title.strip_suffix(".sql") {
+            format!("{stem}-copy.sql")
+        } else {
+            format!("{title} (Copy)")
+        };
+        self.open_sql_in_new_tab(&copy_title, sql, window, cx);
+    }
+
+    pub(super) fn close_other_tabs(&mut self, keep_tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(conn_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == keep_tab_id)
+            .map(|t| t.connection_id)
+        else {
+            return;
+        };
+        self.tabs
+            .retain(|t| t.connection_id != conn_id || t.id == keep_tab_id);
+        if let Some(new_idx) = self.tabs.iter().position(|t| t.id == keep_tab_id) {
+            self.active_tab_idx = new_idx;
+            self.active_tab_by_conn.insert(conn_id, keep_tab_id);
+        }
+        if self
+            .split_editor_tab_id
+            .is_some_and(|sid| !self.tabs.iter().any(|t| t.id == sid))
+        {
+            self.split_editor_tab_id = None;
+        }
+        self.persist_consoles_for_connection(conn_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_tabs_to_right(&mut self, pivot_tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(pivot_pos) = self.tabs.iter().position(|t| t.id == pivot_tab_id) else {
+            return;
+        };
+        let conn_id = self.tabs[pivot_pos].connection_id;
+        let to_remove: HashSet<Uuid> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i > pivot_pos && t.connection_id == conn_id)
+            .map(|(_, t)| t.id)
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        let prev_active_id = self.tabs.get(self.active_tab_idx).map(|t| t.id);
+        self.tabs.retain(|t| !to_remove.contains(&t.id));
+        if let Some(idx) = prev_active_id
+            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid))
+            .or_else(|| self.tabs.iter().position(|t| t.id == pivot_tab_id))
+        {
+            self.active_tab_idx = idx;
+            let active_id = self.tabs[idx].id;
+            self.active_tab_by_conn.insert(conn_id, active_id);
+        }
+        if self
+            .split_editor_tab_id
+            .is_some_and(|sid| !self.tabs.iter().any(|t| t.id == sid))
+        {
+            self.split_editor_tab_id = None;
+        }
+        self.persist_consoles_for_connection(conn_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_editor_context_menu(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        let item_row = |id: &'static str, label: &'static str, shortcut: &'static str, cx: &App| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().list_hover))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(label),
+                )
+                .when(!shortcut.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(shortcut),
+                    )
+                })
+        };
+
+        let menu = v_flex()
+            .id("editor-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(235.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                item_row("ed-ctx-run", "▶ Run Statement", "⌘↵", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.run_active_tab_smart(cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-run-all", "▶▶ Run Full Script", "⌘⇧↵", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.run_active_tab_full_script(cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-explain", "Explain Query Plan", "⌘E", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.explain_active_query(cx);
+                    },
+                )),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                item_row("ed-ctx-cut", "Cut", "⌘X", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        window.dispatch_action(Box::new(gpui_kit::component::input::Cut), cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-copy", "Copy", "⌘C", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        let sel = ws
+                            .active_tab()
+                            .editor_state
+                            .read(cx)
+                            .selected_text()
+                            .to_string();
+                        if !sel.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        } else {
+                            let full = ws.active_tab().editor_state.read(cx).value().to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(full));
+                        }
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        ws.status_notice = Some("Copied SQL to clipboard".to_string());
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-paste", "Paste", "⌘V", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-select-all", "Select All", "⌘A", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.active_tab()
+                            .editor_state
+                            .update(cx, |ed, cx| ed.focus(window, cx));
+                        window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                item_row("ed-ctx-format", "Format SQL", "⌘⌥L", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.format_active_sql(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-goto-def", "Go to Definition", "F12", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.go_to_definition_at_cursor(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-find-usages", "Find Usages", "", cx).on_click(cx.listener(
+                    |ws, _, _, cx| {
+                        ws.editor_context_menu = None;
+                        ws.find_usages_at_cursor(cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-expand", "Expand SELECT *", "⌥⌘E", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.refactor_expand_select_star(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-qualify", "Qualify Columns", "⌥⌘Q", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.refactor_qualify_columns(window, cx);
+                    },
+                )),
+            )
+            .child(
+                item_row("ed-ctx-cte", "Extract Subquery to CTE", "⌥⌘C", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.refactor_extract_cte(window, cx);
+                    },
+                )),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                item_row("ed-ctx-save", "Save SQL Script", "⌘S", cx).on_click(cx.listener(
+                    |ws, _, window, cx| {
+                        ws.editor_context_menu = None;
+                        ws.save_active_tab_script(window, cx);
+                    },
+                )),
+            );
+
+        div()
+            .id("editor-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    pub(super) fn render_tab_context_menu(
+        &self,
+        tab_id: Uuid,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some((tab_idx, tab)) = self.tabs.iter().enumerate().find(|(_, t)| t.id == tab_id)
+        else {
+            return div().id("tab-ctx-empty");
+        };
+        let conn_id = tab.connection_id;
+        let conn_tabs: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.connection_id == conn_id)
+            .map(|(i, _)| i)
+            .collect();
+        let can_close = conn_tabs.len() > 1;
+        let has_right = conn_tabs.iter().any(|&i| i > tab_idx);
+
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        let mut menu = v_flex()
+            .id("tab-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(210.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("tab-ctx-rename")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.tab_context_menu = None;
+                        ws.start_rename_tab(tab_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("✎ Rename Tab"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("2× Click"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tab-ctx-duplicate")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.tab_context_menu = None;
+                        ws.duplicate_tab(tab_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⧉ Duplicate Tab"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("tab-ctx-new")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        ws.tab_context_menu = None;
+                        ws.new_console_tab(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("+ New SQL Console"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("⌘T"),
+                    ),
+            );
+
+        if can_close {
+            menu = menu
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .id("tab-ctx-close")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.tab_context_menu = None;
+                            ws.close_tab(tab_idx, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("✕ Close Tab"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘W"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("tab-ctx-close-others")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.tab_context_menu = None;
+                            ws.close_other_tabs(tab_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Close Other Tabs"),
+                        ),
+                );
+            if has_right {
+                menu = menu.child(
+                    h_flex()
+                        .id("tab-ctx-close-right")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.tab_context_menu = None;
+                            ws.close_tabs_to_right(tab_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Close Tabs to the Right"),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("tab-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    pub(super) fn delete_history_entry(&mut self, entry_id: i64, cx: &mut Context<Self>) {
+        let _ = self.store.delete_history_entry(entry_id);
+        self.history_entries.retain(|e| e.id != entry_id);
+        if self
+            .history_detail_entry
+            .as_ref()
+            .is_some_and(|e| e.id == entry_id)
+        {
+            self.history_detail_entry = None;
+        }
+        self.status_notice = Some("Deleted query history entry".to_string());
+        cx.notify();
+    }
+
+    pub(super) fn open_history_detail_modal(
+        &mut self,
+        entry: QueryHistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        let sql = entry.sql.clone();
+        self.history_detail_editor.update(cx, |ed, cx| {
+            ed.set_value(sql, window, cx);
+        });
+        self.history_detail_entry = Some(entry);
+        cx.notify();
+    }
+
+    pub(super) fn render_history_context_menu(
+        &self,
+        entry_id: i64,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(entry) = self
+            .history_entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned()
+        else {
+            return div().id("hist-ctx-empty");
+        };
+        let sql_open = entry.sql.clone();
+        let sql_copy = entry.sql.clone();
+        let entry_for_details = entry.clone();
+
+        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
+            rgb(0xffffff)
+        } else {
+            rgb(0x2b2d30)
+        };
+
+        let menu = v_flex()
+            .id("hist-ctx-card")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y)
+            .w(px(210.))
+            .py_1()
+            .rounded_md()
+            .bg(menu_solid_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("hist-ctx-open-console")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.history_context_menu = None;
+                        ws.open_sql_in_new_tab("history_query.sql", sql_open.clone(), window, cx);
+                        ws.bottom_tab = BottomTab::Output;
+                        ws.status_notice =
+                            Some("Opened history query in a new SQL console".to_string());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("↗ Open in New Console"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("hist-ctx-details")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.history_context_menu = None;
+                        ws.open_history_detail_modal(entry_for_details.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("ⓘ Show Details / Console Log..."),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("hist-ctx-copy")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.history_context_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(sql_copy.clone()));
+                        ws.status_notice = Some("Copied query SQL to clipboard".to_string());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("⎘ Copy SQL"),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("hist-ctx-delete")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.history_context_menu = None;
+                        ws.delete_history_entry(entry_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child("✕ Delete Entry"),
+                    ),
+            );
+
+        div()
+            .id("hist-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.history_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.history_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    pub(super) fn render_history_detail_modal(
+        &self,
+        entry: &QueryHistoryEntry,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entry_id = entry.id;
+        let sql_open = entry.sql.clone();
+        let sql_copy = entry.sql.clone();
+        let console_log = if entry.succeeded {
+            format!(
+                "[OK] Executed on {} ({})\nTimestamp: {}\nDuration:  {} ms\nRows:      {}",
+                entry.connection_name,
+                entry.engine.display_name(),
+                entry.executed_at,
+                entry.elapsed_ms,
+                entry.row_count.unwrap_or(0)
+            )
+        } else {
+            format!(
+                "[ERROR] Execution failed on {} ({})\nTimestamp: {}\nDuration:  {} ms\n\nError Log:\n{}",
+                entry.connection_name,
+                entry.engine.display_name(),
+                entry.executed_at,
+                entry.elapsed_ms,
+                entry
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("Unknown execution error")
+            )
+        };
+
+        v_flex()
+            .id("hist-detail-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(render_engine_icon(entry.engine, 16.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if entry.succeeded {
+                                cx.theme().muted_foreground
+                            } else {
+                                cx.theme().danger
+                            })
+                            .child(format!(
+                                "{} · {} · {} ms · {}",
+                                entry.engine.display_name(),
+                                entry.executed_at,
+                                entry.elapsed_ms,
+                                if entry.succeeded {
+                                    format!("{} rows", entry.row_count.unwrap_or(0))
+                                } else {
+                                    "FAILED".to_string()
+                                }
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .p_4()
+                    .gap_2p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("SQL QUERY"),
+                    )
+                    .child(
+                        div().flex_1().w_full().overflow_hidden().child(
+                            Editor::new(&self.history_detail_editor)
+                                .readonly(true)
+                                .bordered(true)
+                                .h(relative(1.)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("CONSOLE LOG"),
+                    )
+                    .child({
+                        let tokens = DataGripTokens::for_theme(cx);
+                        div()
+                            .id("hist-detail-log-box")
+                            .w_full()
+                            .h(px(120.))
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(if entry.succeeded {
+                                cx.theme().sidebar
+                            } else {
+                                tokens.error_bg
+                            })
+                            .border_1()
+                            .border_color(if entry.succeeded {
+                                cx.theme().border
+                            } else {
+                                tokens.error_border
+                            })
+                            .overflow_y_scroll()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(if entry.succeeded {
+                                cx.theme().foreground
+                            } else {
+                                tokens.error_fg
+                            })
+                            .child(console_log)
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().status_bar)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("hist-detail-delete")
+                            .danger()
+                            .small()
+                            .label("Delete Entry")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                ws.delete_history_entry(entry_id, cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("hist-detail-copy")
+                                    .secondary()
+                                    .small()
+                                    .label("Copy SQL")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            sql_copy.clone(),
+                                        ));
+                                        ws.status_notice =
+                                            Some("Copied query SQL to clipboard".into());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hist-detail-open-console")
+                                    .primary()
+                                    .small()
+                                    .label("Open in New Console")
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        ws.history_detail_entry = None;
+                                        ws.open_sql_in_new_tab(
+                                            "history_query.sql",
+                                            sql_open.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                        ws.bottom_tab = BottomTab::Output;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_params_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut fields = v_flex().w_full().gap_2();
+        for (name, inp) in &self.param_inputs {
+            fields = fields.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(130.))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().info)
+                            .truncate()
+                            .child(format!(":{name}")),
+                    )
+                    .child(div().flex_1().child(Input::new(inp).small())),
+            );
+        }
+
+        let card = v_flex()
+            .id("params-modal-card")
+            .size_full()
+            .justify_between()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Bind parameter values (numbers, NULL, or text auto-quoted)"),
+                    ),
+            )
+            .child(v_flex().w_full().p_4().gap_2p5().child(fields))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("cancel-params")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_params_modal = false;
+                                ws.pending_param_statements.clear();
+                                ws.param_inputs.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("run-with-params")
+                            .primary()
+                            .small()
+                            .label("▶ Execute Query")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.submit_query_params_and_run(cx);
+                            })),
+                    ),
+            );
+
+        card
+    }
+
+    pub(super) fn refactor_statement_at_cursor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transform: impl FnOnce(&str) -> Option<String>,
+    ) -> bool {
+        let (full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let Some(range) = statement_range_at_offset(&full_sql, cursor) else {
+            return false;
+        };
+        let target_stmt = &full_sql[range.clone()];
+        let Some(replacement) = transform(target_stmt) else {
+            return false;
+        };
+        let mut updated = String::with_capacity(full_sql.len() + replacement.len());
+        updated.push_str(&full_sql[..range.start]);
+        updated.push_str(&replacement);
+        updated.push_str(&full_sql[range.end..]);
+        let new_cursor_offset = if cursor < range.start {
+            cursor
+        } else if cursor <= range.end {
+            range.start + (cursor - range.start).min(replacement.len())
+        } else {
+            range.start + replacement.len() + (cursor - range.end)
+        };
+        let target_pos = {
+            let mut clamped = new_cursor_offset.min(updated.len());
+            while clamped > 0 && !updated.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            let mut line = 0u32;
+            let mut line_start = 0usize;
+            for (idx, ch) in updated[..clamped].char_indices() {
+                if ch == '\n' {
+                    line += 1;
+                    line_start = idx + 1;
+                }
+            }
+            let character = updated[line_start..clamped].encode_utf16().count() as u32;
+            gpui_kit::component::input::Position::new(line, character)
+        };
+        let tab_id = self.active_tab().id;
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.replace_all(updated, window, cx);
+            ed.set_cursor_position(target_pos, window, cx);
+        });
+        self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
+        true
+    }
+
+    pub(super) fn refactor_expand_select_star(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let schemas = self.schemas.clone();
+        if self.refactor_statement_at_cursor(window, cx, |stmt| expand_select_star(stmt, &schemas))
+        {
+            self.status_notice = Some("Refactored: Expanded SELECT * to explicit columns".into());
+        } else {
+            self.status_notice =
+                Some("No expandable SELECT * found for loaded schema tables".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refactor_qualify_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let schemas = self.schemas.clone();
+        if self.refactor_statement_at_cursor(window, cx, |stmt| qualify_columns(stmt, &schemas)) {
+            self.status_notice = Some("Refactored: Qualified SELECT column names".into());
+        } else {
+            self.status_notice = Some("All SELECT columns are already qualified".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refactor_extract_cte(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refactor_statement_at_cursor(window, cx, |stmt| {
+            extract_subquery_to_cte(stmt, "extracted_cte")
+        }) {
+            self.status_notice = Some("Refactored: Extracted subquery into WITH CTE".into());
+        } else {
+            self.status_notice =
+                Some("No FROM (SELECT ...) subquery found to extract into a CTE".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_split_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split_editor_tab_id.is_some() {
+            self.split_editor_tab_id = None;
+            cx.notify();
+            return;
+        }
+        let active_id = self.active_tab().id;
+        let conn_id = self.active_connection_id;
+        if let Some(other) = self
+            .tabs
+            .iter()
+            .find(|t| t.connection_id == conn_id && t.id != active_id)
+        {
+            self.split_editor_tab_id = Some(other.id);
+        } else {
+            let title = self.next_console_title_for(conn_id);
+            let tab = QueryTab::new(
+                title,
+                TabKind::Console,
+                conn_id,
+                "-- Split console\n",
+                None,
+                None,
+                self.sql_lsp.clone(),
+                window,
+                cx,
+            );
+            let new_id = tab.id;
+            self.tabs.push(tab);
+            let idx = self.tabs.len() - 1;
+            self.subscribe_tab_events(idx, window, cx);
+            self.persist_consoles_for_connection(conn_id, cx);
+            self.split_editor_tab_id = Some(new_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_vim_mode(&mut self, cx: &mut Context<Self>) {
+        self.vim_mode = !self.vim_mode;
+        self.vim_insert = true;
+        let _ = self
+            .store
+            .set_setting(VIM_MODE_KEY, if self.vim_mode { "true" } else { "false" });
+        self.status_notice = Some(if self.vim_mode {
+            "Vim mode enabled (click status pill to switch INSERT/NORMAL)".to_string()
+        } else {
+            "Vim mode disabled".to_string()
+        });
+        cx.notify();
+    }
+
+    pub(super) fn set_ai_provider(
+        &mut self,
+        provider: AiProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_provider = provider;
+        let ep = provider.default_endpoint().to_string();
+        let model = if provider == AiProvider::Ollama && !self.ollama_models.is_empty() {
+            if self.ollama_models.contains(&self.ai_ollama_model) {
+                self.ai_ollama_model.clone()
+            } else {
+                self.ollama_models[0].clone()
+            }
+        } else {
+            provider.default_model().to_string()
+        };
+        let _ = self.store.set_setting(AI_PROVIDER_KEY, provider.id());
+        let _ = self.store.set_setting(AI_ENDPOINT_KEY, &ep);
+        let _ = self.store.set_setting(AI_MODEL_KEY, &model);
+        if provider == AiProvider::Ollama {
+            self.ai_ollama_model = model.clone();
+            self.refresh_ollama_models(cx);
+        }
+        self.ai_endpoint_input
+            .update(cx, |i, cx| i.set_value(ep, window, cx));
+        self.ai_model_input
+            .update(cx, |i, cx| i.set_value(model, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn refresh_ollama_models(&mut self, cx: &mut Context<Self>) {
+        if self.ollama_models_loading {
+            return;
+        }
+        let endpoint = self.ai_endpoint_input.read(cx).value().trim().to_string();
+        let target_endpoint = if endpoint.is_empty() {
+            AiProvider::Ollama.default_endpoint().to_string()
+        } else {
+            endpoint
+        };
+        self.ollama_models_loading = true;
+        self.ollama_models_error = None;
+        cx.notify();
+
+        let task =
+            runtime::runtime().spawn(async move { fetch_ollama_models(&target_endpoint).await });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.ollama_models_loading = false;
+                match res {
+                    Ok(Ok(models)) => {
+                        ws.ollama_models_error = if models.is_empty() {
+                            Some("No models pulled in Ollama (run `ollama pull <model>`)".into())
+                        } else {
+                            None
+                        };
+                        if !models.is_empty()
+                            && (ws.ai_ollama_model.is_empty()
+                                || !models.contains(&ws.ai_ollama_model))
+                        {
+                            ws.ai_ollama_model = models[0].clone();
+                            let _ = ws.store.set_setting(AI_MODEL_KEY, &ws.ai_ollama_model);
+                        }
+                        ws.ollama_models = models;
+                    }
+                    Ok(Err(err)) => {
+                        ws.ollama_models.clear();
+                        ws.ollama_models_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        ws.ollama_models_error = Some(format!("Ollama fetch failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_ollama_model_picker(
+        &self,
+        id_prefix: &'static str,
+        is_settings: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_open = if is_settings {
+            self.ollama_dropdown_open_settings
+        } else {
+            self.ollama_dropdown_open_sidebar
+        };
+        let display_label = if self.ollama_models_loading {
+            "Loading Ollama models...".to_string()
+        } else if !self.ollama_models.is_empty() {
+            if self.ollama_models.contains(&self.ai_ollama_model) {
+                self.ai_ollama_model.clone()
+            } else {
+                self.ollama_models[0].clone()
+            }
+        } else if !self.ai_ollama_model.is_empty() {
+            format!("{} (offline)", self.ai_ollama_model)
+        } else {
+            "No Ollama models".to_string()
+        };
+
+        let mut list = v_flex()
+            .id(SharedString::from(format!("{id_prefix}-menu")))
+            .w_full()
+            .max_h(px(160.))
+            .mt_1()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .overflow_y_scroll();
+
+        if self.ollama_models.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.ollama_models_loading {
+                        "Querying Ollama /api/tags..."
+                    } else {
+                        "No local models found. Start Ollama and click ↻."
+                    }),
+            );
+        } else {
+            for model in &self.ollama_models {
+                let m = model.clone();
+                let is_sel = self.ai_ollama_model == *model;
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("{id_prefix}-opt-{model}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .when(is_sel, |el| el.bg(cx.theme().sidebar_accent))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.ai_ollama_model = m.clone();
+                            let _ = ws.store.set_setting(AI_MODEL_KEY, &m);
+                            ws.ai_model_input
+                                .update(cx, |i, cx| i.set_value(m.clone(), window, cx));
+                            if is_settings {
+                                ws.ollama_dropdown_open_settings = false;
+                            } else {
+                                ws.ollama_dropdown_open_sidebar = false;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(model.clone()),
+                        )
+                        .when(is_sel, |row| {
+                            row.child(div().text_xs().text_color(cx.theme().primary).child("✓"))
+                        }),
+                );
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id(SharedString::from(format!("{id_prefix}-trigger")))
+                            .flex_1()
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(if is_open {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border
+                            })
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if is_settings {
+                                    ws.ollama_dropdown_open_settings =
+                                        !ws.ollama_dropdown_open_settings;
+                                    if ws.ollama_dropdown_open_settings
+                                        && ws.ollama_models.is_empty()
+                                    {
+                                        ws.refresh_ollama_models(cx);
+                                    }
+                                } else {
+                                    ws.ollama_dropdown_open_sidebar =
+                                        !ws.ollama_dropdown_open_sidebar;
+                                    if ws.ollama_dropdown_open_sidebar
+                                        && ws.ollama_models.is_empty()
+                                    {
+                                        ws.refresh_ollama_models(cx);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(display_label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if is_open { "▴" } else { "▾" }),
+                            ),
+                    )
+                    .child(
+                        jb_icon_btn(
+                            SharedString::from(format!("{id_prefix}-refresh")),
+                            UiIcon::Refresh,
+                            12.,
+                            false,
+                            None,
+                            "Refresh Ollama Models",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.refresh_ollama_models(cx);
+                        })),
+                    ),
+            )
+            .when(is_open, |col| col.child(list))
+            .when_some(self.ollama_models_error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().warning)
+                        .truncate()
+                        .child(err),
+                )
+            })
+    }
+
+    pub(super) fn run_ai_sql_request(&mut self, cx: &mut Context<Self>) {
+        if !self.ai_enabled {
+            self.ai_error = Some(
+                "AI Assistant is disabled by default. Enable it first in Settings (⌘,) or below."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let prompt = self.ai_prompt_input.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            self.ai_error = Some("Enter a question or SQL task first.".to_string());
+            cx.notify();
+            return;
+        }
+
+        let endpoint = self.ai_endpoint_input.read(cx).value().trim().to_string();
+        let model = if self.ai_provider == AiProvider::Ollama {
+            self.ai_ollama_model.trim().to_string()
+        } else {
+            self.ai_model_input.read(cx).value().trim().to_string()
+        };
+        if model.is_empty() {
+            self.ai_error = Some("Select an AI model first.".to_string());
+            cx.notify();
+            return;
+        }
+        let api_key = self.ai_key_input.read(cx).value().trim().to_string();
+        let _ = self.store.set_setting(AI_ENDPOINT_KEY, &endpoint);
+        let _ = self.store.set_setting(AI_MODEL_KEY, &model);
+
+        let conn_name = self
+            .active_entry()
+            .map(|e| e.config.name.clone())
+            .unwrap_or_else(|| "Unknown".to_string());
+        let provider_label = self.ai_provider.label().to_string();
+        let model_for_hist = model.clone();
+        let prompt_for_hist = prompt.clone();
+
+        let cfg = AiRequestConfig {
+            provider: self.ai_provider,
+            endpoint,
+            model,
+            api_key: (!api_key.is_empty()).then_some(api_key),
+        };
+        let engine = self.active_engine();
+        let schemas = self.schemas.clone();
+        let current_sql = self.active_tab().editor_state.read(cx).value().to_string();
+
+        self.ai_loading = true;
+        self.ai_show_history = false;
+        self.ai_active_prompt = Some(prompt.clone());
+        self.ai_error = None;
+        cx.notify();
+
+        let task = runtime::runtime().spawn(async move {
+            generate_sql_with_ai(&cfg, engine, &schemas, &current_sql, &prompt).await
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.ai_loading = false;
+                match res {
+                    Ok(Ok(reply)) => {
+                        let extracted_sql = extract_sql_from_reply(&reply);
+                        let _ = ws.store.record_ai_history(&NewAiHistoryEntry {
+                            connection_name: conn_name,
+                            engine,
+                            provider: provider_label,
+                            model: model_for_hist,
+                            prompt: prompt_for_hist,
+                            response: reply.clone(),
+                            extracted_sql,
+                        });
+                        ws.ai_history = ws.store.list_ai_history(100).unwrap_or_default();
+                        ws.ai_response = reply;
+                        ws.ai_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        ws.ai_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        ws.ai_error = Some(format!("AI request task failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_ai_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let extracted_sql = if self.ai_response.is_empty() {
+            String::new()
+        } else {
+            extract_sql_from_reply(&self.ai_response)
+        };
+        let sql_for_insert = extracted_sql.clone();
+        let sql_for_copy = extracted_sql.clone();
+
+        let header = h_flex()
+            .w_full()
+            .h(px(32.))
+            .flex_shrink_0()
+            .px_2p5()
+            .justify_between()
+            .items_center()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(render_ui_icon(UiIcon::AiSpark, 13., cx.theme().primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("AI Assistant"),
+                    )
+                    .when(self.ai_enabled, |row| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .text_size(px(9.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Schema-Only"),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .items_center()
+                    .child(
+                        jb_icon_btn(
+                            "ai-sidebar-settings-btn",
+                            UiIcon::Settings,
+                            13.,
+                            false,
+                            None,
+                            "AI Assistant Settings",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.open_settings_at(SettingsCategory::AiAssistant, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new("ai-close-btn")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_ai_sidebar = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        // When AI Assistant is disabled, show ONLY the enable button (no model controls, history, or composer).
+        if !self.ai_enabled {
+            return v_flex()
+                .id("ai-assistant-sidebar")
+                .size_full()
+                .overflow_hidden()
+                .bg(cx.theme().sidebar)
+                .border_l_1()
+                .border_color(cx.theme().sidebar_border)
+                .child(header)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p_5()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(render_ui_icon(UiIcon::AiSpark, 24., cx.theme().primary))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child("AI SQL Assistant is disabled"),
+                        )
+                        .child(
+                            Button::new("ai-sidebar-enable-only-btn")
+                                .primary()
+                                .small()
+                                .label("Enable AI Assistant")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.ai_enabled = true;
+                                    let _ = ws.store.set_setting(AI_ENABLED_KEY, "true");
+                                    ws.ai_error = None;
+                                    if ws.ai_provider == AiProvider::Ollama {
+                                        ws.refresh_ollama_models(cx);
+                                    }
+                                    ws.ai_prompt_input.update(cx, |i, cx| i.focus(window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+        }
+
+        let history_count = self.ai_history.len();
+        let controls = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px_2p5()
+            .py_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            // Chat / History segmented switcher
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("ai-tab-chat")
+                                    .xsmall()
+                                    .with_variant(if !self.ai_show_history {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Chat")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.ai_show_history = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-tab-history")
+                                    .xsmall()
+                                    .with_variant(if self.ai_show_history {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(format!("History ({history_count})"))
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.ai_show_history = true;
+                                        ws.ai_history =
+                                            ws.store.list_ai_history(100).unwrap_or_default();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("ai-modal-prov-ollama")
+                                    .xsmall()
+                                    .with_variant(if self.ai_provider == AiProvider::Ollama {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Ollama")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.set_ai_provider(AiProvider::Ollama, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-modal-prov-openai")
+                                    .xsmall()
+                                    .with_variant(
+                                        if self.ai_provider == AiProvider::OpenAiCompatible {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        },
+                                    )
+                                    .label("OpenAI")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.set_ai_provider(
+                                            AiProvider::OpenAiCompatible,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .child(if self.ai_provider == AiProvider::Ollama {
+                self.render_ollama_model_picker("sidebar-ollama", false, cx)
+                    .into_any_element()
+            } else {
+                Input::new(&self.ai_model_input).xsmall().into_any_element()
+            });
+
+        let main_scroll_area: AnyElement = if self.ai_show_history {
+            let mut list = v_flex().w_full().gap_2();
+            if self.ai_history.is_empty() {
+                list = list.child(
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_1()
+                        .rounded_md()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child("No AI history yet"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Prompts and generated SQL replies are saved here automatically."),
+                        ),
+                );
+            } else {
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{history_count} saved prompt(s)")),
+                        )
+                        .child(
+                            Button::new("ai-hist-clear-all")
+                                .ghost()
+                                .xsmall()
+                                .label("Clear All")
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    let _ = ws.store.clear_ai_history();
+                                    ws.ai_history.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+                for item in self.ai_history.clone() {
+                    let entry_id = item.id;
+                    let prompt_open = item.prompt.clone();
+                    let resp_open = item.response.clone();
+                    let sql_insert = if item.extracted_sql.is_empty() {
+                        item.response.clone()
+                    } else {
+                        item.extracted_sql.clone()
+                    };
+                    let sql_copy = sql_insert.clone();
+                    let ts_short = item
+                        .created_at
+                        .get(0..16)
+                        .unwrap_or(&item.created_at)
+                        .replace('T', " ");
+                    let preview_sql = item
+                        .extracted_sql
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+
+                    list =
+                        list.child(
+                            v_flex()
+                                .id(SharedString::from(format!("ai-hist-card-{entry_id}")))
+                                .w_full()
+                                .p_2p5()
+                                .gap_1p5()
+                                .rounded_md()
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_start()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child(item.prompt.clone()),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ai-hist-del-{entry_id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                let _ = ws.store.delete_ai_history_entry(entry_id);
+                                                ws.ai_history.retain(|h| h.id != entry_id);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            item.engine.display_name(),
+                                            item.model,
+                                            ts_short
+                                        )),
+                                )
+                                .when(!preview_sql.is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(cx.theme().sidebar)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(preview_sql),
+                                    )
+                                })
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ai-hist-open-{entry_id}"
+                                            )))
+                                            .secondary()
+                                            .xsmall()
+                                            .label("View")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.ai_active_prompt = Some(prompt_open.clone());
+                                                ws.ai_response = resp_open.clone();
+                                                ws.ai_error = None;
+                                                ws.ai_show_history = false;
+                                                ws.ai_prompt_input.update(cx, |i, cx| {
+                                                    i.set_value(prompt_open.clone(), window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ai-hist-insert-{entry_id}"
+                                            )))
+                                            .primary()
+                                            .xsmall()
+                                            .label("Insert SQL")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.open_sql_in_new_tab(
+                                                    "ai_query.sql",
+                                                    sql_insert.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ai-hist-copy-{entry_id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Copy")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    sql_copy.clone(),
+                                                ));
+                                                ws.status_notice =
+                                                    Some("Copied AI SQL to clipboard".into());
+                                                cx.notify();
+                                            })),
+                                        ),
+                                ),
+                        );
+                }
+            }
+
+            div()
+                .id("ai-history-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_2p5()
+                .overflow_y_scroll()
+                .child(list)
+                .into_any_element()
+        } else {
+            let tokens = DataGripTokens::for_theme(cx);
+            let chat_content = v_flex()
+                .w_full()
+                .gap_2()
+                .when_some(self.ai_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(tokens.error_bg)
+                            .border_1()
+                            .border_color(tokens.error_border)
+                            .text_xs()
+                            .text_color(tokens.error_fg)
+                            .child(err),
+                    )
+                })
+                .when_some(self.ai_active_prompt.clone(), |col, prompt_txt| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_0p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar_accent)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("YOU"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(prompt_txt),
+                            ),
+                    )
+                })
+                .when(self.ai_loading, |col| {
+                    col.child(
+                        h_flex()
+                            .p_2p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded_md()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(render_ui_icon(UiIcon::AiSpark, 12., cx.theme().primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Generating SQL from schema context..."),
+                            ),
+                    )
+                })
+                .when(self.ai_response.is_empty() && !self.ai_loading, |col| {
+                    col.child(
+                        v_flex()
+                            .p_3()
+                            .gap_1p5()
+                            .rounded_md()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Ask in natural language"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Sends table & column metadata only — never table rows. Zero telemetry."),
+                            )
+                            .child(
+                                div()
+                                    .pt_1()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Context: {} · {} schema(s) attached",
+                                        self.active_engine().display_name(),
+                                        self.schemas.len()
+                                    )),
+                            ),
+                    )
+                })
+                .when(!self.ai_response.is_empty(), |col| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .rounded_md()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("ai-response-box")
+                                    .w_full()
+                                    .p_2p5()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.ai_response.clone()),
+                            )
+                            .when(!extracted_sql.is_empty(), |card| {
+                                card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .py_1p5()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(cx.theme().sidebar)
+                                        .border_t_1()
+                                        .border_color(cx.theme().border)
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("ai-insert-sql-btn")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .label("Insert into Console")
+                                                        .on_click(cx.listener(
+                                                            move |ws, _, window, cx| {
+                                                                ws.open_sql_in_new_tab(
+                                                                    "ai_query.sql",
+                                                                    sql_for_insert.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("ai-copy-sql-btn")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .label("Copy SQL")
+                                                        .on_click(cx.listener(
+                                                            move |ws, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        sql_for_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                ws.status_notice = Some(
+                                                                    "Copied AI SQL to clipboard"
+                                                                        .into(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("ai-clear-resp-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Clear")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.ai_response.clear();
+                                                    ws.ai_active_prompt = None;
+                                                    ws.ai_error = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                });
+
+            div()
+                .id("ai-sidebar-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p_2p5()
+                .overflow_y_scroll()
+                .child(chat_content)
+                .into_any_element()
+        };
+
+        v_flex()
+            .id("ai-assistant-sidebar")
+            .size_full()
+            .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(header)
+            .child(controls)
+            .child(main_scroll_area)
+            // Bottom Prompt Composer (Enter submits, Shift+Enter inserts newline)
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p_2p5()
+                    .gap_1p5()
+                    .bg(cx.theme().background)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(76.))
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .overflow_hidden()
+                            .child(
+                                Editor::new(&self.ai_prompt_input)
+                                    .bordered(false)
+                                    .h(relative(1.)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · ↵ send · ⇧↵ newline",
+                                        self.active_engine().display_name()
+                                    )),
+                            )
+                            .child(
+                                Button::new("ai-generate-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .label(if self.ai_loading {
+                                        "Generating..."
+                                    } else {
+                                        "Generate SQL"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        if !ws.ai_loading {
+                                            ws.run_ai_sql_request(cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
