@@ -561,9 +561,10 @@ mod tests {
                     row_estimate: Some(6),
                     comment: None,
                 },
-            ],
-            routines: vec![],
-            sequences: vec![],
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }];
 
         let diagram = ErDiagram::from_schemas(&schemas);

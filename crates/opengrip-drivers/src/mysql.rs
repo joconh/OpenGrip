@@ -323,10 +323,10 @@ impl DatabaseDriver for MySqlDriver {
         Ok(schemas
             .into_iter()
             .map(|(name, tables)| SchemaInfo {
-                routines: routines_by_schema.remove(&name).unwrap_or_default(),
-                sequences: Vec::new(),
+                routines: routines_by_schema.remove(&name).unwrap_or_default().into(),
+                sequences: Vec::new().into(),
                 name,
-                tables,
+                tables: tables.into(),
             })
             .collect())
     }

@@ -295,9 +295,9 @@ impl DatabaseDriver for SqliteDriver {
 
             Ok(vec![SchemaInfo {
                 name: "main".to_string(),
-                tables,
-                routines: Vec::new(),
-                sequences,
+                tables: tables.into(),
+                routines: Vec::new().into(),
+                sequences: sequences.into(),
             }])
         })
         .await

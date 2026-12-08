@@ -196,6 +196,10 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Read the cached schemas into the stored entry before cloning it.
+        if let Some(entry) = self.connection_by_id(id) {
+            entry.schema_cache(&self.store);
+        }
         let Some(entry) = self.connection_by_id(id).cloned() else {
             return;
         };
@@ -233,10 +237,10 @@ impl OpenGripWorkspace {
         let mut resolved_active_db = entry.cached_active_database.clone();
         let cached_schemas = resolved_active_db
             .as_deref()
-            .and_then(|k| entry.cached_schemas_by_db.get(k))
-            .or_else(|| entry.cached_schemas_by_db.get(""))
+            .and_then(|k| entry.schema_cache(&self.store).get(k))
+            .or_else(|| entry.schema_cache(&self.store).get(""))
             .or_else(|| {
-                entry.cached_schemas_by_db.iter().next().map(|(k, v)| {
+                entry.schema_cache(&self.store).iter().next().map(|(k, v)| {
                     if resolved_active_db.is_none() && !k.is_empty() {
                         resolved_active_db = Some(k.clone());
                     }
@@ -396,7 +400,8 @@ impl OpenGripWorkspace {
                             slot.cached_databases = databases.clone();
                             slot.cached_active_database = current_db.clone();
                             let db_key = current_db.clone().unwrap_or_default();
-                            slot.cached_schemas_by_db.insert(db_key, schemas.clone());
+                            slot.schema_cache_mut(&ws.store)
+                                .insert(db_key, schemas.clone());
                         }
                         if ws.active_connection_id == target_id {
                             if let Ok(mut guard) = ws.shared_engine.write() {
@@ -462,7 +467,7 @@ impl OpenGripWorkspace {
         let cache = CachedConnectionMetadata {
             databases: entry.cached_databases.clone(),
             active_database: entry.cached_active_database.clone(),
-            schemas_by_db: entry.cached_schemas_by_db.clone(),
+            schemas_by_db: entry.schema_cache(&self.store).clone(),
             active_schema: entry.cached_active_schema.clone(),
         };
         let _ = self.store.save_connection_metadata_cache(conn_id, &cache);
@@ -693,14 +698,14 @@ impl OpenGripWorkspace {
                                 .or_else(|| slot.cached_active_database.clone())
                                 .unwrap_or_default();
                             if let Some(schemas) = slot
-                                .cached_schemas_by_db
+                                .schema_cache(&ws.store)
                                 .get(&candidate_key)
                                 .or_else(|| {
                                     slot.cached_active_database
                                         .as_deref()
-                                        .and_then(|k| slot.cached_schemas_by_db.get(k))
+                                        .and_then(|k| slot.schema_cache(&ws.store).get(k))
                                 })
-                                .or_else(|| slot.cached_schemas_by_db.get(""))
+                                .or_else(|| slot.schema_cache(&ws.store).get(""))
                                 .cloned()
                             {
                                 restored_cache = Some((
@@ -1110,7 +1115,7 @@ impl OpenGripWorkspace {
                         uncommitted_changes: 0,
                         cached_databases: Vec::new(),
                         cached_active_database: None,
-                        cached_schemas_by_db: HashMap::new(),
+                        schema_cache: OnceCell::new(),
                         cached_active_schema: None,
                     });
                     id
@@ -1881,7 +1886,7 @@ impl OpenGripWorkspace {
                                 uncommitted_changes: 0,
                                 cached_databases: Vec::new(),
                                 cached_active_database: None,
-                                cached_schemas_by_db: HashMap::new(),
+                                schema_cache: OnceCell::new(),
                                 cached_active_schema: None,
                             });
                             false
@@ -3126,7 +3131,7 @@ impl OpenGripWorkspace {
                 uncommitted_changes: 0,
                 cached_databases: Vec::new(),
                 cached_active_database: None,
-                cached_schemas_by_db: HashMap::new(),
+                schema_cache: OnceCell::new(),
                 cached_active_schema: None,
             });
         }
@@ -3509,7 +3514,7 @@ impl OpenGripWorkspace {
                 uncommitted_changes: 0,
                 cached_databases: Vec::new(),
                 cached_active_database: None,
-                cached_schemas_by_db: HashMap::new(),
+                schema_cache: OnceCell::new(),
                 cached_active_schema: None,
             });
             added_conns += 1;

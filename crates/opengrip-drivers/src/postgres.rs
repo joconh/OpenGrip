@@ -783,10 +783,10 @@ impl DatabaseDriver for PostgresDriver {
         Ok(schemas
             .into_iter()
             .map(|(name, tables)| SchemaInfo {
-                routines: routines_by_schema.remove(&name).unwrap_or_default(),
-                sequences: seqs_by_schema.remove(&name).unwrap_or_default(),
+                routines: routines_by_schema.remove(&name).unwrap_or_default().into(),
+                sequences: seqs_by_schema.remove(&name).unwrap_or_default().into(),
                 name,
-                tables,
+                tables: tables.into(),
             })
             .collect())
     }

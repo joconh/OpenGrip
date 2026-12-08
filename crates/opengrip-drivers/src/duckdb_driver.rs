@@ -225,10 +225,10 @@ impl DatabaseDriver for DuckDbDriver {
             Ok(schemas
                 .into_iter()
                 .map(|(name, tables)| SchemaInfo {
-                    routines: Vec::new(),
-                    sequences: seqs_by_schema.remove(&name).unwrap_or_default(),
+                    routines: Vec::new().into(),
+                    sequences: seqs_by_schema.remove(&name).unwrap_or_default().into(),
                     name,
-                    tables,
+                    tables: tables.into(),
                 })
                 .collect())
         })

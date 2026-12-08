@@ -195,8 +195,8 @@ impl DatabaseDriver for SnowflakeDriver {
             .map(|(name, tmap)| SchemaInfo {
                 name,
                 tables: tmap.into_values().collect(),
-                routines: vec![],
-                sequences: vec![],
+                routines: vec![].into(),
+                sequences: vec![].into(),
             })
             .collect())
     }

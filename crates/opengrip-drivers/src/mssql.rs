@@ -197,9 +197,9 @@ impl DatabaseDriver for MsSqlDriver {
     async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
         Ok(vec![SchemaInfo {
             name: "dbo".to_string(),
-            tables: vec![],
-            routines: vec![],
-            sequences: vec![],
+            tables: vec![].into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }])
     }
 

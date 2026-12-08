@@ -82,7 +82,7 @@ impl OpenGripWorkspace {
                             entry.cached_databases = databases;
                             entry.cached_active_database = current_db.clone();
                             let db_key = current_db.clone().unwrap_or_default();
-                            entry.cached_schemas_by_db.insert(db_key, schemas);
+                            entry.schema_cache_mut(&ws.store).insert(db_key, schemas);
                             entry.cached_active_schema = ws.active_schema.clone();
                         }
                         ws.persist_connection_metadata_cache(target_id);
@@ -127,7 +127,7 @@ impl OpenGripWorkspace {
         let db_name = database.clone();
         let cached_schemas = self
             .connection_by_id(target_id)
-            .and_then(|e| e.cached_schemas_by_db.get(&db_name).cloned());
+            .and_then(|e| e.schema_cache(&self.store).get(&db_name).cloned());
         let cached_dbs = self
             .connection_by_id(target_id)
             .map(|e| e.cached_databases.clone())
@@ -236,7 +236,9 @@ impl OpenGripWorkspace {
                                 entry.cached_databases = databases.clone();
                                 entry.cached_active_database = current_db.clone();
                                 let db_key = current_db.clone().unwrap_or_default();
-                                entry.cached_schemas_by_db.insert(db_key, schemas.clone());
+                                entry
+                                    .schema_cache_mut(&ws.store)
+                                    .insert(db_key, schemas.clone());
                             }
                             let resolved_db =
                                 current_db.as_deref().unwrap_or(&database).to_string();
@@ -362,7 +364,7 @@ impl OpenGripWorkspace {
                             entry.cached_databases = databases;
                             entry.cached_active_database = current_db.clone();
                             let db_key = current_db.clone().unwrap_or_default();
-                            entry.cached_schemas_by_db.insert(db_key, schemas);
+                            entry.schema_cache_mut(&ws.store).insert(db_key, schemas);
                             entry.cached_active_schema = ws.active_schema.clone();
                         }
                         ws.persist_connection_metadata_cache(target_id);
@@ -479,11 +481,11 @@ impl OpenGripWorkspace {
             return Vec::new();
         };
         let key = entry.cached_active_database.clone().unwrap_or_default();
-        entry
-            .cached_schemas_by_db
+        let cache = entry.schema_cache(&self.store);
+        cache
             .get(&key)
-            .or_else(|| entry.cached_schemas_by_db.get(""))
-            .or_else(|| entry.cached_schemas_by_db.values().next())
+            .or_else(|| cache.get(""))
+            .or_else(|| cache.values().next())
             .cloned()
             .unwrap_or_default()
     }

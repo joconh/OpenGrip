@@ -3152,9 +3152,10 @@ mod tests {
                     row_estimate: Some(6),
                     comment: None,
                 },
-            ],
-            routines: vec![],
-            sequences: vec![],
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }]
     }
 
@@ -3412,9 +3413,10 @@ $$;
                 triggers: vec![],
                 row_estimate: Some(2),
                 comment: Some("HASH · TTL ∞".into()),
-            }],
-            routines: vec![],
-            sequences: vec![],
+            }]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }];
 
         let cmds = complete_sql("HG", 2, &redis_schemas, EngineKind::Redis);
@@ -3458,9 +3460,10 @@ $$;
                 triggers: vec![],
                 row_estimate: Some(120),
                 comment: Some("collection".into()),
-            }],
-            routines: vec![],
-            sequences: vec![],
+            }]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }];
 
         let colls = complete_sql("db.ord", 6, &mongo_schemas, EngineKind::MongoDb);

@@ -732,6 +732,35 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Like [`Self::load_connection_metadata_cache`] without reading the schemas, which can be
+    /// large: `schemas_by_db` is left empty.
+    pub fn load_connection_metadata_summary(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<Option<CachedConnectionMetadata>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("WorkspaceStore mutex poisoned"))?;
+        let row: Option<(String, Option<String>, Option<String>)> = guard
+            .query_row(
+                "SELECT databases_json, active_database, active_schema
+                 FROM connection_metadata_cache
+                 WHERE connection_id = ?1",
+                params![connection_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(
+            |(dbs_json, active_database, active_schema)| CachedConnectionMetadata {
+                databases: serde_json::from_str(&dbs_json).unwrap_or_default(),
+                active_database,
+                schemas_by_db: HashMap::new(),
+                active_schema,
+            },
+        ))
+    }
+
     pub fn load_connection_metadata_cache(
         &self,
         connection_id: Uuid,
@@ -1065,9 +1094,9 @@ mod tests {
             "analytics".to_string(),
             vec![SchemaInfo {
                 name: "public".to_string(),
-                tables: vec![],
-                routines: vec![],
-                sequences: vec![],
+                tables: vec![].into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
             }],
         );
         let cache = CachedConnectionMetadata {
@@ -1079,6 +1108,15 @@ mod tests {
         store
             .save_connection_metadata_cache(conn_id, &cache)
             .unwrap();
+
+        let summary = store
+            .load_connection_metadata_summary(conn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.databases, cache.databases);
+        assert_eq!(summary.active_database, cache.active_database);
+        assert_eq!(summary.active_schema, cache.active_schema);
+        assert!(summary.schemas_by_db.is_empty());
 
         let loaded = store
             .load_connection_metadata_cache(conn_id)

@@ -399,9 +399,9 @@ impl DatabaseDriver for OracleDriver {
 
             Ok(vec![SchemaInfo {
                 name: owner,
-                tables,
-                routines,
-                sequences,
+                tables: tables.into(),
+                routines: routines.into(),
+                sequences: sequences.into(),
             }])
         })
         .await

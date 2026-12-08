@@ -849,9 +849,9 @@ impl DatabaseDriver for RedisDriver {
 
         Ok(vec![SchemaInfo {
             name: db_name,
-            tables,
-            routines: vec![],
-            sequences: vec![],
+            tables: tables.into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }])
     }
 

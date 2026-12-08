@@ -325,9 +325,10 @@ mod tests {
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
-            }],
-            routines: vec![],
-            sequences: vec![],
+            }]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
         }]
     }
 

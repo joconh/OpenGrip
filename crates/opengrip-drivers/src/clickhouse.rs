@@ -281,9 +281,9 @@ impl DatabaseDriver for ClickHouseDriver {
             .into_iter()
             .map(|(name, tables)| SchemaInfo {
                 name,
-                tables,
-                routines: Vec::new(),
-                sequences: Vec::new(),
+                tables: tables.into(),
+                routines: Vec::new().into(),
+                sequences: Vec::new().into(),
             })
             .collect())
     }

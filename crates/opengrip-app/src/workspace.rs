@@ -60,6 +60,7 @@ use opengrip_storage::{
     install_sample_plugin, list_scripts, load_plugins, parse_github_release_json,
     parse_import_file, read_script, render_plugin_template, write_script, write_xlsx_file,
 };
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -194,15 +195,36 @@ struct ConnectionEntry {
     uncommitted_changes: usize,
     cached_databases: Vec<String>,
     cached_active_database: Option<String>,
-    cached_schemas_by_db: HashMap<String, Vec<SchemaInfo>>,
+    /// Schemas per database, read from the disk cache on first use. Access it through
+    /// [`ConnectionEntry::schema_cache`], so an unread cache is never saved back as empty.
+    schema_cache: OnceCell<HashMap<String, Vec<SchemaInfo>>>,
     cached_active_schema: Option<String>,
 }
 
 impl ConnectionEntry {
+    fn schema_cache(&self, store: &WorkspaceStore) -> &HashMap<String, Vec<SchemaInfo>> {
+        self.schema_cache.get_or_init(|| {
+            store
+                .load_connection_metadata_cache(self.config.id)
+                .ok()
+                .flatten()
+                .map(|cache| cache.schemas_by_db)
+                .unwrap_or_default()
+        })
+    }
+
+    fn schema_cache_mut(
+        &mut self,
+        store: &WorkspaceStore,
+    ) -> &mut HashMap<String, Vec<SchemaInfo>> {
+        self.schema_cache(store);
+        self.schema_cache.get_mut().expect("initialized above")
+    }
+
     fn clear_schema_cache(&mut self) {
         self.cached_databases.clear();
         self.cached_active_database = None;
-        self.cached_schemas_by_db.clear();
+        self.schema_cache = OnceCell::from(HashMap::new());
         self.cached_active_schema = None;
     }
 }
@@ -1101,14 +1123,14 @@ impl OpenGripWorkspace {
             uncommitted_changes: 0,
             cached_databases: Vec::new(),
             cached_active_database: None,
-            cached_schemas_by_db: HashMap::new(),
+            schema_cache: OnceCell::new(),
             cached_active_schema: None,
         }];
 
         if let Ok(saved) = store.list_connections_lazy() {
             for cfg in saved {
                 let cached = store
-                    .load_connection_metadata_cache(cfg.id)
+                    .load_connection_metadata_summary(cfg.id)
                     .ok()
                     .flatten()
                     .unwrap_or_default();
@@ -1121,7 +1143,7 @@ impl OpenGripWorkspace {
                     uncommitted_changes: 0,
                     cached_databases: cached.databases,
                     cached_active_database: cached.active_database,
-                    cached_schemas_by_db: cached.schemas_by_db,
+                    schema_cache: OnceCell::new(),
                     cached_active_schema: cached.active_schema,
                 });
             }
@@ -2587,5 +2609,62 @@ mod folder_drag_tests {
             rewrite_folder_path_on_move(Some("Cloud"), "Cloud", Some("Cloud/AWS")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_cache_tests {
+    use super::ConnectionEntry;
+    use opengrip_core::{ConnectionConfig, SchemaInfo};
+    use opengrip_storage::{CachedConnectionMetadata, WorkspaceStore};
+    use std::cell::OnceCell;
+    use std::collections::HashMap;
+    use std::prelude::v1::test;
+
+    fn entry(config: ConnectionConfig) -> ConnectionEntry {
+        ConnectionEntry {
+            config,
+            driver: None,
+            is_demo: false,
+            auto_commit: true,
+            in_transaction: false,
+            uncommitted_changes: 0,
+            cached_databases: Vec::new(),
+            cached_active_database: None,
+            schema_cache: OnceCell::new(),
+            cached_active_schema: None,
+        }
+    }
+
+    #[test]
+    fn cached_schemas_are_read_on_first_use_and_stay_cleared() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let config = ConnectionConfig::demo_sqlite();
+        let schema = SchemaInfo {
+            name: "public".into(),
+            tables: vec![].into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        };
+        let cache = CachedConnectionMetadata {
+            schemas_by_db: HashMap::from([("db".to_string(), vec![schema])]),
+            ..Default::default()
+        };
+        store
+            .save_connection_metadata_cache(config.id, &cache)
+            .unwrap();
+
+        let mut entry = entry(config);
+        assert!(entry.schema_cache.get().is_none(), "nothing read up front");
+        // Writing to an unread cache must keep what is already on disk.
+        entry
+            .schema_cache_mut(&store)
+            .insert("other".into(), Vec::new());
+        assert_eq!(entry.schema_cache(&store).len(), 2);
+        assert_eq!(entry.schema_cache(&store)["db"][0].name, "public");
+
+        // Clearing must not fall back to the stale copy on disk.
+        entry.clear_schema_cache();
+        assert!(entry.schema_cache(&store).is_empty());
     }
 }

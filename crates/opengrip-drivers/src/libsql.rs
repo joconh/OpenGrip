@@ -334,9 +334,9 @@ impl DatabaseDriver for LibSqlDriver {
 
         Ok(vec![SchemaInfo {
             name: "main".to_string(),
-            tables,
-            routines: Vec::new(),
-            sequences: Vec::new(),
+            tables: tables.into(),
+            routines: Vec::new().into(),
+            sequences: Vec::new().into(),
         }])
     }
 

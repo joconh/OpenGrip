@@ -22,7 +22,7 @@ pub use io::{
 };
 pub use schema::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, LockInfo, ReverseForeignKeyRef, RoleInfo, RoutineInfo,
-    SchemaInfo, SequenceInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry, TableInfo, TableKind,
-    TriggerInfo, find_referencing_foreign_keys, find_table_in_schemas,
+    SchemaInfo, SequenceInfo, SessionInfo, SharedList, SqlAuditCategory, SqlAuditEntry, TableInfo,
+    TableKind, TriggerInfo, find_referencing_foreign_keys, find_table_in_schemas,
 };
 pub use value::{CellValue, ColumnMeta, QueryResult};

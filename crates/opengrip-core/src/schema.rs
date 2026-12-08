@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableKind {
@@ -114,14 +115,64 @@ impl TableInfo {
     }
 }
 
+/// A list that clones by sharing its storage.
+///
+/// Schema metadata is held by the explorer, the per-connection cache and autocomplete, and is
+/// copied when schemas are filtered or reordered. Sharing keeps one copy of the tables, columns
+/// and routines in memory however many of those there are.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SharedList<T>(Arc<Vec<T>>);
+
+impl<T> Clone for SharedList<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for SharedList<T> {
+    fn default() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+}
+
+impl<T> std::ops::Deref for SharedList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> From<Vec<T>> for SharedList<T> {
+    fn from(items: Vec<T>) -> Self {
+        Self(Arc::new(items))
+    }
+}
+
+impl<T> FromIterator<T> for SharedList<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        Vec::from_iter(items).into()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaInfo {
     pub name: String,
-    pub tables: Vec<TableInfo>,
+    pub tables: SharedList<TableInfo>,
     #[serde(default)]
-    pub routines: Vec<RoutineInfo>,
+    pub routines: SharedList<RoutineInfo>,
     #[serde(default)]
-    pub sequences: Vec<SequenceInfo>,
+    pub sequences: SharedList<SequenceInfo>,
 }
 
 /// Active database server session / process entry for the live Session Monitor.
@@ -255,4 +306,34 @@ pub struct SqlAuditEntry {
     pub elapsed_ms: u64,
     pub row_count: Option<usize>,
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod shared_list_tests {
+    use super::*;
+
+    #[test]
+    fn cloned_schemas_share_their_tables() {
+        let schema = SchemaInfo {
+            name: "public".into(),
+            tables: vec![].into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        };
+        let copy = schema.clone();
+        assert!(Arc::ptr_eq(&schema.tables.0, &copy.tables.0));
+        assert!(Arc::ptr_eq(&schema.routines.0, &copy.routines.0));
+        assert!(Arc::ptr_eq(&schema.sequences.0, &copy.sequences.0));
+    }
+
+    /// The on-disk metadata cache stores plain JSON arrays.
+    #[test]
+    fn serializes_as_a_plain_array() {
+        let json = r#"{"name":"s","tables":[]}"#;
+        let schema: SchemaInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            serde_json::to_string(&schema).unwrap(),
+            r#"{"name":"s","tables":[],"routines":[],"sequences":[]}"#
+        );
+    }
 }
