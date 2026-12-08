@@ -1831,7 +1831,7 @@ impl OpenGripWorkspace {
         let formatted = format_sql(&raw);
         let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
-            ed.set_value(formatted, window, cx);
+            ed.replace_all(formatted, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
         self.persist_single_console(tab_id, cx);
@@ -22446,9 +22446,12 @@ impl OpenGripWorkspace {
         updated.push_str(&full_sql[..range.start]);
         updated.push_str(&replacement);
         updated.push_str(&full_sql[range.end..]);
+        let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
-            ed.set_value(updated, window, cx);
+            ed.replace_all(updated, window, cx);
         });
+        self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
         true
     }
 
