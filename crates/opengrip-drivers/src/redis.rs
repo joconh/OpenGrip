@@ -11,6 +11,11 @@ use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+/// Keys per pipelined batch when loading the explorer tree.
+const PIPELINE_CHUNK: usize = 500;
+/// Maximum number of keys the explorer loads for one database.
+const SCHEMA_KEY_LIMIT: usize = 10_000;
+
 #[derive(Debug, Clone)]
 pub enum RespValue {
     SimpleString(String),
@@ -160,6 +165,18 @@ impl RedisDriver {
     }
 
     async fn send_command(&self, args: &[String]) -> Result<RespValue, DbError> {
+        let mut replies = self.send_pipeline(&[args.to_vec()]).await?;
+        replies
+            .pop()
+            .ok_or_else(|| DbError::QueryFailed("Redis returned no reply".into()))
+    }
+
+    /// Sends every command over a single connection (one AUTH/SELECT handshake) and reads the
+    /// replies back in order.
+    async fn send_pipeline(&self, commands: &[Vec<String>]) -> Result<Vec<RespValue>, DbError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
         let addr = format!("{}:{}", self.host, self.port);
         let stream = TcpStream::connect(&addr).await.map_err(|e| {
             DbError::ConnectionFailed(format!("Cannot connect to Redis at {addr}: {e}"))
@@ -187,7 +204,10 @@ impl RedisDriver {
             let _ = read_resp_value(&mut reader).await?;
         }
 
-        let payload = encode_resp_command(args);
+        let mut payload = Vec::new();
+        for args in commands {
+            payload.extend(encode_resp_command(args));
+        }
         write_half
             .write_all(&payload)
             .await
@@ -196,7 +216,26 @@ impl RedisDriver {
             .flush()
             .await
             .map_err(|e| DbError::QueryFailed(format!("Redis flush failed: {e}")))?;
-        read_resp_value(&mut reader).await
+
+        let mut replies = Vec::with_capacity(commands.len());
+        for _ in commands {
+            replies.push(read_resp_value(&mut reader).await?);
+        }
+        Ok(replies)
+    }
+
+    /// Keys shown in the explorer (a single `SCAN` page).
+    async fn scan_keys(&self, _limit: usize) -> Result<Vec<String>, DbError> {
+        let resp = self
+            .send_command(&["SCAN".into(), "0".into(), "COUNT".into(), "200".into()])
+            .await?;
+        let mut keys = Vec::new();
+        if let RespValue::Array(parts) = resp {
+            if let Some(RespValue::Array(found)) = parts.get(1) {
+                keys.extend(found.iter().map(RespValue::as_display));
+            }
+        }
+        Ok(keys)
     }
 
     /// Type-aware key inspection (DataGrip-style): checks `TYPE` + `TTL` and fetches
@@ -522,125 +561,143 @@ impl DatabaseDriver for RedisDriver {
 
     async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
         let db_name = format!("db{}", self.active_db());
-        let resp = self
-            .send_command(&["SCAN".into(), "0".into(), "COUNT".into(), "200".into()])
-            .await?;
-
-        let mut key_names = Vec::new();
-        if let RespValue::Array(parts) = resp {
-            if let Some(RespValue::Array(keys)) = parts.get(1) {
-                for k in keys {
-                    key_names.push(k.as_display());
-                }
-            }
-        }
+        let mut key_names = self.scan_keys(SCHEMA_KEY_LIMIT).await?;
         key_names.sort();
 
-        let mut tables = Vec::new();
-        for key_name in key_names {
-            let key_type = match self.send_command(&["TYPE".into(), key_name.clone()]).await {
-                Ok(RespValue::SimpleString(s)) => s.to_ascii_uppercase(),
-                Ok(RespValue::BulkString(Some(s))) => s.to_ascii_uppercase(),
-                _ => "STRING".to_string(),
-            };
-            let ttl = match self.send_command(&["TTL".into(), key_name.clone()]).await {
-                Ok(RespValue::Integer(t)) if t >= 0 => format!("TTL {t}s"),
-                _ => "TTL ∞".to_string(),
-            };
+        // Phase 1: TYPE + TTL for every key, pipelined over one connection per chunk.
+        let mut meta: Vec<(String, String)> = Vec::with_capacity(key_names.len());
+        for chunk in key_names.chunks(PIPELINE_CHUNK) {
+            let cmds: Vec<Vec<String>> = chunk
+                .iter()
+                .flat_map(|k| {
+                    [
+                        vec!["TYPE".to_string(), k.clone()],
+                        vec!["TTL".to_string(), k.clone()],
+                    ]
+                })
+                .collect();
+            let replies = self.send_pipeline(&cmds).await?;
+            for pair in replies.chunks(2) {
+                let key_type = match pair.first() {
+                    Some(RespValue::SimpleString(s)) | Some(RespValue::BulkString(Some(s))) => {
+                        s.to_ascii_uppercase()
+                    }
+                    _ => "STRING".to_string(),
+                };
+                let ttl = match pair.get(1) {
+                    Some(RespValue::Integer(t)) if *t >= 0 => format!("TTL {t}s"),
+                    _ => "TTL ∞".to_string(),
+                };
+                meta.push((key_type, ttl));
+            }
+        }
 
+        // Phase 2: one size/field probe per container key, pipelined the same way.
+        let mut probes: Vec<Vec<String>> = Vec::new();
+        for (key, (key_type, _)) in key_names.iter().zip(&meta) {
+            match key_type.as_str() {
+                "HASH" => {
+                    probes.push(vec!["HLEN".into(), key.clone()]);
+                    probes.push(vec![
+                        "HSCAN".into(),
+                        key.clone(),
+                        "0".into(),
+                        "COUNT".into(),
+                        "50".into(),
+                    ]);
+                }
+                "LIST" => probes.push(vec!["LLEN".into(), key.clone()]),
+                "SET" => probes.push(vec!["SCARD".into(), key.clone()]),
+                "ZSET" => probes.push(vec!["ZCARD".into(), key.clone()]),
+                _ => {}
+            }
+        }
+        let mut probe_replies = Vec::with_capacity(probes.len());
+        for chunk in probes.chunks(PIPELINE_CHUNK) {
+            probe_replies.extend(self.send_pipeline(chunk).await?);
+        }
+        let mut probe_iter = probe_replies.into_iter();
+        let next_len = |it: &mut std::vec::IntoIter<RespValue>| match it.next() {
+            Some(RespValue::Integer(n)) if n >= 0 => Some(n),
+            _ => None,
+        };
+
+        let mut tables = Vec::with_capacity(key_names.len());
+        for (key_name, (key_type, ttl)) in key_names.into_iter().zip(meta) {
             let (columns, row_estimate) = match key_type.as_str() {
                 "HASH" => {
+                    let count = next_len(&mut probe_iter);
                     let mut cols = Vec::new();
-                    if let Ok(RespValue::Array(fields)) =
-                        self.send_command(&["HKEYS".into(), key_name.clone()]).await
-                    {
-                        let count = fields.len() as i64;
-                        for f in fields.into_iter().take(50) {
-                            cols.push(ColumnInfo {
-                                name: f.as_display(),
-                                data_type: "FIELD".into(),
-                                nullable: true,
-                                is_primary_key: false,
-                                default_value: None,
-                                comment: None,
-                            });
+                    if let Some(RespValue::Array(parts)) = probe_iter.next() {
+                        if let Some(RespValue::Array(flat)) = parts.get(1) {
+                            // HSCAN replies [field, value, field, value, ...].
+                            for f in flat.iter().step_by(2).take(50) {
+                                cols.push(ColumnInfo {
+                                    name: f.as_display(),
+                                    data_type: "FIELD".into(),
+                                    nullable: true,
+                                    is_primary_key: false,
+                                    default_value: None,
+                                    comment: None,
+                                });
+                            }
                         }
-                        (cols, Some(count))
-                    } else {
-                        (Vec::new(), None)
                     }
+                    (cols, count)
                 }
-                "LIST" => {
-                    let len = match self.send_command(&["LLEN".into(), key_name.clone()]).await {
-                        Ok(RespValue::Integer(n)) if n >= 0 => Some(n),
-                        _ => None,
-                    };
-                    (
-                        vec![
-                            ColumnInfo {
-                                name: "index".into(),
-                                data_type: "INT".into(),
-                                nullable: false,
-                                is_primary_key: true,
-                                default_value: None,
-                                comment: None,
-                            },
-                            ColumnInfo {
-                                name: "value".into(),
-                                data_type: "LIST_ITEM".into(),
-                                nullable: true,
-                                is_primary_key: false,
-                                default_value: None,
-                                comment: None,
-                            },
-                        ],
-                        len,
-                    )
-                }
-                "SET" => {
-                    let len = match self.send_command(&["SCARD".into(), key_name.clone()]).await {
-                        Ok(RespValue::Integer(n)) if n >= 0 => Some(n),
-                        _ => None,
-                    };
-                    (
-                        vec![ColumnInfo {
-                            name: "member".into(),
-                            data_type: "SET_MEMBER".into(),
+                "LIST" => (
+                    vec![
+                        ColumnInfo {
+                            name: "index".into(),
+                            data_type: "INT".into(),
                             nullable: false,
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
-                        }],
-                        len,
-                    )
-                }
-                "ZSET" => {
-                    let len = match self.send_command(&["ZCARD".into(), key_name.clone()]).await {
-                        Ok(RespValue::Integer(n)) if n >= 0 => Some(n),
-                        _ => None,
-                    };
-                    (
-                        vec![
-                            ColumnInfo {
-                                name: "member".into(),
-                                data_type: "ZSET_MEMBER".into(),
-                                nullable: false,
-                                is_primary_key: true,
-                                default_value: None,
-                                comment: None,
-                            },
-                            ColumnInfo {
-                                name: "score".into(),
-                                data_type: "DOUBLE".into(),
-                                nullable: false,
-                                is_primary_key: false,
-                                default_value: None,
-                                comment: None,
-                            },
-                        ],
-                        len,
-                    )
-                }
+                        },
+                        ColumnInfo {
+                            name: "value".into(),
+                            data_type: "LIST_ITEM".into(),
+                            nullable: true,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    next_len(&mut probe_iter),
+                ),
+                "SET" => (
+                    vec![ColumnInfo {
+                        name: "member".into(),
+                        data_type: "SET_MEMBER".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        default_value: None,
+                        comment: None,
+                    }],
+                    next_len(&mut probe_iter),
+                ),
+                "ZSET" => (
+                    vec![
+                        ColumnInfo {
+                            name: "member".into(),
+                            data_type: "ZSET_MEMBER".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        },
+                        ColumnInfo {
+                            name: "score".into(),
+                            data_type: "DOUBLE".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    next_len(&mut probe_iter),
+                ),
                 _ => (
                     vec![ColumnInfo {
                         name: "value".into(),
@@ -855,5 +912,38 @@ mod tests {
             wire,
             "*3\r\n$3\r\nSET\r\n$8\r\ngreeting\r\n$11\r\nhello world\r\n"
         );
+    }
+
+    /// Needs a running Redis (use a scratch DB index, it writes `og:test:*` keys): `OPENGRIP_TEST_REDIS=redis://127.0.0.1:6379/15 cargo test -p opengrip-drivers -- --ignored redis`
+    #[tokio::test]
+    #[ignore]
+    async fn redis_pipelined_schema_load_returns_typed_keys() {
+        let url = std::env::var("OPENGRIP_TEST_REDIS").expect("OPENGRIP_TEST_REDIS not set");
+        let cfg = ConnectionConfig::from_redis_uri("test", &url).unwrap();
+        let drv = RedisDriver::connect(&cfg).await.unwrap();
+        for (key, cmd) in [
+            ("og:test:str", vec!["SET", "og:test:str", "v"]),
+            (
+                "og:test:hash",
+                vec!["HSET", "og:test:hash", "f1", "1", "f2", "2"],
+            ),
+            ("og:test:list", vec!["RPUSH", "og:test:list", "a", "b", "c"]),
+        ] {
+            let _ = key;
+            let args: Vec<String> = cmd.into_iter().map(String::from).collect();
+            drv.send_command(&args).await.unwrap();
+        }
+        let schema = drv.load_schema().await.unwrap();
+        let tables = &schema[0].tables;
+        let find = |n: &str| {
+            tables
+                .iter()
+                .find(|t| t.name == n)
+                .unwrap_or_else(|| panic!("{n} missing"))
+        };
+        assert_eq!(find("og:test:hash").row_estimate, Some(2));
+        assert_eq!(find("og:test:hash").columns.len(), 2);
+        assert_eq!(find("og:test:list").row_estimate, Some(3));
+        assert_eq!(find("og:test:str").row_estimate, Some(1));
     }
 }
