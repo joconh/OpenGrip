@@ -10,7 +10,7 @@ mysql = ["dep:mysql_async"]
 duckdb = ["dep:duckdb"]
 clickhouse = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:base64"]
 oracle = ["dep:oracledb"]
-libsql = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util"]
+libsql = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:base64"]
 
 [dependencies]
 async-trait.workspace = true

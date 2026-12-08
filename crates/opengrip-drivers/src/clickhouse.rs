@@ -169,10 +169,11 @@ impl ClickHouseDriver {
 
     async fn query_json_compact(&self, sql: &str) -> Result<ChJsonCompact, DbError> {
         let clean = sql.trim().trim_end_matches(';');
+        // On its own line, so a trailing `--` comment cannot swallow it.
         let with_format = if clean.to_uppercase().contains(" FORMAT ") {
             clean.to_string()
         } else {
-            format!("{clean} FORMAT JSONCompact")
+            format!("{clean}\nFORMAT JSONCompact")
         };
         let body = self.send_sql(&with_format).await?;
         serde_json::from_str(&body)
@@ -316,15 +317,7 @@ impl DatabaseDriver for ClickHouseDriver {
         }
 
         let start = Instant::now();
-        let upper = trimmed.to_uppercase();
-        let returns_rows = upper.starts_with("SELECT")
-            || upper.starts_with("WITH")
-            || upper.starts_with("SHOW")
-            || upper.starts_with("DESCRIBE")
-            || upper.starts_with("DESC ")
-            || upper.starts_with("EXPLAIN");
-
-        if !returns_rows {
+        if !returns_rows(trimmed) {
             self.send_sql(trimmed).await?;
             return Ok(QueryResult::command_ok(
                 0,
@@ -435,6 +428,30 @@ impl DatabaseDriver for ClickHouseDriver {
         self.send_sql(&sql).await?;
         Ok(())
     }
+}
+
+/// Whether the statement answers with rows, judged by its first word after any comments.
+fn returns_rows(sql: &str) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        rest = if let Some(comment) = rest.strip_prefix("--") {
+            comment.split_once('\n').map_or("", |(_, after)| after)
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.split_once("*/").map_or("", |(_, after)| after)
+        } else {
+            break;
+        };
+    }
+    let word: String = rest
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    matches!(
+        word.as_str(),
+        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "EXISTS"
+    )
 }
 
 fn json_as_string(v: &serde_json::Value) -> String {

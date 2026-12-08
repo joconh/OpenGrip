@@ -1,5 +1,7 @@
 use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request};
@@ -68,15 +70,22 @@ impl LibSqlDriver {
     }
 
     async fn run_pipeline(&self, stmts: &[&str]) -> Result<Vec<Value>, DbError> {
-        let mut requests: Vec<Value> = stmts
+        let requests = stmts
             .iter()
-            .map(|sql| {
-                json!({
-                    "type": "execute",
-                    "stmt": { "sql": *sql }
-                })
-            })
+            .map(|sql| json!({ "type": "execute", "stmt": { "sql": *sql } }))
             .collect();
+        let results = self.send(requests).await?;
+        let mut out = Vec::new();
+        for res in results.into_iter().take(stmts.len()) {
+            if let Some(exec_res) = response_result(&res)? {
+                out.push(exec_res.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sends stream requests, then closes the stream. Returns one result per request.
+    async fn send(&self, mut requests: Vec<Value>) -> Result<Vec<Value>, DbError> {
         requests.push(json!({ "type": "close" }));
 
         let payload = serde_json::to_string(&json!({ "requests": requests }))
@@ -118,28 +127,79 @@ impl LibSqlDriver {
 
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|e| DbError::QueryFailed(format!("Invalid LibSQL response JSON: {e}")))?;
-        let results = parsed
+        Ok(parsed
             .get("results")
             .and_then(|v| v.as_array())
             .cloned()
-            .unwrap_or_default();
-
-        let mut out = Vec::new();
-        for res in results.into_iter().take(stmts.len()) {
-            if res.get("type").and_then(|v| v.as_str()) == Some("error") {
-                let msg = res
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("LibSQL error");
-                return Err(DbError::QueryFailed(msg.to_string()));
-            }
-            if let Some(exec_res) = res.get("response").and_then(|r| r.get("result")) {
-                out.push(exec_res.clone());
-            }
-        }
-        Ok(out)
+            .unwrap_or_default())
     }
+}
+
+fn error_message(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("LibSQL error")
+        .to_string()
+}
+
+/// The `result` of one stream request, or its error.
+fn response_result(res: &Value) -> Result<Option<&Value>, DbError> {
+    if res.get("type").and_then(|v| v.as_str()) == Some("error") {
+        let error = res.get("error").unwrap_or(&Value::Null);
+        return Err(DbError::QueryFailed(error_message(error)));
+    }
+    Ok(res.get("response").and_then(|r| r.get("result")))
+}
+
+/// A batch that applies all `statements` or none. A pipeline would not do: the server runs every
+/// request in it even after one fails, so `COMMIT` would keep the statements that had worked.
+fn transaction_batch(statements: &[String]) -> Value {
+    let after = |step: usize| json!({ "type": "ok", "step": step });
+    let mut steps = vec![json!({ "stmt": { "sql": "BEGIN" } })];
+    for sql in statements {
+        let previous = steps.len() - 1;
+        steps.push(json!({ "condition": after(previous), "stmt": { "sql": sql } }));
+    }
+    let last = steps.len() - 1;
+    steps.push(json!({ "condition": after(last), "stmt": { "sql": "COMMIT" } }));
+    let commit = steps.len() - 1;
+    steps.push(json!({
+        "condition": { "type": "not", "cond": after(commit) },
+        "stmt": { "sql": "ROLLBACK" }
+    }));
+    json!({ "type": "batch", "batch": { "steps": steps } })
+}
+
+/// Rows affected by the transaction, or the first error of its steps (not of the `ROLLBACK`).
+fn transaction_outcome(result: &Value, statements: usize) -> Result<u64, DbError> {
+    let steps = |key: &str| {
+        result
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    // `BEGIN`, the statements, `COMMIT`.
+    if let Some(error) = steps("step_errors")
+        .iter()
+        .take(statements + 2)
+        .find(|e| !e.is_null())
+    {
+        return Err(DbError::QueryFailed(error_message(error)));
+    }
+    let results = steps("step_results");
+    if results.get(statements + 1).is_none_or(Value::is_null) {
+        return Err(DbError::QueryFailed(
+            "LibSQL did not commit the transaction".into(),
+        ));
+    }
+    Ok(results
+        .iter()
+        .skip(1)
+        .take(statements)
+        .filter_map(|v| v.get("affected_row_count").and_then(Value::as_u64))
+        .sum())
 }
 
 fn hrana_cell_to_value(val: &Value) -> CellValue {
@@ -162,10 +222,12 @@ fn hrana_cell_to_value(val: &Value) -> CellValue {
             .and_then(|v| v.as_str())
             .map(|s| CellValue::Text(Arc::from(s)))
             .unwrap_or(CellValue::Null),
+        // Unpadded base64.
         "blob" => val
             .get("base64")
             .and_then(|v| v.as_str())
-            .map(|s| CellValue::Text(Arc::from(s)))
+            .and_then(|s| STANDARD_NO_PAD.decode(s.trim_end_matches('=')).ok())
+            .map(|bytes| CellValue::Bytes(bytes.into()))
             .unwrap_or(CellValue::Null),
         _ => CellValue::Null,
     }
@@ -403,17 +465,14 @@ impl DatabaseDriver for LibSqlDriver {
                 "Transaction blocked".to_string(),
             ));
         }
-        let mut batch: Vec<&str> = Vec::with_capacity(statements.len() + 2);
-        batch.push("BEGIN");
-        for s in statements {
-            batch.push(s.as_str());
+        if statements.is_empty() {
+            return Ok(0);
         }
-        batch.push("COMMIT");
-        let results = self.run_pipeline(&batch).await?;
-        let affected: u64 = results
-            .iter()
-            .filter_map(|v| v.get("affected_row_count").and_then(|c| c.as_u64()))
-            .sum();
-        Ok(affected)
+        let results = self.send(vec![transaction_batch(statements)]).await?;
+        let result = match results.first() {
+            Some(first) => response_result(first)?,
+            None => None,
+        };
+        transaction_outcome(result.unwrap_or(&Value::Null), statements.len())
     }
 }
