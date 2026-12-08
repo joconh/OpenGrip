@@ -1827,11 +1827,15 @@ impl OpenGripWorkspace {
     }
 
     fn format_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.active_tab().editor_state.read(cx).value().to_string();
+        let (raw, prev_pos) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor_position())
+        };
         let formatted = format_sql(&raw);
         let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.replace_all(formatted, window, cx);
+            ed.set_cursor_position(prev_pos, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
         self.persist_single_console(tab_id, cx);
@@ -22446,9 +22450,33 @@ impl OpenGripWorkspace {
         updated.push_str(&full_sql[..range.start]);
         updated.push_str(&replacement);
         updated.push_str(&full_sql[range.end..]);
+        let new_cursor_offset = if cursor < range.start {
+            cursor
+        } else if cursor <= range.end {
+            range.start + (cursor - range.start).min(replacement.len())
+        } else {
+            range.start + replacement.len() + (cursor - range.end)
+        };
+        let target_pos = {
+            let mut clamped = new_cursor_offset.min(updated.len());
+            while clamped > 0 && !updated.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            let mut line = 0u32;
+            let mut line_start = 0usize;
+            for (idx, ch) in updated[..clamped].char_indices() {
+                if ch == '\n' {
+                    line += 1;
+                    line_start = idx + 1;
+                }
+            }
+            let character = updated[line_start..clamped].encode_utf16().count() as u32;
+            gpui_kit::component::input::Position::new(line, character)
+        };
         let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.replace_all(updated, window, cx);
+            ed.set_cursor_position(target_pos, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
         self.persist_single_console(tab_id, cx);
