@@ -226,6 +226,7 @@ pub enum SqlAuditCategory {
     Import,
     Introspection,
     ServerLog,
+    Connection,
 }
 
 impl SqlAuditCategory {
@@ -238,6 +239,7 @@ impl SqlAuditCategory {
             Self::Import => "IMPORT",
             Self::Introspection => "META",
             Self::ServerLog => "LOG",
+            Self::Connection => "CONN",
         }
     }
 }

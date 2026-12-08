@@ -730,6 +730,14 @@ pub struct OpenGripWorkspace {
     connect_test_result: Option<Result<String, String>>,
     is_testing_connection: bool,
     is_connecting: bool,
+    conn_op_started_at: Option<std::time::Instant>,
+    conn_op_abort: Option<tokio::task::AbortHandle>,
+    conn_op_generation: u64,
+    conn_op_label: Option<String>,
+    test_conn_started_at: Option<std::time::Instant>,
+    test_conn_abort: Option<tokio::task::AbortHandle>,
+    test_conn_generation: u64,
+    conn_timer_running: bool,
 
     // Connections Import / Export & DataGrip Importer Modal
     show_transfer_modal: bool,
@@ -1565,6 +1573,14 @@ impl OpenGripWorkspace {
             connect_test_result: None,
             is_testing_connection: false,
             is_connecting: false,
+            conn_op_started_at: None,
+            conn_op_abort: None,
+            conn_op_generation: 0,
+            conn_op_label: None,
+            test_conn_started_at: None,
+            test_conn_abort: None,
+            test_conn_generation: 0,
+            conn_timer_running: false,
             show_transfer_modal: false,
             transfer_status: None,
             detected_datagrip_dirs: Vec::new(),
@@ -2717,6 +2733,170 @@ impl OpenGripWorkspace {
             });
         })
         .detach();
+    }
+
+    fn format_elapsed_secs(started: Option<std::time::Instant>) -> String {
+        let secs = started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+        format!("{secs:.1}s")
+    }
+
+    fn ensure_conn_timer_running(&mut self, cx: &mut Context<Self>) {
+        if self.conn_timer_running {
+            return;
+        }
+        self.conn_timer_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        let active = ws.is_connecting
+                            || ws.is_switching_database
+                            || ws.is_testing_connection;
+                        if active {
+                            cx.notify();
+                        } else {
+                            ws.conn_timer_running = false;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_conn_op(
+        &mut self,
+        label: impl Into<String>,
+        abort: tokio::task::AbortHandle,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if let Some(prev) = self.conn_op_abort.take() {
+            prev.abort();
+        }
+        self.conn_op_generation = self.conn_op_generation.wrapping_add(1);
+        self.conn_op_started_at = Some(std::time::Instant::now());
+        self.conn_op_abort = Some(abort);
+        self.conn_op_label = Some(label.into());
+        self.ensure_conn_timer_running(cx);
+        self.conn_op_generation
+    }
+
+    fn finish_conn_op(&mut self, op_gen: u64) -> Option<u64> {
+        if self.conn_op_generation != op_gen {
+            return None;
+        }
+        self.conn_op_abort = None;
+        self.conn_op_label = None;
+        let ms = self
+            .conn_op_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        self.is_connecting = false;
+        self.connecting_connection_id = None;
+        self.is_switching_database = false;
+        self.switching_database_name = None;
+        Some(ms)
+    }
+
+    fn cancel_active_conn_op(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.conn_op_abort.take() {
+            abort.abort();
+        }
+        self.conn_op_generation = self.conn_op_generation.wrapping_add(1);
+        let ms = self
+            .conn_op_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let label = self
+            .conn_op_label
+            .take()
+            .unwrap_or_else(|| "CONNECT / SWITCH DATABASE".to_string());
+        self.is_connecting = false;
+        self.connecting_connection_id = None;
+        self.is_switching_database = false;
+        self.switching_database_name = None;
+        self.is_loading_schema = false;
+        for tab in &mut self.tabs {
+            if tab.is_running && tab.active_cancel.is_none() {
+                tab.is_running = false;
+            }
+        }
+        if self.show_connect_modal {
+            self.connect_error = Some("Connection cancelled by user.".to_string());
+        }
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            label,
+            ms,
+            None,
+            Some("Cancelled by user".to_string()),
+        );
+        self.status_notice = Some(format!("Cancelled after {:.1}s", ms as f32 / 1000.0));
+        cx.notify();
+    }
+
+    fn start_test_conn_op(
+        &mut self,
+        abort: tokio::task::AbortHandle,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if let Some(prev) = self.test_conn_abort.take() {
+            prev.abort();
+        }
+        self.test_conn_generation = self.test_conn_generation.wrapping_add(1);
+        self.test_conn_started_at = Some(std::time::Instant::now());
+        self.test_conn_abort = Some(abort);
+        self.is_testing_connection = true;
+        self.ensure_conn_timer_running(cx);
+        self.test_conn_generation
+    }
+
+    fn finish_test_conn_op(&mut self, op_gen: u64) -> Option<u64> {
+        if self.test_conn_generation != op_gen {
+            return None;
+        }
+        self.test_conn_abort = None;
+        self.is_testing_connection = false;
+        let ms = self
+            .test_conn_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        Some(ms)
+    }
+
+    fn cancel_test_connection(&mut self, cx: &mut Context<Self>) {
+        if let Some(abort) = self.test_conn_abort.take() {
+            abort.abort();
+        }
+        self.test_conn_generation = self.test_conn_generation.wrapping_add(1);
+        let ms = self
+            .test_conn_started_at
+            .take()
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        self.is_testing_connection = false;
+        self.connect_test_result = Some(Err(format!(
+            "Connection test cancelled after {:.1}s",
+            ms as f32 / 1000.0
+        )));
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            "TEST CONNECTION".to_string(),
+            ms,
+            None,
+            Some("Cancelled by user".to_string()),
+        );
+        cx.notify();
     }
 
     fn record_audit_log(
@@ -5404,6 +5584,13 @@ impl OpenGripWorkspace {
                 self.sync_shared_schemas();
                 let active_id = self.active_tab().id;
                 self.refresh_tab_diagnostics(active_id, cx);
+                self.record_audit_log(
+                    SqlAuditCategory::Connection,
+                    format!("USE DATABASE {db_name} (offline — cached)"),
+                    0,
+                    None,
+                    None,
+                );
                 self.status_notice = Some(format!("Active database: {db_name} (offline — cached)"));
                 cx.notify();
                 return;
@@ -5415,6 +5602,7 @@ impl OpenGripWorkspace {
             };
             let cfg = entry.config.clone();
             let conn_name = cfg.name.clone();
+            let db_for_log = db_name.clone();
             self.is_connecting = true;
             self.connecting_connection_id = Some(target_id);
             self.is_switching_database = true;
@@ -5422,9 +5610,8 @@ impl OpenGripWorkspace {
             self.status_notice = Some(format!(
                 "Connecting to {conn_name} & loading '{db_name}'..."
             ));
-            cx.notify();
 
-            let rx = runtime::spawn_db(async move {
+            let (rx, abort) = runtime::spawn_db_abortable(async move {
                 let driver = opengrip_drivers::connect(&cfg).await?;
                 driver.test_connection().await?;
                 driver.switch_database(&db_name).await?;
@@ -5437,23 +5624,25 @@ impl OpenGripWorkspace {
                 let current_db = driver.current_database().or(Some(db_name));
                 Ok::<_, opengrip_core::DbError>((driver, schemas, databases, current_db))
             });
+            let op_gen = self.start_conn_op(
+                format!("CONNECT {conn_name} & USE DATABASE {db_for_log}"),
+                abort,
+                cx,
+            );
+            cx.notify();
 
             cx.spawn(async move |this, cx| {
                 let Ok(outcome) = rx.await else {
                     let _ = this.update(cx, |ws, cx| {
-                        ws.is_connecting = false;
-                        ws.connecting_connection_id = None;
-                        ws.is_switching_database = false;
-                        ws.switching_database_name = None;
+                        let _ = ws.finish_conn_op(op_gen);
                         cx.notify();
                     });
                     return;
                 };
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_connecting = false;
-                    ws.connecting_connection_id = None;
-                    ws.is_switching_database = false;
-                    ws.switching_database_name = None;
+                    let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                        return;
+                    };
                     match outcome {
                         Ok((driver, schemas, databases, current_db)) => {
                             if let Some(entry) =
@@ -5467,6 +5656,15 @@ impl OpenGripWorkspace {
                                 let db_key = current_db.clone().unwrap_or_default();
                                 entry.cached_schemas_by_db.insert(db_key, schemas.clone());
                             }
+                            let resolved_db =
+                                current_db.as_deref().unwrap_or(&database).to_string();
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CONNECT {conn_name} & USE DATABASE {resolved_db}"),
+                                elapsed_ms,
+                                None,
+                                None,
+                            );
                             if ws.active_connection_id == target_id {
                                 ws.databases = databases;
                                 ws.active_database = current_db.clone();
@@ -5503,6 +5701,13 @@ impl OpenGripWorkspace {
                             ws.persist_connection_metadata_cache(target_id);
                         }
                         Err(err) => {
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CONNECT {conn_name} & USE DATABASE {database}"),
+                                elapsed_ms,
+                                None,
+                                Some(err.to_string()),
+                            );
                             ws.active_tab_mut().last_error =
                                 Some(format!("Failed to connect & switch to '{database}': {err}"));
                             ws.status_notice = Some(format!("Connection failed: {err}"));
@@ -5514,12 +5719,12 @@ impl OpenGripWorkspace {
             .detach();
             return;
         };
+        let db_for_log = db_name.clone();
         self.is_switching_database = true;
         self.switching_database_name = Some(db_name.clone());
         self.status_notice = Some(format!("Switching database to '{db_name}'..."));
-        cx.notify();
 
-        let rx = runtime::spawn_db(async move {
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
             driver.switch_database(&db_name).await?;
             let (schemas, from_cache) = match cached_schemas {
                 Some(cached) => (cached, true),
@@ -5533,19 +5738,21 @@ impl OpenGripWorkspace {
             let current_db = driver.current_database().or(Some(db_name));
             Ok::<_, opengrip_core::DbError>((schemas, databases, current_db, from_cache))
         });
+        let op_gen = self.start_conn_op(format!("USE DATABASE {db_for_log}"), abort, cx);
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let Ok(outcome) = rx.await else {
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_switching_database = false;
-                    ws.switching_database_name = None;
+                    let _ = ws.finish_conn_op(op_gen);
                     cx.notify();
                 });
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                ws.is_switching_database = false;
-                ws.switching_database_name = None;
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
                 if ws.active_connection_id != target_id {
                     return;
                 }
@@ -5585,13 +5792,30 @@ impl OpenGripWorkspace {
                         ws.sync_shared_schemas();
                         let active_id = ws.active_tab().id;
                         ws.refresh_tab_diagnostics(active_id, cx);
+                        let resolved_db = current_db.as_deref().unwrap_or(&database);
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!(
+                                "USE DATABASE {resolved_db}{}",
+                                if from_cache { " (cached)" } else { "" }
+                            ),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
                         ws.status_notice = Some(format!(
-                            "Active database: {}{}",
-                            current_db.as_deref().unwrap_or(&database),
+                            "Active database: {resolved_db}{}",
                             if from_cache { " (cached)" } else { "" }
                         ));
                     }
                     Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("USE DATABASE {database}"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
                         ws.active_tab_mut().last_error =
                             Some(format!("Failed to switch to database '{database}': {err}"));
                         ws.status_notice = Some(format!("Database switch failed: {err}"));
@@ -5666,6 +5890,7 @@ impl OpenGripWorkspace {
             if let Some(driver) = self.active_driver() {
                 let target_conn = self.active_connection_id;
                 let schema_for_db = schema_name.clone();
+                let started = std::time::Instant::now();
                 let rx =
                     runtime::spawn_db(
                         async move { driver.set_active_schema(&schema_for_db).await },
@@ -5675,17 +5900,32 @@ impl OpenGripWorkspace {
                     let Ok(res) = rx.await else {
                         return;
                     };
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
                     let _ = this.update(cx, |ws, cx| {
                         if ws.active_connection_id != target_conn {
                             return;
                         }
                         match res {
                             Ok(()) => {
+                                ws.record_audit_log(
+                                    SqlAuditCategory::Connection,
+                                    format!("SET SCHEMA {schema_name}"),
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                );
                                 ws.status_notice = Some(format!(
                                     "Active schema set to '{schema_name}' (session + autocomplete)"
                                 ));
                             }
                             Err(err) => {
+                                ws.record_audit_log(
+                                    SqlAuditCategory::Connection,
+                                    format!("SET SCHEMA {schema_name}"),
+                                    elapsed_ms,
+                                    None,
+                                    Some(err.to_string()),
+                                );
                                 ws.status_notice = Some(format!(
                                     "Schema focus set to '{schema_name}' (session switch note: {err})"
                                 ));
@@ -5696,9 +5936,23 @@ impl OpenGripWorkspace {
                 })
                 .detach();
             } else {
+                self.record_audit_log(
+                    SqlAuditCategory::Connection,
+                    format!("SET SCHEMA {schema_name} (offline)"),
+                    0,
+                    None,
+                    None,
+                );
                 self.status_notice = Some(format!("Schema focus set to '{schema_name}'"));
             }
         } else {
+            self.record_audit_log(
+                SqlAuditCategory::Connection,
+                "SET SCHEMA ALL".to_string(),
+                0,
+                None,
+                None,
+            );
             self.status_notice = Some("Showing all schemas in explorer".to_string());
         }
         cx.notify();
@@ -5821,9 +6075,9 @@ impl OpenGripWorkspace {
             self.active_tab_mut().is_running = true;
             self.active_tab_mut().last_error = None;
             self.status_notice = Some(format!("Connecting to {conn_name} to run query..."));
-            cx.notify();
 
-            let rx = runtime::spawn_db(async move {
+            let engine_name = cfg.engine().display_name();
+            let (rx, abort) = runtime::spawn_db_abortable(async move {
                 let driver = opengrip_drivers::connect(&cfg).await?;
                 driver.test_connection().await?;
                 if let Some(ref db) = desired_db {
@@ -5833,12 +6087,14 @@ impl OpenGripWorkspace {
                 }
                 Ok::<_, opengrip_core::DbError>(driver)
             });
+            let op_gen =
+                self.start_conn_op(format!("CONNECT {conn_name} ({engine_name})"), abort, cx);
+            cx.notify();
 
             cx.spawn(async move |this, cx| {
                 let Ok(outcome) = rx.await else {
                     let _ = this.update(cx, |ws, cx| {
-                        ws.is_connecting = false;
-                        ws.connecting_connection_id = None;
+                        let _ = ws.finish_conn_op(op_gen);
                         if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
                             tab.is_running = false;
                         }
@@ -5847,8 +6103,9 @@ impl OpenGripWorkspace {
                     return;
                 };
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_connecting = false;
-                    ws.connecting_connection_id = None;
+                    let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                        return;
+                    };
                     match outcome {
                         Ok(driver) => {
                             if let Some(slot) =
@@ -5858,6 +6115,13 @@ impl OpenGripWorkspace {
                                 slot.in_transaction = false;
                                 slot.uncommitted_changes = 0;
                             }
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CONNECT {conn_name} ({engine_name})"),
+                                elapsed_ms,
+                                None,
+                                None,
+                            );
                             if ws.active_tab().id == tab_id {
                                 ws.execute_statements_in_active_tab_direct(statements, cx);
                             } else if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -5865,6 +6129,13 @@ impl OpenGripWorkspace {
                             }
                         }
                         Err(err) => {
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CONNECT {conn_name} ({engine_name})"),
+                                elapsed_ms,
+                                None,
+                                Some(err.to_string()),
+                            );
                             if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
                                 tab.is_running = false;
                                 tab.last_error =
@@ -6686,6 +6957,17 @@ impl OpenGripWorkspace {
                 ));
             }
         }
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            format!(
+                "USE CONNECTION {} ({})",
+                entry.config.name,
+                if is_connected { "connected" } else { "offline" }
+            ),
+            0,
+            None,
+            None,
+        );
         self.reload_history(cx);
         cx.notify();
     }
@@ -6719,13 +7001,13 @@ impl OpenGripWorkspace {
         }
         let cfg = entry.config.clone();
         let name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
         self.is_connecting = true;
         self.connecting_connection_id = Some(target_id);
         self.is_loading_schema = true;
         self.status_notice = Some(format!("Connecting & refreshing {name}..."));
-        cx.notify();
 
-        let rx = runtime::spawn_db(async move {
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
             let driver = opengrip_drivers::connect(&cfg).await?;
             driver.test_connection().await?;
             let schemas = driver.load_schema().await?;
@@ -6733,24 +7015,37 @@ impl OpenGripWorkspace {
             let current_db = driver.current_database();
             Ok::<_, opengrip_core::DbError>((driver, schemas, databases, current_db))
         });
+        let op_gen = self.start_conn_op(
+            format!("CONNECT & REFRESH {name} ({engine_name})"),
+            abort,
+            cx,
+        );
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let Ok(outcome) = rx.await else {
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_connecting = false;
-                    ws.connecting_connection_id = None;
+                    let _ = ws.finish_conn_op(op_gen);
                     ws.is_loading_schema = false;
                     cx.notify();
                 });
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                ws.is_connecting = false;
-                ws.connecting_connection_id = None;
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
                 ws.is_loading_schema = false;
                 match outcome {
                     Ok((driver, schemas, databases, current_db)) => {
                         let engine = driver.engine();
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT & REFRESH {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
                         if let Some(slot) =
                             ws.connections.iter_mut().find(|c| c.config.id == target_id)
                         {
@@ -6798,6 +7093,13 @@ impl OpenGripWorkspace {
                         ws.persist_connection_metadata_cache(target_id);
                     }
                     Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT & REFRESH {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
                         ws.active_tab_mut().last_error =
                             Some(format!("Failed to connect to {name}: {err}"));
                         ws.status_notice = Some(format!("Connection failed ({name})"));
@@ -6930,6 +7232,13 @@ impl OpenGripWorkspace {
             self.database_dropdown_pos = None;
         }
 
+        self.record_audit_log(
+            SqlAuditCategory::Connection,
+            format!("DISCONNECT {name}"),
+            0,
+            None,
+            None,
+        );
         self.status_notice = Some(format!(
             "Disconnected from {name} (offline — showing cache)"
         ));
@@ -6964,6 +7273,7 @@ impl OpenGripWorkspace {
         }
         let cfg = entry.config.clone();
         let name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
         let desired_db = if self.active_connection_id == id {
             self.active_database.clone()
         } else {
@@ -6973,9 +7283,8 @@ impl OpenGripWorkspace {
         self.is_connecting = true;
         self.connecting_connection_id = Some(id);
         self.status_notice = Some(format!("Connecting to {name}..."));
-        cx.notify();
 
-        let rx = runtime::spawn_db(async move {
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
             let driver = opengrip_drivers::connect(&cfg).await?;
             driver.test_connection().await?;
             if let Some(ref db) = desired_db {
@@ -6985,16 +7294,30 @@ impl OpenGripWorkspace {
             }
             Ok::<_, opengrip_core::DbError>(driver)
         });
+        let op_gen = self.start_conn_op(format!("CONNECT {name} ({engine_name})"), abort, cx);
+        cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_conn_op(op_gen);
+                    cx.notify();
+                });
                 return;
             };
             let _ = this.update_in(cx, |ws, window, cx| {
-                ws.is_connecting = false;
-                ws.connecting_connection_id = None;
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
                 match outcome {
                     Ok(driver) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
                         let driver_db = driver.current_database();
                         let engine = driver.engine();
                         let mut restored_cache: Option<(
@@ -7078,6 +7401,13 @@ impl OpenGripWorkspace {
                         ws.reload_history(cx);
                     }
                     Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
                         let err_msg = format!("Connection failed: {err}");
                         ws.active_tab_mut().last_error =
                             Some(format!("Failed to connect to {name}: {err}"));
@@ -8024,33 +8354,54 @@ impl OpenGripWorkspace {
             }
         };
 
-        self.is_testing_connection = true;
         self.connect_error = None;
         self.connect_test_result = None;
-        cx.notify();
 
+        let conn_name = cfg.name.clone();
         let engine_name = cfg.engine().display_name();
         let subtitle = cfg.subtitle();
-        let rx = runtime::spawn_db(async move {
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
             let started = std::time::Instant::now();
             let driver = opengrip_drivers::connect(&cfg).await?;
             driver.test_connection().await?;
             Ok::<_, opengrip_core::DbError>(started.elapsed().as_millis())
         });
+        let test_gen = self.start_test_conn_op(abort, cx);
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_test_conn_op(test_gen);
+                    cx.notify();
+                });
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                ws.is_testing_connection = false;
+                let Some(elapsed_ms) = ws.finish_test_conn_op(test_gen) else {
+                    return;
+                };
                 match outcome {
                     Ok(ms) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("TEST CONNECTION {conn_name} ({engine_name})"),
+                            ms as u64,
+                            None,
+                            None,
+                        );
                         ws.connect_test_result = Some(Ok(format!(
                             "Succeeded in {ms} ms · {engine_name} ({subtitle})"
                         )));
                     }
                     Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("TEST CONNECTION {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
                         ws.connect_test_result = Some(Err(format!("Test failed: {err}")));
                     }
                 }
@@ -8085,23 +8436,39 @@ impl OpenGripWorkspace {
         self.connect_error = None;
         self.connect_test_result = None;
         self.status_notice = Some(format!("Connecting to {}...", cfg.name));
-        cx.notify();
 
+        let conn_name = cfg.name.clone();
+        let engine_name = cfg.engine().display_name();
         let cfg_clone = cfg.clone();
-        let rx = runtime::spawn_db(async move {
+        let (rx, abort) = runtime::spawn_db_abortable(async move {
             let driver = opengrip_drivers::connect(&cfg_clone).await?;
             driver.test_connection().await?;
             Ok::<_, opengrip_core::DbError>(driver)
         });
+        let op_gen = self.start_conn_op(format!("CONNECT {conn_name} ({engine_name})"), abort, cx);
+        cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    let _ = ws.finish_conn_op(op_gen);
+                    cx.notify();
+                });
                 return;
             };
             let _ = this.update_in(cx, |ws, window, cx| {
-                ws.is_connecting = false;
+                let Some(elapsed_ms) = ws.finish_conn_op(op_gen) else {
+                    return;
+                };
                 match outcome {
                     Ok(driver) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
                         if persist {
                             if let Err(err) = ws.store.save_connection(&cfg) {
                                 tracing::warn!("Failed to persist connection: {err}");
@@ -8147,6 +8514,13 @@ impl OpenGripWorkspace {
                         });
                     }
                     Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("CONNECT {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
                         ws.connect_error = Some(err.to_string());
                         ws.status_notice = Some("Connection failed".to_string());
                     }
@@ -8787,18 +9161,45 @@ impl OpenGripWorkspace {
                         )
                     })
                     .when(self.is_connecting || self.is_switching_database, |this| {
+                        let elapsed = Self::format_elapsed_secs(self.conn_op_started_at);
                         let loader_text = if self.is_switching_database {
-                            "Switching database...".to_string()
+                            if let Some(ref db) = self.switching_database_name {
+                                format!("Switching to '{db}'… {elapsed}")
+                            } else {
+                                format!("Switching database… {elapsed}")
+                            }
                         } else if let Some(cid) = self.connecting_connection_id {
                             let cname = self
                                 .connection_by_id(cid)
                                 .map(|c| c.config.name.as_str())
                                 .unwrap_or("server");
-                            format!("Connecting to {cname}...")
+                            format!("Connecting to {cname}… {elapsed}")
                         } else {
-                            "Connecting...".to_string()
+                            format!("Connecting… {elapsed}")
                         };
-                        this.child(jb_loader_pill("header-conn-loader", loader_text, cx))
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(jb_loader_pill("header-conn-loader", loader_text, cx))
+                                .child(
+                                    div()
+                                        .id("header-conn-cancel-btn")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().danger.opacity(0.16))
+                                        .hover(|s| s.bg(cx.theme().danger.opacity(0.28)))
+                                        .cursor_pointer()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().danger)
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.cancel_active_conn_op(cx);
+                                        }))
+                                        .child("Cancel"),
+                                ),
+                        )
                     }),
             )
             .child(div().flex_1().h_full())
@@ -9909,15 +10310,36 @@ impl OpenGripWorkspace {
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .child(
-                    Button::new("test-connect-btn")
-                        .secondary()
-                        .small()
-                        .label(if self.is_testing_connection {
-                            "Testing..."
-                        } else {
-                            "Test Connection"
-                        })
-                        .on_click(cx.listener(|ws, _, _, cx| ws.test_connection_from_form(cx))),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new("test-connect-btn")
+                                .secondary()
+                                .small()
+                                .label(if self.is_testing_connection {
+                                    format!(
+                                        "Testing… {}",
+                                        Self::format_elapsed_secs(self.test_conn_started_at)
+                                    )
+                                } else {
+                                    "Test Connection".to_string()
+                                })
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    ws.test_connection_from_form(cx);
+                                })),
+                        )
+                        .when(self.is_testing_connection, |row| {
+                            row.child(
+                                Button::new("cancel-test-connect-btn")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.cancel_test_connection(cx);
+                                    })),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -9929,11 +10351,18 @@ impl OpenGripWorkspace {
                                 .small()
                                 .label("Cancel")
                                 .on_click(cx.listener(|ws, _, _, cx| {
-                                    ws.show_connect_modal = false;
-                                    ws.editing_connection_id = None;
-                                    ws.connect_error = None;
-                                    ws.connect_test_result = None;
-                                    cx.notify();
+                                    if ws.is_connecting {
+                                        ws.cancel_active_conn_op(cx);
+                                    } else {
+                                        if ws.is_testing_connection {
+                                            ws.cancel_test_connection(cx);
+                                        }
+                                        ws.show_connect_modal = false;
+                                        ws.editing_connection_id = None;
+                                        ws.connect_error = None;
+                                        ws.connect_test_result = None;
+                                        cx.notify();
+                                    }
                                 })),
                         )
                         .child(
@@ -9941,14 +10370,19 @@ impl OpenGripWorkspace {
                                 .primary()
                                 .small()
                                 .label(if self.is_connecting {
-                                    "Connecting..."
+                                    format!(
+                                        "Connecting… {}",
+                                        Self::format_elapsed_secs(self.conn_op_started_at)
+                                    )
                                 } else if is_editing {
-                                    "Save & Connect"
+                                    "Save & Connect".to_string()
                                 } else {
-                                    "Connect"
+                                    "Connect".to_string()
                                 })
                                 .on_click(cx.listener(|ws, _, window, cx| {
-                                    ws.submit_new_connection(window, cx);
+                                    if !ws.is_connecting {
+                                        ws.submit_new_connection(window, cx);
+                                    }
                                 })),
                         ),
                 ),
@@ -12521,23 +12955,45 @@ impl OpenGripWorkspace {
                     is_switching_this_db || (is_active_db && self.is_loading_schema);
 
                 if is_loading_this_db {
+                    let elapsed = Self::format_elapsed_secs(self.conn_op_started_at);
                     db_block = db_block.child(
-                        div()
+                        h_flex()
                             .w_full()
                             .ml_2p5()
                             .pl_2()
                             .py_1()
+                            .gap_1p5()
+                            .items_center()
                             .border_l_1()
                             .border_color(tokens.tree_guide)
                             .child(jb_loader_pill(
                                 SharedString::from(format!("db-sub-loader-{db_name}")),
                                 if is_switching_this_db {
-                                    "Switching database…"
+                                    format!("Switching… {elapsed}")
                                 } else {
-                                    "Loading schemas…"
+                                    "Loading schemas…".to_string()
                                 },
                                 cx,
-                            )),
+                            ))
+                            .when(is_switching_this_db, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("db-sub-cancel-{db_name}")))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().danger.opacity(0.16))
+                                        .hover(|s| s.bg(cx.theme().danger.opacity(0.28)))
+                                        .cursor_pointer()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().danger)
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.cancel_active_conn_op(cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                            }),
                     );
                 } else if db_expanded {
                     if let Some(tree) = active_tree_opt.take() {
@@ -20680,23 +21136,45 @@ impl OpenGripWorkspace {
             );
 
             if is_connecting_this || is_loading_dbs_under_conn {
+                let elapsed = Self::format_elapsed_secs(self.conn_op_started_at);
                 conn_node = conn_node.child(
                     div().w_full().pl_2().child(
-                        div()
+                        h_flex()
                             .w_full()
                             .pl_1p5()
                             .py_1()
+                            .gap_1p5()
+                            .items_center()
                             .border_l_1()
                             .border_color(tokens.tree_guide)
                             .child(jb_loader_pill(
                                 SharedString::from(format!("conn-sub-loader-{id}")),
                                 if is_connecting_this {
-                                    "Connecting…"
+                                    format!("Connecting… {elapsed}")
                                 } else {
-                                    "Loading databases…"
+                                    "Loading databases…".to_string()
                                 },
                                 cx,
-                            )),
+                            ))
+                            .when(is_connecting_this, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("conn-sub-cancel-{id}")))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().danger.opacity(0.16))
+                                        .hover(|s| s.bg(cx.theme().danger.opacity(0.28)))
+                                        .cursor_pointer()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().danger)
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.cancel_active_conn_op(cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                            }),
                     ),
                 );
             } else if is_expanded {

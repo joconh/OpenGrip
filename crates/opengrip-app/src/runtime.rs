@@ -33,3 +33,17 @@ where
     });
     rx
 }
+
+/// Spawn a cancellable Tokio future from GPUI, returning both the result receiver and an `AbortHandle`.
+pub fn spawn_db_abortable<T, F>(fut: F) -> (oneshot::Receiver<T>, tokio::task::AbortHandle)
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    let join = handle().spawn(async move {
+        let output = fut.await;
+        let _ = tx.send(output);
+    });
+    (rx, join.abort_handle())
+}
