@@ -222,13 +222,14 @@ impl StructuredConnectionFields {
                 service,
                 user,
                 password,
+                tls,
             } => Self {
                 host: host.clone(),
                 port: port.to_string(),
                 database: service.clone(),
                 user: user.clone(),
                 password: password.clone(),
-                use_https: false,
+                use_https: *tls,
             },
             ConnectionTarget::ClickHouse {
                 url,
@@ -409,7 +410,13 @@ impl StructuredConnectionFields {
         let scheme = match engine {
             EngineKind::Postgres => "postgres",
             EngineKind::MySql => "mysql",
-            EngineKind::Oracle => "oracle",
+            EngineKind::Oracle => {
+                if self.use_https {
+                    "oracles"
+                } else {
+                    "oracle"
+                }
+            }
             EngineKind::ClickHouse => {
                 if self.use_https {
                     "https"
@@ -619,6 +626,9 @@ pub enum ConnectionTarget {
         user: String,
         #[serde(default)]
         password: String,
+        /// Connect over TCPS (`oracles://`), one-way TLS against the system roots.
+        #[serde(default)]
+        tls: bool,
     },
     LibSql {
         url: String,
@@ -1028,13 +1038,16 @@ impl ConnectionConfig {
     /// Parse an Oracle URI such as `oracle://user:pass@localhost:1521/FREEPDB1`.
     pub fn from_oracle_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
         let trimmed = uri.trim();
-        let rest = trimmed
-            .strip_prefix("oracle://")
-            .or_else(|| trimmed.strip_prefix("oracles://"))
-            .ok_or_else(|| {
-                "Oracle URI must start with oracle:// (e.g. oracle://user:pass@localhost:1521/FREEPDB1)"
-                    .to_string()
-            })?;
+        let (tls, rest) = match trimmed.strip_prefix("oracles://") {
+            Some(rest) => (true, rest),
+            None => (
+                false,
+                trimmed.strip_prefix("oracle://").ok_or_else(|| {
+                    "Oracle URI must start with oracle:// or oracles:// (e.g. oracle://user:pass@localhost:1521/FREEPDB1)"
+                        .to_string()
+                })?,
+            ),
+        };
 
         let (user, password, host, port, service, _) =
             parse_sql_uri_parts(rest, 1521, "FREEPDB1", "system".to_string())?;
@@ -1049,6 +1062,7 @@ impl ConnectionConfig {
                 service,
                 user,
                 password,
+                tls,
             },
             ssh_tunnel: None,
             enterprise_auth: EnterpriseAuthConfig::default(),
@@ -1412,11 +1426,13 @@ impl ConnectionConfig {
                 service,
                 user,
                 password,
+                tls,
             } => {
+                let scheme = if *tls { "oracles" } else { "oracle" };
                 if password.is_empty() {
-                    format!("oracle://{user}@{host}:{port}/{service}")
+                    format!("{scheme}://{user}@{host}:{port}/{service}")
                 } else {
-                    format!("oracle://{user}:{password}@{host}:{port}/{service}")
+                    format!("{scheme}://{user}:{password}@{host}:{port}/{service}")
                 }
             }
             ConnectionTarget::LibSql { url, auth_token } => {
@@ -1543,8 +1559,12 @@ impl ConnectionConfig {
                 port,
                 service,
                 user,
+                tls,
                 ..
-            } => format!("oracle://{user}@{host}:{port}/{service}"),
+            } => {
+                let scheme = if *tls { "oracles" } else { "oracle" };
+                format!("{scheme}://{user}@{host}:{port}/{service}")
+            }
             ConnectionTarget::LibSql { url, .. } => url.clone(),
             ConnectionTarget::MsSql {
                 host,
@@ -1799,5 +1819,29 @@ mod tests {
             other => panic!("unexpected target {other:?}"),
         }
         assert_eq!(cfg.redacted_connection_string(), "redis://localhost:6379/0");
+    }
+
+    #[test]
+    fn oracle_uri_sets_tls_for_oracles_scheme() {
+        let plain =
+            ConnectionConfig::from_oracle_uri("o", "oracle://scott:tiger@db:1521/ORCL").unwrap();
+        let secure =
+            ConnectionConfig::from_oracle_uri("o", "oracles://scott:tiger@db:2484/ORCL").unwrap();
+        assert!(matches!(
+            plain.target,
+            ConnectionTarget::Oracle { tls: false, .. }
+        ));
+        assert!(matches!(
+            secure.target,
+            ConnectionTarget::Oracle {
+                tls: true,
+                port: 2484,
+                ..
+            }
+        ));
+        assert_eq!(
+            secure.redacted_connection_string(),
+            "oracles://scott@db:2484/ORCL"
+        );
     }
 }

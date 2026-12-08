@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Easy Connect string; `tcps://` selects one-way TLS (system trust roots).
+fn oracle_connect_string(host: &str, port: u16, service: &str, tls: bool) -> String {
+    let prefix = if tls { "tcps://" } else { "" };
+    format!("{prefix}{host}:{port}/{service}")
+}
+
 pub struct OracleDriver {
     label: String,
     read_only: bool,
@@ -25,19 +31,21 @@ pub struct OracleDriver {
 
 impl OracleDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
-        let (host, port, service, user, password) = match &config.target {
+        let (host, port, service, user, password, tls) = match &config.target {
             ConnectionTarget::Oracle {
                 host,
                 port,
                 service,
                 user,
                 password,
+                tls,
             } => (
                 host.clone(),
                 *port,
                 service.clone(),
                 user.clone(),
                 password.clone(),
+                *tls,
             ),
             _ => {
                 return Err(DbError::InvalidConfig(
@@ -55,7 +63,7 @@ impl OracleDriver {
             None => (host, port, None),
         };
 
-        let connect_str = format!("{connect_host}:{connect_port}/{service}");
+        let connect_str = oracle_connect_string(&connect_host, connect_port, &service, tls);
         let schema_owner = user.to_ascii_uppercase();
         let user_clone = user.clone();
         let pass_clone = password.clone();
@@ -856,4 +864,29 @@ fn decode_oracle_cell(row: &OracleRow, idx: usize) -> CellValue {
     }
 
     CellValue::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_string_uses_tcps_only_when_tls_is_on() {
+        assert_eq!(
+            oracle_connect_string("db", 1521, "ORCL", false),
+            "db:1521/ORCL"
+        );
+        assert_eq!(
+            oracle_connect_string("db", 2484, "ORCL", true),
+            "tcps://db:2484/ORCL"
+        );
+    }
+
+    #[test]
+    fn oracledb_accepts_the_tcps_connect_string() {
+        OracleConfig::default()
+            .set_credentials("u", "p")
+            .set_connect_string(&oracle_connect_string("db.example.com", 2484, "ORCL", true))
+            .expect("tcps easy connect string must parse");
+    }
 }

@@ -773,6 +773,7 @@ pub fn jdbc_url_to_connection(
                 service,
                 user: resolved_oracle_user,
                 password: String::new(),
+                tls: false,
             },
             ssh_tunnel: None,
             enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
