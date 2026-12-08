@@ -1,12 +1,14 @@
 use anyhow::Result;
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
-    CompletionProvider, EditorState, HoverProvider, Rope, RopeExt as _,
+    CompletionProvider, DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, Rope,
+    RopeExt as _,
 };
 use gpui_kit::*;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
-    Documentation, Hover, HoverContents, MarkupContent, MarkupKind, Position, Range, TextEdit,
+    Documentation, Hover, HoverContents, MarkupContent, MarkupKind, Position, Range, SemanticToken,
+    SemanticTokenType, SemanticTokens, SemanticTokensLegend, TextEdit,
 };
 use opengrip_core::{EngineKind, SchemaInfo};
 use opengrip_sql::{CompletionKind, DiagSeverity, complete_sql, diagnose_sql, hover_sql};
@@ -128,6 +130,205 @@ impl HoverProvider for SqlLspProvider {
             range: None,
         });
         Task::ready(Ok(hover))
+    }
+}
+
+fn is_redis_option_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "EX" | "PX"
+            | "EXAT"
+            | "PXAT"
+            | "NX"
+            | "XX"
+            | "KEEPTTL"
+            | "GET"
+            | "COUNT"
+            | "MATCH"
+            | "TYPE"
+            | "WITHSCORES"
+            | "LIMIT"
+            | "BYSCORE"
+            | "BYLEX"
+            | "REV"
+            | "CH"
+            | "INCR"
+            | "GT"
+            | "LT"
+            | "BEFORE"
+            | "AFTER"
+            | "ASC"
+            | "DESC"
+            | "ALPHA"
+            | "STORE"
+            | "WEIGHTS"
+            | "AGGREGATE"
+            | "SUM"
+            | "MIN"
+            | "MAX"
+            | "STREAMS"
+            | "BLOCK"
+            | "GROUP"
+            | "NOACK"
+            | "MKSTREAM"
+            | "NOMKSTREAM"
+            | "MAXLEN"
+            | "MINID"
+            | "ASYNC"
+            | "SYNC"
+            | "LIST"
+            | "SETNAME"
+            | "GETNAME"
+            | "KILL"
+            | "PAUSE"
+            | "UNPAUSE"
+            | "RESET"
+            | "STAT"
+            | "KEYSPACE"
+            | "SERVER"
+            | "CLIENTS"
+            | "MEMORY"
+            | "REPLICATION"
+            | "CPU"
+            | "MODULES"
+    )
+}
+
+fn tokenize_redis_line(line: &str) -> Vec<(usize, usize, u32)> {
+    // Legend indices:
+    // 0 = keyword (command), 1 = string, 2 = number, 3 = property (key), 4 = comment, 5 = function (option/flag)
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut token_idx = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        // Comments (`# ...` or `-- ...`)
+        if bytes[i] == b'#' || (bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-') {
+            tokens.push((i, len, 4));
+            break;
+        }
+        // Quoted strings
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push((start, i, 1));
+            token_idx += 1;
+            continue;
+        }
+        // Bare word
+        let start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let word = &line[start..i];
+        let kind = if token_idx == 0 {
+            0 // Redis command -> keyword
+        } else if word.parse::<f64>().is_ok()
+            || word.eq_ignore_ascii_case("+inf")
+            || word.eq_ignore_ascii_case("-inf")
+            || word.eq_ignore_ascii_case("inf")
+        {
+            2 // number
+        } else if is_redis_option_keyword(word) {
+            5 // option / flag -> function
+        } else if token_idx == 1 || word.contains(':') || word.contains('*') {
+            3 // key / pattern -> property
+        } else {
+            1 // argument value -> string
+        };
+        tokens.push((start, i, kind));
+        token_idx += 1;
+    }
+
+    tokens
+}
+
+impl DocumentRangeSemanticTokensProvider for SqlLspProvider {
+    fn legend(&self) -> SemanticTokensLegend {
+        SemanticTokensLegend {
+            token_types: vec![
+                SemanticTokenType::KEYWORD,
+                SemanticTokenType::STRING,
+                SemanticTokenType::NUMBER,
+                SemanticTokenType::PROPERTY,
+                SemanticTokenType::COMMENT,
+                SemanticTokenType::FUNCTION,
+            ],
+            token_modifiers: vec![],
+        }
+    }
+
+    fn semantic_tokens(
+        &self,
+        text: &Rope,
+        _range: std::ops::Range<usize>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<SemanticTokens>> {
+        let engine = self
+            .engine
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(EngineKind::Postgres);
+        if engine != EngineKind::Redis {
+            return Task::ready(Ok(SemanticTokens::default()));
+        }
+
+        let content = text.to_string();
+        let mut data = Vec::new();
+        let mut prev_line = 0u32;
+        let mut prev_col = 0u32;
+
+        for (line_idx, line) in content.lines().enumerate() {
+            let line_u32 = line_idx as u32;
+            for (start_byte, end_byte, token_type) in tokenize_redis_line(line) {
+                let start_col = line[..start_byte].encode_utf16().count() as u32;
+                let length = line[start_byte..end_byte].encode_utf16().count() as u32;
+                if length == 0 {
+                    continue;
+                }
+                let delta_line = line_u32 - prev_line;
+                let delta_start = if delta_line == 0 {
+                    start_col.saturating_sub(prev_col)
+                } else {
+                    start_col
+                };
+                data.push(SemanticToken {
+                    delta_line,
+                    delta_start,
+                    length,
+                    token_type,
+                    token_modifiers_bitset: 0,
+                });
+                prev_line = line_u32;
+                prev_col = start_col;
+            }
+        }
+
+        Task::ready(Ok(SemanticTokens {
+            result_id: None,
+            data,
+        }))
     }
 }
 

@@ -237,7 +237,8 @@ impl QueryTab {
                 .language("sql")
                 .default_value(sql_str);
             ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
-            ed.lsp_mut().hover_provider = Some(sql_lsp);
+            ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
+            ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
             ed
         });
         let table_state = cx.new(|cx| {

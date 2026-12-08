@@ -471,17 +471,32 @@ impl DatabaseDriver for RedisDriver {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
-        let mut dbs: Vec<String> = (0..16).map(|i| format!("db{i}")).collect();
+        let mut indexed: Vec<(u32, String)> = Vec::new();
         if let Ok(RespValue::BulkString(Some(info))) =
             self.send_command(&["INFO".into(), "keyspace".into()]).await
         {
             for line in info.lines() {
-                if let Some((db_name, _)) = line.split_once(':') {
-                    if db_name.starts_with("db") && !dbs.iter().any(|d| d == db_name) {
-                        dbs.push(db_name.to_string());
+                let trimmed = line.trim();
+                if let Some((db_name, stats)) = trimmed.split_once(':') {
+                    if let Some(num_str) = db_name.strip_prefix("db") {
+                        if let Ok(idx) = num_str.parse::<u32>() {
+                            let has_keys = stats
+                                .split(',')
+                                .find_map(|kv| kv.strip_prefix("keys="))
+                                .and_then(|n| n.parse::<u64>().ok())
+                                .is_some_and(|n| n > 0);
+                            if has_keys && !indexed.iter().any(|(i, _)| *i == idx) {
+                                indexed.push((idx, db_name.to_string()));
+                            }
+                        }
                     }
                 }
             }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let mut dbs: Vec<String> = indexed.into_iter().map(|(_, name)| name).collect();
+        if dbs.is_empty() {
+            dbs.push(format!("db{}", self.active_db()));
         }
         Ok(dbs)
     }

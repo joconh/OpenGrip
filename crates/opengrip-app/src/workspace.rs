@@ -6356,9 +6356,10 @@ impl OpenGripWorkspace {
                     .tab_idx_by_id(tab_id)
                     .and_then(|i| ws.tabs[i].table_info.clone());
 
-                let had_streamed_msgs = ws
+                let mut remaining_streamed_to_skip = ws
                     .tab_idx_by_id(tab_id)
-                    .is_some_and(|i| !ws.tabs[i].live_messages.is_empty());
+                    .map(|i| ws.tabs[i].live_messages.len())
+                    .unwrap_or(0);
 
                 let mut results = Vec::new();
                 let mut total_ms = 0u64;
@@ -6396,8 +6397,10 @@ impl OpenGripWorkspace {
                                 Some(qres.rows.len()),
                                 None,
                             );
-                            if !had_streamed_msgs {
-                                for msg in &qres.messages {
+                            for msg in &qres.messages {
+                                if remaining_streamed_to_skip > 0 {
+                                    remaining_streamed_to_skip -= 1;
+                                } else {
                                     ws.record_audit_log(
                                         SqlAuditCategory::ServerLog,
                                         msg.clone(),
@@ -6553,6 +6556,9 @@ impl OpenGripWorkspace {
                             return false;
                         };
                         let running = ws.tabs[idx].is_running;
+                        if !running {
+                            return false;
+                        }
                         if !batch.is_empty() {
                             let was_empty = ws.tabs[idx].live_messages.is_empty();
                             for msg in batch {
@@ -6882,6 +6888,9 @@ impl OpenGripWorkspace {
             *guard = entry.config.engine();
         }
         self.ensure_active_tab_for_connection(id, window, cx);
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.refresh(cx);
+        });
         self.schema_dropdown_pos = None;
         self.database_dropdown_pos = None;
         self.connection_dropdown_pos = None;
@@ -7167,6 +7176,9 @@ impl OpenGripWorkspace {
                     entry.driver = Some(driver);
                     self.active_connection_id = id;
                     self.ensure_active_tab_for_connection(id, window, cx);
+                    self.active_tab().editor_state.update(cx, |ed, cx| {
+                        ed.refresh(cx);
+                    });
                     self.status_notice = Some("Reset built-in Demo SQLite database".to_string());
                     self.refresh_schema(cx);
                     self.reload_history(cx);
@@ -12915,7 +12927,7 @@ impl OpenGripWorkspace {
                                     db_expanded,
                                     cx.theme().muted_foreground,
                                 ))
-                                .child(render_engine_icon(EngineKind::Postgres, 12.))
+                                .child(render_engine_icon(self.active_engine(), 12.))
                                 .child(
                                     div()
                                         .text_xs()
@@ -13636,7 +13648,7 @@ impl OpenGripWorkspace {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(render_engine_icon(EngineKind::Postgres, 11.))
+                                        .child(render_engine_icon(self.active_engine(), 11.))
                                         .child(
                                             div()
                                                 .text_size(px(11.))
@@ -22229,7 +22241,7 @@ impl OpenGripWorkspace {
                             .gap_1p5()
                             .items_center()
                             .overflow_hidden()
-                            .child(render_engine_icon(EngineKind::Postgres, 12.))
+                            .child(render_engine_icon(self.active_engine(), 12.))
                             .child(
                                 div()
                                     .text_xs()
