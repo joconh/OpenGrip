@@ -427,8 +427,7 @@ impl DatabaseDriver for PostgresDriver {
             .query(
                 "SELECT schema_name
                  FROM information_schema.schemata
-                 WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
-                   AND schema_name NOT LIKE 'pg_toast%'
+                 WHERE schema_name NOT LIKE 'pg_toast%'
                    AND schema_name NOT LIKE 'pg_temp%'
                  ORDER BY schema_name",
                 &[],
@@ -440,7 +439,8 @@ impl DatabaseDriver for PostgresDriver {
             .query(
                 "SELECT table_schema, table_name, table_type
                  FROM information_schema.tables
-                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                 WHERE table_schema NOT LIKE 'pg_toast%'
+                   AND table_schema NOT LIKE 'pg_temp%'
                  ORDER BY table_schema, table_type, table_name",
                 &[],
             )
@@ -460,7 +460,8 @@ impl DatabaseDriver for PostgresDriver {
                         is_nullable,
                         column_default
                  FROM information_schema.columns
-                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                 WHERE table_schema NOT LIKE 'pg_toast%'
+                   AND table_schema NOT LIKE 'pg_temp%'
                  ORDER BY table_schema, table_name, ordinal_position",
                 &[],
             )
