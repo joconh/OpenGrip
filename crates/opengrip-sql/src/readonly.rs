@@ -165,4 +165,114 @@ mod tests {
             assert!(!is_read_only_sql(sql, engine), "{engine:?} {sql}");
         }
     }
+
+    #[test]
+    fn fail_closed_corpus_across_all_ten_sql_engines() {
+        use EngineKind::{DuckDb, MsSql, Postgres, Sqlite};
+
+        let read_cases = [
+            // Postgres
+            (Postgres, "SELECT 1"),
+            (Postgres, "WITH c AS (SELECT 1) SELECT * FROM c"),
+            (Postgres, "EXPLAIN SELECT * FROM users"),
+            (Postgres, "EXPLAIN ANALYZE SELECT * FROM users"),
+            (Postgres, "VALUES (1, 'a'), (2, 'b')"),
+            (Postgres, "SELECT * FROM users UNION TABLE admins"),
+            (Postgres, "(SELECT 1)"),
+            (Postgres, "SELECT 1 UNION SELECT 2"),
+            // DuckDB
+            (DuckDb, "SELECT * FROM read_parquet('a.parquet')"),
+            (DuckDb, "DESCRIBE users"),
+            (DuckDb, "SHOW TABLES"),
+            // SQLite & LibSql PRAGMAs
+            (Sqlite, "PRAGMA main.table_info(users)"),
+            (Sqlite, "PRAGMA temp.table_xinfo(users)"),
+            (Sqlite, "PRAGMA foreign_key_list(users)"),
+            (Sqlite, "PRAGMA index_list(users)"),
+            (Sqlite, "PRAGMA index_info(idx_u)"),
+            (Sqlite, "PRAGMA index_xinfo(idx_u)"),
+            (Sqlite, "PRAGMA foreign_keys"),
+            (LibSql, "PRAGMA main.table_info('users')"),
+            // MsSql
+            (MsSql, "SELECT 1"),
+            (MsSql, "EXPLAIN SELECT 1"),
+            // MySQL / Oracle / ClickHouse / Snowflake / BigQuery
+            (MySql, "DESC users"),
+            (Oracle, "SELECT 1 FROM dual"),
+            (ClickHouse, "SELECT 1"),
+            (Snowflake, "SHOW TABLES"),
+            (BigQuery, "SELECT 1"),
+        ];
+        for (engine, sql) in read_cases {
+            assert!(
+                is_read_only_sql(sql, engine),
+                "expected read-only: {engine:?} {sql}"
+            );
+        }
+
+        let write_cases = [
+            // Postgres writable CTEs, locks in CTEs, EXPLAIN ANALYZE DML
+            (
+                Postgres,
+                "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            ),
+            (
+                Postgres,
+                "WITH u AS (UPDATE users SET a = 1 RETURNING *) SELECT * FROM u",
+            ),
+            (
+                Postgres,
+                "WITH c AS (SELECT * FROM users FOR UPDATE) SELECT * FROM c",
+            ),
+            (
+                Postgres,
+                "WITH c AS (SELECT * FROM users FOR SHARE) SELECT * FROM c",
+            ),
+            (Postgres, "SELECT * FROM users FOR SHARE"),
+            (Postgres, "EXPLAIN ANALYZE DELETE FROM users"),
+            (Postgres, "EXPLAIN ANALYZE INSERT INTO users VALUES (1)"),
+            (Postgres, "EXPLAIN SELECT 1; DELETE FROM users"),
+            (Postgres, "COPY users TO '/tmp/x'"),
+            (Postgres, "GRANT SELECT ON users TO public"),
+            (Postgres, "REVOKE SELECT ON users FROM public"),
+            (Postgres, "TRUNCATE TABLE users"),
+            (Postgres, "SELECT 1 UNION SELECT * INTO backup FROM users"),
+            (Postgres, "(SELECT * INTO backup FROM users)"),
+            // DuckDB writes
+            (DuckDb, "COPY users TO 'out.csv'"),
+            (DuckDb, "ATTACH 'other.db' AS other"),
+            // SQLite acting pragmas & write pragmas
+            (Sqlite, "PRAGMA wal_checkpoint"),
+            (Sqlite, "PRAGMA main.wal_checkpoint"),
+            (Sqlite, "PRAGMA incremental_vacuum"),
+            (Sqlite, "PRAGMA shrink_memory"),
+            (Sqlite, "PRAGMA optimize"),
+            (Sqlite, "PRAGMA main.table_info = 1"),
+            (Sqlite, "PRAGMA table_info(users); DELETE FROM users"),
+            (LibSql, "PRAGMA wal_checkpoint"),
+            // MsSql TSQL_WRITE_WORDS & disallowed USE/SHOW/DESCRIBE/DESC
+            (MsSql, "DENY SELECT ON dbo.users TO guest"),
+            (MsSql, "BACKUP DATABASE app TO DISK = 'a.bak'"),
+            (MsSql, "RESTORE DATABASE app FROM DISK = 'a.bak'"),
+            (MsSql, "KILL 55"),
+            (MsSql, "SHUTDOWN"),
+            (MsSql, "DBCC CHECKDB"),
+            (MsSql, "USE master"),
+            (MsSql, "SHOW TABLES"),
+            (MsSql, "DESCRIBE users"),
+            (MsSql, "DESC users"),
+            // Empty / comments
+            (Postgres, ""),
+            (Sqlite, "   -- only comment"),
+            (MsSql, "/* only block comment */"),
+            // EXPLAIN ANALYZE without SELECT
+            (MySql, "EXPLAIN ANALYZE CALL my_proc()"),
+        ];
+        for (engine, sql) in write_cases {
+            assert!(
+                !is_read_only_sql(sql, engine),
+                "expected write/rejected: {engine:?} {sql}"
+            );
+        }
+    }
 }

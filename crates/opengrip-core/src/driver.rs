@@ -156,3 +156,145 @@ pub trait DatabaseDriver: Send + Sync {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(val) => return val,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    struct StubDriver;
+
+    #[async_trait]
+    impl DatabaseDriver for StubDriver {
+        fn engine(&self) -> EngineKind {
+            EngineKind::Sqlite
+        }
+
+        fn label(&self) -> &str {
+            "stub"
+        }
+
+        fn is_read_only(&self) -> bool {
+            false
+        }
+
+        async fn test_connection(&self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        async fn load_schema(&self) -> Result<Vec<SchemaInfo>, DbError> {
+            Ok(Vec::new())
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+            _max_rows: usize,
+        ) -> Result<QueryResult, DbError> {
+            Ok(QueryResult::empty(0))
+        }
+
+        async fn preview_table(
+            &self,
+            _schema: &str,
+            _table: &str,
+            _limit: usize,
+        ) -> Result<QueryResult, DbError> {
+            Ok(QueryResult::empty(0))
+        }
+
+        async fn execute_transaction(&self, _statements: &[String]) -> Result<u64, DbError> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn cancel_handle_invokes_shares_on_clone_and_repeats() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let handle = CancelHandle::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        });
+        let cloned = handle.clone();
+
+        handle.cancel();
+        cloned.cancel();
+        handle.cancel();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn db_error_display_for_all_variants() {
+        assert_eq!(
+            DbError::ConnectionFailed("refused".into()).to_string(),
+            "Connection failed: refused"
+        );
+        assert_eq!(
+            DbError::QueryFailed("syntax error".into()).to_string(),
+            "Query error: syntax error"
+        );
+        assert_eq!(DbError::Cancelled.to_string(), "Query was cancelled");
+        assert_eq!(
+            DbError::ReadOnlyViolation("DROP TABLE".into()).to_string(),
+            "Read-only connection blocked write statement: DROP TABLE"
+        );
+        assert_eq!(
+            DbError::InvalidConfig("missing host".into()).to_string(),
+            "Invalid configuration: missing host"
+        );
+    }
+
+    #[test]
+    fn database_driver_default_methods_return_expected_fallbacks() {
+        let driver = StubDriver;
+
+        assert!(!driver.supports_transactions());
+        assert_eq!(driver.current_database(), None);
+        assert!(driver.cancel_handle().is_none());
+        assert!(driver.subscribe_server_messages().is_none());
+
+        let begin_err = block_on(driver.begin_transaction()).unwrap_err();
+        assert!(matches!(begin_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));
+
+        let commit_err = block_on(driver.commit_transaction()).unwrap_err();
+        assert!(matches!(commit_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));
+
+        let rollback_err = block_on(driver.rollback_transaction()).unwrap_err();
+        assert!(matches!(rollback_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));
+
+        assert!(block_on(driver.set_active_schema("public")).is_ok());
+        assert!(block_on(driver.list_databases()).unwrap().is_empty());
+
+        let switch_err = block_on(driver.switch_database("other")).unwrap_err();
+        assert!(matches!(switch_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));
+
+        let ddl = block_on(driver.load_object_ddl("public", "v_users", "VIEW")).unwrap();
+        assert_eq!(
+            ddl,
+            "-- DDL inspection for VIEW public.v_users is not available on SQLite"
+        );
+
+        assert!(block_on(driver.load_sessions()).unwrap().is_empty());
+
+        let kill_err = block_on(driver.kill_session("42")).unwrap_err();
+        assert!(matches!(kill_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));
+
+        assert!(block_on(driver.load_locks()).unwrap().is_empty());
+        assert!(block_on(driver.load_roles()).unwrap().is_empty());
+    }
+}

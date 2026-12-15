@@ -78,14 +78,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_semver_variants_and_rejects_invalid() {
+        assert_eq!(
+            SemVer::parse("1.2.3"),
+            Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 3
+            })
+        );
+        assert_eq!(
+            SemVer::parse("  V2.10.4  "),
+            Some(SemVer {
+                major: 2,
+                minor: 10,
+                patch: 4
+            })
+        );
+        assert_eq!(
+            SemVer::parse("1.2"),
+            Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 0
+            })
+        );
+        assert_eq!(
+            SemVer::parse("v1.2.3-beta.1"),
+            Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 3
+            })
+        );
+
+        assert_eq!(SemVer::parse(""), None);
+        assert_eq!(SemVer::parse("1"), None);
+        assert_eq!(SemVer::parse("abc.def"), None);
+        assert_eq!(SemVer::parse("1.2.x"), None);
+    }
+
+    #[test]
     fn compares_semver_and_parses_release_json() {
         assert!(is_newer_version("0.15.0", "v0.16.0"));
         assert!(!is_newer_version("0.16.0", "v0.16.0"));
         assert!(!is_newer_version("0.16.0", "v0.15.9"));
+        assert!(!is_newer_version("invalid", "v0.16.0"));
+        assert!(!is_newer_version("0.16.0", "invalid"));
 
+        // Update available
         let payload = r#"{"tag_name":"v0.17.0","html_url":"https://github.com/joaquinocon/OpenGrip/releases/tag/v0.17.0"}"#;
         let res = parse_github_release_json("0.16.0", payload).unwrap();
         assert!(res.update_available);
+        assert_eq!(res.current_version, "0.16.0");
         assert_eq!(res.latest_version, "v0.17.0");
+        assert_eq!(
+            res.release_url,
+            "https://github.com/joaquinocon/OpenGrip/releases/tag/v0.17.0"
+        );
+        assert!(res.summary.contains("Update available"));
+
+        // Up-to-date branch + missing html_url falls back to default releases URL
+        let up_to_date = r#"{"tag_name":"v0.16.0"}"#;
+        let res2 = parse_github_release_json("0.16.0", up_to_date).unwrap();
+        assert!(!res2.update_available);
+        assert_eq!(
+            res2.release_url,
+            "https://github.com/joaquinocon/OpenGrip/releases"
+        );
+        assert!(res2.summary.contains("up to date"));
+
+        // Error branches: invalid JSON and missing tag_name
+        assert!(parse_github_release_json("0.16.0", "{not json").is_err());
+        assert!(
+            parse_github_release_json("0.16.0", r#"{"html_url":"https://example.com"}"#).is_err()
+        );
     }
 }

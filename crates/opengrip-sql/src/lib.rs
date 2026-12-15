@@ -112,37 +112,104 @@ pub fn analyze_sql(sql: &str, engine: EngineKind) -> SqlAnalysis {
     };
 
     for stmt in &statements {
-        match stmt {
-            Statement::Query(_) | Statement::Explain { .. } | Statement::ShowTables { .. } => {}
-            Statement::Delete(del) => {
-                analysis.is_write = true;
-                if del.selection.is_none() {
-                    analysis.warnings.push(SafetyWarning::DeleteWithoutWhere);
-                }
-            }
-            Statement::Update { selection, .. } => {
-                analysis.is_write = true;
-                if selection.is_none() {
-                    analysis.warnings.push(SafetyWarning::UpdateWithoutWhere);
-                }
-            }
-            Statement::Drop { object_type, .. } => {
-                analysis.is_write = true;
-                analysis
-                    .warnings
-                    .push(SafetyWarning::DropObject(object_type.to_string()));
-            }
-            Statement::Truncate { .. } => {
-                analysis.is_write = true;
-                analysis.warnings.push(SafetyWarning::TruncateTable);
-            }
-            _ => {
-                analysis.is_write = true;
-            }
-        }
+        analyze_statement(stmt, &mut analysis);
     }
 
     analysis
+}
+
+fn explain_runs_statement(
+    analyze: bool,
+    options: Option<&[sqlparser::ast::UtilityOption]>,
+) -> bool {
+    if analyze {
+        return true;
+    }
+    options.is_some_and(|opts| {
+        opts.iter().any(|opt| {
+            opt.name.value.eq_ignore_ascii_case("analyze")
+                && match &opt.arg {
+                    None => true,
+                    Some(expr) => !matches!(
+                        expr.to_string().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "off"
+                    ),
+                }
+        })
+    })
+}
+
+fn analyze_query(query: &sqlparser::ast::Query, analysis: &mut SqlAnalysis) {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            analyze_query(&cte.query, analysis);
+        }
+    }
+    analyze_set_expr(&query.body, analysis);
+}
+
+fn analyze_set_expr(body: &SetExpr, analysis: &mut SqlAnalysis) {
+    match body {
+        SetExpr::Select(select) => {
+            if select.into.is_some() {
+                analysis.is_write = true;
+            }
+        }
+        SetExpr::Query(q) => analyze_query(q, analysis),
+        SetExpr::SetOperation { left, right, .. } => {
+            analyze_set_expr(left, analysis);
+            analyze_set_expr(right, analysis);
+        }
+        SetExpr::Insert(stmt)
+        | SetExpr::Update(stmt)
+        | SetExpr::Delete(stmt)
+        | SetExpr::Merge(stmt) => {
+            analyze_statement(stmt, analysis);
+        }
+        SetExpr::Values(_) | SetExpr::Table(_) => {}
+    }
+}
+
+fn analyze_statement(stmt: &Statement, analysis: &mut SqlAnalysis) {
+    match stmt {
+        Statement::Query(query) => analyze_query(query, analysis),
+        Statement::Explain {
+            analyze,
+            statement,
+            options,
+            ..
+        } => {
+            if explain_runs_statement(*analyze, options.as_deref()) {
+                analyze_statement(statement, analysis);
+            }
+        }
+        Statement::ShowTables { .. } => {}
+        Statement::Delete(del) => {
+            analysis.is_write = true;
+            if del.selection.is_none() {
+                analysis.warnings.push(SafetyWarning::DeleteWithoutWhere);
+            }
+        }
+        Statement::Update { selection, .. } => {
+            analysis.is_write = true;
+            if selection.is_none() {
+                analysis.warnings.push(SafetyWarning::UpdateWithoutWhere);
+            }
+        }
+        Statement::Drop { object_type, .. } => {
+            analysis.is_write = true;
+            analysis
+                .warnings
+                .push(SafetyWarning::DropObject(object_type.to_string()));
+        }
+        Statement::Truncate { .. } => {
+            analysis.is_write = true;
+            analysis.warnings.push(SafetyWarning::TruncateTable);
+        }
+        _ => {
+            analysis.is_write = true;
+        }
+    }
 }
 
 /// Locate byte ranges of each top-level SQL statement in `sql`, respecting strings,
@@ -642,5 +709,322 @@ $$
             spliced,
             "SELECT * FROM orders;\n\nSELECT id, email FROM users;"
         );
+    }
+
+    #[test]
+    fn analyze_sql_covers_warnings_writes_explain_analyze_writable_ctes_and_nosql() {
+        // SafetyWarning::message() for all 4 variants
+        assert!(
+            SafetyWarning::DeleteWithoutWhere
+                .message()
+                .contains("DELETE")
+        );
+        assert!(
+            SafetyWarning::UpdateWithoutWhere
+                .message()
+                .contains("UPDATE")
+        );
+        assert!(
+            SafetyWarning::DropObject("TABLE".into())
+                .message()
+                .contains("TABLE")
+        );
+        assert!(SafetyWarning::TruncateTable.message().contains("TRUNCATE"));
+
+        // UPDATE without WHERE, DROP, TRUNCATE
+        let upd_warn = analyze_sql("UPDATE users SET active = 0;", EngineKind::Postgres);
+        assert!(upd_warn.is_write);
+        assert_eq!(upd_warn.warnings, vec![SafetyWarning::UpdateWithoutWhere]);
+
+        let drop_warn = analyze_sql("DROP TABLE users;", EngineKind::Postgres);
+        assert!(drop_warn.is_write);
+        assert_eq!(
+            drop_warn.warnings,
+            vec![SafetyWarning::DropObject("TABLE".to_string())]
+        );
+
+        let trunc_warn = analyze_sql("TRUNCATE TABLE users;", EngineKind::Postgres);
+        assert!(trunc_warn.is_write);
+        assert_eq!(trunc_warn.warnings, vec![SafetyWarning::TruncateTable]);
+
+        // DELETE / UPDATE with WHERE -> write, no warning
+        let safe_del = analyze_sql("DELETE FROM users WHERE id = 1;", EngineKind::Postgres);
+        assert!(safe_del.is_write);
+        assert!(safe_del.warnings.is_empty());
+
+        let safe_upd = analyze_sql("UPDATE users SET a = 1 WHERE id = 1;", EngineKind::Postgres);
+        assert!(safe_upd.is_write);
+        assert!(safe_upd.warnings.is_empty());
+
+        // Mixed read/write multi-statement script
+        let mixed = analyze_sql(
+            "SELECT 1; SHOW TABLES; INSERT INTO t VALUES (1); DELETE FROM t;",
+            EngineKind::MySql,
+        );
+        assert_eq!(mixed.statement_count, 4);
+        assert!(mixed.is_write);
+        assert_eq!(mixed.warnings, vec![SafetyWarning::DeleteWithoutWhere]);
+
+        // Regression test: EXPLAIN ANALYZE inspects inner statement
+        let exp_plain = analyze_sql("EXPLAIN DELETE FROM users;", EngineKind::Postgres);
+        assert!(!exp_plain.is_write);
+        assert!(exp_plain.warnings.is_empty());
+
+        let exp_select = analyze_sql("EXPLAIN ANALYZE SELECT * FROM users;", EngineKind::Postgres);
+        assert!(!exp_select.is_write);
+
+        let exp_del = analyze_sql("EXPLAIN ANALYZE DELETE FROM users;", EngineKind::Postgres);
+        assert!(exp_del.is_write);
+        assert_eq!(exp_del.warnings, vec![SafetyWarning::DeleteWithoutWhere]);
+
+        let exp_opt_upd = analyze_sql(
+            "EXPLAIN (ANALYZE) UPDATE users SET a = 1;",
+            EngineKind::Postgres,
+        );
+        assert!(exp_opt_upd.is_write);
+        assert_eq!(
+            exp_opt_upd.warnings,
+            vec![SafetyWarning::UpdateWithoutWhere]
+        );
+
+        let exp_opt_false = analyze_sql(
+            "EXPLAIN (ANALYZE false) DELETE FROM users;",
+            EngineKind::Postgres,
+        );
+        assert!(!exp_opt_false.is_write);
+
+        let exp_opt_true_where = analyze_sql(
+            "EXPLAIN (ANALYZE true) DELETE FROM users WHERE id = 1;",
+            EngineKind::Postgres,
+        );
+        assert!(exp_opt_true_where.is_write);
+        assert!(exp_opt_true_where.warnings.is_empty());
+
+        // Regression test: Postgres writable CTEs and SELECT INTO / SetOperation
+        let wcte_del = analyze_sql(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d;",
+            EngineKind::Postgres,
+        );
+        assert!(wcte_del.is_write);
+        assert_eq!(wcte_del.warnings, vec![SafetyWarning::DeleteWithoutWhere]);
+
+        let wcte_upd = analyze_sql(
+            "WITH u AS (UPDATE users SET a = 1 WHERE id = 1 RETURNING *) SELECT * FROM u;",
+            EngineKind::Postgres,
+        );
+        assert!(wcte_upd.is_write);
+        assert!(wcte_upd.warnings.is_empty());
+
+        let wcte_ins = analyze_sql(
+            "WITH ins AS (INSERT INTO logs VALUES (1) RETURNING *) SELECT * FROM ins;",
+            EngineKind::Postgres,
+        );
+        assert!(wcte_ins.is_write);
+
+        let sel_into = analyze_sql("SELECT * INTO backup FROM users;", EngineKind::Postgres);
+        assert!(sel_into.is_write);
+
+        let union_read = analyze_sql("(SELECT 1) UNION VALUES (2);", EngineKind::Postgres);
+        assert!(!union_read.is_write);
+
+        // Pure comment / empty input
+        let comment = analyze_sql("-- just a comment\n   ", EngineKind::Postgres);
+        assert!(!comment.is_write);
+        assert_eq!(comment.statement_count, 0);
+
+        // Redis / MongoDB fallback
+        assert!(!analyze_sql("GET user:1", EngineKind::Redis).is_write);
+        assert!(analyze_sql("DELETE user:1", EngineKind::Redis).is_write);
+        assert!(!analyze_sql("db.users.find({})", EngineKind::MongoDb).is_write);
+        assert!(analyze_sql("INSERT into docs", EngineKind::MongoDb).is_write);
+        assert!(!analyze_sql("   ", EngineKind::Redis).is_write);
+    }
+
+    #[test]
+    fn wrap_paginated_select_and_paginate_tsql_full_dialect_matrix() {
+        // page_size == 0 and NoSQL engines -> None
+        assert_eq!(
+            wrap_paginated_select("SELECT 1", EngineKind::Postgres, 0, 0),
+            None
+        );
+        assert_eq!(
+            wrap_paginated_select("GET k", EngineKind::Redis, 10, 0),
+            None
+        );
+        assert_eq!(
+            wrap_paginated_select("db.t.find({})", EngineKind::MongoDb, 10, 0),
+            None
+        );
+
+        // Multi-statement, invalid SQL, FETCH FIRST -> None
+        assert_eq!(
+            wrap_paginated_select("SELECT 1; SELECT 2", EngineKind::Postgres, 10, 0),
+            None
+        );
+        assert_eq!(
+            wrap_paginated_select("NOT SQL", EngineKind::Postgres, 10, 0),
+            None
+        );
+        assert_eq!(
+            wrap_paginated_select(
+                "SELECT * FROM t FETCH FIRST 5 ROWS ONLY",
+                EngineKind::Oracle,
+                10,
+                0
+            ),
+            None
+        );
+
+        // MsSql with ORDER BY, without ORDER BY, CTE, and rejections
+        let ms_ord =
+            wrap_paginated_select("SELECT id FROM users ORDER BY id", EngineKind::MsSql, 50, 2)
+                .unwrap();
+        assert_eq!(
+            ms_ord,
+            "SELECT id FROM users ORDER BY id\nOFFSET 100 ROWS FETCH NEXT 51 ROWS ONLY"
+        );
+
+        let ms_no_ord =
+            wrap_paginated_select("SELECT id FROM users", EngineKind::MsSql, 25, 0).unwrap();
+        assert_eq!(
+            ms_no_ord,
+            "SELECT id FROM users\nORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 26 ROWS ONLY"
+        );
+
+        let ms_cte = wrap_paginated_select(
+            "WITH c AS (SELECT 1 AS a) SELECT a FROM c",
+            EngineKind::MsSql,
+            10,
+            1,
+        )
+        .unwrap();
+        assert!(ms_cte.contains("ORDER BY (SELECT NULL) OFFSET 10 ROWS FETCH NEXT 11 ROWS ONLY"));
+
+        // MsSql rejections: TOP, INTO, DISTINCT (without ORDER BY), UNION (without ORDER BY), FOR JSON
+        for rejected in [
+            "SELECT TOP 10 * FROM users",
+            "SELECT * INTO backup FROM users",
+            "SELECT DISTINCT email FROM users",
+            "SELECT 1 UNION SELECT 2",
+            "SELECT id FROM users FOR JSON AUTO",
+        ] {
+            assert_eq!(
+                wrap_paginated_select(rejected, EngineKind::MsSql, 10, 0),
+                None,
+                "expected None for MsSql: {rejected}"
+            );
+        }
+
+        // CTEs and standard SQL engines
+        for eng in [
+            EngineKind::MySql,
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::LibSql,
+        ] {
+            let wrapped =
+                wrap_paginated_select("WITH c AS (SELECT 1 AS n) SELECT * FROM c;", eng, 100, 1)
+                    .unwrap();
+            assert!(
+                wrapped.contains("AS _og_page LIMIT 101 OFFSET 100"),
+                "{eng:?}: {wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_single_select_table_rejects_complex_and_handles_three_part_names() {
+        // 3-part name
+        assert_eq!(
+            extract_single_select_table("SELECT * FROM catalog.app.users;", EngineKind::Postgres),
+            Some((Some("app".to_string()), "users".to_string()))
+        );
+        // Rejections: WITH, DISTINCT, UNION, subquery, comma join, multi-statement, non-SELECT
+        for rejected in [
+            "WITH c AS (SELECT 1) SELECT * FROM c;",
+            "SELECT DISTINCT id FROM users;",
+            "SELECT id FROM users UNION SELECT id FROM admins;",
+            "SELECT * FROM (SELECT 1) sub;",
+            "SELECT * FROM a, b;",
+            "SELECT 1 FROM a; SELECT 2 FROM b;",
+            "DELETE FROM users;",
+            "INVALID SQL ???",
+        ] {
+            assert_eq!(
+                extract_single_select_table(rejected, EngineKind::Postgres),
+                None,
+                "expected None for: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_and_statement_at_offset_edge_cases_and_corpus_invariants() {
+        // Named dollar tags, nested block comments, escaped quotes, T-SQL GO
+        let pg_script = "/* outer /* ; */ still */ SELECT $tag$a;b$tag$, 'it''s;ok', \"q\"\"x;\", $not_a_tag; SELECT 2;";
+        let stmts = split_statements_for(pg_script, EngineKind::Postgres);
+        assert_eq!(stmts.len(), 2);
+        assert!(stmts[0].contains("$tag$a;b$tag$"));
+        assert_eq!(stmts[1], "SELECT 2;");
+
+        // T-SQL via split_statements_for & statement_at_offset_for
+        let tsql_script = "SELECT 1\nGO\nSELECT 2";
+        assert_eq!(
+            split_statements_for(tsql_script, EngineKind::MsSql),
+            vec!["SELECT 1", "SELECT 2"]
+        );
+        assert_eq!(
+            statement_at_offset_for(tsql_script, 0, EngineKind::MsSql),
+            "SELECT 1"
+        );
+        assert_eq!(
+            statement_at_offset_for(tsql_script, tsql_script.len(), EngineKind::MsSql),
+            "SELECT 2"
+        );
+
+        // Empty / pure comment / whitespace
+        assert_eq!(statement_at_offset("", 0), "");
+        assert_eq!(
+            statement_at_offset("   -- comment only", 5),
+            "-- comment only"
+        );
+        assert_eq!(statement_at_offset("   ", 1), "");
+        assert_eq!(statement_at_offset_for("   ", 1, EngineKind::MsSql), "");
+
+        // Deterministic property/corpus test across every byte offset 0..=sql.len()
+        let corpus = [
+            "SELECT 1; SELECT 2; SELECT 3;",
+            "   SELECT 1;   \n\n   SELECT 'café;€';   ",
+            "-- lead\nSELECT $fn$BEGIN; END;$fn$;\n/* /* ; */ */\nSELECT ñ;",
+            "SELECT 1;\nGO\nDECLARE @x INT = 1; SELECT @x;\nGO\nSELECT 3;",
+            ";;;  -- only semis and comments",
+        ];
+        for sql in corpus {
+            for engine in [EngineKind::Postgres, EngineKind::MsSql] {
+                let ranges = statement_ranges_for(sql, engine);
+                let mut prev_end = 0usize;
+                for r in &ranges {
+                    assert!(r.start <= r.end && r.end <= sql.len());
+                    assert!(sql.is_char_boundary(r.start));
+                    assert!(sql.is_char_boundary(r.end));
+                    assert!(r.start >= prev_end, "overlapping ranges in {sql:?}");
+                    prev_end = r.end;
+                }
+                for offset in 0..=sql.len() + 2 {
+                    let s = statement_at_offset_for(sql, offset, engine);
+                    assert!(s.len() <= sql.len());
+                    if engine == EngineKind::Postgres {
+                        if let Some(r) = statement_range_at_offset(sql, offset) {
+                            assert!(r.start < r.end && r.end <= sql.len());
+                            assert!(sql.is_char_boundary(r.start));
+                            assert!(sql.is_char_boundary(r.end));
+                            assert_eq!(statement_at_offset(sql, offset), &sql[r]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

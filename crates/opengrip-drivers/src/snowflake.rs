@@ -331,3 +331,289 @@ impl DatabaseDriver for SnowflakeDriver {
         Ok(count)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockHttpResponse, MockHttpServer};
+    use opengrip_core::{EnterpriseAuthConfig, EnvironmentTag};
+    use uuid::Uuid;
+
+    fn sf_config(
+        account_url: &str,
+        warehouse: &str,
+        database: &str,
+        schema: &str,
+        token: &str,
+        read_only: bool,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "Snowflake Test".into(),
+            folder: None,
+            target: ConnectionTarget::Snowflake {
+                account_url: account_url.into(),
+                warehouse: warehouse.into(),
+                database: database.into(),
+                schema: schema.into(),
+                token: token.into(),
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only,
+            environment: EnvironmentTag::Development,
+        }
+    }
+
+    #[test]
+    fn connect_validates_target_empty_url_default_schema_and_trailing_slash() {
+        assert!(matches!(
+            SnowflakeDriver::connect(&ConnectionConfig::demo_sqlite()),
+            Err(DbError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            SnowflakeDriver::connect(&sf_config("", "WH", "DB", "", "tok", false)),
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        let drv = SnowflakeDriver::connect(&sf_config(
+            "http://127.0.0.1:9999///",
+            "WH",
+            "DB",
+            "",
+            "tok",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(drv.engine(), EngineKind::Snowflake);
+        assert_eq!(drv.label(), "Snowflake Test");
+        assert!(drv.is_read_only());
+        assert_eq!(drv.account_url, "http://127.0.0.1:9999");
+        assert_eq!(drv.schema, "PUBLIC");
+
+        let custom = SnowflakeDriver::connect(&sf_config(
+            "http://127.0.0.1:9999",
+            "WH",
+            "DB",
+            "ANALYTICS",
+            "",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(custom.schema, "ANALYTICS");
+    }
+
+    #[tokio::test]
+    async fn test_connection_sends_expected_payload_and_bearer_auth() {
+        let server = MockHttpServer::with_responses(vec![
+            MockHttpResponse::json(200, r#"{"data": [["1"]]}"#),
+            MockHttpResponse::json(200, r#"{"data": [["1"]]}"#),
+        ])
+        .await;
+
+        let drv = SnowflakeDriver::connect(&sf_config(
+            &format!("{}/", server.base_url()),
+            "COMPUTE_WH",
+            "PROD_DB",
+            "",
+            "jwt-token",
+            false,
+        ))
+        .unwrap();
+        drv.test_connection().await.unwrap();
+
+        let drv_no_tok = SnowflakeDriver::connect(&sf_config(
+            &server.base_url(),
+            "COMPUTE_WH",
+            "PROD_DB",
+            "CUSTOM",
+            "",
+            false,
+        ))
+        .unwrap();
+        drv_no_tok.test_connection().await.unwrap();
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/api/v2/statements");
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer jwt-token")
+        );
+        let body0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(body0["statement"], "SELECT 1");
+        assert_eq!(body0["database"], "PROD_DB");
+        assert_eq!(body0["schema"], "PUBLIC");
+        assert_eq!(body0["warehouse"], "COMPUTE_WH");
+
+        assert!(!reqs[1].headers.contains_key("authorization"));
+        let body1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        assert_eq!(body1["schema"], "CUSTOM");
+    }
+
+    #[tokio::test]
+    async fn load_schema_groups_tables_and_columns() {
+        let server = MockHttpServer::with_responses(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "resultSetMetaData": {
+                    "rowType": [
+                        {"name": "table_schema", "type": "text"},
+                        {"name": "table_name", "type": "text"},
+                        {"name": "column_name", "type": "text"},
+                        {"name": "data_type", "type": "text"},
+                        {"name": "is_nullable", "type": "text"}
+                    ]
+                },
+                "data": [
+                    ["PUBLIC", "ORDERS", "ID", "NUMBER", "NO"],
+                    ["PUBLIC", "ORDERS", "NOTES", "VARCHAR", "YES"],
+                    ["ANALYTICS", "EVENTS", "TS", "TIMESTAMP", "NO"],
+                    ["SHORT_ROW"]
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+
+        let drv = SnowflakeDriver::connect(&sf_config(
+            &server.base_url(),
+            "WH",
+            "DB",
+            "PUBLIC",
+            "tok",
+            false,
+        ))
+        .unwrap();
+        let schemas = drv.load_schema().await.unwrap();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas[0].name, "ANALYTICS");
+        assert_eq!(schemas[1].name, "PUBLIC");
+        assert_eq!(schemas[1].tables[0].name, "ORDERS");
+        assert_eq!(schemas[1].tables[0].columns.len(), 2);
+        assert!(!schemas[1].tables[0].columns[0].nullable);
+        assert!(schemas[1].tables[0].columns[1].nullable);
+    }
+
+    #[tokio::test]
+    async fn execute_query_decodes_all_types_truncates_and_emits_live_messages() {
+        let server = MockHttpServer::with_responses(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "message": "Statement executed successfully.",
+                "statementHandle": "01b2c3-handle",
+                "stats": {
+                    "numRowsInserted": 4,
+                    "numRowsDeleted": 0
+                },
+                "resultSetMetaData": {
+                    "rowType": [
+                        {"name": "c_null", "type": "text", "nullable": true},
+                        {"name": "c_str", "type": "text", "nullable": false},
+                        {"name": "c_int", "type": "fixed"},
+                        {"name": "c_flt", "type": "real"},
+                        {"name": "c_bool", "type": "boolean"},
+                        {"name": "c_obj", "type": "variant"}
+                    ]
+                },
+                "data": [
+                    [null, "hello", 42, 3.5, true, {"a": 1}],
+                    ["x", "world", -7, 0.25, false, [1, 2]],
+                    ["y", "truncated", 99, 1.0, true, null]
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+
+        let drv = SnowflakeDriver::connect(&sf_config(
+            &server.base_url(),
+            "WH",
+            "DB",
+            "PUBLIC",
+            "tok",
+            true,
+        ))
+        .unwrap();
+
+        assert!(matches!(
+            drv.execute_query("DROP TABLE t", 10).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+
+        let rx = drv.subscribe_server_messages().unwrap();
+        let res = drv.execute_query("SELECT * FROM t", 2).await.unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.columns.len(), 6);
+        assert_eq!(res.columns[0].nullable, Some(true));
+        assert_eq!(res.columns[1].nullable, Some(false));
+        assert_eq!(res.rows[0][0], CellValue::Null);
+        assert_eq!(res.rows[0][1], CellValue::Text("hello".into()));
+        assert_eq!(res.rows[0][2], CellValue::Int(42));
+        assert_eq!(res.rows[0][3], CellValue::Float(3.5));
+        assert_eq!(res.rows[0][4], CellValue::Bool(true));
+        assert_eq!(res.rows[0][5], CellValue::Json(r#"{"a":1}"#.into()));
+
+        assert_eq!(res.messages.len(), 3);
+        assert!(res.messages[0].contains("Statement executed successfully."));
+        assert!(res.messages[1].contains("01b2c3-handle"));
+        assert!(res.messages[2].contains("numRowsInserted=4"));
+        assert!(!res.messages[2].contains("numRowsDeleted"));
+        assert_eq!(rx.try_recv().unwrap(), res.messages[0]);
+        assert_eq!(rx.try_recv().unwrap(), res.messages[1]);
+        assert_eq!(rx.try_recv().unwrap(), res.messages[2]);
+    }
+
+    #[tokio::test]
+    async fn preview_table_execute_transaction_and_http_errors() {
+        let server = MockHttpServer::with_responses(vec![
+            MockHttpResponse::json(200, r#"{"data": []}"#),
+            MockHttpResponse::json(200, r#"{"data": []}"#),
+            MockHttpResponse::json(200, r#"{"data": []}"#),
+            MockHttpResponse::json(422, r#"{"message": "SQL compilation error"}"#),
+            MockHttpResponse::json(500, r#"{}"#),
+            MockHttpResponse::text(200, "<html>bad gateway</html>"),
+        ])
+        .await;
+
+        let ro = SnowflakeDriver::connect(&sf_config(
+            &server.base_url(),
+            "WH",
+            "DB",
+            "PUBLIC",
+            "",
+            true,
+        ))
+        .unwrap();
+        assert!(matches!(
+            ro.execute_transaction(&["INSERT INTO t VALUES (1)".into()])
+                .await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+
+        let drv = SnowflakeDriver::connect(&sf_config(
+            &server.base_url(),
+            "WH",
+            "DB",
+            "PUBLIC",
+            "",
+            false,
+        ))
+        .unwrap();
+        drv.preview_table("PUBLIC", "ORDERS", 10).await.unwrap();
+        let count = drv
+            .execute_transaction(&["INSERT 1".into(), "INSERT 2".into()])
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+
+        let err1 = drv.execute_query("SELECT bad", 10).await.unwrap_err();
+        assert!(err1.to_string().contains("SQL compilation error"));
+        let err2 = drv.execute_query("SELECT err", 10).await.unwrap_err();
+        assert!(err2.to_string().contains("Snowflake API error"));
+        let err3 = drv.execute_query("SELECT html", 10).await.unwrap_err();
+        assert!(err3.to_string().contains("Invalid Snowflake JSON response"));
+    }
+}

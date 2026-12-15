@@ -458,3 +458,214 @@ pub fn build_palette_items(
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
     scored.into_iter().take(20).map(|(_, item)| item).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ExportFormat, PaletteAction, build_palette_items};
+    use crate::themes::ThemePreset;
+    use opengrip_core::{ColumnInfo, ConnectionConfig, SchemaInfo, TableInfo, TableKind};
+    use opengrip_storage::SavedScript;
+    use std::path::PathBuf;
+
+    fn make_col(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type: "text".to_string(),
+            nullable: true,
+            is_primary_key: false,
+            default_value: None,
+            comment: None,
+        }
+    }
+
+    fn make_table(schema: &str, name: &str, kind: TableKind, cols: &[&str]) -> TableInfo {
+        TableInfo {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            kind,
+            columns: cols.iter().map(|c| make_col(c)).collect(),
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn export_format_extensions_and_labels() {
+        assert_eq!(ExportFormat::Csv.extension(), "csv");
+        assert_eq!(ExportFormat::Csv.label(), "CSV");
+        assert_eq!(ExportFormat::Jsonl.extension(), "jsonl");
+        assert_eq!(ExportFormat::Jsonl.label(), "JSONL");
+        assert_eq!(ExportFormat::SqlInserts.extension(), "sql");
+        assert_eq!(ExportFormat::SqlInserts.label(), "SQL INSERTs");
+        assert_eq!(ExportFormat::Markdown.extension(), "md");
+        assert_eq!(ExportFormat::Markdown.label(), "Markdown");
+    }
+
+    #[test]
+    fn empty_and_whitespace_query_caps_at_24_builtin_items() {
+        let items = build_palette_items("", &[], &[], &[]);
+        assert_eq!(items.len(), 24);
+        assert!(matches!(items[0].action, PaletteAction::NewTab));
+        assert_eq!(items[0].shortcut, Some("⌘T"));
+
+        let ws_items = build_palette_items("   \t  ", &[], &[], &[]);
+        assert_eq!(ws_items.len(), 24);
+    }
+
+    #[test]
+    fn finds_all_five_themes_connections_tables_views_and_scripts() {
+        let conn = ConnectionConfig::sqlite_file("Prod Analytics DB", "/tmp/prod.db");
+        let conn_id = conn.id;
+        let schemas = vec![SchemaInfo {
+            name: "public".to_string(),
+            tables: vec![
+                make_table(
+                    "public",
+                    "billing_invoices",
+                    TableKind::Table,
+                    &[
+                        "id",
+                        "org_id",
+                        "amount",
+                        "currency",
+                        "created_at",
+                        "paid_at",
+                    ],
+                ),
+                make_table("public", "active_users_v", TableKind::View, &[]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let scripts = vec![SavedScript {
+            name: "nightly_cleanup.sql".to_string(),
+            path: PathBuf::from("/scripts/nightly_cleanup.sql"),
+        }];
+
+        // All 5 ThemePreset variants appear when querying "Theme:"
+        let theme_items = build_palette_items("Theme:", &[], &[], &[]);
+        let presets: Vec<ThemePreset> = theme_items
+            .iter()
+            .filter_map(|i| match i.action {
+                PaletteAction::SetTheme(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        for &preset in ThemePreset::ALL {
+            assert!(
+                presets.contains(&preset),
+                "missing theme preset {:?} in palette",
+                preset
+            );
+        }
+
+        // Connection lookup
+        let conns = [conn];
+        let conn_hits = build_palette_items("Prod Analytics DB", &conns, &schemas, &scripts);
+        let conn_item = conn_hits
+            .iter()
+            .find(|i| matches!(i.action, PaletteAction::SwitchConnection(id) if id == conn_id))
+            .expect("connection item found");
+        assert_eq!(conn_item.category, "CONN");
+        assert_eq!(conn_item.title, "Prod Analytics DB");
+
+        // Table with >4 columns truncates preview to first 4 columns
+        let tbl_hits = build_palette_items("billing_invoices", &conns, &schemas, &scripts);
+        let tbl_item = tbl_hits
+            .iter()
+            .find(|i| matches!(&i.action, PaletteAction::PreviewTable(t) if t.name == "billing_invoices"))
+            .expect("table item found");
+        assert_eq!(tbl_item.category, TableKind::Table.badge());
+        assert_eq!(tbl_item.title, "public.billing_invoices");
+        assert_eq!(tbl_item.subtitle, "Columns: id, org_id, amount, currency");
+
+        // View with 0 columns falls back to "Preview <name>"
+        let view_hits = build_palette_items("active_users_v", &conns, &schemas, &scripts);
+        let view_item = view_hits
+            .iter()
+            .find(|i| matches!(&i.action, PaletteAction::PreviewTable(t) if t.name == "active_users_v"))
+            .expect("view item found");
+        assert_eq!(view_item.category, TableKind::View.badge());
+        assert_eq!(view_item.subtitle, "Preview active_users_v");
+
+        // Saved script lookup
+        let script_hits = build_palette_items("nightly_cleanup", &conns, &schemas, &scripts);
+        let script_item = script_hits
+            .iter()
+            .find(|i| matches!(&i.action, PaletteAction::OpenScript(p) if p == &PathBuf::from("/scripts/nightly_cleanup.sql")))
+            .expect("script item found");
+        assert_eq!(script_item.category, "SCRIPT");
+        assert_eq!(script_item.subtitle, "/scripts/nightly_cleanup.sql");
+    }
+
+    #[test]
+    fn scored_query_caps_at_20_and_handles_no_matches() {
+        let tables: Vec<TableInfo> = (0..30)
+            .map(|i| {
+                make_table(
+                    "public",
+                    &format!("widget_item_{i:02}"),
+                    TableKind::Table,
+                    &["id"],
+                )
+            })
+            .collect();
+        let schemas = vec![SchemaInfo {
+            name: "public".to_string(),
+            tables: tables.into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        let hits = build_palette_items("widget_item", &[], &schemas, &[]);
+        assert_eq!(hits.len(), 20);
+
+        let none = build_palette_items("zzzz_definitely_no_match_9999", &[], &schemas, &[]);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn title_subtitle_category_weighting_and_tie_breaks() {
+        // Two tables with identical score for "zzz": tie-breaks alphabetically by title
+        let schemas = vec![SchemaInfo {
+            name: "s".to_string(),
+            tables: vec![
+                make_table("s", "zzz_b", TableKind::Table, &[]),
+                make_table("s", "zzz_a", TableKind::Table, &[]),
+                // Table whose subtitle matches "qxz9" via column name (subtitle penalty -8)
+                make_table("s", "other_tbl", TableKind::Table, &["qxz9"]),
+                // Table whose title matches "qxz9" directly (no penalty)
+                make_table("s", "qxz9", TableKind::Table, &[]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        let tied = build_palette_items("zzz", &[], &schemas, &[]);
+        let titles: Vec<&str> = tied.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["s.zzz_a", "s.zzz_b"]);
+
+        // Title match beats subtitle match
+        let weighted = build_palette_items("qxz9", &[], &schemas, &[]);
+        assert_eq!(weighted.len(), 2);
+        assert_eq!(weighted[0].title, "s.qxz9");
+        assert_eq!(weighted[1].title, "s.other_tbl");
+
+        // Category match ("SCRIPT") finds scripts even when title/subtitle don't contain "SCRIPT"
+        let scripts = vec![SavedScript {
+            name: "alpha.sql".to_string(),
+            path: PathBuf::from("/tmp/alpha.sql"),
+        }];
+        let by_cat = build_palette_items("SCRIPT", &[], &[], &scripts);
+        assert!(
+            by_cat
+                .iter()
+                .any(|i| matches!(&i.action, PaletteAction::OpenScript(_)))
+        );
+    }
+}

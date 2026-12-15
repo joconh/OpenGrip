@@ -217,6 +217,14 @@ pub fn load_aws_credentials_from_env_or_file() -> Option<(String, String, Option
         .ok()
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "default".to_string());
+    parse_aws_credentials(&content, &profile)
+}
+
+/// Parse an AWS INI credentials file (`~/.aws/credentials`) for a specific profile.
+pub(crate) fn parse_aws_credentials(
+    content: &str,
+    profile: &str,
+) -> Option<(String, String, Option<String>)> {
     let target_header = format!("[{profile}]");
 
     let mut in_section = false;
@@ -293,14 +301,92 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_and_rds_iam_sigv4_token_match_rfc() {
-        // FIPS 180-4 test vector for "abc"
+    fn sha256_edge_and_nist_vectors() {
+        // Empty input
+        assert_eq!(
+            hex_lower(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // FIPS 180-4 "abc"
         assert_eq!(
             hex_lower(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // 55 bytes (fits in single 64-byte block with 0x80 + 8-byte length)
+        assert_eq!(
+            hex_lower(&sha256(&[b'a'; 55])),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        // 56 bytes (spills length into second block)
+        assert_eq!(
+            hex_lower(&sha256(&[b'a'; 56])),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        // 64 bytes (exact block boundary)
+        assert_eq!(
+            hex_lower(&sha256(&[b'a'; 64])),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        // NIST 56-byte & 112-byte multi-block vectors
+        assert_eq!(
+            hex_lower(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex_lower(&sha256(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            )),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
 
-        let token = generate_rds_iam_auth_token(
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_vectors() {
+        // Test Case 1
+        assert_eq!(
+            hex_lower(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2
+        assert_eq!(
+            hex_lower(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 3
+        assert_eq!(
+            hex_lower(&hmac_sha256(&[0xaa; 20], &[0xdd; 50])),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test Case 6: key.len() == 131 > 64 (key hashing branch)
+        assert_eq!(
+            hex_lower(&hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Test Case 7: key.len() > 64 and data > 64
+        assert_eq!(
+            hex_lower(&hmac_sha256(
+                &[0xaa; 131],
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+            )),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
+    }
+
+    #[test]
+    fn uri_encode_preserves_unreserved_and_percent_encodes_others() {
+        assert_eq!(uri_encode("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(uri_encode("a/b+c=d e:f"), "a%2Fb%2Bc%3Dd%20e%3Af");
+        assert_eq!(uri_encode("café"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn rds_iam_sigv4_golden_tokens_with_and_without_session_token() {
+        let token_no_st = generate_rds_iam_auth_token(
             "mydb.abc123.us-east-1.rds.amazonaws.com",
             5432,
             "us-east-1",
@@ -310,9 +396,93 @@ mod tests {
             None,
             "20261206T180000Z",
         );
-        assert!(token.starts_with("mydb.abc123.us-east-1.rds.amazonaws.com:5432/?Action=connect"));
-        assert!(token.contains("DBUser=iam_user"));
-        assert!(token.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert_eq!(
+            token_no_st,
+            "mydb.abc123.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=iam_user&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261206%2Fus-east-1%2Frds-db%2Faws4_request&X-Amz-Date=20261206T180000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=0759d4cbec158869d2d10e812e632ddf71ec96e2cc460b91e13bf73012c8eb67"
+        );
+
+        // Empty session token must be omitted identically to None.
+        let token_empty_st = generate_rds_iam_auth_token(
+            "mydb.abc123.us-east-1.rds.amazonaws.com",
+            5432,
+            "us-east-1",
+            "iam_user",
+            "AKIAEXAMPLE",
+            "secret-key",
+            Some(""),
+            "20261206T180000Z",
+        );
+        assert_eq!(token_empty_st, token_no_st);
+
+        // With non-empty session token containing special chars `/`, `+`, `=`.
+        let token_with_st = generate_rds_iam_auth_token(
+            "mydb.abc123.us-east-1.rds.amazonaws.com",
+            5432,
+            "us-east-1",
+            "iam_user",
+            "AKIAEXAMPLE",
+            "secret-key",
+            Some("FwoGZXIvYXdzE/+=="),
+            "20261206T180000Z",
+        );
+        assert_eq!(
+            token_with_st,
+            "mydb.abc123.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=iam_user&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261206%2Fus-east-1%2Frds-db%2Faws4_request&X-Amz-Date=20261206T180000Z&X-Amz-Expires=900&X-Amz-Security-Token=FwoGZXIvYXdzE%2F%2B%3D%3D&X-Amz-SignedHeaders=host&X-Amz-Signature=fff78a056e05c34e5bb540a4ed598d10b64dc9df480807b9227f3eb80b06495d"
+        );
+    }
+
+    #[test]
+    fn generate_rds_iam_auth_token_now_accepts_explicit_credentials() {
+        let token = generate_rds_iam_auth_token_now(
+            "db.example.com",
+            3306,
+            "eu-west-1",
+            "app_ro",
+            Some("  AKIA123  "),
+            Some("  secret456  "),
+            Some("  sess789  "),
+        )
+        .unwrap();
+        assert!(token.starts_with("db.example.com:3306/?Action=connect&DBUser=app_ro"));
+        assert!(token.contains("eu-west-1"));
+        assert!(token.contains("X-Amz-Security-Token=sess789"));
         assert!(token.contains("X-Amz-Signature="));
+    }
+
+    #[test]
+    fn parse_aws_credentials_handles_profiles_comments_and_session_tokens() {
+        let ini = r#"
+# Top comment
+; Another comment
+[default]
+aws_access_key_id = AKIA_DEFAULT
+aws_secret_access_key = SECRET_DEFAULT
+region = us-east-1
+
+[staging]
+# staging creds
+aws_access_key_id=AKIA_STAGING
+aws_secret_access_key=SECRET_STAGING
+aws_session_token = TOKEN_STAGING
+ignored_key = foo
+
+[incomplete]
+aws_access_key_id = ONLY_KEY
+"#;
+        assert_eq!(
+            parse_aws_credentials(ini, "default"),
+            Some(("AKIA_DEFAULT".into(), "SECRET_DEFAULT".into(), None))
+        );
+        assert_eq!(
+            parse_aws_credentials(ini, "staging"),
+            Some((
+                "AKIA_STAGING".into(),
+                "SECRET_STAGING".into(),
+                Some("TOKEN_STAGING".into())
+            ))
+        );
+        assert_eq!(parse_aws_credentials(ini, "incomplete"), None);
+        assert_eq!(parse_aws_credentials(ini, "missing"), None);
+        assert_eq!(parse_aws_credentials("", "default"), None);
     }
 }

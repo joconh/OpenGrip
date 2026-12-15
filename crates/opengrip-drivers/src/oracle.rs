@@ -888,4 +888,30 @@ mod tests {
             .set_connect_string(&oracle_connect_string("db.example.com", 2484, "ORCL", true))
             .expect("tcps easy connect string must parse");
     }
+
+    #[test]
+    fn normalize_oracle_sql_strips_semicolon_except_plsql_blocks() {
+        assert_eq!(
+            normalize_oracle_sql("  SELECT 1 FROM DUAL;  "),
+            "SELECT 1 FROM DUAL"
+        );
+        assert_eq!(normalize_oracle_sql("SELECT 1;;;"), "SELECT 1");
+        assert_eq!(
+            normalize_oracle_sql("  BEGIN DBMS_OUTPUT.PUT_LINE('hi'); END;  "),
+            "BEGIN DBMS_OUTPUT.PUT_LINE('hi'); END;"
+        );
+        assert_eq!(
+            normalize_oracle_sql("declare x number := 1; begin null; end;"),
+            "declare x number := 1; begin null; end;"
+        );
+    }
+
+    #[tokio::test]
+    async fn oracle_connect_rejects_wrong_target() {
+        let wrong = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            OracleDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+    }
 }

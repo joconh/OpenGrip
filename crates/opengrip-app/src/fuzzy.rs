@@ -69,4 +69,59 @@ mod tests {
         assert!(boundary > loose);
         assert!(fuzzy_score("zzz", "projects").is_none());
     }
+
+    #[test]
+    fn empty_and_whitespace_queries_return_zero() {
+        assert_eq!(fuzzy_score("", "anything"), Some(0));
+        assert_eq!(fuzzy_score("   \t\n ", "anything"), Some(0));
+        assert_eq!(fuzzy_score("", ""), Some(0));
+    }
+
+    #[test]
+    fn camel_case_and_delimiter_boundaries_boost_score() {
+        let camel = fuzzy_score("cb", "camelBoundary").unwrap();
+        let non_camel = fuzzy_score("cb", "camelsboundary").unwrap();
+        assert!(camel > non_camel);
+
+        for delim in ['_', '-', '.', '/', ' ', ':'] {
+            let candidate = format!("foo{delim}bar");
+            let boundary_score = fuzzy_score("fb", &candidate).unwrap();
+            let plain_score = fuzzy_score("fb", "fooxbar").unwrap();
+            assert!(
+                boundary_score > plain_score,
+                "delimiter {delim:?} should boost score"
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_bonus_and_gap_penalty_clamp() {
+        let consecutive = fuzzy_score("ab", "abxxxx").unwrap();
+        let gapped = fuzzy_score("ab", "axxxxb").unwrap();
+        assert!(consecutive > gapped);
+
+        // Gap penalty is clamped at 8; verify a gap of 12 vs 8 only differs by the length penalty.
+        // "a" + 8 'x' + "b" (len 10, diff=8, len_pen=8/3=2)
+        // "a" + 11 'x' + "b" (len 13, diff=11, len_pen=11/3=3)
+        let gap8 = fuzzy_score("ab", "axxxxxxxxb").unwrap();
+        let gap11 = fuzzy_score("ab", "axxxxxxxxxxxb").unwrap();
+        assert_eq!(gap8 - gap11, 1);
+    }
+
+    #[test]
+    fn shorter_exact_candidates_win_tie_break() {
+        let short = fuzzy_score("sql", "sql").unwrap();
+        let medium = fuzzy_score("sql", "sql_tab").unwrap();
+        let long = fuzzy_score("sql", "sql_very_long_command_title").unwrap();
+        assert!(short > medium);
+        assert!(medium > long);
+    }
+
+    #[test]
+    fn unicode_case_folding_and_unmatched_queries() {
+        assert!(fuzzy_score("ÜBER", "über_table").is_some());
+        assert!(fuzzy_score("café", "CAFÉ_menu").is_some());
+        assert!(fuzzy_score("abcdef", "abc").is_none());
+        assert!(fuzzy_score("a", "").is_none());
+    }
 }

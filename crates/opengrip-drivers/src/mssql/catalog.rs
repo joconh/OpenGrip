@@ -314,3 +314,37 @@ pub(super) async fn schemas(client: &mut TdsClient) -> Result<Vec<SchemaInfo>, D
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_type_formats_all_sql_server_type_families() {
+        assert_eq!(declared_type("varchar", 50, 0, 0), "varchar(50)");
+        assert_eq!(declared_type("varchar", -1, 0, 0), "varchar(max)");
+        assert_eq!(declared_type("char", 10, 0, 0), "char(10)");
+        assert_eq!(declared_type("varbinary", -1, 0, 0), "varbinary(max)");
+        assert_eq!(declared_type("binary", 16, 0, 0), "binary(16)");
+
+        assert_eq!(declared_type("nvarchar", 100, 0, 0), "nvarchar(50)");
+        assert_eq!(declared_type("nvarchar", -1, 0, 0), "nvarchar(max)");
+        assert_eq!(declared_type("nchar", 20, 0, 0), "nchar(10)");
+
+        assert_eq!(declared_type("decimal", 9, 18, 2), "decimal(18,2)");
+        assert_eq!(declared_type("numeric", 5, 10, 4), "numeric(10,4)");
+
+        assert_eq!(declared_type("datetime2", 8, 27, 7), "datetime2(7)");
+        assert_eq!(
+            declared_type("datetimeoffset", 10, 34, 3),
+            "datetimeoffset(3)"
+        );
+        assert_eq!(declared_type("time", 5, 16, 0), "time(0)");
+
+        assert_eq!(declared_type("int", 4, 10, 0), "int");
+        assert_eq!(
+            declared_type("uniqueidentifier", 16, 0, 0),
+            "uniqueidentifier"
+        );
+    }
+}

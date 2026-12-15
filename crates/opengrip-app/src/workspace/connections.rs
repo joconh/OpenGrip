@@ -1,5 +1,244 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExternalPathKind {
+    Sql,
+    Sqlite,
+    DuckDb,
+    Parquet,
+    Csv,
+    Json,
+    Unknown,
+}
+
+pub(super) fn classify_external_path(path: &std::path::Path) -> ExternalPathKind {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "sql" => ExternalPathKind::Sql,
+        "sqlite" | "sqlite3" | "db" | "db3" => ExternalPathKind::Sqlite,
+        "duckdb" | "ddb" => ExternalPathKind::DuckDb,
+        "parquet" => ExternalPathKind::Parquet,
+        "csv" | "tsv" => ExternalPathKind::Csv,
+        "json" | "jsonl" | "ndjson" => ExternalPathKind::Json,
+        _ => ExternalPathKind::Unknown,
+    }
+}
+
+pub(super) fn collect_all_folder_prefixes<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for f in paths {
+        if let Some(norm) = normalize_folder_path(Some(f)) {
+            let mut acc = String::new();
+            for seg in norm.split('/') {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                set.insert(acc.clone());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+pub(super) fn validate_new_folder_name(
+    raw_name: &str,
+    parent: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("Please enter a folder name.".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Folder name cannot contain '/' or '\\' characters.".to_string());
+    }
+    Ok(match parent {
+        Some(p) => format!("{p}/{trimmed}"),
+        None => trimmed.to_string(),
+    })
+}
+
+pub(super) fn next_duplicate_folder_name(
+    src_path: &str,
+    target_parent: Option<&str>,
+    existing: &[String],
+) -> Option<String> {
+    let src = normalize_folder_path(Some(src_path))?;
+    let dest_parent = normalize_folder_path(target_parent);
+    let leaf = src.rsplit('/').next().unwrap_or(&src);
+    let make_candidate = |name: &str| match &dest_parent {
+        Some(p) => format!("{p}/{name}"),
+        None => name.to_string(),
+    };
+    let mut new_root = make_candidate(&format!("{leaf} (Copy)"));
+    if existing.iter().any(|f| f == &new_root) {
+        let mut n = 2usize;
+        loop {
+            let cand = make_candidate(&format!("{leaf} (Copy {n})"));
+            if !existing.iter().any(|f| f == &cand) {
+                new_root = cand;
+                break;
+            }
+            n += 1;
+        }
+    }
+    Some(new_root)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ConnectionFormValues {
+    pub(super) name: String,
+    pub(super) folder: Option<String>,
+    pub(super) target_str: String,
+    pub(super) engine: ConnectFormEngine,
+    pub(super) ssl: SslMode,
+    pub(super) password: String,
+    pub(super) editing_id: Option<Uuid>,
+    pub(super) read_only: bool,
+    pub(super) environment: EnvironmentTag,
+    pub(super) use_aws_iam: bool,
+    pub(super) aws_region: String,
+    pub(super) use_ssh: bool,
+    pub(super) ssh_host: String,
+    pub(super) ssh_user: String,
+    pub(super) ssh_use_agent: bool,
+    pub(super) ssh_key: String,
+}
+
+pub(super) fn build_connection_config_from_values(
+    values: ConnectionFormValues,
+) -> Result<ConnectionConfig, String> {
+    let name = values.name.trim().to_string();
+    let folder = values.folder.unwrap_or_default();
+    let target_str = values.target_str.trim().to_string();
+
+    if target_str.is_empty() && values.engine != ConnectFormEngine::DuckDb {
+        return Err("Please enter a connection URI or database file path.".into());
+    }
+
+    let display_name = if name.is_empty() {
+        values.engine.label().to_string()
+    } else {
+        name
+    };
+
+    let mut cfg = match values.engine {
+        ConnectFormEngine::Postgres => {
+            let mut c = ConnectionConfig::from_postgres_uri(display_name, &target_str)?;
+            if let ConnectionTarget::Postgres {
+                ref mut ssl_mode, ..
+            } = c.target
+            {
+                *ssl_mode = values.ssl;
+            }
+            c
+        }
+        ConnectFormEngine::MySql => {
+            let mut c = ConnectionConfig::from_mysql_uri(display_name, &target_str)?;
+            if let ConnectionTarget::MySql {
+                ref mut ssl_mode, ..
+            } = c.target
+            {
+                *ssl_mode = values.ssl;
+            }
+            c
+        }
+        ConnectFormEngine::Oracle => ConnectionConfig::from_oracle_uri(display_name, &target_str)?,
+        ConnectFormEngine::ClickHouse => {
+            ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
+        }
+        ConnectFormEngine::LibSql => ConnectionConfig::from_libsql_url(display_name, &target_str)?,
+        ConnectFormEngine::MsSql => ConnectionConfig::from_mssql_uri(display_name, &target_str)?,
+        ConnectFormEngine::Snowflake => {
+            ConnectionConfig::from_snowflake_url(display_name, &target_str)?
+        }
+        ConnectFormEngine::BigQuery => {
+            ConnectionConfig::from_bigquery_url(display_name, &target_str)?
+        }
+        ConnectFormEngine::Redis => ConnectionConfig::from_redis_uri(display_name, &target_str)?,
+        ConnectFormEngine::MongoDb => {
+            ConnectionConfig::from_mongodb_uri(display_name, &target_str)?
+        }
+        ConnectFormEngine::DuckDb => {
+            if target_str.is_empty() || target_str == ":memory:" {
+                ConnectionConfig::duckdb_memory(display_name)
+            } else {
+                ConnectionConfig::duckdb_file(display_name, target_str)
+            }
+        }
+        ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
+    };
+
+    if !values.engine.to_engine_kind().is_file_based() {
+        cfg.set_db_password(values.password);
+    }
+
+    if let Some(existing_id) = values.editing_id {
+        cfg.id = existing_id;
+    }
+    cfg.read_only = values.read_only;
+    cfg.environment = values.environment;
+    cfg.folder = (!folder.is_empty()).then_some(folder);
+    let supports_iam = matches!(
+        values.engine,
+        ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+    );
+    if supports_iam && values.use_aws_iam {
+        let region = values.aws_region.trim().to_string();
+        cfg.enterprise_auth.aws_iam_region = (!region.is_empty()).then_some(region);
+    } else {
+        cfg.enterprise_auth.aws_iam_region = None;
+    }
+
+    let supports_ssh = matches!(
+        values.engine,
+        ConnectFormEngine::Postgres | ConnectFormEngine::MySql | ConnectFormEngine::Oracle
+    );
+    if supports_ssh && values.use_ssh {
+        let ssh_host_raw = values.ssh_host.trim().to_string();
+        let ssh_user = values.ssh_user.trim().to_string();
+
+        if ssh_host_raw.is_empty() || ssh_user.is_empty() {
+            return Err("SSH tunnel requires host and username.".into());
+        }
+
+        let (ssh_host, ssh_port) = match ssh_host_raw.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h.to_string(), port),
+                Err(_) => return Err(format!("Invalid SSH port: {p}")),
+            },
+            None => (ssh_host_raw, 22),
+        };
+
+        let auth = if values.ssh_use_agent {
+            SshAuth::Agent
+        } else {
+            let key_path = values.ssh_key.trim().to_string();
+            if key_path.is_empty() {
+                return Err("Provide an SSH key path or enable ssh-agent.".into());
+            }
+            SshAuth::KeyFile {
+                path: PathBuf::from(key_path),
+                passphrase: String::new(),
+            }
+        };
+
+        cfg.ssh_tunnel = Some(SshTunnelConfig {
+            host: ssh_host,
+            port: ssh_port,
+            username: ssh_user,
+            auth,
+        });
+    }
+
+    Ok(cfg)
+}
+
 impl OpenGripWorkspace {
     pub(super) fn persist_active_connection_id(&self) {
         let _ = self.store.set_setting(
@@ -1156,46 +1395,36 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if ext == "sql" {
-            self.open_script_tab(path.to_path_buf(), window, cx);
-            return;
-        }
-
-        if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db" | "db3") {
-            let name = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "SQLite DB".to_string());
-            let cfg = ConnectionConfig::sqlite_file(name, path.to_path_buf());
-            self.connect_and_add(cfg, true, window, cx);
-            return;
-        }
-
-        if matches!(ext.as_str(), "duckdb" | "ddb") {
-            let name = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "DuckDB".to_string());
-            let cfg = ConnectionConfig::duckdb_file(name, path.to_path_buf());
-            self.connect_and_add(cfg, true, window, cx);
-            return;
-        }
-
-        if ext == "parquet" {
-            self.open_analytics_file_with_duckdb(path, "read_parquet", window, cx);
-            return;
-        }
-        if matches!(ext.as_str(), "csv" | "tsv") {
-            self.open_analytics_file_with_duckdb(path, "read_csv_auto", window, cx);
-            return;
-        }
-        if matches!(ext.as_str(), "json" | "jsonl" | "ndjson") {
-            self.open_analytics_file_with_duckdb(path, "read_json_auto", window, cx);
+        match classify_external_path(path) {
+            ExternalPathKind::Sql => {
+                self.open_script_tab(path.to_path_buf(), window, cx);
+            }
+            ExternalPathKind::Sqlite => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "SQLite DB".to_string());
+                let cfg = ConnectionConfig::sqlite_file(name, path.to_path_buf());
+                self.connect_and_add(cfg, true, window, cx);
+            }
+            ExternalPathKind::DuckDb => {
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "DuckDB".to_string());
+                let cfg = ConnectionConfig::duckdb_file(name, path.to_path_buf());
+                self.connect_and_add(cfg, true, window, cx);
+            }
+            ExternalPathKind::Parquet => {
+                self.open_analytics_file_with_duckdb(path, "read_parquet", window, cx);
+            }
+            ExternalPathKind::Csv => {
+                self.open_analytics_file_with_duckdb(path, "read_csv_auto", window, cx);
+            }
+            ExternalPathKind::Json => {
+                self.open_analytics_file_with_duckdb(path, "read_json_auto", window, cx);
+            }
+            ExternalPathKind::Unknown => {}
         }
     }
 
@@ -1576,159 +1805,25 @@ impl OpenGripWorkspace {
         &self,
         cx: &App,
     ) -> Result<ConnectionConfig, String> {
-        let name = self.connect_name_input.read(cx).value().trim().to_string();
-        let folder = self.connect_folder_selected.clone().unwrap_or_default();
-        let target_str = self.connect_uri_input.read(cx).value().trim().to_string();
-
-        if target_str.is_empty() && self.connect_engine != ConnectFormEngine::DuckDb {
-            return Err("Please enter a connection URI or database file path.".into());
-        }
-
-        let display_name = if name.is_empty() {
-            self.connect_engine.label().to_string()
-        } else {
-            name
+        let values = ConnectionFormValues {
+            name: self.connect_name_input.read(cx).value().to_string(),
+            folder: self.connect_folder_selected.clone(),
+            target_str: self.connect_uri_input.read(cx).value().to_string(),
+            engine: self.connect_engine,
+            ssl: self.connect_ssl,
+            password: self.connect_password_input.read(cx).value().to_string(),
+            editing_id: self.editing_connection_id,
+            read_only: self.connect_read_only,
+            environment: self.connect_env,
+            use_aws_iam: self.connect_use_aws_iam,
+            aws_region: self.connect_aws_region_input.read(cx).value().to_string(),
+            use_ssh: self.connect_use_ssh,
+            ssh_host: self.connect_ssh_host_input.read(cx).value().to_string(),
+            ssh_user: self.connect_ssh_user_input.read(cx).value().to_string(),
+            ssh_use_agent: self.connect_ssh_use_agent,
+            ssh_key: self.connect_ssh_key_input.read(cx).value().to_string(),
         };
-
-        let mut cfg = match self.connect_engine {
-            ConnectFormEngine::Postgres => {
-                let mut c = ConnectionConfig::from_postgres_uri(display_name, &target_str)?;
-                if let ConnectionTarget::Postgres {
-                    ref mut ssl_mode, ..
-                } = c.target
-                {
-                    *ssl_mode = self.connect_ssl;
-                }
-                c
-            }
-            ConnectFormEngine::MySql => {
-                let mut c = ConnectionConfig::from_mysql_uri(display_name, &target_str)?;
-                if let ConnectionTarget::MySql {
-                    ref mut ssl_mode, ..
-                } = c.target
-                {
-                    *ssl_mode = self.connect_ssl;
-                }
-                c
-            }
-            ConnectFormEngine::Oracle => {
-                ConnectionConfig::from_oracle_uri(display_name, &target_str)?
-            }
-            ConnectFormEngine::ClickHouse => {
-                ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
-            }
-            ConnectFormEngine::LibSql => {
-                ConnectionConfig::from_libsql_url(display_name, &target_str)?
-            }
-            ConnectFormEngine::MsSql => {
-                ConnectionConfig::from_mssql_uri(display_name, &target_str)?
-            }
-            ConnectFormEngine::Snowflake => {
-                ConnectionConfig::from_snowflake_url(display_name, &target_str)?
-            }
-            ConnectFormEngine::BigQuery => {
-                ConnectionConfig::from_bigquery_url(display_name, &target_str)?
-            }
-            ConnectFormEngine::Redis => {
-                ConnectionConfig::from_redis_uri(display_name, &target_str)?
-            }
-            ConnectFormEngine::MongoDb => {
-                ConnectionConfig::from_mongodb_uri(display_name, &target_str)?
-            }
-            ConnectFormEngine::DuckDb => {
-                if target_str.is_empty() || target_str == ":memory:" {
-                    ConnectionConfig::duckdb_memory(display_name)
-                } else {
-                    ConnectionConfig::duckdb_file(display_name, target_str)
-                }
-            }
-            ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
-        };
-
-        if !self.connect_engine.to_engine_kind().is_file_based() {
-            let form_password = self.connect_password_input.read(cx).value().to_string();
-            cfg.set_db_password(form_password);
-        }
-
-        if let Some(existing_id) = self.editing_connection_id {
-            cfg.id = existing_id;
-        }
-        cfg.read_only = self.connect_read_only;
-        cfg.environment = self.connect_env;
-        cfg.folder = (!folder.is_empty()).then_some(folder);
-        let supports_iam = matches!(
-            self.connect_engine,
-            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
-        );
-        if supports_iam && self.connect_use_aws_iam {
-            let region = self
-                .connect_aws_region_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_string();
-            cfg.enterprise_auth.aws_iam_region = (!region.is_empty()).then_some(region);
-        } else {
-            cfg.enterprise_auth.aws_iam_region = None;
-        }
-
-        let supports_ssh = matches!(
-            self.connect_engine,
-            ConnectFormEngine::Postgres | ConnectFormEngine::MySql | ConnectFormEngine::Oracle
-        );
-        if supports_ssh && self.connect_use_ssh {
-            let ssh_host_raw = self
-                .connect_ssh_host_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_string();
-            let ssh_user = self
-                .connect_ssh_user_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_string();
-
-            if ssh_host_raw.is_empty() || ssh_user.is_empty() {
-                return Err("SSH tunnel requires host and username.".into());
-            }
-
-            let (ssh_host, ssh_port) = match ssh_host_raw.rsplit_once(':') {
-                Some((h, p)) => match p.parse::<u16>() {
-                    Ok(port) => (h.to_string(), port),
-                    Err(_) => return Err(format!("Invalid SSH port: {p}")),
-                },
-                None => (ssh_host_raw, 22),
-            };
-
-            let auth = if self.connect_ssh_use_agent {
-                SshAuth::Agent
-            } else {
-                let key_path = self
-                    .connect_ssh_key_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
-                if key_path.is_empty() {
-                    return Err("Provide an SSH key path or enable ssh-agent.".into());
-                }
-                SshAuth::KeyFile {
-                    path: PathBuf::from(key_path),
-                    passphrase: String::new(),
-                }
-            };
-
-            cfg.ssh_tunnel = Some(SshTunnelConfig {
-                host: ssh_host,
-                port: ssh_port,
-                username: ssh_user,
-                auth,
-            });
-        }
-
-        Ok(cfg)
+        build_connection_config_from_values(values)
     }
 
     pub(super) fn test_connection_from_form(&mut self, cx: &mut Context<Self>) {
@@ -2897,32 +2992,12 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn all_connection_folders(&self) -> Vec<String> {
-        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for f in &self.connection_folders {
-            if let Some(norm) = normalize_folder_path(Some(f.as_str())) {
-                let mut acc = String::new();
-                for seg in norm.split('/') {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(seg);
-                    set.insert(acc.clone());
-                }
-            }
-        }
-        for entry in &self.connections {
-            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
-                let mut acc = String::new();
-                for seg in norm.split('/') {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(seg);
-                    set.insert(acc.clone());
-                }
-            }
-        }
-        set.into_iter().collect()
+        let persisted = self.connection_folders.iter().map(String::as_str);
+        let from_conns = self
+            .connections
+            .iter()
+            .filter_map(|entry| entry.config.folder.as_deref());
+        collect_all_folder_prefixes(persisted.chain(from_conns))
     }
 
     pub(super) fn persist_connection_folders(&self) {
@@ -2959,26 +3034,15 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn submit_new_folder_modal(&mut self, cx: &mut Context<Self>) {
-        let raw_name = self
-            .new_folder_name_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if raw_name.is_empty() {
-            self.new_folder_error = Some("Please enter a folder name.".to_string());
-            cx.notify();
-            return;
-        }
-        if raw_name.contains('/') || raw_name.contains('\\') {
-            self.new_folder_error =
-                Some("Folder name cannot contain '/' or '\\' characters.".to_string());
-            cx.notify();
-            return;
-        }
-        let full_path = match &self.new_folder_parent {
-            Some(parent) => format!("{parent}/{raw_name}"),
-            None => raw_name,
+        let raw_name = self.new_folder_name_input.read(cx).value().to_string();
+        let full_path = match validate_new_folder_name(&raw_name, self.new_folder_parent.as_deref())
+        {
+            Ok(path) => path,
+            Err(err) => {
+                self.new_folder_error = Some(err);
+                cx.notify();
+                return;
+            }
         };
         if !self.connection_folders.iter().any(|f| f == &full_path) {
             self.connection_folders.push(full_path.clone());
@@ -2988,10 +3052,10 @@ impl OpenGripWorkspace {
         }
         if let Some(ref parent) = self.new_folder_parent {
             self.expanded_tables
-                .remove(&format!("conn-folder-collapsed:{parent}"));
+                .remove(&explorer::conn_folder_collapsed_key(parent));
         }
         self.expanded_tables
-            .remove(&format!("conn-folder-collapsed:{full_path}"));
+            .remove(&explorer::conn_folder_collapsed_key(&full_path));
         self.show_new_folder_modal = false;
         self.new_folder_parent = None;
         self.new_folder_error = None;
@@ -3062,25 +3126,10 @@ impl OpenGripWorkspace {
         let Some(src) = normalize_folder_path(Some(src_path)) else {
             return;
         };
-        let dest_parent = normalize_folder_path(target_parent);
-        let leaf = src.rsplit('/').next().unwrap_or(&src);
         let existing = self.all_connection_folders();
-        let make_candidate = |name: &str| match &dest_parent {
-            Some(p) => format!("{p}/{name}"),
-            None => name.to_string(),
+        let Some(new_root) = next_duplicate_folder_name(&src, target_parent, &existing) else {
+            return;
         };
-        let mut new_root = make_candidate(&format!("{leaf} (Copy)"));
-        if existing.iter().any(|f| f == &new_root) {
-            let mut n = 2usize;
-            loop {
-                let cand = make_candidate(&format!("{leaf} (Copy {n})"));
-                if !existing.iter().any(|f| f == &cand) {
-                    new_root = cand;
-                    break;
-                }
-                n += 1;
-            }
-        }
 
         let src_prefix = format!("{src}/");
         let mut new_folders = vec![new_root.clone()];
@@ -3811,5 +3860,349 @@ impl OpenGripWorkspace {
             );
 
         card.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConnectionFormValues, ExternalPathKind, build_connection_config_from_values,
+        classify_external_path, collect_all_folder_prefixes, next_duplicate_folder_name,
+        validate_new_folder_name,
+    };
+    use crate::workspace::{ConnectFormEngine, OpenGripWorkspace};
+    use opengrip_core::{ConnectionTarget, EngineKind, EnvironmentTag, SshAuth, SslMode};
+    use std::path::Path;
+    use std::prelude::v1::test;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    fn base_form(engine: ConnectFormEngine, target_str: &str) -> ConnectionFormValues {
+        ConnectionFormValues {
+            name: String::new(),
+            folder: None,
+            target_str: target_str.to_string(),
+            engine,
+            ssl: SslMode::Prefer,
+            password: String::new(),
+            editing_id: None,
+            read_only: false,
+            environment: EnvironmentTag::Development,
+            use_aws_iam: false,
+            aws_region: String::new(),
+            use_ssh: false,
+            ssh_host: String::new(),
+            ssh_user: String::new(),
+            ssh_use_agent: false,
+            ssh_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn build_connection_config_covers_all_12_engines() {
+        let cases: &[(ConnectFormEngine, &str, EngineKind)] = &[
+            (
+                ConnectFormEngine::Postgres,
+                "postgres://alice@localhost:5432/mydb",
+                EngineKind::Postgres,
+            ),
+            (
+                ConnectFormEngine::MySql,
+                "mysql://root@127.0.0.1:3306/shop",
+                EngineKind::MySql,
+            ),
+            (
+                ConnectFormEngine::Oracle,
+                "oracle://system@db.local:1521/ORCL",
+                EngineKind::Oracle,
+            ),
+            (
+                ConnectFormEngine::MsSql,
+                "mssql://sa@localhost:1433/master",
+                EngineKind::MsSql,
+            ),
+            (
+                ConnectFormEngine::Snowflake,
+                "snowflake://user@org-acct/ANALYTICS/PUBLIC",
+                EngineKind::Snowflake,
+            ),
+            (
+                ConnectFormEngine::BigQuery,
+                "bigquery://my-gcp-project/my_dataset",
+                EngineKind::BigQuery,
+            ),
+            (
+                ConnectFormEngine::ClickHouse,
+                "http://default@localhost:8123/default",
+                EngineKind::ClickHouse,
+            ),
+            (
+                ConnectFormEngine::LibSql,
+                "libsql://mydb-org.turso.io",
+                EngineKind::LibSql,
+            ),
+            (
+                ConnectFormEngine::Redis,
+                "redis://localhost:6379/0",
+                EngineKind::Redis,
+            ),
+            (
+                ConnectFormEngine::MongoDb,
+                "mongodb://localhost:27017/admin",
+                EngineKind::MongoDb,
+            ),
+            (
+                ConnectFormEngine::DuckDb,
+                "/tmp/analytics.duckdb",
+                EngineKind::DuckDb,
+            ),
+            (
+                ConnectFormEngine::Sqlite,
+                "/tmp/sample.sqlite",
+                EngineKind::Sqlite,
+            ),
+        ];
+
+        for &(engine, uri, expected_kind) in cases {
+            let mut values = base_form(engine, uri);
+            values.password = "s3cr3t".to_string();
+            let cfg = build_connection_config_from_values(values)
+                .unwrap_or_else(|e| panic!("engine {engine:?} failed: {e}"));
+            assert_eq!(cfg.engine(), expected_kind);
+            // Empty name defaults to engine label
+            assert_eq!(cfg.name, engine.label());
+        }
+
+        // DuckDB allows empty target or :memory: for in-memory database
+        let mem_empty =
+            build_connection_config_from_values(base_form(ConnectFormEngine::DuckDb, ""))
+                .expect("empty DuckDB target should create in-memory config");
+        assert!(matches!(
+            mem_empty.target,
+            ConnectionTarget::DuckDb {
+                in_memory: true,
+                ..
+            }
+        ));
+        let mem_explicit =
+            build_connection_config_from_values(base_form(ConnectFormEngine::DuckDb, ":memory:"))
+                .expect(":memory: DuckDB target should create in-memory config");
+        assert!(matches!(
+            mem_explicit.target,
+            ConnectionTarget::DuckDb {
+                in_memory: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn build_connection_config_applies_ssl_iam_ssh_and_preserves_edit_metadata() {
+        let existing_id = Uuid::new_v4();
+        let mut values = base_form(
+            ConnectFormEngine::Postgres,
+            "postgres://admin@prod.db:5432/app",
+        );
+        values.name = "  Prod Primary  ".to_string();
+        values.folder = Some("Cloud/AWS".to_string());
+        values.ssl = SslMode::Require;
+        values.editing_id = Some(existing_id);
+        values.read_only = true;
+        values.environment = EnvironmentTag::Production;
+        values.use_aws_iam = true;
+        values.aws_region = " eu-west-1 ".to_string();
+        values.use_ssh = true;
+        values.ssh_host = "bastion.example.com:2222".to_string();
+        values.ssh_user = "ops".to_string();
+        values.ssh_use_agent = false;
+        values.ssh_key = "/keys/id_ed25519".to_string();
+
+        let cfg = build_connection_config_from_values(values).expect("valid config");
+        assert_eq!(cfg.id, existing_id);
+        assert_eq!(cfg.name, "Prod Primary");
+        assert_eq!(cfg.folder.as_deref(), Some("Cloud/AWS"));
+        assert!(cfg.read_only);
+        assert_eq!(cfg.environment, EnvironmentTag::Production);
+        assert_eq!(
+            cfg.enterprise_auth.aws_iam_region.as_deref(),
+            Some("eu-west-1")
+        );
+        assert!(matches!(
+            cfg.target,
+            ConnectionTarget::Postgres {
+                ssl_mode: SslMode::Require,
+                ..
+            }
+        ));
+        let ssh = cfg.ssh_tunnel.expect("ssh tunnel configured");
+        assert_eq!(ssh.host, "bastion.example.com");
+        assert_eq!(ssh.port, 2222);
+        assert_eq!(ssh.username, "ops");
+        assert!(matches!(ssh.auth, SshAuth::KeyFile { .. }));
+
+        // Default SSH port 22 + agent auth on MySQL
+        let mut mysql_vals = base_form(ConnectFormEngine::MySql, "mysql://u@host:3306/db");
+        mysql_vals.ssl = SslMode::Disable;
+        mysql_vals.use_ssh = true;
+        mysql_vals.ssh_host = "bastion.internal".to_string();
+        mysql_vals.ssh_user = "ubuntu".to_string();
+        mysql_vals.ssh_use_agent = true;
+        let mysql_cfg = build_connection_config_from_values(mysql_vals).expect("valid mysql");
+        assert!(matches!(
+            mysql_cfg.target,
+            ConnectionTarget::MySql {
+                ssl_mode: SslMode::Disable,
+                ..
+            }
+        ));
+        let ssh2 = mysql_cfg.ssh_tunnel.expect("ssh tunnel");
+        assert_eq!(ssh2.port, 22);
+        assert!(matches!(ssh2.auth, SshAuth::Agent));
+    }
+
+    #[test]
+    fn build_connection_config_validates_errors() {
+        // Missing target for non-DuckDB engine
+        let err =
+            build_connection_config_from_values(base_form(ConnectFormEngine::Postgres, "   "))
+                .unwrap_err();
+        assert!(err.contains("URI"));
+
+        // SSH enabled without host/user
+        let mut missing_ssh = base_form(
+            ConnectFormEngine::Postgres,
+            "postgres://u@localhost:5432/db",
+        );
+        missing_ssh.use_ssh = true;
+        assert!(
+            build_connection_config_from_values(missing_ssh)
+                .unwrap_err()
+                .contains("host and username")
+        );
+
+        // SSH invalid port
+        let mut bad_port = base_form(
+            ConnectFormEngine::Postgres,
+            "postgres://u@localhost:5432/db",
+        );
+        bad_port.use_ssh = true;
+        bad_port.ssh_host = "bastion:notaport".to_string();
+        bad_port.ssh_user = "ops".to_string();
+        bad_port.ssh_use_agent = true;
+        assert!(
+            build_connection_config_from_values(bad_port)
+                .unwrap_err()
+                .contains("Invalid SSH port")
+        );
+
+        // SSH missing key path when not using agent
+        let mut no_key = base_form(ConnectFormEngine::Oracle, "oracle://u@localhost:1521/ORCL");
+        no_key.use_ssh = true;
+        no_key.ssh_host = "bastion".to_string();
+        no_key.ssh_user = "ops".to_string();
+        no_key.ssh_use_agent = false;
+        no_key.ssh_key = "  ".to_string();
+        assert!(
+            build_connection_config_from_values(no_key)
+                .unwrap_err()
+                .contains("SSH key path")
+        );
+    }
+
+    #[test]
+    fn folder_helpers_expand_prefixes_validate_and_deduplicate_copy_names() {
+        let prefixes = collect_all_folder_prefixes(["Cloud/AWS/Prod", "Cloud / GCP", "  /  "]);
+        assert_eq!(
+            prefixes,
+            vec!["Cloud", "Cloud/AWS", "Cloud/AWS/Prod", "Cloud/GCP"]
+        );
+
+        assert_eq!(
+            validate_new_folder_name("  Analytics  ", None),
+            Ok("Analytics".to_string())
+        );
+        assert_eq!(
+            validate_new_folder_name("EU", Some("Prod")),
+            Ok("Prod/EU".to_string())
+        );
+        assert!(validate_new_folder_name("   ", None).is_err());
+        assert!(validate_new_folder_name("bad/name", None).is_err());
+        assert!(validate_new_folder_name("bad\\name", None).is_err());
+
+        let existing = vec![
+            "Prod".to_string(),
+            "Prod (Copy)".to_string(),
+            "Prod (Copy 2)".to_string(),
+            "Archive/Prod (Copy)".to_string(),
+        ];
+        assert_eq!(
+            next_duplicate_folder_name("Prod", None, &existing),
+            Some("Prod (Copy 3)".to_string())
+        );
+        assert_eq!(
+            next_duplicate_folder_name("Cloud/Prod", Some("Archive"), &existing),
+            Some("Archive/Prod (Copy 2)".to_string())
+        );
+        assert_eq!(
+            next_duplicate_folder_name("Staging", None, &existing),
+            Some("Staging (Copy)".to_string())
+        );
+        assert_eq!(next_duplicate_folder_name(" / ", None, &existing), None);
+    }
+
+    #[test]
+    fn classify_external_path_recognizes_all_supported_extensions() {
+        assert_eq!(
+            classify_external_path(Path::new("/tmp/query.SQL")),
+            ExternalPathKind::Sql
+        );
+        for p in ["a.sqlite", "b.sqlite3", "c.db", "d.DB3"] {
+            assert_eq!(
+                classify_external_path(Path::new(p)),
+                ExternalPathKind::Sqlite
+            );
+        }
+        for p in ["a.duckdb", "b.DDB"] {
+            assert_eq!(
+                classify_external_path(Path::new(p)),
+                ExternalPathKind::DuckDb
+            );
+        }
+        assert_eq!(
+            classify_external_path(Path::new("events.parquet")),
+            ExternalPathKind::Parquet
+        );
+        assert_eq!(
+            classify_external_path(Path::new("data.csv")),
+            ExternalPathKind::Csv
+        );
+        assert_eq!(
+            classify_external_path(Path::new("data.tsv")),
+            ExternalPathKind::Csv
+        );
+        for p in ["a.json", "b.jsonl", "c.ndjson"] {
+            assert_eq!(classify_external_path(Path::new(p)), ExternalPathKind::Json);
+        }
+        assert_eq!(
+            classify_external_path(Path::new("readme.md")),
+            ExternalPathKind::Unknown
+        );
+        assert_eq!(
+            classify_external_path(Path::new("no_extension")),
+            ExternalPathKind::Unknown
+        );
+    }
+
+    #[test]
+    fn format_elapsed_secs_formats_none_and_past_instants() {
+        assert_eq!(OpenGripWorkspace::format_elapsed_secs(None), "0.0s");
+        let now_str = OpenGripWorkspace::format_elapsed_secs(Some(Instant::now()));
+        assert!(now_str.ends_with('s'));
+        if let Some(past) = Instant::now().checked_sub(Duration::from_millis(1250)) {
+            let formatted = OpenGripWorkspace::format_elapsed_secs(Some(past));
+            assert!(formatted.ends_with('s'));
+            let secs: f32 = formatted.trim_end_matches('s').parse().unwrap();
+            assert!(secs >= 1.2);
+        }
     }
 }

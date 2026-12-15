@@ -974,7 +974,11 @@ impl DatabaseDriver for RedisDriver {
         let started = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';');
         // Allow clicking a key in Database Explorer (`SELECT * FROM "db0"."mykey"` or `SELECT * FROM "mykey"`)
-        if trimmed.to_ascii_uppercase().starts_with("SELECT ") {
+        if trimmed.to_ascii_uppercase().starts_with("SELECT ")
+            && trimmed
+                .split_whitespace()
+                .any(|w| w.eq_ignore_ascii_case("FROM"))
+        {
             let raw_target = trimmed
                 .split_whitespace()
                 .skip_while(|w| !w.eq_ignore_ascii_case("FROM"))
@@ -1318,5 +1322,450 @@ mod tests {
             .err()
             .expect("bad password must fail");
         assert!(err.to_string().contains("AUTH failed"), "{err}");
+    }
+
+    fn redis_cfg(
+        port: u16,
+        db_index: u8,
+        username: &str,
+        password: &str,
+        read_only: bool,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "Redis Mock".into(),
+            folder: None,
+            target: ConnectionTarget::Redis {
+                host: "127.0.0.1".into(),
+                port,
+                db_index,
+                username: username.into(),
+                password: password.into(),
+                tls: false,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+            read_only,
+            environment: opengrip_core::EnvironmentTag::Local,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_resp_value_parses_all_wire_types_and_errors() {
+        let parse = |raw: &'static [u8]| async move {
+            let mut reader = BufReader::new(raw);
+            read_resp_value(&mut reader).await
+        };
+
+        assert!(matches!(
+            parse(b"+PONG\r\n").await.unwrap(),
+            RespValue::SimpleString(s) if s == "PONG"
+        ));
+        assert!(matches!(
+            parse(b"-ERR boom\r\n").await.unwrap(),
+            RespValue::Error(e) if e == "ERR boom"
+        ));
+        assert!(matches!(
+            parse(b":42\r\n").await.unwrap(),
+            RespValue::Integer(42)
+        ));
+        assert!(matches!(
+            parse(b"$5\r\nhello\r\n").await.unwrap(),
+            RespValue::BulkString(Some(s)) if s == "hello"
+        ));
+        assert!(matches!(
+            parse(b"$0\r\n\r\n").await.unwrap(),
+            RespValue::BulkString(Some(s)) if s.is_empty()
+        ));
+        assert!(matches!(
+            parse(b"$-1\r\n").await.unwrap(),
+            RespValue::BulkString(None)
+        ));
+        assert!(matches!(
+            parse(b"*0\r\n").await.unwrap(),
+            RespValue::Array(v) if v.is_empty()
+        ));
+        assert!(matches!(
+            parse(b"*-1\r\n").await.unwrap(),
+            RespValue::Array(v) if v.is_empty()
+        ));
+
+        let nested = parse(b"*2\r\n$1\r\na\r\n*2\r\n:1\r\n$-1\r\n")
+            .await
+            .unwrap();
+        assert_eq!(nested.as_display(), "[a, [1, (nil)]]");
+
+        // Unknown prefix falls back to SimpleString
+        let unknown = parse(b"?weird\r\n").await.unwrap();
+        assert_eq!(unknown.as_display(), "?weird");
+
+        // EOF produces ConnectionFailed
+        assert!(matches!(
+            parse(b"").await,
+            Err(DbError::ConnectionFailed(_))
+        ));
+
+        // Display formatting
+        assert_eq!(RespValue::SimpleString("OK".into()).as_display(), "OK");
+        assert_eq!(RespValue::Error("ERR".into()).as_display(), "ERR");
+        assert_eq!(RespValue::Integer(-7).as_display(), "-7");
+        assert_eq!(RespValue::BulkString(None).as_display(), "(nil)");
+    }
+
+    #[test]
+    fn is_read_command_checks_subcommands_and_select_arity() {
+        let read = |line: &str| is_read_command(&parse_command_args(line));
+        for line in [
+            "ACL WHOAMI",
+            "CLIENT LIST",
+            "CLUSTER INFO",
+            "FUNCTION LIST",
+            "LATENCY DOCTOR",
+            "MEMORY STATS",
+            "MODULE LIST",
+            "OBJECT ENCODING k",
+            "PUBSUB CHANNELS",
+            "SLOWLOG GET 5",
+            "XINFO STREAM s",
+            "SELECT 2",
+        ] {
+            assert!(read(line), "expected read: {line}");
+        }
+        assert!(!read("SELECT"));
+        assert!(!read("SELECT 1 2"));
+        assert!(!read("CLIENT KILL 1"));
+        assert!(!read("MEMORY PURGE"));
+        assert!(parse_command_args("   ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_validates_target_ping_auth_and_select() {
+        use crate::test_support::{MockRespServer, resp_error, resp_simple};
+
+        // Wrong target
+        assert!(matches!(
+            RedisDriver::connect(&ConnectionConfig::demo_sqlite()).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        // Legacy AUTH + SELECT db > 0 + PING ok
+        let server = MockRespServer::start(|cmd| match cmd[0].to_ascii_uppercase().as_str() {
+            "AUTH" => {
+                if cmd.last().map(String::as_str) == Some("goodpw") {
+                    resp_simple("OK")
+                } else {
+                    resp_error("WRONGPASS invalid password")
+                }
+            }
+            "SELECT" => resp_simple("OK"),
+            "PING" => resp_simple("PONG"),
+            _ => resp_error("ERR unexpected"),
+        })
+        .await;
+
+        let drv = RedisDriver::connect(&redis_cfg(server.port(), 2, "", "goodpw", false))
+            .await
+            .unwrap();
+        assert_eq!(drv.engine(), EngineKind::Redis);
+        assert_eq!(drv.label(), "Redis Mock");
+        assert!(!drv.is_read_only());
+        assert_eq!(drv.current_database().as_deref(), Some("db2"));
+        drv.test_connection().await.unwrap();
+
+        // ACL AUTH (user + password)
+        let _acl = RedisDriver::connect(&redis_cfg(server.port(), 0, "alice", "goodpw", false))
+            .await
+            .unwrap();
+
+        // Bad AUTH password fails
+        let bad_auth = RedisDriver::connect(&redis_cfg(server.port(), 0, "alice", "bad", false))
+            .await
+            .err()
+            .unwrap();
+        assert!(bad_auth.to_string().contains("AUTH failed"));
+
+        // Verify AUTH shapes recorded on server
+        let cmds = server.commands();
+        assert!(cmds.iter().any(|c| c == &["AUTH", "goodpw"]));
+        assert!(cmds.iter().any(|c| c == &["SELECT", "2"]));
+        assert!(cmds.iter().any(|c| c == &["AUTH", "alice", "goodpw"]));
+
+        // PING returning RESP error fails connect
+        let err_ping_server = MockRespServer::start(|_| resp_error("NOAUTH required")).await;
+        let err = RedisDriver::connect(&redis_cfg(err_ping_server.port(), 0, "", "", false))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("Redis PING failed"));
+    }
+
+    #[tokio::test]
+    async fn load_schema_and_multi_cursor_scan_cover_all_key_types() {
+        use crate::test_support::{MockRespServer, resp_array, resp_bulk, resp_int, resp_simple};
+
+        let server = MockRespServer::start(|cmd| match cmd[0].to_ascii_uppercase().as_str() {
+            "PING" => resp_simple("PONG"),
+            "SCAN" => match cmd[1].as_str() {
+                "0" => resp_array(vec![
+                    resp_bulk("7"),
+                    resp_array(vec![
+                        resp_bulk("k:str"),
+                        resp_bulk("k:hash"),
+                        resp_bulk("k:list"),
+                    ]),
+                ]),
+                _ => resp_array(vec![
+                    resp_bulk("0"),
+                    resp_array(vec![
+                        resp_bulk("k:list"), // duplicate across cursors -> deduped
+                        resp_bulk("k:set"),
+                        resp_bulk("k:zset"),
+                        resp_bulk("k:stream"),
+                    ]),
+                ]),
+            },
+            "TYPE" => match cmd[1].as_str() {
+                "k:str" => resp_simple("string"),
+                "k:hash" => resp_simple("hash"),
+                "k:list" => resp_simple("list"),
+                "k:set" => resp_simple("set"),
+                "k:zset" => resp_simple("zset"),
+                "k:stream" => resp_simple("stream"),
+                _ => resp_simple("none"),
+            },
+            "TTL" => match cmd[1].as_str() {
+                "k:str" => resp_int(120),
+                _ => resp_int(-1),
+            },
+            "HLEN" => resp_int(2),
+            "HSCAN" => resp_array(vec![
+                resp_bulk("0"),
+                resp_array(vec![
+                    resp_bulk("f1"),
+                    resp_bulk("v1"),
+                    resp_bulk("f2"),
+                    resp_bulk("v2"),
+                ]),
+            ]),
+            "LLEN" => resp_int(3),
+            "SCARD" => resp_int(4),
+            "ZCARD" => resp_int(5),
+            _ => resp_simple("OK"),
+        })
+        .await;
+
+        let drv = RedisDriver::connect(&redis_cfg(server.port(), 0, "", "", false))
+            .await
+            .unwrap();
+        let schemas = drv.load_schema().await.unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].name, "db0");
+        let tables = &schemas[0].tables;
+        assert_eq!(tables.len(), 6);
+
+        let find = |n: &str| tables.iter().find(|t| t.name == n).unwrap();
+        assert_eq!(find("k:str").row_estimate, Some(1));
+        assert!(
+            find("k:str")
+                .comment
+                .as_deref()
+                .unwrap()
+                .contains("TTL 120s")
+        );
+        assert_eq!(find("k:hash").row_estimate, Some(2));
+        assert_eq!(find("k:hash").columns.len(), 2);
+        assert_eq!(find("k:list").row_estimate, Some(3));
+        assert_eq!(find("k:set").row_estimate, Some(4));
+        assert_eq!(find("k:zset").row_estimate, Some(5));
+        assert_eq!(find("k:stream").row_estimate, Some(1));
+
+        // Capped scan_keys respects limit
+        let capped = drv.scan_keys(2).await.unwrap();
+        assert_eq!(capped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn inspect_key_list_switch_db_execute_query_and_transaction() {
+        use crate::test_support::{
+            MockRespServer, resp_array, resp_bulk, resp_error, resp_int, resp_simple,
+        };
+
+        let server = MockRespServer::start(|cmd| match cmd[0].to_ascii_uppercase().as_str() {
+            "PING" => resp_simple("PONG"),
+            "SELECT" => resp_simple("OK"),
+            "INFO" => resp_bulk(
+                "# Keyspace\r\ndb3:keys=10,expires=0\r\ndb0:keys=0,expires=0\r\ndb1:keys=5,expires=1\r\n",
+            ),
+            "TYPE" => match cmd[1].as_str() {
+                "missing" => resp_simple("none"),
+                "h" => resp_simple("hash"),
+                "l" => resp_simple("list"),
+                "s" => resp_simple("set"),
+                "z" => resp_simple("zset"),
+                "st" => resp_simple("stream"),
+                "j" => resp_simple("string"),
+                "plain" => resp_simple("string"),
+                _ => resp_simple("string"),
+            },
+            "TTL" => match cmd[1].as_str() {
+                "j" => resp_int(60),
+                _ => resp_int(-1),
+            },
+            "HSCAN" => match cmd[2].as_str() {
+                "0" => resp_array(vec![
+                    resp_bulk("9"),
+                    resp_array(vec![resp_bulk("a"), resp_bulk("1")]),
+                ]),
+                _ => resp_array(vec![
+                    resp_bulk("0"),
+                    resp_array(vec![
+                        resp_bulk("a"),
+                        resp_bulk("1"),
+                        resp_bulk("b"),
+                        resp_bulk("2"),
+                    ]),
+                ]),
+            },
+            "LRANGE" => resp_array(vec![resp_bulk("x"), resp_bulk("y")]),
+            "SSCAN" => resp_array(vec![
+                resp_bulk("0"),
+                resp_array(vec![resp_bulk("m1"), resp_bulk("m2")]),
+            ]),
+            "ZRANGE" => resp_array(vec![
+                resp_bulk("alice"),
+                resp_bulk("10"),
+                resp_bulk("bob"),
+                resp_bulk("20"),
+            ]),
+            "XRANGE" => resp_array(vec![resp_array(vec![
+                resp_bulk("1700-0"),
+                resp_array(vec![resp_bulk("k"), resp_bulk("v")]),
+            ])]),
+            "GET" => match cmd[1].as_str() {
+                "j" => resp_bulk(r#"{"ok":true}"#),
+                _ => resp_bulk("hello"),
+            },
+            "HGETALL" => resp_array(vec![resp_bulk("k1"), resp_bulk("v1")]),
+            "KEYS" => resp_array(vec![resp_bulk("a"), resp_bulk("b")]),
+            "SET" => resp_simple("OK"),
+            "BADCMD" => resp_error("ERR unknown command"),
+            _ => resp_simple("OK"),
+        })
+        .await;
+
+        let drv = RedisDriver::connect(&redis_cfg(server.port(), 0, "", "", false))
+            .await
+            .unwrap();
+        let rx = drv.subscribe_server_messages().unwrap();
+
+        // list_databases sorts db1 before db3 and drops empty db0
+        let dbs = drv.list_databases().await.unwrap();
+        assert_eq!(dbs, vec!["db1", "db3"]);
+
+        // switch_database accepts "db3" and "2", rejects invalid
+        drv.switch_database("db3").await.unwrap();
+        assert_eq!(drv.current_database().as_deref(), Some("db3"));
+        drv.switch_database("2").await.unwrap();
+        assert_eq!(drv.current_database().as_deref(), Some("db2"));
+        assert!(matches!(
+            drv.switch_database("notadb").await,
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        // inspect_key across all types
+        let none_res = drv.inspect_key("missing", 10).await.unwrap();
+        assert_eq!(none_res.rows_affected, Some(0));
+
+        let hash_res = drv.inspect_key("h", 10).await.unwrap();
+        assert_eq!(hash_res.rows.len(), 2);
+        assert_eq!(hash_res.rows[0][0], CellValue::Text("a".into()));
+
+        let list_res = drv.inspect_key("l", 10).await.unwrap();
+        assert_eq!(list_res.rows.len(), 2);
+        assert_eq!(list_res.rows[1][0], CellValue::Int(1));
+
+        let set_res = drv.inspect_key("s", 10).await.unwrap();
+        assert_eq!(set_res.rows.len(), 2);
+
+        let zset_res = drv.inspect_key("z", 10).await.unwrap();
+        assert_eq!(zset_res.rows.len(), 2);
+        assert_eq!(zset_res.rows[0][1], CellValue::Text("10".into()));
+
+        let stream_res = drv.inspect_key("st", 10).await.unwrap();
+        assert_eq!(stream_res.rows.len(), 1);
+        assert_eq!(stream_res.rows[0][0], CellValue::Text("1700-0".into()));
+
+        let json_res = drv.preview_table("db2", "j", 10).await.unwrap();
+        assert!(matches!(json_res.rows[0][3], CellValue::Json(_)));
+        assert_eq!(json_res.rows[0][2], CellValue::Text("60s".into()));
+
+        let plain_res = drv
+            .execute_query(r#"SELECT * FROM "db2"."plain";"#, 10)
+            .await
+            .unwrap();
+        assert_eq!(plain_res.rows[0][3], CellValue::Text("hello".into()));
+
+        // execute_query: empty, HGETALL, ZRANGE WITHSCORES, generic array, scalar, SELECT db, RESP error
+        assert!(drv.execute_query("  ", 10).await.unwrap().rows.is_empty());
+
+        let hg = drv.execute_query("HGETALL h", 10).await.unwrap();
+        assert_eq!(hg.columns[0].name, "field");
+        assert_eq!(hg.rows[0][1], CellValue::Text("v1".into()));
+
+        let zr = drv
+            .execute_query("ZRANGE z 0 -1 WITHSCORES", 10)
+            .await
+            .unwrap();
+        assert_eq!(zr.columns[0].name, "member");
+        assert_eq!(zr.columns[1].name, "score");
+
+        let ks = drv.execute_query("KEYS *", 10).await.unwrap();
+        assert_eq!(ks.columns[0].name, "index");
+        assert_eq!(ks.rows.len(), 2);
+
+        let sc = drv.execute_query("GET plain", 10).await.unwrap();
+        assert_eq!(sc.columns[0].name, "result");
+        assert_eq!(sc.rows[0][0], CellValue::Text("hello".into()));
+
+        drv.execute_query("SELECT 4", 10).await.unwrap();
+        assert_eq!(drv.current_database().as_deref(), Some("db4"));
+
+        assert!(matches!(
+            drv.execute_query("BADCMD", 10).await,
+            Err(DbError::QueryFailed(_))
+        ));
+
+        // execute_transaction
+        let n = drv
+            .execute_transaction(&["SET a 1".into(), "SET b 2".into()])
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+        assert!(rx.try_recv().is_ok());
+
+        // Read-only blocks writes & execute_transaction
+        let ro = RedisDriver::connect(&redis_cfg(server.port(), 0, "", "", true))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ro.execute_query("SET a 1", 10).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.execute_transaction(&["SET a 1".into()]).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+
+        // Empty INFO keyspace fallback
+        let empty_info_server = MockRespServer::start(|cmd| match cmd[0].as_str() {
+            "PING" => resp_simple("PONG"),
+            "INFO" => resp_bulk("# Keyspace\r\n"),
+            _ => resp_simple("OK"),
+        })
+        .await;
+        let drv2 = RedisDriver::connect(&redis_cfg(empty_info_server.port(), 1, "", "", false))
+            .await
+            .unwrap();
+        assert_eq!(drv2.list_databases().await.unwrap(), vec!["db1"]);
     }
 }

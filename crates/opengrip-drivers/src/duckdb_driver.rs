@@ -594,4 +594,241 @@ mod tests {
             .unwrap();
         assert_eq!(after_commit.rows[0][0].display_text(), "kept");
     }
+
+    #[tokio::test]
+    async fn duckdb_wrong_target_and_file_backed_read_only() {
+        let wrong = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            DuckDbDriver::connect(&wrong),
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("analytics.duckdb");
+        let rw =
+            DuckDbDriver::connect(&ConnectionConfig::duckdb_file("Duck RW", &db_path)).unwrap();
+        assert_eq!(rw.engine(), EngineKind::DuckDb);
+        assert_eq!(rw.label(), "Duck RW");
+        assert!(!rw.is_read_only());
+
+        rw.execute_transaction(&[
+            "CREATE TABLE events (id INT, label VARCHAR);".into(),
+            "INSERT INTO events VALUES (1, 'boot');".into(),
+        ])
+        .await
+        .unwrap();
+        drop(rw);
+
+        let mut ro_cfg = ConnectionConfig::duckdb_file("Duck RO", &db_path);
+        ro_cfg.read_only = true;
+        let ro = DuckDbDriver::connect(&ro_cfg).unwrap();
+        assert!(ro.is_read_only());
+
+        let rows = ro
+            .execute_query("SELECT label FROM events;", 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.rows[0][0], CellValue::Text("boot".into()));
+
+        assert!(matches!(
+            ro.execute_query("INSERT INTO events VALUES (2, 'no');", 10)
+                .await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.execute_transaction(&["DELETE FROM events;".into()])
+                .await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert_eq!(ro.execute_transaction(&[]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn duckdb_schema_ddl_active_schema_preview_truncation_and_tx_rollback() {
+        let driver =
+            DuckDbDriver::connect(&ConnectionConfig::duckdb_memory("Duck Comprehensive")).unwrap();
+        let rx = driver.subscribe_server_messages().unwrap();
+
+        // Empty query
+        assert!(
+            driver
+                .execute_query("   ", 10)
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        // Create schema, table, index, view, sequence
+        driver
+            .execute_transaction(&[
+                "CREATE SCHEMA analytics;".into(),
+                "CREATE TABLE main.items (id INT, name VARCHAR);".into(),
+                "INSERT INTO main.items VALUES (1, 'a'), (2, 'b'), (3, 'c');".into(),
+                "CREATE INDEX idx_items_id ON main.items(id);".into(),
+                "CREATE VIEW main.v_items AS SELECT id, name FROM main.items;".into(),
+                "CREATE SEQUENCE main.seq_items START 1;".into(),
+                "CREATE TABLE analytics.metrics (k VARCHAR, v INT);".into(),
+                "INSERT INTO analytics.metrics VALUES ('qps', 100);".into(),
+            ])
+            .await
+            .unwrap();
+
+        // DDL/command execution (e.g. CREATE SCHEMA / SET)
+        let cmd_res = driver
+            .execute_query("CREATE SCHEMA IF NOT EXISTS scratch_cmd;", 10)
+            .await
+            .unwrap();
+        assert!(cmd_res.rows.is_empty());
+        if !cmd_res.messages.is_empty() {
+            assert!(cmd_res.messages[0].contains("[DUCKDB]"));
+            assert_eq!(rx.try_recv().unwrap(), cmd_res.messages[0]);
+        }
+
+        // Schema load picks up view, index, sequence, and custom schema
+        let schemas = driver.load_schema().await.unwrap();
+        let main_schema = schemas.iter().find(|s| s.name == "main").unwrap();
+        let items_tbl = main_schema
+            .tables
+            .iter()
+            .find(|t| t.name == "items")
+            .unwrap();
+        assert!(items_tbl.indexes.iter().any(|ix| ix.name == "idx_items_id"));
+        assert!(
+            main_schema
+                .tables
+                .iter()
+                .any(|t| t.name == "v_items" && t.kind == TableKind::View)
+        );
+        assert!(main_schema.sequences.iter().any(|s| s.name == "seq_items"));
+
+        // set_active_schema empty (no-op) & non-empty
+        driver.set_active_schema("   ").await.unwrap();
+        driver.set_active_schema("analytics").await.unwrap();
+        let active_q = driver
+            .execute_query("SELECT k FROM metrics;", 10)
+            .await
+            .unwrap();
+        assert_eq!(active_q.rows[0][0], CellValue::Text("qps".into()));
+        driver.set_active_schema("main").await.unwrap();
+
+        // load_object_ddl for VIEW, INDEX, SEQUENCE, unsupported kind, missing
+        let v_ddl = driver
+            .load_object_ddl("main", "v_items", "view")
+            .await
+            .unwrap();
+        assert!(v_ddl.to_uppercase().contains("CREATE VIEW"));
+        let ix_ddl = driver
+            .load_object_ddl("main", "idx_items_id", "INDEX")
+            .await
+            .unwrap();
+        assert!(ix_ddl.to_uppercase().contains("CREATE INDEX"));
+        let sq_ddl = driver
+            .load_object_ddl("main", "seq_items", "SEQUENCE")
+            .await
+            .unwrap();
+        assert!(sq_ddl.to_uppercase().contains("CREATE SEQUENCE"));
+        let other_ddl = driver
+            .load_object_ddl("main", "items", "TABLE")
+            .await
+            .unwrap();
+        assert!(other_ddl.contains("DDL unavailable"));
+        let missing_ddl = driver
+            .load_object_ddl("main", "nope", "VIEW")
+            .await
+            .unwrap();
+        assert!(missing_ddl.contains("No DDL found"));
+
+        // preview_table on main vs custom schema & max_rows truncation
+        let prev_main = driver.preview_table("main", "items", 2).await.unwrap();
+        assert_eq!(prev_main.rows.len(), 2);
+        let prev_custom = driver
+            .preview_table("analytics", "metrics", 10)
+            .await
+            .unwrap();
+        assert_eq!(prev_custom.rows.len(), 1);
+        let trunc = driver
+            .execute_query("SELECT id FROM main.items ORDER BY id;", 2)
+            .await
+            .unwrap();
+        assert!(trunc.truncated);
+        assert_eq!(trunc.rows.len(), 2);
+
+        // Failing standalone execute_transaction rolls back
+        let err = driver
+            .execute_transaction(&[
+                "INSERT INTO main.items VALUES (99, 'temp');".into(),
+                "INSERT INTO missing_table VALUES (1);".into(),
+            ])
+            .await;
+        assert!(err.is_err());
+        let count_after = driver
+            .execute_query("SELECT COUNT(*) FROM main.items;", 10)
+            .await
+            .unwrap();
+        assert_eq!(count_after.rows[0][0], CellValue::Int(3));
+
+        // Failing execute_transaction inside manual tx + idempotent begin_transaction
+        driver.begin_transaction().await.unwrap();
+        driver.begin_transaction().await.unwrap(); // idempotent
+        assert!(
+            driver
+                .execute_transaction(&["INSERT INTO missing_table VALUES (1);".into()])
+                .await
+                .is_err()
+        );
+        driver.rollback_transaction().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duckdb_decodes_all_supported_sql_types() {
+        let driver = DuckDbDriver::connect(&ConnectionConfig::duckdb_memory("Duck Types")).unwrap();
+
+        let sql = "\
+            SELECT \
+                TRUE::BOOLEAN AS c_bool, \
+                (-5)::TINYINT AS c_ti, \
+                (-300)::SMALLINT AS c_si, \
+                (-70000)::INTEGER AS c_i, \
+                (-9000000000)::BIGINT AS c_bi, \
+                5::UTINYINT AS c_uti, \
+                500::USMALLINT AS c_usi, \
+                50000::UINTEGER AS c_ui, \
+                42::UBIGINT AS c_ubi_fit, \
+                18446744073709551615::UBIGINT AS c_ubi_big, \
+                170141183460469231731687303715884105727::HUGEINT AS c_hi, \
+                340282366920938463463374607431768211455::UHUGEINT AS c_uhi, \
+                1.5::FLOAT AS c_flt, \
+                2.25::DOUBLE AS c_dbl, \
+                123.45::DECIMAL(10, 2) AS c_dec, \
+                'hello'::VARCHAR AS c_txt, \
+                '\\xDE\\xAD'::BLOB AS c_blob, \
+                DATE '2026-12-06' AS c_date, \
+                TIMESTAMP '2026-12-06 12:34:56' AS c_ts, \
+                NULL AS c_null;";
+
+        let res = driver.execute_query(sql, 10).await.unwrap();
+        assert_eq!(res.rows.len(), 1);
+        let r = &res.rows[0];
+        assert_eq!(r[0], CellValue::Bool(true));
+        assert_eq!(r[1], CellValue::Int(-5));
+        assert_eq!(r[2], CellValue::Int(-300));
+        assert_eq!(r[3], CellValue::Int(-70000));
+        assert_eq!(r[4], CellValue::Int(-9000000000));
+        assert_eq!(r[5], CellValue::Int(5));
+        assert_eq!(r[6], CellValue::Int(500));
+        assert_eq!(r[7], CellValue::Int(50000));
+        assert_eq!(r[8], CellValue::Int(42));
+        assert_eq!(r[9], CellValue::Decimal("18446744073709551615".into()));
+        assert!(matches!(r[10], CellValue::Decimal(_)));
+        assert!(matches!(r[11], CellValue::Decimal(_)));
+        assert_eq!(r[12], CellValue::Float(1.5));
+        assert_eq!(r[13], CellValue::Float(2.25));
+        assert_eq!(r[14], CellValue::Decimal("123.45".into()));
+        assert_eq!(r[15], CellValue::Text("hello".into()));
+        assert_eq!(r[16], CellValue::Bytes(vec![0xDE, 0xAD].into()));
+        assert!(matches!(r[17], CellValue::Text(_))); // DATE fallback branch
+        assert!(matches!(r[18], CellValue::Text(_))); // TIMESTAMP fallback branch
+        assert_eq!(r[19], CellValue::Null);
+    }
 }

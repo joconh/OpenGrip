@@ -83,3 +83,47 @@ pub fn write_script(path: &Path, contents: &str) -> Result<()> {
     std::fs::write(path, contents)
         .with_context(|| format!("Failed to write SQL script {}", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_and_read_script_creates_nested_parents_and_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("team").join("analytics").join("report.sql");
+
+        write_script(&nested, "SELECT 1;\n").unwrap();
+        assert_eq!(read_script(&nested).unwrap(), "SELECT 1;\n");
+
+        write_script(&nested, "SELECT 2;\n").unwrap();
+        assert_eq!(read_script(&nested).unwrap(), "SELECT 2;\n");
+
+        let missing = tmp.path().join("does_not_exist.sql");
+        assert!(read_script(&missing).is_err());
+    }
+
+    #[test]
+    fn list_scripts_handles_missing_dir_filters_and_sorts_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("nonexistent");
+        assert!(list_scripts(&missing_dir).unwrap().is_empty());
+
+        let dir = tmp.path().join("scripts");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        write_script(&dir.join("zebra.sql"), "SELECT 'z';").unwrap();
+        write_script(&dir.join("Alpha.SQL"), "SELECT 'a';").unwrap();
+        write_script(&dir.join("beta.sql"), "SELECT 'b';").unwrap();
+        // Non-SQL file and subdirectories (even one ending in .sql) must be skipped
+        std::fs::write(dir.join("notes.txt"), "ignore me").unwrap();
+        std::fs::write(dir.join("README"), "ignore me").unwrap();
+        std::fs::create_dir_all(dir.join("subdir.sql")).unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+
+        let found = list_scripts(&dir).unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha.SQL", "beta.sql", "zebra.sql"]);
+        assert_eq!(found[0].path, dir.join("Alpha.SQL"));
+    }
+}

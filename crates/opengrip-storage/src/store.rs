@@ -282,6 +282,10 @@ impl WorkspaceStore {
             "DELETE FROM saved_consoles WHERE connection_id = ?1",
             params![id.to_string()],
         )?;
+        guard.execute(
+            "DELETE FROM connection_metadata_cache WHERE connection_id = ?1",
+            params![id.to_string()],
+        )?;
         let _ = self.secrets.delete_secret(&db_secret_account(id));
         let _ = self.secrets.delete_secret(&ssh_secret_account(id));
         Ok(())
@@ -1134,5 +1138,540 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn open_with_secrets_persists_on_disk_and_handles_settings_and_backend() {
+        use crate::keychain::{LocalEncryptedVault, SwitchableSecretStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_file = tmp.path().join("nested").join("opengrip.db");
+        let vault_dir = db_file.parent().unwrap().to_path_buf();
+
+        let vault = Arc::new(LocalEncryptedVault::open_in_dir(&vault_dir));
+        let mock_kc = Arc::new(MemorySecretStore::default());
+        let switchable = Arc::new(SwitchableSecretStore::with_backends(
+            PasswordStorageBackend::LocalVault,
+            vault,
+            mock_kc,
+        ));
+
+        let store = WorkspaceStore::open_with_secrets(&db_file, switchable).unwrap();
+        assert_eq!(store.db_path(), db_file.as_path());
+        assert_eq!(store.vault_path(), vault_dir.join("vault.enc"));
+        assert_eq!(
+            store.password_storage_backend(),
+            PasswordStorageBackend::LocalVault
+        );
+
+        assert_eq!(store.get_setting("theme").unwrap(), None);
+        store.set_setting("theme", "dark").unwrap();
+        assert_eq!(store.get_setting("theme").unwrap().as_deref(), Some("dark"));
+        store.set_setting("theme", "light").unwrap();
+        assert_eq!(
+            store.get_setting("theme").unwrap().as_deref(),
+            Some("light")
+        );
+
+        let cfg = ConnectionConfig::postgres("OnDisk PG", "localhost", 5432, "app", "u", "pw123");
+        store.save_connection(&cfg).unwrap();
+
+        // Switch backend via store API (backed by mock keychain, never touches OS keychain)
+        store
+            .set_password_storage_backend(PasswordStorageBackend::MacOsKeychain)
+            .unwrap();
+        assert_eq!(
+            store.password_storage_backend(),
+            PasswordStorageBackend::MacOsKeychain
+        );
+        assert_eq!(
+            store
+                .get_setting("password_storage_backend")
+                .unwrap()
+                .as_deref(),
+            Some("macos_keychain")
+        );
+        drop(store);
+
+        // Reopen from disk with fresh LocalEncryptedVault
+        let vault2 = Arc::new(LocalEncryptedVault::open_in_dir(&vault_dir));
+        let reopened = WorkspaceStore::open_with_secrets(&db_file, vault2).unwrap();
+        assert_eq!(
+            reopened.get_setting("theme").unwrap().as_deref(),
+            Some("light")
+        );
+        let conns = reopened.list_connections().unwrap();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].name, "OnDisk PG");
+        assert_eq!(conns[0].db_password(), Some("pw123"));
+    }
+
+    #[test]
+    fn list_connections_lazy_never_reads_secrets_and_sorts_by_folder_and_name() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpySecretStore {
+            inner: MemorySecretStore,
+            get_calls: AtomicUsize,
+        }
+        impl SecretStore for SpySecretStore {
+            fn set_secret(&self, account: &str, secret: &str) -> Result<()> {
+                self.inner.set_secret(account, secret)
+            }
+            fn get_secret(&self, account: &str) -> Result<Option<String>> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_secret(account)
+            }
+            fn delete_secret(&self, account: &str) -> Result<()> {
+                self.inner.delete_secret(account)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spy = Arc::new(SpySecretStore {
+            inner: MemorySecretStore::default(),
+            get_calls: AtomicUsize::new(0),
+        });
+        let store =
+            WorkspaceStore::open_with_secrets(tmp.path().join("spy.db"), spy.clone()).unwrap();
+
+        let mut c1 = ConnectionConfig::postgres("Zebra", "h", 5432, "d", "u", "p1");
+        c1.folder = None;
+        let mut c2 = ConnectionConfig::postgres("Alpha", "h", 5432, "d", "u", "p2");
+        c2.folder = None;
+        let mut c3 = ConnectionConfig::postgres("Beta", "h", 5432, "d", "u", "p3");
+        c3.folder = Some("Prod".to_string());
+        let mut c4 = ConnectionConfig::postgres("Gamma", "h", 5432, "d", "u", "p4");
+        c4.folder = Some("Dev".to_string());
+        let mut c5 = ConnectionConfig::postgres("Aaron", "h", 5432, "d", "u", "p5");
+        c5.folder = Some("Dev".to_string());
+
+        for c in [&c1, &c2, &c3, &c4, &c5] {
+            store.save_connection(c).unwrap();
+        }
+
+        let lazy = store.list_connections_lazy().unwrap();
+        assert_eq!(spy.get_calls.load(Ordering::SeqCst), 0);
+        let names: Vec<&str> = lazy.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha", "Zebra", "Aaron", "Gamma", "Beta"]);
+        // Passwords remain redacted in lazy load
+        assert!(lazy.iter().all(|c| c.db_password().is_none()));
+    }
+
+    #[test]
+    fn save_connection_upsert_clears_removed_secrets_and_hydrates_all_targets() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+
+        // Upsert & clearing password + ssh secret deletes stored secrets
+        let mut pg = ConnectionConfig::postgres("PG", "h", 5432, "d", "u", "initial-pw");
+        pg.ssh_tunnel = Some(SshTunnelConfig::password("b", 22, "ops", "ssh-pw"));
+        store.save_connection(&pg).unwrap();
+        assert_eq!(
+            store
+                .secrets
+                .get_secret(&db_secret_account(pg.id))
+                .unwrap()
+                .as_deref(),
+            Some("initial-pw")
+        );
+        assert_eq!(
+            store
+                .secrets
+                .get_secret(&ssh_secret_account(pg.id))
+                .unwrap()
+                .as_deref(),
+            Some("ssh-pw")
+        );
+
+        pg.name = "PG Updated".to_string();
+        if let ConnectionTarget::Postgres {
+            ref mut password, ..
+        } = pg.target
+        {
+            password.clear();
+        }
+        pg.ssh_tunnel = Some(SshTunnelConfig {
+            host: "b".into(),
+            port: 22,
+            username: "ops".into(),
+            auth: SshAuth::Agent,
+        });
+        store.save_connection(&pg).unwrap();
+        assert_eq!(
+            store.secrets.get_secret(&db_secret_account(pg.id)).unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .secrets
+                .get_secret(&ssh_secret_account(pg.id))
+                .unwrap(),
+            None
+        );
+
+        let loaded = store.list_connections().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "PG Updated");
+        assert_eq!(loaded[0].db_password(), None);
+
+        // Test hydrate_connection_secrets across LibSql, Snowflake, BigQuery, Sqlite, DuckDb, and SshAuth::{Password, Agent}
+        let libsql = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "Turso".into(),
+            folder: None,
+            target: ConnectionTarget::LibSql {
+                url: "libsql://db.turso.io".into(),
+                auth_token: "turso-tok".into(),
+            },
+            ssh_tunnel: Some(SshTunnelConfig::password("b", 22, "u", "tun-pw")),
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Development,
+        };
+        let snowflake = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "Snow".into(),
+            folder: None,
+            target: ConnectionTarget::Snowflake {
+                account_url: "https://acct.snowflakecomputing.com".into(),
+                warehouse: "WH".into(),
+                database: "DB".into(),
+                schema: "PUBLIC".into(),
+                token: "sf-tok".into(),
+            },
+            ssh_tunnel: Some(SshTunnelConfig {
+                host: "b".into(),
+                port: 22,
+                username: "u".into(),
+                auth: SshAuth::Agent,
+            }),
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Staging,
+        };
+        let bigquery = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "BQ".into(),
+            folder: None,
+            target: ConnectionTarget::BigQuery {
+                project_id: "proj".into(),
+                dataset: "ds".into(),
+                token: "bq-tok".into(),
+            },
+            ssh_tunnel: None,
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Staging,
+        };
+        let sqlite = ConnectionConfig::sqlite_file("Local SQLite", "/tmp/x.db");
+        let duckdb = ConnectionConfig::duckdb_memory("Local Duck");
+
+        for c in [&libsql, &snowflake, &bigquery, &sqlite, &duckdb] {
+            store.save_connection(c).unwrap();
+        }
+        // Also ensure SshAuth::Agent branch runs even if an ssh secret exists in store
+        store
+            .secrets
+            .set_secret(&ssh_secret_account(snowflake.id), "ignored-for-agent")
+            .unwrap();
+
+        let all = store.list_connections().unwrap();
+        let find = |id: Uuid| all.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(find(libsql.id).db_password(), Some("turso-tok"));
+        assert_eq!(find(libsql.id).ssh_secret(), Some("tun-pw"));
+        assert_eq!(find(snowflake.id).db_password(), Some("sf-tok"));
+        assert_eq!(find(snowflake.id).ssh_secret(), None);
+        assert_eq!(find(bigquery.id).db_password(), Some("bq-tok"));
+        assert_eq!(find(sqlite.id).db_password(), None);
+        assert_eq!(find(duckdb.id).db_password(), None);
+    }
+
+    #[test]
+    fn delete_connection_cascades_to_history_consoles_secrets_and_metadata_cache() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let mut cfg = ConnectionConfig::postgres("ToDelete", "h", 5432, "d", "u", "pw");
+        cfg.ssh_tunnel = Some(SshTunnelConfig::password("b", 22, "ops", "sshpw"));
+        store.save_connection(&cfg).unwrap();
+
+        let other = ConnectionConfig::sqlite_file("Keeper", "/tmp/k.db");
+        store.save_connection(&other).unwrap();
+
+        store
+            .record_history(&NewHistoryEntry {
+                connection_id: cfg.id,
+                connection_name: cfg.name.clone(),
+                engine: EngineKind::Postgres,
+                sql: "SELECT 1;".into(),
+                elapsed_ms: 2,
+                row_count: Some(1),
+                succeeded: true,
+                error_message: None,
+            })
+            .unwrap();
+        store
+            .save_console(&SavedConsole {
+                id: Uuid::new_v4(),
+                connection_id: cfg.id,
+                title: "tab.sql".into(),
+                sql: "SELECT 1;".into(),
+                file_path: None,
+                position: 0,
+                is_active: true,
+            })
+            .unwrap();
+        let meta = CachedConnectionMetadata {
+            databases: vec!["d".into()],
+            active_database: Some("d".into()),
+            schemas_by_db: HashMap::new(),
+            active_schema: Some("public".into()),
+        };
+        store.save_connection_metadata_cache(cfg.id, &meta).unwrap();
+        store
+            .save_connection_metadata_cache(other.id, &meta)
+            .unwrap();
+
+        store.delete_connection(cfg.id).unwrap();
+
+        assert_eq!(store.list_connections().unwrap().len(), 1);
+        assert!(
+            store
+                .list_history(Some(cfg.id), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.list_consoles(Some(cfg.id)).unwrap().is_empty());
+        assert_eq!(
+            store
+                .secrets
+                .get_secret(&db_secret_account(cfg.id))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .secrets
+                .get_secret(&ssh_secret_account(cfg.id))
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .load_connection_metadata_cache(cfg.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_connection_metadata_summary(cfg.id)
+                .unwrap()
+                .is_none()
+        );
+        // Other connection's metadata cache must remain intact
+        assert!(
+            store
+                .load_connection_metadata_cache(other.id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn list_history_covers_all_filter_combinations_limit_errors_and_clear_all() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+
+        store
+            .record_history(&NewHistoryEntry {
+                connection_id: conn_a,
+                connection_name: "Alpha DB".into(),
+                engine: EngineKind::Postgres,
+                sql: "SELECT * FROM invoices;".into(),
+                elapsed_ms: 15,
+                row_count: Some(42),
+                succeeded: true,
+                error_message: None,
+            })
+            .unwrap();
+        store
+            .record_history(&NewHistoryEntry {
+                connection_id: conn_b,
+                connection_name: "Beta Warehouse".into(),
+                engine: EngineKind::ClickHouse,
+                sql: "SELECT * FROM bad_table;".into(),
+                elapsed_ms: 3,
+                row_count: None,
+                succeeded: false,
+                error_message: Some("Table bad_table does not exist".into()),
+            })
+            .unwrap();
+        store
+            .record_history(&NewHistoryEntry {
+                connection_id: conn_b,
+                connection_name: "Beta Warehouse".into(),
+                engine: EngineKind::ClickHouse,
+                sql: "SELECT 1;".into(),
+                elapsed_ms: 1,
+                row_count: Some(1),
+                succeeded: true,
+                error_message: None,
+            })
+            .unwrap();
+
+        // (None, None) with whitespace search treated as None
+        let all = store.list_history(None, Some("   "), 10).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(!all[1].succeeded);
+        assert_eq!(
+            all[1].error_message.as_deref(),
+            Some("Table bad_table does not exist")
+        );
+        assert_eq!(all[1].row_count, None);
+
+        // Limit cap
+        let capped = store.list_history(None, None, 2).unwrap();
+        assert_eq!(capped.len(), 2);
+
+        // (None, Some(search)) matching SQL and connection_name
+        let by_sql = store.list_history(None, Some("invoices"), 10).unwrap();
+        assert_eq!(by_sql.len(), 1);
+        assert_eq!(by_sql[0].connection_id, conn_a);
+
+        let by_name = store.list_history(None, Some("Beta"), 10).unwrap();
+        assert_eq!(by_name.len(), 2);
+
+        // (Some(conn), Some(search))
+        let scoped = store
+            .list_history(Some(conn_b), Some("bad_table"), 10)
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert!(!scoped[0].succeeded);
+
+        // clear_history removes everything across all connections
+        store.clear_history().unwrap();
+        assert!(store.list_history(None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_consoles_all_file_path_and_replace_shrinking() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+
+        let c1 = SavedConsole {
+            id: Uuid::new_v4(),
+            connection_id: conn_a,
+            title: "script.sql".into(),
+            sql: "SELECT 1;".into(),
+            file_path: Some(PathBuf::from("/tmp/script.sql")),
+            position: 0,
+            is_active: true,
+        };
+        let c2 = SavedConsole {
+            id: Uuid::new_v4(),
+            connection_id: conn_a,
+            title: "extra.sql".into(),
+            sql: "SELECT 2;".into(),
+            file_path: None,
+            position: 1,
+            is_active: false,
+        };
+        let cb = SavedConsole {
+            id: Uuid::new_v4(),
+            connection_id: conn_b,
+            title: "b.sql".into(),
+            sql: "SELECT 3;".into(),
+            file_path: Some(PathBuf::from("/tmp/b.sql")),
+            position: 0,
+            is_active: true,
+        };
+
+        store
+            .replace_consoles_for_connection(conn_a, &[c1.clone(), c2])
+            .unwrap();
+        store.save_console(&cb).unwrap();
+
+        // list_consoles(None) returns all consoles across connections
+        let all = store.list_consoles(None).unwrap();
+        assert_eq!(all.len(), 3);
+        let found_c1 = all.iter().find(|c| c.id == c1.id).unwrap();
+        assert_eq!(found_c1.file_path, Some(PathBuf::from("/tmp/script.sql")));
+
+        // Shrink conn_a consoles to 1, then clear to 0
+        store
+            .replace_consoles_for_connection(conn_a, std::slice::from_ref(&c1))
+            .unwrap();
+        assert_eq!(store.list_consoles(Some(conn_a)).unwrap().len(), 1);
+
+        store.replace_consoles_for_connection(conn_a, &[]).unwrap();
+        assert!(store.list_consoles(Some(conn_a)).unwrap().is_empty());
+        // conn_b untouched
+        assert_eq!(store.list_consoles(Some(conn_b)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn metadata_cache_miss_and_upsert() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let conn_id = Uuid::new_v4();
+
+        assert!(
+            store
+                .load_connection_metadata_cache(conn_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .load_connection_metadata_summary(conn_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let v1 = CachedConnectionMetadata {
+            databases: vec!["db1".into()],
+            active_database: Some("db1".into()),
+            schemas_by_db: HashMap::new(),
+            active_schema: Some("s1".into()),
+        };
+        store.save_connection_metadata_cache(conn_id, &v1).unwrap();
+
+        let v2 = CachedConnectionMetadata {
+            databases: vec!["db1".into(), "db2".into()],
+            active_database: Some("db2".into()),
+            schemas_by_db: HashMap::new(),
+            active_schema: Some("s2".into()),
+        };
+        store.save_connection_metadata_cache(conn_id, &v2).unwrap();
+
+        let loaded = store
+            .load_connection_metadata_cache(conn_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.databases, vec!["db1", "db2"]);
+        assert_eq!(loaded.active_database.as_deref(), Some("db2"));
+        assert_eq!(loaded.active_schema.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn engine_str_roundtrips_all_twelve_engines() {
+        let all = [
+            EngineKind::Sqlite,
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+            EngineKind::Oracle,
+            EngineKind::LibSql,
+            EngineKind::MsSql,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Redis,
+            EngineKind::MongoDb,
+        ];
+        for engine in all {
+            let s = engine_to_str(engine);
+            assert_eq!(engine_from_str(s), engine);
+        }
+        assert_eq!(engine_from_str("unknown_engine"), EngineKind::Sqlite);
     }
 }

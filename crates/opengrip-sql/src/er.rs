@@ -583,4 +583,257 @@ mod tests {
         let routed_svg = diagram.to_routed_svg();
         assert!(routed_svg.contains("<polyline"));
     }
+
+    fn mk_table(schema: &str, name: &str, col_count: usize, fks: Vec<ForeignKeyInfo>) -> TableInfo {
+        let columns = (0..col_count)
+            .map(|i| ColumnInfo {
+                name: if i == 0 {
+                    "id".to_string()
+                } else {
+                    format!("col_{i}")
+                },
+                data_type: if i == 1 {
+                    "".to_string()
+                } else {
+                    "VARCHAR(255)".to_string()
+                },
+                nullable: i > 0,
+                is_primary_key: i == 0,
+                default_value: None,
+                comment: None,
+            })
+            .collect();
+        TableInfo {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            kind: TableKind::Table,
+            columns,
+            foreign_keys: fks,
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn handles_empty_schemas_and_clamping_and_multirow_grid_sorting() {
+        // Empty schemas
+        let empty = ErDiagram::from_schemas(&[]);
+        assert!(empty.nodes.is_empty());
+        assert!(empty.edges.is_empty());
+        assert_eq!(empty.to_mermaid(), "erDiagram\n");
+        assert!(empty.to_svg().contains("width=\"640\""));
+        let empty_layout = empty.compute_layered_layout();
+        assert_eq!(empty_layout.canvas_width, 600.0);
+        assert_eq!(empty_layout.canvas_height, 400.0);
+
+        // >3 tables for multi-row grid, 0-col and >14-col clamping, FK-count sorting
+        let schemas = vec![SchemaInfo {
+            name: "main".into(),
+            tables: vec![
+                mk_table(
+                    "main",
+                    "z_child",
+                    20, // >14 cols clamped
+                    vec![ForeignKeyInfo {
+                        column: "col_1".into(),
+                        target_schema: "main".into(),
+                        target_table: "a_root".into(),
+                        target_column: "id".into(),
+                    }],
+                ),
+                mk_table("main", "b_empty", 0, vec![]), // 0 cols clamped to 1 row
+                mk_table("main", "a_root", 3, vec![]),
+                mk_table("main", "c_mid", 2, vec![]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        let diagram = ErDiagram::from_schemas(&schemas);
+        // Sorted by FK count ascending, then name: a_root (0), b_empty (0), c_mid (0), z_child (1)
+        let names: Vec<&str> = diagram
+            .nodes
+            .iter()
+            .map(|n| n.table.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a_root", "b_empty", "c_mid", "z_child"]);
+        // z_child is index 3 -> row 1 (y > row 0 y)
+        assert!(diagram.nodes[3].y > diagram.nodes[0].y);
+        // 0-col clamped to 1: 42 + 1*20 + 12 = 74
+        assert_eq!(diagram.nodes[1].height, 74.0);
+        // 20-col clamped to 14: 42 + 14*20 + 12 = 334
+        assert_eq!(diagram.nodes[3].height, 334.0);
+        // Empty data type sanitized to "any" in mermaid
+        assert!(diagram.to_mermaid().contains("any col_1"));
+    }
+
+    #[test]
+    fn handles_self_fk_cycles_deep_chains_cross_schema_dangling_and_xml_escaping() {
+        // 7-deep chain (t0 <- t1 <- ... <- t6), plus self-FK, 2-cycle (cyc_a <-> cyc_b),
+        // cross-schema FK, dangling FK, and XML special characters in names/types.
+        let mut tables = Vec::new();
+        for i in 0..7 {
+            let fks = if i == 0 {
+                vec![]
+            } else {
+                vec![ForeignKeyInfo {
+                    column: "col_1".into(),
+                    target_schema: "public".into(),
+                    target_table: format!("t{}", i - 1),
+                    target_column: "id".into(),
+                }]
+            };
+            tables.push(mk_table("public", &format!("t{i}"), 2, fks));
+        }
+
+        // Self-FK table with special chars for XML & Mermaid escaping
+        tables.push(TableInfo {
+            schema: "public".into(),
+            name: "emp<a&b>\"x".into(),
+            kind: TableKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    data_type: "INT".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "mgr&id".into(),
+                    data_type: "INT<1>".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+            ],
+            foreign_keys: vec![
+                ForeignKeyInfo {
+                    column: "mgr&id".into(),
+                    target_schema: "public".into(),
+                    target_table: "emp<a&b>\"x".into(),
+                    target_column: "id".into(),
+                },
+                ForeignKeyInfo {
+                    column: "mgr&id".into(),
+                    target_schema: "other".into(),
+                    target_table: "ghost_table".into(),
+                    target_column: "id".into(),
+                },
+            ],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        });
+
+        // 2-cycle across schemas (also exercises both orthogonal routing directions)
+        let schemas = vec![
+            SchemaInfo {
+                name: "public".into(),
+                tables: tables.into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+            SchemaInfo {
+                name: "billing".into(),
+                tables: vec![
+                    mk_table(
+                        "billing",
+                        "cyc_a",
+                        2,
+                        vec![ForeignKeyInfo {
+                            column: "col_1".into(),
+                            target_schema: "billing".into(),
+                            target_table: "cyc_b".into(),
+                            target_column: "id".into(),
+                        }],
+                    ),
+                    mk_table(
+                        "billing",
+                        "cyc_b",
+                        2,
+                        vec![ForeignKeyInfo {
+                            column: "col_1".into(),
+                            target_schema: "billing".into(),
+                            target_table: "cyc_a".into(),
+                            target_column: "id".into(),
+                        }],
+                    ),
+                    mk_table(
+                        "billing",
+                        "invoices",
+                        2,
+                        vec![ForeignKeyInfo {
+                            column: "col_1".into(),
+                            target_schema: "public".into(),
+                            target_table: "t0".into(),
+                            target_column: "id".into(),
+                        }],
+                    ),
+                ]
+                .into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+        ];
+
+        let diagram = ErDiagram::from_schemas(&schemas);
+        assert!(diagram.edges.iter().any(|e| e.to_table == "public.t0"));
+        assert!(
+            diagram
+                .edges
+                .iter()
+                .any(|e| e.to_table == "other.ghost_table")
+        );
+
+        let svg = diagram.to_svg();
+        assert!(svg.contains("emp&lt;a&amp;b&gt;&quot;x"));
+        assert!(svg.contains("mgr&amp;id"));
+        assert!(svg.contains("int&lt;1&gt;"));
+
+        let mermaid = diagram.to_mermaid();
+        assert!(mermaid.contains("emp_a_b__x"));
+
+        let layout = diagram.compute_layered_layout();
+        // 7-deep chain hits 5-layer cap
+        assert!(layout.nodes.iter().all(|n| n.layer <= 5));
+        assert!(layout.nodes.iter().any(|n| n.layer == 5));
+        // Layout invariants: finite non-negative coords within canvas, 4 finite points per edge
+        for n in &layout.nodes {
+            assert!(n.x.is_finite() && n.x >= 0.0);
+            assert!(n.y.is_finite() && n.y >= 0.0);
+            assert!(n.x + n.width <= layout.canvas_width);
+            assert!(n.y + n.height <= layout.canvas_height);
+        }
+        // Dangling FK to ghost_table is skipped in routed edges
+        assert!(
+            !layout
+                .edges
+                .iter()
+                .any(|e| e.to_table == "other.ghost_table")
+        );
+        for e in &layout.edges {
+            assert_eq!(e.points.len(), 4);
+            for (px, py) in &e.points {
+                assert!(px.is_finite() && py.is_finite());
+            }
+        }
+        // Both routing directions exercised (t1->t0 goes right-to-left fx >= tx+tw; self-FK / cyc same-layer goes fx < tx+tw)
+        let has_rtl = layout.edges.iter().any(|e| e.points[0].0 > e.points[3].0);
+        let has_ltr = layout
+            .edges
+            .iter()
+            .any(|e| e.points[0].0 != e.points[3].0 && e.points[0].0 > 0.0);
+        assert!(has_rtl && has_ltr);
+
+        let routed_svg = diagram.to_routed_svg();
+        assert!(routed_svg.starts_with("<svg"));
+        assert!(routed_svg.contains("<polyline"));
+    }
 }

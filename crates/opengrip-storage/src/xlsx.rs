@@ -138,7 +138,6 @@ fn xml_unescape(s: &str) -> String {
             }
             rest = &rest[end + 1..];
         } else {
-            out.push_str(rest);
             break;
         }
     }
@@ -433,9 +432,14 @@ fn inflate_raw(input: &[u8]) -> Result<Vec<u8>> {
         let btype = reader.read_bits(2)?;
         match btype {
             0 => {
-                let len = reader.read_u16_aligned()? as usize;
-                let _nlen = reader.read_u16_aligned()?;
-                for _ in 0..len {
+                let len = reader.read_u16_aligned()?;
+                let nlen = reader.read_u16_aligned()?;
+                if len ^ nlen != 0xFFFF {
+                    return Err(anyhow!(
+                        "Invalid stored deflate block length complement ({len} vs {nlen})"
+                    ));
+                }
+                for _ in 0..len as usize {
                     out.push(reader.read_bits(8)? as u8);
                 }
             }
@@ -834,5 +838,608 @@ mod tests {
         assert_eq!(parsed.rows.len(), 2);
         assert_eq!(parsed.rows[0], vec!["1", "Café & <Tea>", "12.5", "true"]);
         assert_eq!(parsed.rows[1], vec!["2", "", "0", "false"]);
+    }
+
+    // ---- Pure-Rust RFC 1951 test bitstream helpers ----
+
+    struct TestBitWriter {
+        bytes: Vec<u8>,
+        bit_buf: u32,
+        bit_count: u8,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_buf: 0,
+                bit_count: 0,
+            }
+        }
+
+        fn write_bits(&mut self, val: u32, n: u8) {
+            if n == 0 {
+                return;
+            }
+            self.bit_buf |= (val & ((1u32 << n) - 1)) << self.bit_count;
+            self.bit_count += n;
+            while self.bit_count >= 8 {
+                self.bytes.push((self.bit_buf & 0xFF) as u8);
+                self.bit_buf >>= 8;
+                self.bit_count -= 8;
+            }
+        }
+
+        fn write_huffman(&mut self, code: u32, len: u8) {
+            for i in (0..len).rev() {
+                self.write_bits((code >> i) & 1, 1);
+            }
+        }
+
+        fn align_byte(&mut self) {
+            if self.bit_count > 0 {
+                self.bytes.push((self.bit_buf & 0xFF) as u8);
+                self.bit_buf = 0;
+                self.bit_count = 0;
+            }
+        }
+
+        fn write_u16_le(&mut self, v: u16) {
+            self.align_byte();
+            self.bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.align_byte();
+            self.bytes
+        }
+    }
+
+    fn canonical_codes(lengths: &[u8]) -> Vec<(u32, u8)> {
+        let mut bl_count = [0u32; 16];
+        for &l in lengths {
+            if l > 0 {
+                bl_count[l as usize] += 1;
+            }
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + bl_count[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        lengths
+            .iter()
+            .map(|&l| {
+                if l == 0 {
+                    (0, 0)
+                } else {
+                    let c = next_code[l as usize];
+                    next_code[l as usize] += 1;
+                    (c, l)
+                }
+            })
+            .collect()
+    }
+
+    fn fixed_lit_codes() -> Vec<(u32, u8)> {
+        let mut lens = vec![0u8; 288];
+        for b in &mut lens[0..144] {
+            *b = 8;
+        }
+        for b in &mut lens[144..256] {
+            *b = 9;
+        }
+        for b in &mut lens[256..280] {
+            *b = 7;
+        }
+        for b in &mut lens[280..288] {
+            *b = 8;
+        }
+        canonical_codes(&lens)
+    }
+
+    fn deflate_fixed_literals(data: &[u8]) -> Vec<u8> {
+        let codes = fixed_lit_codes();
+        let mut w = TestBitWriter::new();
+        w.write_bits(1, 1); // bfinal
+        w.write_bits(1, 2); // btype = 1 (fixed)
+        for &b in data {
+            let (c, l) = codes[b as usize];
+            w.write_huffman(c, l);
+        }
+        let (eob_c, eob_l) = codes[256];
+        w.write_huffman(eob_c, eob_l);
+        w.finish()
+    }
+
+    fn build_zip_with_methods(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut central_dir = Vec::new();
+
+        for &(name, raw_data, method) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(raw_data);
+            let uncomp_size = raw_data.len() as u32;
+            let payload: Vec<u8> = match method {
+                8 => deflate_fixed_literals(raw_data),
+                _ => raw_data.to_vec(),
+            };
+            let comp_size = payload.len() as u32;
+            let local_offset = buf.len() as u32;
+
+            buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&method.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&comp_size.to_le_bytes());
+            buf.extend_from_slice(&uncomp_size.to_le_bytes());
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(&payload);
+
+            central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&method.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&crc.to_le_bytes());
+            central_dir.extend_from_slice(&comp_size.to_le_bytes());
+            central_dir.extend_from_slice(&uncomp_size.to_le_bytes());
+            central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&local_offset.to_le_bytes());
+            central_dir.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = buf.len() as u32;
+        let cd_size = central_dir.len() as u32;
+        let count = entries.len() as u16;
+        buf.extend_from_slice(&central_dir);
+
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    }
+
+    fn write_dynamic_block_abc(w: &mut TestBitWriter, bfinal: u32) {
+        const CL_ORDER: [usize; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+        // Build a complete dynamic Huffman block exercising RLE symbols 16, 17, and 18.
+        // hlit = 258 (0..=257): 'A'(65)..='D'(68) len=3, 256(EOB) len=2, 257(len=3) len=2
+        // hdist = 2 (0..=1): dist 0 (d=1) len=1, dist 1 (d=2) len=1
+        let mut cl_lens = [0u8; 19];
+        cl_lens[1] = 3;
+        cl_lens[2] = 3;
+        cl_lens[3] = 3;
+        cl_lens[16] = 3;
+        cl_lens[17] = 2;
+        cl_lens[18] = 2;
+        let cl_codes = canonical_codes(&cl_lens);
+
+        let mut lit_lens = vec![0u8; 258];
+        for l in &mut lit_lens[65..=68] {
+            *l = 3;
+        }
+        lit_lens[256] = 2;
+        lit_lens[257] = 2;
+        let lit_codes = canonical_codes(&lit_lens);
+        let dist_codes = canonical_codes(&[1u8, 1u8]);
+
+        w.write_bits(bfinal, 1);
+        w.write_bits(2, 2); // btype = 2 (dynamic)
+        w.write_bits(258 - 257, 5); // hlit
+        w.write_bits(2 - 1, 5); // hdist
+        w.write_bits(19 - 4, 4); // hclen = 19
+        for &sym in &CL_ORDER {
+            w.write_bits(cl_lens[sym] as u32, 3);
+        }
+
+        // Encode 258 lit_lens + 2 dist_lens = 260 lengths using 18, 3, 16, 17, 2, 1:
+        // 0..65 -> 65 zeros via sym 18 (65 - 11 = 54)
+        w.write_huffman(cl_codes[18].0, cl_codes[18].1);
+        w.write_bits(54, 7);
+        // 65 -> len 3
+        w.write_huffman(cl_codes[3].0, cl_codes[3].1);
+        // 66..69 -> repeat prev (3) x 3 via sym 16 (3 - 3 = 0)
+        w.write_huffman(cl_codes[16].0, cl_codes[16].1);
+        w.write_bits(0, 2);
+        // 69..75 -> 6 zeros via sym 17 (6 - 3 = 3)
+        w.write_huffman(cl_codes[17].0, cl_codes[17].1);
+        w.write_bits(3, 3);
+        // 75..213 -> 138 zeros via sym 18 (138 - 11 = 127)
+        w.write_huffman(cl_codes[18].0, cl_codes[18].1);
+        w.write_bits(127, 7);
+        // 213..256 -> 43 zeros via sym 18 (43 - 11 = 32)
+        w.write_huffman(cl_codes[18].0, cl_codes[18].1);
+        w.write_bits(32, 7);
+        // 256, 257 -> len 2, len 2
+        w.write_huffman(cl_codes[2].0, cl_codes[2].1);
+        w.write_huffman(cl_codes[2].0, cl_codes[2].1);
+        // dist 0, 1 -> len 1, len 1
+        w.write_huffman(cl_codes[1].0, cl_codes[1].1);
+        w.write_huffman(cl_codes[1].0, cl_codes[1].1);
+
+        // Payload: 'A','B','C','D', then back-ref (len=3, dist=2) => "ABCDCDC"
+        for &b in b"ABCD" {
+            let (c, l) = lit_codes[b as usize];
+            w.write_huffman(c, l);
+        }
+        w.write_huffman(lit_codes[257].0, lit_codes[257].1); // length 3
+        w.write_huffman(dist_codes[1].0, dist_codes[1].1); // dist 2
+        w.write_huffman(lit_codes[256].0, lit_codes[256].1); // EOB
+    }
+
+    #[test]
+    fn inflate_raw_btype0_stored_and_nlen_mismatch() {
+        // Valid stored block
+        let mut w = TestBitWriter::new();
+        w.write_bits(1, 1); // bfinal
+        w.write_bits(0, 2); // btype = 0
+        w.write_u16_le(5);
+        w.write_u16_le(!5u16);
+        let mut bytes = w.finish();
+        bytes.extend_from_slice(b"Hello");
+        assert_eq!(inflate_raw(&bytes).unwrap(), b"Hello");
+
+        // Mismatched len/nlen error
+        let mut bad = TestBitWriter::new();
+        bad.write_bits(1, 1);
+        bad.write_bits(0, 2);
+        bad.write_u16_le(5);
+        bad.write_u16_le(0x1234); // invalid complement
+        let mut bad_bytes = bad.finish();
+        bad_bytes.extend_from_slice(b"Hello");
+        let err = inflate_raw(&bad_bytes).unwrap_err();
+        assert!(err.to_string().contains("length complement"));
+    }
+
+    #[test]
+    fn inflate_raw_btype1_fixed_huffman_and_overlapping_lz77_rle() {
+        let lit_codes = fixed_lit_codes();
+        let dist_codes = canonical_codes(&[5u8; 32]);
+
+        // Emit 'A', then overlapping copy (length=39, dist=1) -> "A".repeat(40)
+        // Plus "ABC", then overlapping copy (length=57, dist=3) -> "ABC".repeat(20)
+        // Plus UTF-8 bytes >= 144 (9-bit fixed codes) and distance with extra bits (dist=5)
+        let mut w = TestBitWriter::new();
+        w.write_bits(1, 1);
+        w.write_bits(1, 2); // btype = 1
+        // 'A'
+        w.write_huffman(lit_codes[b'A' as usize].0, lit_codes[b'A' as usize].1);
+        // length 39 = sym 273 (index 16, base 35, 3 extra bits = 4), dist 1 = sym 0 (0 extra bits)
+        w.write_huffman(lit_codes[273].0, lit_codes[273].1);
+        w.write_bits(4, 3);
+        w.write_huffman(dist_codes[0].0, dist_codes[0].1);
+
+        // "ABC"
+        for &b in b"ABC" {
+            w.write_huffman(lit_codes[b as usize].0, lit_codes[b as usize].1);
+        }
+        // length 57 = sym 275 (index 18, base 51, 3 extra bits = 6), dist 3 = sym 2 (0 extra bits)
+        w.write_huffman(lit_codes[275].0, lit_codes[275].1);
+        w.write_bits(6, 3);
+        w.write_huffman(dist_codes[2].0, dist_codes[2].1);
+
+        // Literal byte >= 144 (0xC3, 0xA9 = 'é')
+        w.write_huffman(lit_codes[0xC3].0, lit_codes[0xC3].1);
+        w.write_huffman(lit_codes[0xA9].0, lit_codes[0xA9].1);
+
+        // Back-ref with extra distance bits: dist=6 (sym 4 = base 5, 1 extra bit = 1), len=3 (sym 257)
+        // Last 6 bytes are "BCABé" (wait: "BC" + "AB" + 0xC3 + 0xA9 -> 6 bytes back is 'B', len 3 => "BCA")
+        w.write_huffman(lit_codes[257].0, lit_codes[257].1);
+        w.write_huffman(dist_codes[4].0, dist_codes[4].1);
+        w.write_bits(1, 1);
+
+        // EOB
+        w.write_huffman(lit_codes[256].0, lit_codes[256].1);
+
+        let out = inflate_raw(&w.finish()).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[b'A'; 40]);
+        for _ in 0..20 {
+            expected.extend_from_slice(b"ABC");
+        }
+        expected.extend_from_slice(&[0xC3, 0xA9]);
+        // 6 bytes back from end of expected: len-6..len-3
+        let start = expected.len() - 6;
+        let tail = expected[start..start + 3].to_vec();
+        expected.extend_from_slice(&tail);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn inflate_raw_btype2_dynamic_huffman_with_rle_16_17_18_and_multiblock() {
+        // Standalone dynamic block
+        let mut w = TestBitWriter::new();
+        write_dynamic_block_abc(&mut w, 1);
+        assert_eq!(inflate_raw(&w.finish()).unwrap(), b"ABCDCDC");
+
+        // Multi-block stream: stored (bfinal=0) + fixed (bfinal=0) + dynamic (bfinal=1)
+        let lit_codes = fixed_lit_codes();
+        let mut m = TestBitWriter::new();
+        // Block 1: stored "Hello, "
+        m.write_bits(0, 1);
+        m.write_bits(0, 2);
+        m.write_u16_le(7);
+        m.write_u16_le(!7u16);
+        m.bytes.extend_from_slice(b"Hello, ");
+        // Block 2: fixed "World-"
+        m.write_bits(0, 1);
+        m.write_bits(1, 2);
+        for &b in b"World-" {
+            m.write_huffman(lit_codes[b as usize].0, lit_codes[b as usize].1);
+        }
+        m.write_huffman(lit_codes[256].0, lit_codes[256].1);
+        // Block 3: dynamic "ABCDCDC"
+        write_dynamic_block_abc(&mut m, 1);
+
+        assert_eq!(inflate_raw(&m.finish()).unwrap(), b"Hello, World-ABCDCDC");
+    }
+
+    #[test]
+    fn inflate_raw_and_huffman_malformed_errors() {
+        // BitReader::read_bits(0)
+        let mut br = BitReader::new(&[]);
+        assert_eq!(br.read_bits(0).unwrap(), 0);
+
+        // Truncated EOF
+        assert!(inflate_raw(&[]).is_err());
+
+        // btype = 3 reserved/invalid
+        let mut w3 = TestBitWriter::new();
+        w3.write_bits(1, 1);
+        w3.write_bits(3, 2);
+        assert!(inflate_raw(&w3.finish()).is_err());
+
+        // Invalid distance > output len
+        let lit_codes = fixed_lit_codes();
+        let dist_codes = canonical_codes(&[5u8; 32]);
+        let mut wd = TestBitWriter::new();
+        wd.write_bits(1, 1);
+        wd.write_bits(1, 2);
+        wd.write_huffman(lit_codes[b'X' as usize].0, lit_codes[b'X' as usize].1);
+        wd.write_huffman(lit_codes[257].0, lit_codes[257].1); // len 3
+        wd.write_huffman(dist_codes[3].0, dist_codes[3].1); // dist 4 > output len 1
+        assert!(inflate_raw(&wd.finish()).is_err());
+
+        // Invalid length symbol (286)
+        let mut wl = TestBitWriter::new();
+        wl.write_bits(1, 1);
+        wl.write_bits(1, 2);
+        wl.write_huffman(lit_codes[286].0, lit_codes[286].1);
+        assert!(inflate_raw(&wl.finish()).is_err());
+
+        // Invalid distance symbol (30)
+        let mut wds = TestBitWriter::new();
+        wds.write_bits(1, 1);
+        wds.write_bits(1, 2);
+        wds.write_huffman(lit_codes[b'X' as usize].0, lit_codes[b'X' as usize].1);
+        wds.write_huffman(lit_codes[257].0, lit_codes[257].1);
+        wds.write_huffman(dist_codes[30].0, dist_codes[30].1);
+        assert!(inflate_raw(&wds.finish()).is_err());
+
+        // Repeat code 16 with no previous length in dynamic block
+        let mut wr = TestBitWriter::new();
+        wr.write_bits(1, 1);
+        wr.write_bits(2, 2); // dynamic
+        wr.write_bits(0, 5); // hlit = 257
+        wr.write_bits(0, 5); // hdist = 1
+        wr.write_bits(0, 4); // hclen = 4 -> CL_ORDER[0..4] = [16, 17, 18, 0]
+        wr.write_bits(1, 3); // cl_lens[16] = 1 -> code 0
+        wr.write_bits(0, 3);
+        wr.write_bits(0, 3);
+        wr.write_bits(0, 3);
+        wr.write_bits(0, 1); // emit sym 16 immediately with empty all_lens
+        assert!(inflate_raw(&wr.finish()).is_err());
+
+        // HuffmanTree invalid code length >= 16
+        assert!(HuffmanTree::from_lengths(&[16]).is_err());
+
+        // HuffmanTree::decode invalid code (all 1s on an empty tree)
+        let empty_tree = HuffmanTree::from_lengths(&[0, 0]).unwrap();
+        let mut br_ones = BitReader::new(&[0xFF, 0xFF, 0xFF]);
+        assert!(empty_tree.decode(&mut br_ones).is_err());
+    }
+
+    #[test]
+    fn parse_xlsx_bytes_handles_deflate_shared_strings_sparse_cells_wide_cols_and_sheet2_fallback()
+    {
+        let shared_strings_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t>ColA</t></si>
+  <si><r><t>Rich </t></r><r><t xml:space="preserve">Text</t></r></si>
+  <si><t>A&#38;B &#x26; &#X41; &quot;q&quot; &apos;s&apos; &unknown; &amp; &lt;&gt;</t></si>
+  <si><t>ColD</t></si>
+</sst>"#;
+
+        // Only xl/worksheets/sheet2.xml (no sheet1.xml) to exercise fallback discovery,
+        // Deflate-compressed (method 8), sparse refs (A1..D1), self-closing <c r="B2"/>,
+        // shared string OOB index, booleans t="b", and wide columns Z/AA/AAA.
+        let sheet2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1">
+    <c r="A1" t="s"><v>0</v></c>
+    <c r="B1" t="inlineStr"><is><t>ColB</t></is></c>
+    <c r="C1" t="inlineStr"><is><t>ColC</t></is></c>
+    <c r="D1" t="s"><v>3</v></c>
+  </row>
+  <row r="2">
+    <c r="A2" t="s"><v>1</v></c>
+    <c r="B2"/>
+    <c r="C2" t="s"><v>999</v></c>
+    <c r="D2" t="b"><v>1</v></c>
+  </row>
+  <row r="3">
+    <c r="A3" t="s"><v>2</v></c>
+    <c r="D3" t="b"><v>0</v></c>
+  </row>
+</sheetData></worksheet>"#;
+
+        let zip = build_zip_with_methods(&[
+            ("xl/sharedStrings.xml", shared_strings_xml.as_bytes(), 8),
+            ("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes(), 8),
+        ]);
+
+        let parsed = parse_xlsx_bytes(&zip).unwrap();
+        assert_eq!(parsed.source_format, "Excel (.xlsx)");
+        assert_eq!(parsed.headers, vec!["ColA", "ColB", "ColC", "ColD"]);
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0], vec!["Rich Text", "", "", "true"]);
+        assert_eq!(
+            parsed.rows[1],
+            vec!["A&B & A \"q\" 's' &unknown; & <>", "", "", "false"]
+        );
+
+        // Wide columns > 26: Z (25), AA (26), AAA (702)
+        let wide_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet><sheetData>
+  <row r="1">
+    <c r="A1" t="inlineStr"><is><t>first</t></is></c>
+    <c r="Z1" t="inlineStr"><is><t>colZ</t></is></c>
+    <c r="AA1" t="inlineStr"><is><t>colAA</t></is></c>
+    <c r="AAA1" t="inlineStr"><is><t>colAAA</t></is></c>
+  </row>
+  <row r="2">
+    <c r="AAA2"><v>702</v></c>
+  </row>
+</sheetData></worksheet>"#;
+        let wide_zip =
+            build_zip_with_methods(&[("xl/worksheets/sheet1.xml", wide_xml.as_bytes(), 8)]);
+        let wide = parse_xlsx_bytes(&wide_zip).unwrap();
+        assert_eq!(wide.headers.len(), 703);
+        assert_eq!(wide.headers[0], "first");
+        assert_eq!(wide.headers[25], "colZ");
+        assert_eq!(wide.headers[26], "colAA");
+        assert_eq!(wide.headers[702], "colAAA");
+        assert_eq!(wide.rows[0].len(), 703);
+        assert_eq!(wide.rows[0][702], "702");
+    }
+
+    #[test]
+    fn crc32_col_letters_xml_escape_unescape_and_sheet_sanitization() {
+        // IEEE 802.3 CRC-32 standard check vector
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        // col_index_to_letters <-> col_letters_to_index for 0..1000
+        assert_eq!(col_index_to_letters(0), "A");
+        assert_eq!(col_index_to_letters(25), "Z");
+        assert_eq!(col_index_to_letters(26), "AA");
+        assert_eq!(col_index_to_letters(701), "ZZ");
+        assert_eq!(col_index_to_letters(702), "AAA");
+        for i in 0..1000 {
+            let letters = col_index_to_letters(i);
+            assert_eq!(col_letters_to_index(&letters), i);
+        }
+
+        // xml_escape strips illegal control chars (\x00, \x01, \x1F) and preserves \t \n \r
+        let escaped = xml_escape("a\x00b\x01c\x1Fd\te\nf\rg&<>\"'");
+        assert_eq!(escaped, "abcd\te\nf\rg&amp;&lt;&gt;&quot;&apos;");
+        assert_eq!(xml_unescape(&escaped), "abcd\te\nf\rg&<>\"'");
+        assert_eq!(
+            xml_unescape("dangling & without semi"),
+            "dangling & without semi"
+        );
+        assert_eq!(xml_unescape("&#38;&#x26;&#X42;&custom;"), "&&B&custom;");
+
+        // Sheet-name sanitization & non-finite Float handling
+        let qr = QueryResult {
+            columns: vec![ColumnMeta {
+                name: "val".into(),
+                type_name: "FLOAT".into(),
+                nullable: Some(true),
+            }],
+            rows: vec![
+                vec![CellValue::Float(f64::NAN)],
+                vec![CellValue::Float(f64::INFINITY)],
+            ],
+            rows_affected: None,
+            elapsed_ms: 0,
+            truncated: false,
+            messages: vec![],
+        };
+
+        // Long sheet name with illegal chars -> stripped & truncated to 31 chars
+        let bytes1 = write_xlsx_bytes("A:B\\C/D?E*F[G]H_123456789012345678901234567890", &qr);
+        let entries1 = extract_zip_entries(&bytes1).unwrap();
+        let wb1 = String::from_utf8_lossy(&entries1["xl/workbook.xml"]);
+        assert!(wb1.contains("name=\"ABCDEFGH_1234567890123456789012\""));
+        let parsed1 = parse_xlsx_bytes(&bytes1).unwrap();
+        assert_eq!(parsed1.rows[0][0], "NaN");
+        assert_eq!(parsed1.rows[1][0], "inf");
+
+        // Blank / only-illegal chars -> falls back to "Results"
+        let bytes2 = write_xlsx_bytes(":\\/?*[]", &qr);
+        let entries2 = extract_zip_entries(&bytes2).unwrap();
+        let wb2 = String::from_utf8_lossy(&entries2["xl/workbook.xml"]);
+        assert!(wb2.contains("name=\"Results\""));
+    }
+
+    #[test]
+    fn write_and_parse_xlsx_file_and_corrupt_zip_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("report.xlsx");
+        let qr = QueryResult {
+            columns: vec![ColumnMeta {
+                name: "n".into(),
+                type_name: "INT".into(),
+                nullable: Some(false),
+            }],
+            rows: vec![vec![CellValue::Int(7)]],
+            rows_affected: None,
+            elapsed_ms: 0,
+            truncated: false,
+            messages: vec![],
+        };
+        write_xlsx_file(&path, "Summary", &qr).unwrap();
+        let parsed = parse_xlsx_file(&path).unwrap();
+        assert_eq!(parsed.headers, vec!["n"]);
+        assert_eq!(parsed.rows, vec![vec!["7"]]);
+
+        // Corrupt / non-ZIP bytes
+        assert!(parse_xlsx_bytes(b"not a zip at all").is_err());
+
+        // Truncated ZIP
+        let valid = write_xlsx_bytes("S", &qr);
+        assert!(parse_xlsx_bytes(&valid[..20]).is_err());
+
+        // Unsupported compression method (99)
+        let unsup_zip = build_zip_with_methods(&[("xl/worksheets/sheet1.xml", b"data", 99)]);
+        let err = parse_xlsx_bytes(&unsup_zip).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unsupported ZIP compression method")
+        );
+
+        // Missing worksheet XML
+        let no_sheet = build_zip_with_methods(&[("[Content_Types].xml", b"<Types/>", 0)]);
+        let err = parse_xlsx_bytes(&no_sheet).unwrap_err();
+        assert!(err.to_string().contains("No worksheet XML"));
+
+        // Empty worksheet XML
+        let empty_sheet = build_zip_with_methods(&[(
+            "xl/worksheets/sheet1.xml",
+            b"<worksheet><sheetData></sheetData></worksheet>",
+            0,
+        )]);
+        let err = parse_xlsx_bytes(&empty_sheet).unwrap_err();
+        assert!(err.to_string().contains("Excel worksheet is empty"));
     }
 }

@@ -37,6 +37,7 @@ security-framework = "3"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sqlparser = "0.59"
+tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util"] }
 futures-util = "0.3"

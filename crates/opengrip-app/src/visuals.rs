@@ -225,3 +225,97 @@ fn render_plan_node(
 
     wrapper.into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate gpui_kit as gpui;
+
+    use super::render_explain_plan;
+    use opengrip_core::EngineKind;
+    use opengrip_sql::{PlanNode, QueryPlan};
+
+    #[gpui::test]
+    fn render_explain_plan_builds_elements_with_and_without_bottlenecks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        let complex_plan = QueryPlan {
+            engine: EngineKind::Postgres,
+            sql: "SELECT * FROM orders JOIN users ON orders.user_id = users.id".to_string(),
+            raw_text: "Hash Join".to_string(),
+            total_time_ms: Some(42.5),
+            roots: vec![PlanNode {
+                node_type: "Hash Join".to_string(),
+                relation: None,
+                startup_cost: Some(1.0),
+                total_cost: Some(120.5),
+                plan_rows: Some(100.0),
+                actual_rows: Some(95.0),
+                actual_time_ms: Some(42.5),
+                shared_hit_blocks: Some(12),
+                shared_read_blocks: Some(3),
+                detail: Some("Hash Cond: (orders.user_id = users.id)".to_string()),
+                is_bottleneck: false,
+                children: vec![
+                    PlanNode {
+                        node_type: "Seq Scan".to_string(),
+                        relation: Some("orders".to_string()),
+                        startup_cost: None,
+                        total_cost: None,
+                        plan_rows: None,
+                        actual_rows: Some(5000.0),
+                        actual_time_ms: None,
+                        shared_hit_blocks: None,
+                        shared_read_blocks: None,
+                        detail: None,
+                        is_bottleneck: true,
+                        children: vec![],
+                    },
+                    PlanNode {
+                        node_type: "Index Scan".to_string(),
+                        relation: Some("users".to_string()),
+                        startup_cost: None,
+                        total_cost: None,
+                        plan_rows: Some(10.0),
+                        actual_rows: None,
+                        actual_time_ms: None,
+                        shared_hit_blocks: None,
+                        shared_read_blocks: None,
+                        detail: None,
+                        is_bottleneck: false,
+                        children: vec![],
+                    },
+                ],
+            }],
+        };
+
+        let clean_plan = QueryPlan {
+            engine: EngineKind::Sqlite,
+            sql: "SELECT 1".to_string(),
+            raw_text: "SEARCH items".to_string(),
+            total_time_ms: None,
+            roots: vec![PlanNode {
+                node_type: "SEARCH".to_string(),
+                relation: Some("items".to_string()),
+                startup_cost: None,
+                total_cost: None,
+                plan_rows: None,
+                actual_rows: None,
+                actual_time_ms: None,
+                shared_hit_blocks: None,
+                shared_read_blocks: None,
+                detail: None,
+                is_bottleneck: false,
+                children: vec![],
+            }],
+        };
+
+        cx.update(|cx| {
+            let _el1 = render_explain_plan(&complex_plan, cx);
+            let _el2 = render_explain_plan(&clean_plan, cx);
+        });
+    }
+}

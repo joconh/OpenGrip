@@ -927,7 +927,46 @@ impl OpenGripWorkspace {
             tracing::warn!("Falling back to in-memory WorkspaceStore: {err}");
             WorkspaceStore::open_in_memory().expect("In-memory workspace store must open")
         }));
+        let scripts_dir = store
+            .get_setting(SCRIPTS_DIR_SETTING_KEY)
+            .ok()
+            .flatten()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| {
+                default_scripts_dir().unwrap_or_else(|_| PathBuf::from("/tmp/opengrip-scripts"))
+            });
+        Self::init_with_store(store, scripts_dir, startup_paths, true, true, window, cx)
+    }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        store: Arc<WorkspaceStore>,
+        scripts_dir: PathBuf,
+        auto_connect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::init_with_store(
+            store,
+            scripts_dir,
+            Vec::new(),
+            auto_connect,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    fn init_with_store(
+        store: Arc<WorkspaceStore>,
+        scripts_dir: PathBuf,
+        startup_paths: Vec<PathBuf>,
+        auto_connect: bool,
+        load_disk_extras: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme_preset = store
             .get_setting(THEME_SETTING_KEY)
             .ok()
@@ -1097,17 +1136,11 @@ impl OpenGripWorkspace {
             .ok()
             .flatten()
             .unwrap_or_default();
-        let custom_themes = load_custom_themes();
-
-        let scripts_dir = store
-            .get_setting(SCRIPTS_DIR_SETTING_KEY)
-            .ok()
-            .flatten()
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| {
-                default_scripts_dir().unwrap_or_else(|_| PathBuf::from("/tmp/opengrip-scripts"))
-            });
+        let custom_themes = if load_disk_extras {
+            load_custom_themes()
+        } else {
+            Vec::new()
+        };
         let saved_scripts = list_scripts(&scripts_dir).unwrap_or_default();
 
         let demo_config = ConnectionConfig::demo_sqlite();
@@ -1250,8 +1283,16 @@ impl OpenGripWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("Result name"));
         let git_commit_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
-        let git_repo_status = git_status(&scripts_dir);
-        let loaded_plugins = load_plugins(&default_plugins_dir());
+        let git_repo_status = if load_disk_extras {
+            git_status(&scripts_dir)
+        } else {
+            GitRepoStatus::default()
+        };
+        let loaded_plugins = if load_disk_extras {
+            load_plugins(&default_plugins_dir())
+        } else {
+            Vec::new()
+        };
         let ddl_add_col_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
         let ddl_add_col_type = cx.new(|cx| {
@@ -1765,7 +1806,16 @@ impl OpenGripWorkspace {
                 },
             ],
             show_dump_modal: false,
-            dump_tools: detect_native_dump_tools(),
+            dump_tools: if load_disk_extras {
+                detect_native_dump_tools()
+            } else {
+                NativeDumpTools {
+                    pg_dump: false,
+                    pg_restore: false,
+                    mysqldump: false,
+                    sqlite3: false,
+                }
+            },
             dump_status: None,
             is_dumping: false,
             show_import_wizard_modal: false,
@@ -1856,38 +1906,40 @@ impl OpenGripWorkspace {
             workspace.persist_consoles_for_connection(demo_id, cx);
         }
 
-        let initial_conn_id = last_active_connection_id
-            .filter(|id| {
-                workspace
-                    .connections
-                    .iter()
-                    .any(|c| c.config.id == *id && (!c.is_demo || show_demo_connection))
-            })
-            .or_else(|| {
-                if !show_demo_connection {
+        if auto_connect {
+            let initial_conn_id = last_active_connection_id
+                .filter(|id| {
                     workspace
                         .connections
                         .iter()
-                        .find(|c| !c.is_demo)
-                        .map(|c| c.config.id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(demo_id);
+                        .any(|c| c.config.id == *id && (!c.is_demo || show_demo_connection))
+                })
+                .or_else(|| {
+                    if !show_demo_connection {
+                        workspace
+                            .connections
+                            .iter()
+                            .find(|c| !c.is_demo)
+                            .map(|c| c.config.id)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(demo_id);
 
-        if initial_conn_id != demo_id {
-            workspace.switch_connection(initial_conn_id, window, cx);
-            for path in &startup_paths {
-                workspace.open_external_path(path, window, cx);
-            }
-        } else {
-            workspace.refresh_schema(cx);
-            if startup_paths.is_empty() {
-                workspace.run_active_tab_smart(cx);
-            } else {
+            if initial_conn_id != demo_id {
+                workspace.switch_connection(initial_conn_id, window, cx);
                 for path in &startup_paths {
                     workspace.open_external_path(path, window, cx);
+                }
+            } else {
+                workspace.refresh_schema(cx);
+                if startup_paths.is_empty() {
+                    workspace.run_active_tab_smart(cx);
+                } else {
+                    for path in &startup_paths {
+                        workspace.open_external_path(path, window, cx);
+                    }
                 }
             }
         }
@@ -2667,5 +2719,630 @@ mod schema_cache_tests {
         // Clearing must not fall back to the stale copy on disk.
         entry.clear_schema_cache();
         assert!(entry.schema_cache(&store).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod workspace_unit_tests {
+    use super::{
+        ConnFolderNode, ConnectFormEngine, SettingsCategory, UiIcon, parse_console_number,
+    };
+    use std::collections::HashSet;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn conn_folder_node_counts_nested_connections_recursively() {
+        let mut root = ConnFolderNode::default();
+        assert_eq!(root.total_connections(), 0);
+        root.connection_indices.push(0);
+
+        let mut cloud = ConnFolderNode::default();
+        cloud.connection_indices.extend([1, 2]);
+
+        let mut aws = ConnFolderNode::default();
+        aws.connection_indices.push(3);
+
+        let mut prod = ConnFolderNode::default();
+        prod.connection_indices.extend([4, 5]);
+
+        aws.subfolders.insert("Prod".to_string(), prod);
+        cloud.subfolders.insert("AWS".to_string(), aws);
+        cloud
+            .subfolders
+            .insert("Empty".to_string(), ConnFolderNode::default());
+        root.subfolders.insert("Cloud".to_string(), cloud);
+
+        assert_eq!(
+            root.subfolders["Cloud"].subfolders["Empty"].total_connections(),
+            0
+        );
+        assert_eq!(
+            root.subfolders["Cloud"].subfolders["AWS"].total_connections(),
+            3
+        );
+        assert_eq!(root.subfolders["Cloud"].total_connections(), 5);
+        assert_eq!(root.total_connections(), 6);
+    }
+
+    #[test]
+    fn parse_console_number_validates_prefix_suffix_and_digits() {
+        assert_eq!(parse_console_number("console-1.sql"), Some(1));
+        assert_eq!(parse_console_number("console-42.sql"), Some(42));
+        assert_eq!(parse_console_number("console-0.sql"), Some(0));
+        assert_eq!(parse_console_number("console-.sql"), None);
+        assert_eq!(parse_console_number("console-abc.sql"), None);
+        assert_eq!(parse_console_number("console-1-copy.sql"), None);
+        assert_eq!(parse_console_number("query-1.sql"), None);
+        assert_eq!(parse_console_number("console-1.txt"), None);
+        assert_eq!(parse_console_number(""), None);
+    }
+
+    #[test]
+    fn connect_form_engine_round_trips_all_12_engines_with_unique_labels() {
+        assert_eq!(ConnectFormEngine::ALL.len(), 12);
+        let mut labels = HashSet::new();
+        let mut kinds = Vec::new();
+        for &eng in ConnectFormEngine::ALL {
+            let label = eng.label();
+            assert!(!label.is_empty());
+            assert!(labels.insert(label), "duplicate label: {label}");
+            let kind = eng.to_engine_kind();
+            assert!(!kinds.contains(&kind), "duplicate EngineKind: {kind:?}");
+            kinds.push(kind);
+            assert_eq!(ConnectFormEngine::from_engine_kind(kind), eng);
+        }
+    }
+
+    #[test]
+    fn settings_category_metadata_is_complete_and_distinct() {
+        assert_eq!(SettingsCategory::ALL.len(), 5);
+        let mut labels = HashSet::new();
+        let mut subtitles = HashSet::new();
+        for &cat in SettingsCategory::ALL {
+            assert!(!cat.label().is_empty());
+            assert!(!cat.subtitle().is_empty());
+            assert!(labels.insert(cat.label()));
+            assert!(subtitles.insert(cat.subtitle()));
+        }
+        assert_eq!(SettingsCategory::Appearance.icon(), UiIcon::DockBottom);
+        assert_eq!(SettingsCategory::EditorData.icon(), UiIcon::SqlFile);
+        assert_eq!(SettingsCategory::Security.icon(), UiIcon::DatabaseExplorer);
+        assert_eq!(SettingsCategory::AiAssistant.icon(), UiIcon::AiSpark);
+        assert_eq!(SettingsCategory::PluginsUpdates.icon(), UiIcon::Transfer);
+    }
+}
+
+#[cfg(test)]
+mod headless_workspace_tests {
+    extern crate gpui_kit as gpui;
+
+    use super::{
+        COMPACT_ROWS_KEY, ConnectFormEngine, ConnectionEntry, EDITOR_FONT_SIZE_KEY,
+        GRID_FONT_SIZE_KEY, NativeDialogKind, OpenGripWorkspace, THEME_SETTING_KEY,
+        WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY,
+    };
+    use crate::themes::ThemePreset;
+    use gpui_kit::component::Theme;
+    use gpui_kit::{Entity, px, size};
+    use opengrip_core::{CellValue, ConnectionConfig, EnvironmentTag};
+    use opengrip_storage::WorkspaceStore;
+    use std::cell::OnceCell;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    fn setup_workspace(
+        cx: &mut gpui::TestAppContext,
+        auto_connect: bool,
+    ) -> (
+        Entity<OpenGripWorkspace>,
+        &mut gpui::VisualTestContext,
+        Arc<WorkspaceStore>,
+        tempfile::TempDir,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let store = Arc::new(WorkspaceStore::open_in_memory().expect("in-memory store"));
+        let tmp = tempfile::tempdir().expect("temp scripts dir");
+        let store_clone = Arc::clone(&store);
+        let dir_path = tmp.path().to_path_buf();
+        let (view, vcx) = cx.add_window_view(move |window, cx| {
+            OpenGripWorkspace::new_for_test(store_clone, dir_path, auto_connect, window, cx)
+        });
+        (view, vcx, store, tmp)
+    }
+
+    fn wait_until(
+        cx: &mut gpui::VisualTestContext,
+        timeout: Duration,
+        mut predicate: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            cx.run_until_parked();
+            if predicate(cx) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for async workspace condition"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[gpui::test]
+    fn tab_lifecycle_and_split_editor(cx: &mut gpui::TestAppContext) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        // Starts with 1 demo console tab ("console-1.sql")
+        let initial_tab_id = view.read_with(cx, |ws, _| {
+            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.tabs[0].title, "console-1.sql");
+            ws.tabs[0].id
+        });
+
+        // new_console_tab -> console-2.sql
+        let tab2_id = view.update_in(cx, |ws, window, cx| {
+            ws.new_console_tab(window, cx);
+            assert_eq!(ws.tabs.len(), 2);
+            assert_eq!(ws.active_tab_idx, 1);
+            assert_eq!(ws.active_tab().title, "console-2.sql");
+            ws.active_tab().id
+        });
+
+        // open_sql_in_new_tab
+        let custom_id = view.update_in(cx, |ws, window, cx| {
+            ws.open_sql_in_new_tab("report.sql", "SELECT 42;", window, cx);
+            assert_eq!(ws.tabs.len(), 3);
+            assert_eq!(ws.active_tab().title, "report.sql");
+            assert_eq!(
+                ws.active_tab().editor_state.read(cx).value().as_ref(),
+                "SELECT 42;"
+            );
+            ws.active_tab().id
+        });
+
+        // duplicate_tab
+        let dup_id = view.update_in(cx, |ws, window, cx| {
+            ws.duplicate_tab(custom_id, window, cx);
+            assert_eq!(ws.tabs.len(), 4);
+            assert_eq!(ws.active_tab().title, "report-copy.sql");
+            assert_eq!(
+                ws.active_tab().editor_state.read(cx).value().as_ref(),
+                "SELECT 42;"
+            );
+            ws.active_tab().id
+        });
+
+        // select_tab back to tab 0
+        view.update_in(cx, |ws, window, cx| {
+            ws.select_tab(0, window, cx);
+            assert_eq!(ws.active_tab().id, initial_tab_id);
+        });
+
+        // toggle_split_editor opens split with another tab, toggling again closes it
+        view.update_in(cx, |ws, window, cx| {
+            assert!(ws.split_editor_tab_id.is_none());
+            ws.toggle_split_editor(window, cx);
+            assert_eq!(ws.split_editor_tab_id, Some(tab2_id));
+            ws.toggle_split_editor(window, cx);
+            assert!(ws.split_editor_tab_id.is_none());
+        });
+
+        // close_tabs_to_right from custom_id closes dup_id
+        view.update_in(cx, |ws, _window, cx| {
+            ws.close_tabs_to_right(custom_id, cx);
+            assert_eq!(ws.tabs.len(), 3);
+            assert!(!ws.tabs.iter().any(|t| t.id == dup_id));
+        });
+
+        // close_tab closes tab2_id
+        view.update_in(cx, |ws, _window, cx| {
+            let idx = ws.tab_idx_by_id(tab2_id).unwrap();
+            ws.close_tab(idx, cx);
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(!ws.tabs.iter().any(|t| t.id == tab2_id));
+        });
+
+        // close_other_tabs keeps only custom_id
+        view.update_in(cx, |ws, _window, cx| {
+            ws.close_other_tabs(custom_id, cx);
+            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.active_tab().id, custom_id);
+        });
+
+        // Closing the last remaining tab is prevented
+        view.update_in(cx, |ws, _window, cx| {
+            ws.close_tab(0, cx);
+            assert_eq!(ws.tabs.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn chrome_modals_palette_fonts_compact_rows_and_themes(cx: &mut gpui::TestAppContext) {
+        let (view, cx, store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        // Palette open -> filter -> close
+        view.update_in(cx, |ws, window, cx| {
+            assert!(!ws.has_open_modal());
+            ws.open_palette(window, cx);
+            assert!(ws.show_palette);
+            assert!(ws.has_open_modal());
+            let all_count = ws.palette_items.len();
+            assert!(all_count > 0);
+
+            ws.palette_input.update(cx, |inp, cx| {
+                inp.set_value("theme", window, cx);
+            });
+            ws.refresh_palette_items(cx);
+            assert!(!ws.palette_items.is_empty());
+            assert!(ws.palette_items.len() <= all_count);
+
+            ws.close_palette(window, cx);
+            assert!(!ws.show_palette);
+            assert!(!ws.has_open_modal());
+        });
+
+        // active_dialog_kind priority ladder & close_all_modals
+        view.update_in(cx, |ws, _window, _cx| {
+            ws.show_manage_schemas_modal = true;
+            assert_eq!(
+                ws.active_dialog_kind(),
+                Some(NativeDialogKind::ManageSchemas)
+            );
+            ws.show_about_modal = true;
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::About));
+            ws.show_settings_modal = true;
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Settings));
+            ws.show_connect_modal = true;
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Connect));
+            ws.show_params_modal = true;
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Params));
+            ws.show_prod_confirm_modal = true;
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::ProdConfirm));
+            ws.confirm_delete_connection = Some(Uuid::new_v4());
+            assert_eq!(
+                ws.active_dialog_kind(),
+                Some(NativeDialogKind::DeleteConnectionConfirm)
+            );
+            assert!(ws.has_open_modal());
+
+            ws.close_all_modals();
+            assert_eq!(ws.active_dialog_kind(), None);
+            assert!(!ws.has_open_modal());
+        });
+
+        // Font sizes (clamped + persisted + propagated across multiple tabs) and compact_rows
+        view.update_in(cx, |ws, window, cx| {
+            ws.new_console_tab(window, cx);
+            assert_eq!(ws.tabs.len(), 2);
+
+            ws.set_editor_font_size(4.0, cx);
+            assert_eq!(ws.editor_font_size, 10.0);
+            assert_eq!(Theme::global(cx).mono_font_size, px(10.0));
+            ws.set_editor_font_size(40.0, cx);
+            assert_eq!(ws.editor_font_size, 22.0);
+            assert_eq!(
+                store.get_setting(EDITOR_FONT_SIZE_KEY).unwrap().as_deref(),
+                Some("22")
+            );
+
+            ws.set_grid_font_size(6.0, cx);
+            assert_eq!(ws.grid_font_size, 10.0);
+            ws.set_grid_font_size(30.0, cx);
+            assert_eq!(ws.grid_font_size, 20.0);
+            assert_eq!(
+                store.get_setting(GRID_FONT_SIZE_KEY).unwrap().as_deref(),
+                Some("20")
+            );
+
+            let initial_compact = ws.compact_rows;
+            ws.toggle_compact_rows(cx);
+            assert_eq!(ws.compact_rows, !initial_compact);
+            assert_eq!(
+                store.get_setting(COMPACT_ROWS_KEY).unwrap().as_deref(),
+                Some(if ws.compact_rows { "true" } else { "false" })
+            );
+
+            // persist_window_size clamping
+            ws.persist_window_size(size(px(300.), px(9999.)));
+            assert_eq!(
+                store.get_setting(WINDOW_WIDTH_KEY).unwrap().as_deref(),
+                Some("960")
+            );
+            assert_eq!(
+                store.get_setting(WINDOW_HEIGHT_KEY).unwrap().as_deref(),
+                Some("1600")
+            );
+        });
+
+        // apply_theme_preset & toggle_theme
+        view.update_in(cx, |ws, window, cx| {
+            ws.apply_theme_preset(ThemePreset::OpenGripLight, window, cx);
+            assert_eq!(ws.theme_preset, ThemePreset::OpenGripLight);
+            assert_eq!(
+                store.get_setting(THEME_SETTING_KEY).unwrap().as_deref(),
+                Some(ThemePreset::OpenGripLight.id())
+            );
+
+            let expected_next = ws.theme_preset.next();
+            ws.toggle_theme(window, cx);
+            assert_eq!(ws.theme_preset, expected_next);
+        });
+    }
+
+    #[gpui::test]
+    fn safety_guards_trigger_prod_confirm_and_param_modals(cx: &mut gpui::TestAppContext) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        // Mark active Demo SQLite connection as Production to test PROD write guard
+        view.update_in(cx, |ws, _window, cx| {
+            ws.connections[0].config.environment = EnvironmentTag::Production;
+            ws.execute_statements_in_active_tab(vec!["DELETE FROM users".to_string()], cx);
+            assert!(ws.show_prod_confirm_modal);
+            assert_eq!(ws.prod_confirm_statements, vec!["DELETE FROM users"]);
+            assert!(!ws.prod_confirm_warnings.is_empty());
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::ProdConfirm));
+        });
+
+        // Switch back to Development and run a parameterized query -> triggers :param modal
+        view.update_in(cx, |ws, _window, cx| {
+            ws.close_all_modals();
+            ws.connections[0].config.environment = EnvironmentTag::Development;
+            ws.execute_statements_in_active_tab(
+                vec!["SELECT * FROM users WHERE role = :role AND id > :min_id".to_string()],
+                cx,
+            );
+            assert!(ws.show_params_modal);
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Params));
+            assert_eq!(ws.pending_param_statements.len(), 1);
+            assert!(
+                ws.status_notice
+                    .as_deref()
+                    .is_some_and(|s| s.contains("role") && s.contains("min_id"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn connections_folders_and_bidirectional_url_sync(cx: &mut gpui::TestAppContext) {
+        let (view, cx, store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        let demo_id = view.read_with(cx, |ws, _| ws.connections[0].config.id);
+
+        // Add two saved connections in nested folders + an empty folder
+        let mut c1 = ConnectionConfig::sqlite_file("Orders DB", "/tmp/orders.sqlite");
+        c1.folder = Some("Cloud/AWS".to_string());
+        let c1_id = c1.id;
+        let mut c2 = ConnectionConfig::sqlite_file("Billing DB", "/tmp/billing.sqlite");
+        c2.folder = Some("Cloud/AWS/Prod".to_string());
+        let c2_id = c2.id;
+
+        store.save_connection(&c1).unwrap();
+        store.save_connection(&c2).unwrap();
+
+        view.update_in(cx, |ws, window, cx| {
+            ws.connection_folders.push("Analytics/Empty".to_string());
+            for cfg in [c1.clone(), c2.clone()] {
+                ws.connections.push(ConnectionEntry {
+                    config: cfg,
+                    driver: None,
+                    is_demo: false,
+                    auto_commit: true,
+                    in_transaction: false,
+                    uncommitted_changes: 0,
+                    cached_databases: Vec::new(),
+                    cached_active_database: None,
+                    schema_cache: OnceCell::new(),
+                    cached_active_schema: None,
+                });
+            }
+
+            // all_connection_folders expands ancestor prefixes
+            let folders = ws.all_connection_folders();
+            assert_eq!(
+                folders,
+                vec![
+                    "Analytics",
+                    "Analytics/Empty",
+                    "Cloud",
+                    "Cloud/AWS",
+                    "Cloud/AWS/Prod",
+                ]
+            );
+
+            // duplicate_connection_folder copies subtree and connections
+            let count_before = ws.connections.len();
+            ws.duplicate_connection_folder("Cloud/AWS", Some("Cloud"), cx);
+            assert_eq!(ws.connections.len(), count_before + 2);
+            let folders_after_dup = ws.all_connection_folders();
+            assert!(folders_after_dup.contains(&"Cloud/AWS (Copy)".to_string()));
+            assert!(folders_after_dup.contains(&"Cloud/AWS (Copy)/Prod".to_string()));
+
+            // delete_connection_folder removes folder and reparents contained connections to parent ("Cloud")
+            ws.delete_connection_folder("Cloud/AWS", cx);
+            assert_eq!(
+                ws.connection_by_id(c1_id).unwrap().config.folder.as_deref(),
+                Some("Cloud")
+            );
+            assert_eq!(
+                ws.connection_by_id(c2_id).unwrap().config.folder.as_deref(),
+                Some("Cloud")
+            );
+
+            // delete_saved_connection protects Demo SQLite but removes regular saved connections
+            let len_before_del = ws.connections.len();
+            ws.delete_saved_connection(demo_id, window, cx);
+            assert_eq!(ws.connections.len(), len_before_del);
+            assert!(ws.connection_by_id(demo_id).is_some());
+
+            ws.delete_saved_connection(c1_id, window, cx);
+            assert_eq!(ws.connections.len(), len_before_del - 1);
+            assert!(ws.connection_by_id(c1_id).is_none());
+        });
+
+        // Bidirectional URL <-> structured fields sync
+        view.update_in(cx, |ws, window, cx| {
+            ws.connect_engine = ConnectFormEngine::Postgres;
+            ws.connect_url_show_secret = false;
+
+            // Structured fields -> redacted URL
+            ws.connect_host_input
+                .update(cx, |i, cx| i.set_value("db.internal", window, cx));
+            ws.connect_port_input
+                .update(cx, |i, cx| i.set_value("5433", window, cx));
+            ws.connect_db_input
+                .update(cx, |i, cx| i.set_value("warehouse", window, cx));
+            ws.connect_user_input
+                .update(cx, |i, cx| i.set_value("analyst", window, cx));
+            ws.connect_password_input
+                .update(cx, |i, cx| i.set_value("topsecret", window, cx));
+            ws.sync_url_from_structured_fields(window, cx);
+            assert_eq!(
+                ws.connect_uri_input.read(cx).value().as_ref(),
+                "postgres://analyst@db.internal:5433/warehouse"
+            );
+
+            // URL with embedded secret -> parses into structured fields & redacts URL
+            ws.connect_uri_input.update(cx, |i, cx| {
+                i.set_value("postgres://admin:newpass@prod.db:5439/app", window, cx);
+            });
+            ws.sync_structured_fields_from_url(window, cx);
+            assert_eq!(ws.connect_host_input.read(cx).value().as_ref(), "prod.db");
+            assert_eq!(ws.connect_port_input.read(cx).value().as_ref(), "5439");
+            assert_eq!(ws.connect_db_input.read(cx).value().as_ref(), "app");
+            assert_eq!(ws.connect_user_input.read(cx).value().as_ref(), "admin");
+            assert_eq!(
+                ws.connect_password_input.read(cx).value().as_ref(),
+                "newpass"
+            );
+            assert_eq!(
+                ws.connect_uri_input.read(cx).value().as_ref(),
+                "postgres://admin@prod.db:5439/app"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn demo_sqlite_end_to_end_query_edit_commit_and_discard(cx: &mut gpui::TestAppContext) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        // 1. Load schema from built-in Demo SQLite
+        view.update_in(cx, |ws, _window, cx| {
+            ws.refresh_schema(cx);
+        });
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |ws, _| !ws.is_loading_schema && !ws.schemas.is_empty())
+        });
+
+        let users_table = view.read_with(cx, |ws, _| {
+            ws.schemas
+                .iter()
+                .flat_map(|s| s.tables.iter())
+                .find(|t| t.name == "users")
+                .cloned()
+                .expect("Demo SQLite must contain users table")
+        });
+
+        // 2. Preview `users` table (creates editable TableViewer tab with ChangeSet)
+        view.update_in(cx, |ws, window, cx| {
+            ws.preview_table(&users_table, window, cx);
+        });
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |ws, _| {
+                !ws.active_tab().is_running && ws.active_tab().active_result().is_some()
+            })
+        });
+
+        // Inspect loaded result rows and locate `role` column
+        let (role_col_idx, original_row_count) = view.read_with(cx, |ws, _| {
+            let tab = ws.active_tab();
+            let res = tab.active_result().expect("users result loaded");
+            assert!(!res.rows.is_empty(), "users table must have demo rows");
+            assert!(
+                tab.changeset.is_some(),
+                "TableViewer must have editable ChangeSet"
+            );
+            let col_idx = res
+                .columns
+                .iter()
+                .position(|c| c.name == "role")
+                .expect("users table has role column");
+            (col_idx, res.rows.len())
+        });
+
+        // 3. Stage a cell edit in ChangeSet for row 0, column `role`
+        view.update_in(cx, |ws, window, cx| {
+            ws.active_tab_mut().selected_cell = Some((0, role_col_idx));
+            ws.stage_direct_typed_cell_value(
+                CellValue::Text(Arc::from("principal-architect")),
+                window,
+                cx,
+            );
+            assert_eq!(ws.active_tab().pending_edits_count(), 1);
+        });
+
+        // 4. Commit pending edits to live Demo SQLite
+        view.update_in(cx, |ws, window, cx| {
+            ws.commit_pending_edits(window, cx);
+        });
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |ws, _| {
+                !ws.is_committing
+                    && !ws.active_tab().is_running
+                    && ws.active_tab().pending_edits_count() == 0
+                    && ws.active_tab().active_result().is_some_and(|r| {
+                        r.rows[0][role_col_idx].display_text() == "principal-architect"
+                    })
+            })
+        });
+
+        // 5. Re-query in a fresh SQL console tab to verify persistence in SQLite
+        view.update_in(cx, |ws, window, cx| {
+            ws.open_sql_in_new_tab(
+                "verify.sql",
+                "SELECT role FROM users WHERE role = 'principal-architect';",
+                window,
+                cx,
+            );
+            ws.run_active_tab_smart(cx);
+        });
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |ws, _| {
+                !ws.active_tab().is_running && ws.active_tab().active_result().is_some()
+            })
+        });
+        view.read_with(cx, |ws, _| {
+            let res = ws.active_tab().active_result().unwrap();
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.rows[0][0].display_text(), "principal-architect");
+        });
+
+        // 6. Switch back to TableViewer tab, stage a row delete, then discard/revert
+        view.update_in(cx, |ws, window, cx| {
+            let tv_idx = ws
+                .tabs
+                .iter()
+                .position(|t| t.table_info.as_ref().is_some_and(|ti| ti.name == "users"))
+                .expect("users TableViewer tab");
+            ws.select_tab(tv_idx, window, cx);
+            ws.active_tab_mut().selected_cell = Some((0, 0));
+            ws.toggle_delete_selected_row(cx);
+            assert_eq!(ws.active_tab().pending_edits_count(), 1);
+
+            ws.discard_pending_edits(window, cx);
+            assert_eq!(ws.active_tab().pending_edits_count(), 0);
+            assert_eq!(
+                ws.active_tab().active_result().unwrap().rows.len(),
+                original_row_count
+            );
+        });
     }
 }

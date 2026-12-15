@@ -1433,4 +1433,46 @@ mod tests {
             "serial sequence missing: {seqs:?}"
         );
     }
+
+    #[test]
+    fn postgres_offline_helpers_quote_raw_bytes_and_rustls() {
+        assert_eq!(quote_pg_ident("orders"), "\"orders\"");
+        assert_eq!(quote_pg_ident("a\"b"), "\"a\"\"b\"");
+
+        assert!(<RawPgBytes as FromSql>::accepts(&Type::INT4));
+        assert!(<RawPgBytes as FromSql>::accepts(&Type::JSONB));
+        let raw = <RawPgBytes as FromSql>::from_sql(&Type::BYTEA, b"abc").unwrap();
+        assert_eq!(raw.0, b"abc");
+
+        assert!(build_rustls_connector().is_ok());
+
+        let ok_rows: Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> = Ok(Vec::new());
+        assert!(ok_rows.or_warn("test").is_empty());
+    }
+
+    #[tokio::test]
+    async fn postgres_connect_wrong_target_and_or_warn_err() {
+        let wrong = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            PostgresDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        // Produce a real tokio_postgres::Error offline (empty host config fails immediately)
+        let pg_err = tokio_postgres::Config::new()
+            .connect(NoTls)
+            .await
+            .err()
+            .expect("empty host config must error");
+        assert!(!format_pg_error(&pg_err).is_empty());
+        assert!(matches!(map_pg_err(pg_err), DbError::QueryFailed(_)));
+
+        let pg_err2 = tokio_postgres::Config::new()
+            .connect(NoTls)
+            .await
+            .err()
+            .unwrap();
+        let err_rows: Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> = Err(pg_err2);
+        assert!(err_rows.or_warn("indexes").is_empty());
+    }
 }

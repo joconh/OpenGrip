@@ -4,25 +4,401 @@ use crate::virtual_rows::VirtualRows;
 /// Height of a collapsed table row; virtualization relies on every such row having it.
 const TREE_ROW_HEIGHT: f32 = 24.;
 
+/// Unified key used in `expanded_tables` to track whether a connection folder is collapsed.
+pub(super) fn conn_folder_collapsed_key(full_path: &str) -> String {
+    format!("conn-folder-collapsed:{full_path}")
+}
+
+/// Build the nested connection folder tree from persisted empty folders and connections.
+pub(super) fn build_conn_folder_tree<'a>(
+    connection_folders: &[String],
+    connections: impl IntoIterator<Item = (usize, bool, Option<&'a str>)>,
+    show_demo_connection: bool,
+) -> ConnFolderNode {
+    let mut root_folder = ConnFolderNode::default();
+    for fpath in connection_folders {
+        if let Some(norm) = normalize_folder_path(Some(fpath.as_str())) {
+            let mut cursor = &mut root_folder;
+            for seg in norm.split('/') {
+                cursor = cursor.subfolders.entry(seg.to_string()).or_default();
+            }
+        }
+    }
+    for (idx, is_demo, folder) in connections {
+        if is_demo && !show_demo_connection {
+            continue;
+        }
+        if let Some(norm) = normalize_folder_path(folder) {
+            let mut cursor = &mut root_folder;
+            for seg in norm.split('/') {
+                cursor = cursor.subfolders.entry(seg.to_string()).or_default();
+            }
+            cursor.connection_indices.push(idx);
+        } else {
+            root_folder.connection_indices.push(idx);
+        }
+    }
+    root_folder
+}
+
+/// Consecutive run of collapsed table rows (virtualized) or an expanded table row.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TableVirtualRun {
+    Collapsed(Vec<usize>),
+    Expanded { list_idx: usize, table_ix: usize },
+}
+
+/// Partition table list items into virtualized collapsed runs and directly rendered expanded tables.
+pub(super) fn split_table_virtual_runs(
+    tables: &[(usize, &TableInfo)],
+    expanded_tables: &HashSet<String>,
+) -> Vec<TableVirtualRun> {
+    let mut runs = Vec::new();
+    let mut collapsed: Vec<usize> = Vec::new();
+    for (list_idx, &(table_ix, table)) in tables.iter().enumerate() {
+        let node_key = format!("tbl:{}", table.qualified_name());
+        if !expanded_tables.contains(&node_key) {
+            collapsed.push(table_ix);
+            continue;
+        }
+        if !collapsed.is_empty() {
+            runs.push(TableVirtualRun::Collapsed(std::mem::take(&mut collapsed)));
+        }
+        runs.push(TableVirtualRun::Expanded { list_idx, table_ix });
+    }
+    if !collapsed.is_empty() {
+        runs.push(TableVirtualRun::Collapsed(collapsed));
+    }
+    runs
+}
+
+/// Pure table lookup helper for single-table SELECT statements across loaded schemas.
+pub(super) fn resolve_table_for_select_in_schemas(
+    schemas: &[SchemaInfo],
+    sql: &str,
+    engine: EngineKind,
+) -> Option<TableInfo> {
+    let (schema_opt, table_name) = extract_single_select_table(sql, engine)?;
+    schemas
+        .iter()
+        .flat_map(|s| s.tables.iter())
+        .find(|t| {
+            t.kind == opengrip_core::TableKind::Table
+                && t.name.eq_ignore_ascii_case(&table_name)
+                && match &schema_opt {
+                    Some(sc) => t.schema.eq_ignore_ascii_case(sc),
+                    None => true,
+                }
+        })
+        .cloned()
+}
+
+pub(super) struct ExplorerNavContext<'a> {
+    pub(super) connection_ids: &'a [Uuid],
+    pub(super) active_connection_id: Uuid,
+    pub(super) expanded_tables: &'a HashSet<String>,
+    pub(super) schemas: &'a [SchemaInfo],
+    pub(super) databases: &'a [String],
+    pub(super) active_database: Option<&'a str>,
+    pub(super) hidden_schemas: Option<&'a HashSet<String>>,
+    pub(super) schema_visibility_configured: bool,
+    pub(super) hidden_databases: Option<&'a HashSet<String>>,
+}
+
+fn is_schema_hidden_for(
+    schema_name: &str,
+    schema_visibility_configured: bool,
+    hidden_schemas: Option<&HashSet<String>>,
+) -> bool {
+    let key = schema_name.to_ascii_lowercase();
+    if schema_visibility_configured {
+        hidden_schemas.is_some_and(|h| h.contains(&key))
+    } else {
+        OpenGripWorkspace::is_system_schema_name(schema_name)
+    }
+}
+
+fn is_database_hidden_for(db_name: &str, hidden_databases: Option<&HashSet<String>>) -> bool {
+    let key = db_name.to_ascii_lowercase();
+    hidden_databases.is_some_and(|h| h.contains(&key))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_explorer_items_for_folder(
+    ctx: &ExplorerNavContext<'_>,
+    node: &ConnFolderNode,
+    parent_path: &str,
+    parent_key: Option<&str>,
+    filtering: bool,
+    schema_filter: &str,
+    out: &mut Vec<(String, Option<String>, bool, bool, ExplorerNavAction)>,
+) {
+    for (folder_name, child_node) in &node.subfolders {
+        let full_path = if parent_path.is_empty() {
+            folder_name.clone()
+        } else {
+            format!("{parent_path}/{folder_name}")
+        };
+        let collapsed_key = conn_folder_collapsed_key(&full_path);
+        let is_expanded = filtering || !ctx.expanded_tables.contains(&collapsed_key);
+        let key = format!("conn-folder:{full_path}");
+        out.push((
+            key.clone(),
+            parent_key.map(str::to_string),
+            true,
+            is_expanded,
+            ExplorerNavAction::Folder(collapsed_key),
+        ));
+        if is_expanded {
+            collect_explorer_items_for_folder(
+                ctx,
+                child_node,
+                &full_path,
+                Some(&key),
+                filtering,
+                schema_filter,
+                out,
+            );
+        }
+    }
+
+    for &conn_idx in &node.connection_indices {
+        let id = ctx.connection_ids[conn_idx];
+        let is_active = id == ctx.active_connection_id;
+        let collapsed_key = format!("conn-collapsed:{id}");
+        let is_expanded = is_active && (filtering || !ctx.expanded_tables.contains(&collapsed_key));
+        let conn_key = format!("conn:{id}");
+        out.push((
+            conn_key.clone(),
+            parent_key.map(str::to_string),
+            true,
+            is_expanded,
+            ExplorerNavAction::Connection(id, collapsed_key),
+        ));
+
+        if is_expanded && is_active {
+            let collect_schemas = |schema_parent: &str,
+                                   out: &mut Vec<(
+                String,
+                Option<String>,
+                bool,
+                bool,
+                ExplorerNavAction,
+            )>| {
+                for schema in ctx.schemas.iter().filter(|s| {
+                    !is_schema_hidden_for(
+                        &s.name,
+                        ctx.schema_visibility_configured,
+                        ctx.hidden_schemas,
+                    )
+                }) {
+                    let tables: Vec<&TableInfo> = schema
+                        .tables
+                        .iter()
+                        .filter(|t| t.kind == TableKind::Table)
+                        .filter(|t| {
+                            !filtering
+                                || t.name.to_ascii_lowercase().contains(schema_filter)
+                                || t.columns
+                                    .iter()
+                                    .any(|c| c.name.to_ascii_lowercase().contains(schema_filter))
+                        })
+                        .collect();
+                    let views: Vec<&TableInfo> = schema
+                        .tables
+                        .iter()
+                        .filter(|t| t.kind != TableKind::Table)
+                        .filter(|t| {
+                            !filtering || t.name.to_ascii_lowercase().contains(schema_filter)
+                        })
+                        .collect();
+                    let routines: Vec<_> = schema
+                        .routines
+                        .iter()
+                        .filter(|r| {
+                            !filtering || r.name.to_ascii_lowercase().contains(schema_filter)
+                        })
+                        .collect();
+                    let sequences: Vec<_> = schema
+                        .sequences
+                        .iter()
+                        .filter(|s| {
+                            !filtering || s.name.to_ascii_lowercase().contains(schema_filter)
+                        })
+                        .collect();
+                    if filtering
+                        && tables.is_empty()
+                        && views.is_empty()
+                        && routines.is_empty()
+                        && sequences.is_empty()
+                        && !schema.name.to_ascii_lowercase().contains(schema_filter)
+                    {
+                        continue;
+                    }
+                    let schema_key = format!("schema:{}", schema.name);
+                    let schema_expanded = filtering || ctx.expanded_tables.contains(&schema_key);
+                    out.push((
+                        schema_key.clone(),
+                        Some(schema_parent.to_string()),
+                        true,
+                        schema_expanded,
+                        ExplorerNavAction::ToggleKey(schema_key.clone()),
+                    ));
+                    if !schema_expanded {
+                        continue;
+                    }
+
+                    let push_table_group = |folder_key: String,
+                                            list: &[&TableInfo],
+                                            out: &mut Vec<(
+                        String,
+                        Option<String>,
+                        bool,
+                        bool,
+                        ExplorerNavAction,
+                    )>| {
+                        let f_exp = filtering || ctx.expanded_tables.contains(&folder_key);
+                        out.push((
+                            folder_key.clone(),
+                            Some(schema_key.clone()),
+                            true,
+                            f_exp,
+                            ExplorerNavAction::ToggleKey(folder_key.clone()),
+                        ));
+                        if !f_exp {
+                            return;
+                        }
+                        for tbl in list {
+                            let qname = tbl.qualified_name();
+                            let tbl_key = format!("tbl:{qname}");
+                            let tbl_exp = ctx.expanded_tables.contains(&tbl_key);
+                            out.push((
+                                tbl_key.clone(),
+                                Some(folder_key.clone()),
+                                true,
+                                tbl_exp,
+                                ExplorerNavAction::Table((*tbl).clone()),
+                            ));
+                            if tbl_exp {
+                                let cols_key = format!("tbl:{qname}:cols");
+                                let cols_exp = ctx.expanded_tables.contains(&cols_key);
+                                out.push((
+                                    cols_key.clone(),
+                                    Some(tbl_key.clone()),
+                                    true,
+                                    cols_exp,
+                                    ExplorerNavAction::ToggleKey(cols_key),
+                                ));
+                                let has_keys = tbl.columns.iter().any(|c| c.is_primary_key)
+                                    || !tbl.foreign_keys.is_empty();
+                                if has_keys {
+                                    let keys_key = format!("tbl:{qname}:keys");
+                                    let keys_exp = ctx.expanded_tables.contains(&keys_key);
+                                    out.push((
+                                        keys_key.clone(),
+                                        Some(tbl_key.clone()),
+                                        true,
+                                        keys_exp,
+                                        ExplorerNavAction::ToggleKey(keys_key),
+                                    ));
+                                }
+                                if !tbl.indexes.is_empty() {
+                                    let idx_key = format!("tbl:{qname}:idx");
+                                    let idx_exp = ctx.expanded_tables.contains(&idx_key);
+                                    out.push((
+                                        idx_key.clone(),
+                                        Some(tbl_key.clone()),
+                                        true,
+                                        idx_exp,
+                                        ExplorerNavAction::ToggleKey(idx_key),
+                                    ));
+                                }
+                                if !tbl.triggers.is_empty() {
+                                    let trg_key = format!("tbl:{qname}:trg");
+                                    let trg_exp = ctx.expanded_tables.contains(&trg_key);
+                                    out.push((
+                                        trg_key.clone(),
+                                        Some(tbl_key.clone()),
+                                        true,
+                                        trg_exp,
+                                        ExplorerNavAction::ToggleKey(trg_key),
+                                    ));
+                                }
+                            }
+                        }
+                    };
+
+                    let tables_folder_key = format!("folder:{}:tables", schema.name);
+                    push_table_group(tables_folder_key, &tables, out);
+                    if !views.is_empty() {
+                        let views_folder_key = format!("folder:{}:views", schema.name);
+                        push_table_group(views_folder_key, &views, out);
+                    }
+                    if !routines.is_empty() {
+                        let r_key = format!("folder:{}:routines", schema.name);
+                        let r_exp = filtering || ctx.expanded_tables.contains(&r_key);
+                        out.push((
+                            r_key.clone(),
+                            Some(schema_key.clone()),
+                            true,
+                            r_exp,
+                            ExplorerNavAction::ToggleKey(r_key),
+                        ));
+                    }
+                    if !sequences.is_empty() {
+                        let s_key = format!("folder:{}:sequences", schema.name);
+                        let s_exp = filtering || ctx.expanded_tables.contains(&s_key);
+                        out.push((
+                            s_key.clone(),
+                            Some(schema_key.clone()),
+                            true,
+                            s_exp,
+                            ExplorerNavAction::ToggleKey(s_key),
+                        ));
+                    }
+                }
+            };
+
+            if !ctx.databases.is_empty() {
+                for db_name in ctx.databases {
+                    if is_database_hidden_for(db_name, ctx.hidden_databases) {
+                        continue;
+                    }
+                    let is_active_db = ctx.active_database.is_some_and(|cur| cur == db_name);
+                    if filtering
+                        && !is_active_db
+                        && !db_name.to_ascii_lowercase().contains(schema_filter)
+                    {
+                        continue;
+                    }
+                    let db_key = format!("db:{db_name}");
+                    let db_expanded =
+                        is_active_db && (filtering || ctx.expanded_tables.contains(&db_key));
+                    out.push((
+                        db_key.clone(),
+                        Some(conn_key.clone()),
+                        true,
+                        db_expanded,
+                        ExplorerNavAction::Database(db_name.clone(), is_active_db),
+                    ));
+                    if db_expanded {
+                        collect_schemas(&db_key, out);
+                    }
+                }
+            } else {
+                collect_schemas(&conn_key, out);
+            }
+        }
+    }
+}
+
 impl OpenGripWorkspace {
     pub(super) fn resolve_table_for_select(
         &self,
         sql: &str,
         engine: EngineKind,
     ) -> Option<TableInfo> {
-        let (schema_opt, table_name) = extract_single_select_table(sql, engine)?;
-        self.schemas
-            .iter()
-            .flat_map(|s| s.tables.iter())
-            .find(|t| {
-                t.kind == opengrip_core::TableKind::Table
-                    && t.name.eq_ignore_ascii_case(&table_name)
-                    && match &schema_opt {
-                        Some(sc) => t.schema.eq_ignore_ascii_case(sc),
-                        None => true,
-                    }
-            })
-            .cloned()
+        resolve_table_for_select_in_schemas(&self.schemas, sql, engine)
     }
 
     pub(super) fn refresh_schema(&mut self, cx: &mut Context<Self>) {
@@ -2222,29 +2598,14 @@ impl OpenGripWorkspace {
 
         // Single unified DataGrip Database Explorer tree:
         // Nested Folders (including persisted empty folders) -> Connections -> Databases -> Schemas -> Objects
-        let mut root_folder = ConnFolderNode::default();
-        for fpath in &self.connection_folders {
-            if let Some(norm) = normalize_folder_path(Some(fpath.as_str())) {
-                let mut cursor = &mut root_folder;
-                for seg in norm.split('/') {
-                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
-                }
-            }
-        }
-        for (idx, entry) in self.connections.iter().enumerate() {
-            if entry.is_demo && !self.show_demo_connection {
-                continue;
-            }
-            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
-                let mut cursor = &mut root_folder;
-                for seg in norm.split('/') {
-                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
-                }
-                cursor.connection_indices.push(idx);
-            } else {
-                root_folder.connection_indices.push(idx);
-            }
-        }
+        let root_folder = build_conn_folder_tree(
+            &self.connection_folders,
+            self.connections
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| (idx, entry.is_demo, entry.config.folder.as_deref())),
+            self.show_demo_connection,
+        );
 
         let mut active_subtree_opt = Some(schema_tree);
         let filtering = !schema_filter.is_empty();
@@ -3751,267 +4112,30 @@ impl OpenGripWorkspace {
         schema_filter: &str,
         out: &mut Vec<(String, Option<String>, bool, bool, ExplorerNavAction)>,
     ) {
-        for (folder_name, child_node) in &node.subfolders {
-            let full_path = if parent_path.is_empty() {
-                folder_name.clone()
-            } else {
-                format!("{parent_path}/{folder_name}")
-            };
-            let collapsed_key = format!("folder-collapsed:{full_path}");
-            let is_expanded = filtering || !self.expanded_tables.contains(&collapsed_key);
-            let key = format!("conn-folder:{full_path}");
-            out.push((
-                key.clone(),
-                parent_key.map(str::to_string),
-                true,
-                is_expanded,
-                ExplorerNavAction::Folder(collapsed_key),
-            ));
-            if is_expanded {
-                self.collect_visible_explorer_items_for_folder(
-                    child_node,
-                    &full_path,
-                    Some(&key),
-                    filtering,
-                    schema_filter,
-                    out,
-                );
-            }
-        }
-
-        for &conn_idx in &node.connection_indices {
-            let entry = &self.connections[conn_idx];
-            let id = entry.config.id;
-            let is_active = id == self.active_connection_id;
-            let collapsed_key = format!("conn-collapsed:{id}");
-            let is_expanded =
-                is_active && (filtering || !self.expanded_tables.contains(&collapsed_key));
-            let conn_key = format!("conn:{id}");
-            out.push((
-                conn_key.clone(),
-                parent_key.map(str::to_string),
-                true,
-                is_expanded,
-                ExplorerNavAction::Connection(id, collapsed_key),
-            ));
-
-            if is_expanded && is_active {
-                let active_conn_id = self.active_connection_id;
-                let collect_schemas = |schema_parent: &str,
-                                       out: &mut Vec<(
-                    String,
-                    Option<String>,
-                    bool,
-                    bool,
-                    ExplorerNavAction,
-                )>| {
-                    for schema in self
-                        .schemas
-                        .iter()
-                        .filter(|s| !self.is_schema_hidden(active_conn_id, &s.name))
-                    {
-                        let tables: Vec<&TableInfo> = schema
-                            .tables
-                            .iter()
-                            .filter(|t| t.kind == TableKind::Table)
-                            .filter(|t| {
-                                !filtering
-                                    || t.name.to_ascii_lowercase().contains(schema_filter)
-                                    || t.columns.iter().any(|c| {
-                                        c.name.to_ascii_lowercase().contains(schema_filter)
-                                    })
-                            })
-                            .collect();
-                        let views: Vec<&TableInfo> = schema
-                            .tables
-                            .iter()
-                            .filter(|t| t.kind != TableKind::Table)
-                            .filter(|t| {
-                                !filtering || t.name.to_ascii_lowercase().contains(schema_filter)
-                            })
-                            .collect();
-                        let routines: Vec<_> = schema
-                            .routines
-                            .iter()
-                            .filter(|r| {
-                                !filtering || r.name.to_ascii_lowercase().contains(schema_filter)
-                            })
-                            .collect();
-                        let sequences: Vec<_> = schema
-                            .sequences
-                            .iter()
-                            .filter(|s| {
-                                !filtering || s.name.to_ascii_lowercase().contains(schema_filter)
-                            })
-                            .collect();
-                        if filtering
-                            && tables.is_empty()
-                            && views.is_empty()
-                            && routines.is_empty()
-                            && sequences.is_empty()
-                            && !schema.name.to_ascii_lowercase().contains(schema_filter)
-                        {
-                            continue;
-                        }
-                        let schema_key = format!("schema:{}", schema.name);
-                        let schema_expanded =
-                            filtering || self.expanded_tables.contains(&schema_key);
-                        out.push((
-                            schema_key.clone(),
-                            Some(schema_parent.to_string()),
-                            true,
-                            schema_expanded,
-                            ExplorerNavAction::ToggleKey(schema_key.clone()),
-                        ));
-                        if !schema_expanded {
-                            continue;
-                        }
-
-                        let push_table_group = |folder_key: String,
-                                                list: &[&TableInfo],
-                                                out: &mut Vec<(
-                            String,
-                            Option<String>,
-                            bool,
-                            bool,
-                            ExplorerNavAction,
-                        )>| {
-                            let f_exp = filtering || self.expanded_tables.contains(&folder_key);
-                            out.push((
-                                folder_key.clone(),
-                                Some(schema_key.clone()),
-                                true,
-                                f_exp,
-                                ExplorerNavAction::ToggleKey(folder_key.clone()),
-                            ));
-                            if !f_exp {
-                                return;
-                            }
-                            for tbl in list {
-                                let qname = tbl.qualified_name();
-                                let tbl_key = format!("tbl:{qname}");
-                                let tbl_exp = self.expanded_tables.contains(&tbl_key);
-                                out.push((
-                                    tbl_key.clone(),
-                                    Some(folder_key.clone()),
-                                    true,
-                                    tbl_exp,
-                                    ExplorerNavAction::Table((*tbl).clone()),
-                                ));
-                                if tbl_exp {
-                                    let cols_key = format!("tbl:{qname}:cols");
-                                    let cols_exp = self.expanded_tables.contains(&cols_key);
-                                    out.push((
-                                        cols_key.clone(),
-                                        Some(tbl_key.clone()),
-                                        true,
-                                        cols_exp,
-                                        ExplorerNavAction::ToggleKey(cols_key),
-                                    ));
-                                    let has_keys = tbl.columns.iter().any(|c| c.is_primary_key)
-                                        || !tbl.foreign_keys.is_empty();
-                                    if has_keys {
-                                        let keys_key = format!("tbl:{qname}:keys");
-                                        let keys_exp = self.expanded_tables.contains(&keys_key);
-                                        out.push((
-                                            keys_key.clone(),
-                                            Some(tbl_key.clone()),
-                                            true,
-                                            keys_exp,
-                                            ExplorerNavAction::ToggleKey(keys_key),
-                                        ));
-                                    }
-                                    if !tbl.indexes.is_empty() {
-                                        let idx_key = format!("tbl:{qname}:idx");
-                                        let idx_exp = self.expanded_tables.contains(&idx_key);
-                                        out.push((
-                                            idx_key.clone(),
-                                            Some(tbl_key.clone()),
-                                            true,
-                                            idx_exp,
-                                            ExplorerNavAction::ToggleKey(idx_key),
-                                        ));
-                                    }
-                                    if !tbl.triggers.is_empty() {
-                                        let trg_key = format!("tbl:{qname}:trg");
-                                        let trg_exp = self.expanded_tables.contains(&trg_key);
-                                        out.push((
-                                            trg_key.clone(),
-                                            Some(tbl_key.clone()),
-                                            true,
-                                            trg_exp,
-                                            ExplorerNavAction::ToggleKey(trg_key),
-                                        ));
-                                    }
-                                }
-                            }
-                        };
-
-                        let tables_folder_key = format!("folder:{}:tables", schema.name);
-                        push_table_group(tables_folder_key, &tables, out);
-                        if !views.is_empty() {
-                            let views_folder_key = format!("folder:{}:views", schema.name);
-                            push_table_group(views_folder_key, &views, out);
-                        }
-                        if !routines.is_empty() {
-                            let r_key = format!("folder:{}:routines", schema.name);
-                            let r_exp = filtering || self.expanded_tables.contains(&r_key);
-                            out.push((
-                                r_key.clone(),
-                                Some(schema_key.clone()),
-                                true,
-                                r_exp,
-                                ExplorerNavAction::ToggleKey(r_key),
-                            ));
-                        }
-                        if !sequences.is_empty() {
-                            let s_key = format!("folder:{}:sequences", schema.name);
-                            let s_exp = filtering || self.expanded_tables.contains(&s_key);
-                            out.push((
-                                s_key.clone(),
-                                Some(schema_key.clone()),
-                                true,
-                                s_exp,
-                                ExplorerNavAction::ToggleKey(s_key),
-                            ));
-                        }
-                    }
-                };
-
-                if !self.databases.is_empty() {
-                    for db_name in &self.databases {
-                        if self.is_database_hidden(active_conn_id, db_name) {
-                            continue;
-                        }
-                        let is_active_db = self
-                            .active_database
-                            .as_deref()
-                            .is_some_and(|cur| cur == db_name);
-                        if filtering
-                            && !is_active_db
-                            && !db_name.to_ascii_lowercase().contains(schema_filter)
-                        {
-                            continue;
-                        }
-                        let db_key = format!("db:{db_name}");
-                        let db_expanded =
-                            is_active_db && (filtering || self.expanded_tables.contains(&db_key));
-                        out.push((
-                            db_key.clone(),
-                            Some(conn_key.clone()),
-                            true,
-                            db_expanded,
-                            ExplorerNavAction::Database(db_name.clone(), is_active_db),
-                        ));
-                        if db_expanded {
-                            collect_schemas(&db_key, out);
-                        }
-                    }
-                } else {
-                    collect_schemas(&conn_key, out);
-                }
-            }
-        }
+        let connection_ids: Vec<Uuid> = self.connections.iter().map(|c| c.config.id).collect();
+        let active_conn_id = self.active_connection_id;
+        let nav_ctx = ExplorerNavContext {
+            connection_ids: &connection_ids,
+            active_connection_id: active_conn_id,
+            expanded_tables: &self.expanded_tables,
+            schemas: &self.schemas,
+            databases: &self.databases,
+            active_database: self.active_database.as_deref(),
+            hidden_schemas: self.hidden_schemas_by_conn.get(&active_conn_id),
+            schema_visibility_configured: self
+                .schema_visibility_configured
+                .contains(&active_conn_id),
+            hidden_databases: self.hidden_databases_by_conn.get(&active_conn_id),
+        };
+        collect_explorer_items_for_folder(
+            &nav_ctx,
+            node,
+            parent_path,
+            parent_key,
+            filtering,
+            schema_filter,
+            out,
+        );
     }
 
     pub(super) fn visible_explorer_items(
@@ -4025,29 +4149,14 @@ impl OpenGripWorkspace {
             .trim()
             .to_ascii_lowercase();
         let filtering = !schema_filter.is_empty();
-        let mut root_folder = ConnFolderNode::default();
-        for fpath in &self.connection_folders {
-            if let Some(norm) = normalize_folder_path(Some(fpath.as_str())) {
-                let mut cursor = &mut root_folder;
-                for seg in norm.split('/') {
-                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
-                }
-            }
-        }
-        for (idx, entry) in self.connections.iter().enumerate() {
-            if entry.is_demo && !self.show_demo_connection {
-                continue;
-            }
-            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
-                let mut cursor = &mut root_folder;
-                for seg in norm.split('/') {
-                    cursor = cursor.subfolders.entry(seg.to_string()).or_default();
-                }
-                cursor.connection_indices.push(idx);
-            } else {
-                root_folder.connection_indices.push(idx);
-            }
-        }
+        let root_folder = build_conn_folder_tree(
+            &self.connection_folders,
+            self.connections
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| (idx, entry.is_demo, entry.config.folder.as_deref())),
+            self.show_demo_connection,
+        );
         let mut items = Vec::new();
         self.collect_visible_explorer_items_for_folder(
             &root_folder,
@@ -4232,7 +4341,7 @@ impl OpenGripWorkspace {
             } else {
                 format!("{parent_path}/{folder_name}")
             };
-            let collapsed_key = format!("conn-folder-collapsed:{full_path}");
+            let collapsed_key = conn_folder_collapsed_key(&full_path);
             let is_expanded = filtering || !self.expanded_tables.contains(&collapsed_key);
             let collapsed_key_toggle = collapsed_key.clone();
             let drag_path = full_path.clone();
@@ -4585,21 +4694,16 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut rows = v_flex().w_full().pl_2().gap_0p5();
-        let mut collapsed: Vec<usize> = Vec::new();
-        for &(table_ix, table) in tables {
-            let node_key = format!("tbl:{}", table.qualified_name());
-            if !self.expanded_tables.contains(&node_key) {
-                collapsed.push(table_ix);
-                continue;
+        for run in split_table_virtual_runs(tables, &self.expanded_tables) {
+            match run {
+                TableVirtualRun::Collapsed(run_ixs) => {
+                    rows = rows.child(Self::virtual_table_rows(schema_ix, run_ixs, cx));
+                }
+                TableVirtualRun::Expanded { list_idx, .. } => {
+                    let (_, table) = tables[list_idx];
+                    rows = rows.child(self.render_sidebar_table_node(table, cx));
+                }
             }
-            if !collapsed.is_empty() {
-                let run = std::mem::take(&mut collapsed);
-                rows = rows.child(Self::virtual_table_rows(schema_ix, run, cx));
-            }
-            rows = rows.child(self.render_sidebar_table_node(table, cx));
-        }
-        if !collapsed.is_empty() {
-            rows = rows.child(Self::virtual_table_rows(schema_ix, collapsed, cx));
         }
         rows
     }
@@ -5553,5 +5657,356 @@ impl OpenGripWorkspace {
                 }),
             )
             .child(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ExplorerNavContext, TableVirtualRun, build_conn_folder_tree,
+        collect_explorer_items_for_folder, conn_folder_collapsed_key,
+        resolve_table_for_select_in_schemas, split_table_virtual_runs,
+    };
+    use crate::workspace::{ExplorerNavAction, OpenGripWorkspace};
+    use opengrip_core::{
+        ColumnInfo, EngineKind, IndexInfo, RoutineInfo, SchemaInfo, SequenceInfo, TableInfo,
+        TableKind, TriggerInfo,
+    };
+    use std::collections::HashSet;
+    use std::prelude::v1::test;
+    use uuid::Uuid;
+
+    fn sample_table(schema: &str, name: &str, kind: TableKind) -> TableInfo {
+        TableInfo {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            kind,
+            columns: vec![ColumnInfo {
+                name: "id".to_string(),
+                data_type: "INTEGER".to_string(),
+                nullable: false,
+                default_value: None,
+                is_primary_key: true,
+                comment: None,
+            }],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn system_schema_name_detection_covers_system_and_user_schemas() {
+        for sys in [
+            "pg_catalog",
+            "PG_CATALOG",
+            "information_schema",
+            "Information_Schema",
+            "mysql",
+            "performance_schema",
+            "sys",
+            "system",
+            "pg_toast",
+            "pg_toast_temp_1",
+            "pg_temp_3",
+            "PG_TEMP_9",
+        ] {
+            assert!(
+                OpenGripWorkspace::is_system_schema_name(sys),
+                "expected '{sys}' to be recognized as system schema"
+            );
+        }
+        for normal in [
+            "public",
+            "main",
+            "analytics",
+            "sales",
+            "pg_custom",
+            "sys_app",
+        ] {
+            assert!(
+                !OpenGripWorkspace::is_system_schema_name(normal),
+                "expected '{normal}' to be recognized as user schema"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_table_for_select_matches_case_insensitively_and_skips_views() {
+        let schemas = vec![
+            SchemaInfo {
+                name: "public".into(),
+                tables: vec![
+                    sample_table("public", "Users", TableKind::Table),
+                    sample_table("public", "active_users", TableKind::View),
+                ]
+                .into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+            SchemaInfo {
+                name: "billing".into(),
+                tables: vec![sample_table("billing", "Users", TableKind::Table)].into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+        ];
+
+        // Case-insensitive table match without schema
+        let hit = resolve_table_for_select_in_schemas(
+            &schemas,
+            "SELECT * FROM users",
+            EngineKind::Postgres,
+        )
+        .expect("should resolve users table");
+        assert_eq!(hit.schema, "public");
+        assert_eq!(hit.name, "Users");
+
+        // Case-insensitive schema + table match
+        let hit_billing = resolve_table_for_select_in_schemas(
+            &schemas,
+            "SELECT id FROM BILLING.USERS",
+            EngineKind::Postgres,
+        )
+        .expect("should resolve billing.Users");
+        assert_eq!(hit_billing.schema, "billing");
+        assert_eq!(hit_billing.name, "Users");
+
+        // Views are not returned as editable tables
+        assert!(
+            resolve_table_for_select_in_schemas(
+                &schemas,
+                "SELECT * FROM active_users",
+                EngineKind::Postgres
+            )
+            .is_none()
+        );
+
+        // Multi-table JOIN does not resolve to a single table
+        assert!(
+            resolve_table_for_select_in_schemas(
+                &schemas,
+                "SELECT * FROM users u JOIN billing.users b ON u.id = b.id",
+                EngineKind::Postgres
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn build_conn_folder_tree_handles_empty_folders_nesting_and_demo_visibility() {
+        let folders = vec![
+            "Cloud/AWS/Prod".to_string(),
+            "  / Empty /  ".to_string(),
+            " / ".to_string(),
+        ];
+        let entries = [
+            (0, true, None),
+            (1, false, Some("Cloud/AWS")),
+            (2, false, Some("Cloud / AWS / Prod")),
+            (3, false, None),
+        ];
+
+        let tree_with_demo = build_conn_folder_tree(&folders, entries, true);
+        assert_eq!(tree_with_demo.connection_indices, vec![0, 3]);
+        assert!(tree_with_demo.subfolders.contains_key("Empty"));
+        assert_eq!(tree_with_demo.subfolders["Empty"].total_connections(), 0);
+        let cloud = &tree_with_demo.subfolders["Cloud"];
+        let aws = &cloud.subfolders["AWS"];
+        assert_eq!(aws.connection_indices, vec![1]);
+        assert_eq!(aws.subfolders["Prod"].connection_indices, vec![2]);
+        assert_eq!(tree_with_demo.total_connections(), 4);
+
+        let tree_without_demo = build_conn_folder_tree(&folders, entries, false);
+        assert_eq!(tree_without_demo.connection_indices, vec![3]);
+        assert_eq!(tree_without_demo.total_connections(), 3);
+    }
+
+    #[test]
+    fn split_table_virtual_runs_batches_collapsed_and_isolates_expanded() {
+        let t0 = sample_table("main", "alpha", TableKind::Table);
+        let t1 = sample_table("main", "beta", TableKind::Table);
+        let t2 = sample_table("main", "gamma", TableKind::Table);
+        let t3 = sample_table("main", "delta", TableKind::Table);
+        let tables = vec![(0, &t0), (2, &t1), (5, &t2), (9, &t3)];
+
+        // All collapsed -> single virtual run
+        let empty = HashSet::new();
+        assert_eq!(
+            split_table_virtual_runs(&tables, &empty),
+            vec![TableVirtualRun::Collapsed(vec![0, 2, 5, 9])]
+        );
+
+        // Middle item expanded -> collapsed, expanded, collapsed
+        let mut expanded = HashSet::new();
+        expanded.insert(format!("tbl:{}", t1.qualified_name()));
+        assert_eq!(
+            split_table_virtual_runs(&tables, &expanded),
+            vec![
+                TableVirtualRun::Collapsed(vec![0]),
+                TableVirtualRun::Expanded {
+                    list_idx: 1,
+                    table_ix: 2,
+                },
+                TableVirtualRun::Collapsed(vec![5, 9]),
+            ]
+        );
+
+        // First & last expanded -> expanded, collapsed, expanded
+        let mut edges = HashSet::new();
+        edges.insert(format!("tbl:{}", t0.qualified_name()));
+        edges.insert(format!("tbl:{}", t3.qualified_name()));
+        assert_eq!(
+            split_table_virtual_runs(&tables, &edges),
+            vec![
+                TableVirtualRun::Expanded {
+                    list_idx: 0,
+                    table_ix: 0,
+                },
+                TableVirtualRun::Collapsed(vec![2, 5]),
+                TableVirtualRun::Expanded {
+                    list_idx: 3,
+                    table_ix: 9,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_collapse_key_regression_hides_children_when_collapsed() {
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let connection_ids = vec![conn_a, conn_b];
+        let folders = vec!["Prod/EU".to_string()];
+        let root =
+            build_conn_folder_tree(&folders, [(0, false, Some("Prod")), (1, false, None)], true);
+
+        // Regression test: collapsing via `conn-folder-collapsed:Prod` (as render_conn_folder_contents
+        // and submit_new_folder_modal do) must collapse the folder in collect_explorer_items_for_folder
+        // and return the exact same key in ExplorerNavAction::Folder.
+        let mut expanded_tables = HashSet::new();
+        expanded_tables.insert(conn_folder_collapsed_key("Prod"));
+
+        let ctx = ExplorerNavContext {
+            connection_ids: &connection_ids,
+            active_connection_id: conn_b,
+            expanded_tables: &expanded_tables,
+            schemas: &[],
+            databases: &[],
+            active_database: None,
+            hidden_schemas: None,
+            schema_visibility_configured: false,
+            hidden_databases: None,
+        };
+
+        let mut items = Vec::new();
+        collect_explorer_items_for_folder(&ctx, &root, "", None, false, "", &mut items);
+
+        // Prod is collapsed so neither Prod/EU nor conn_a appear; only Prod and root conn_b appear.
+        let keys: Vec<&str> = items.iter().map(|(k, ..)| k.as_str()).collect();
+        assert_eq!(keys, vec!["conn-folder:Prod", &format!("conn:{conn_b}")]);
+        assert!(!items[0].3, "Prod folder should report is_expanded=false");
+        match &items[0].4 {
+            ExplorerNavAction::Folder(key) => {
+                assert_eq!(key, "conn-folder-collapsed:Prod");
+            }
+            _ => panic!("expected ExplorerNavAction::Folder"),
+        }
+
+        // When filtering is active, collapsed folders expand automatically to reveal matching children.
+        let mut filtered_items = Vec::new();
+        collect_explorer_items_for_folder(&ctx, &root, "", None, true, "eu", &mut filtered_items);
+        let filtered_keys: Vec<&str> = filtered_items.iter().map(|(k, ..)| k.as_str()).collect();
+        assert!(filtered_keys.contains(&"conn-folder:Prod/EU"));
+        assert!(filtered_keys.contains(&format!("conn:{conn_a}").as_str()));
+    }
+
+    #[test]
+    fn collect_explorer_items_flattens_active_db_schema_tables_and_metadata() {
+        let conn_id = Uuid::new_v4();
+        let connection_ids = vec![conn_id];
+        let root = build_conn_folder_tree(&[], [(0, false, None)], true);
+
+        let mut orders = sample_table("public", "orders", TableKind::Table);
+        orders.indexes.push(IndexInfo {
+            name: "idx_orders_id".into(),
+            columns: vec!["id".into()],
+            is_unique: true,
+            is_primary: true,
+        });
+        orders.triggers.push(TriggerInfo {
+            name: "trg_orders".into(),
+            timing: "AFTER".into(),
+            event: "INSERT".into(),
+        });
+        let schemas = vec![
+            SchemaInfo {
+                name: "pg_catalog".into(),
+                tables: vec![sample_table("pg_catalog", "pg_class", TableKind::Table)].into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+            SchemaInfo {
+                name: "public".into(),
+                tables: vec![
+                    orders.clone(),
+                    sample_table("public", "v_orders", TableKind::View),
+                ]
+                .into(),
+                routines: vec![RoutineInfo {
+                    name: "calc_total".into(),
+                    kind: "FUNCTION".into(),
+                    return_type: Some("numeric".into()),
+                    arguments: String::new(),
+                }]
+                .into(),
+                sequences: vec![SequenceInfo {
+                    name: "orders_seq".into(),
+                }]
+                .into(),
+            },
+        ];
+
+        let mut expanded_tables = HashSet::new();
+        expanded_tables.insert("db:app".into());
+        expanded_tables.insert("schema:public".into());
+        expanded_tables.insert("folder:public:tables".into());
+        expanded_tables.insert(format!("tbl:{}", orders.qualified_name()));
+
+        let databases = vec!["app".to_string(), "hidden_db".to_string()];
+        let hidden_dbs = HashSet::from(["hidden_db".to_string()]);
+
+        let ctx = ExplorerNavContext {
+            connection_ids: &connection_ids,
+            active_connection_id: conn_id,
+            expanded_tables: &expanded_tables,
+            schemas: &schemas,
+            databases: &databases,
+            active_database: Some("app"),
+            hidden_schemas: None,
+            schema_visibility_configured: false,
+            hidden_databases: Some(&hidden_dbs),
+        };
+
+        let mut items = Vec::new();
+        collect_explorer_items_for_folder(&ctx, &root, "", None, false, "", &mut items);
+
+        let keys: Vec<&str> = items.iter().map(|(k, ..)| k.as_str()).collect();
+        // pg_catalog is hidden by default, hidden_db is hidden via hidden_databases.
+        assert!(!keys.iter().any(|k| k.contains("pg_catalog")));
+        assert!(!keys.iter().any(|k| k.contains("hidden_db")));
+        assert!(keys.contains(&"db:app"));
+        assert!(keys.contains(&"schema:public"));
+        assert!(keys.contains(&"folder:public:tables"));
+        assert!(keys.contains(&"tbl:public.orders"));
+        assert!(keys.contains(&"tbl:public.orders:cols"));
+        assert!(keys.contains(&"tbl:public.orders:keys"));
+        assert!(keys.contains(&"tbl:public.orders:idx"));
+        assert!(keys.contains(&"tbl:public.orders:trg"));
+        assert!(keys.contains(&"folder:public:views"));
+        assert!(keys.contains(&"folder:public:routines"));
+        assert!(keys.contains(&"folder:public:sequences"));
     }
 }

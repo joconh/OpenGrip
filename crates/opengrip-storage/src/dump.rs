@@ -278,10 +278,34 @@ pub fn build_import_inserts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opengrip_core::{ColumnMeta, TableKind};
+
+    fn make_table(schema: &str, name: &str) -> TableInfo {
+        TableInfo {
+            schema: schema.into(),
+            name: name.into(),
+            kind: TableKind::Table,
+            columns: vec![],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        }
+    }
+
+    fn make_col(name: &str) -> ColumnMeta {
+        ColumnMeta {
+            name: name.into(),
+            type_name: "TEXT".into(),
+            nullable: Some(true),
+        }
+    }
 
     #[test]
     fn parses_json_and_infers_create_table_and_inserts() {
-        let tmp = std::env::temp_dir().join(format!("opengrip-imp-{}.json", uuid::Uuid::new_v4()));
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("imp.json");
         std::fs::write(
             &tmp,
             r#"[{"id":1,"name":"Elena","score":98.5},{"id":2,"name":"Marcus","score":91.0}]"#,
@@ -299,7 +323,217 @@ mod tests {
         let inserts = build_import_inserts("public", "scores", &parsed, EngineKind::Postgres);
         assert_eq!(inserts.len(), 2);
         assert!(inserts[0].contains("INSERT INTO \"public\".\"scores\""));
+    }
 
-        let _ = std::fs::remove_file(&tmp);
+    #[test]
+    fn build_sql_dump_handles_dialects_semicolons_empty_and_multi_tables() {
+        let t1 = make_table("public", "users");
+        let t2 = make_table("public", "empty_logs");
+        let res1 = QueryResult {
+            columns: vec![make_col("id"), make_col("name")],
+            rows: vec![vec![CellValue::Int(1), CellValue::Text("Alice".into())]],
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+            messages: vec![],
+        };
+        let res_empty = QueryResult {
+            columns: vec![make_col("id")],
+            rows: vec![],
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+            messages: vec![],
+        };
+
+        let tables = vec![
+            (
+                t1.clone(),
+                "CREATE TABLE users (id INT, name TEXT)".to_string(),
+                res1.clone(),
+            ),
+            (
+                t2.clone(),
+                "CREATE TABLE empty_logs (id INT);".to_string(),
+                res_empty.clone(),
+            ),
+        ];
+
+        // Postgres: BEGIN; / COMMIT;, DDL semicolon added only when missing, no INSERT for empty table
+        let pg_dump = build_sql_dump(&tables, EngineKind::Postgres);
+        assert!(pg_dump.contains("BEGIN;\n"));
+        assert!(pg_dump.ends_with("COMMIT;\n"));
+        assert!(pg_dump.contains("-- Tables exported: 2"));
+        assert!(pg_dump.contains("CREATE TABLE users (id INT, name TEXT);\n"));
+        assert!(pg_dump.contains("CREATE TABLE empty_logs (id INT);\n"));
+        assert!(!pg_dump.contains("CREATE TABLE empty_logs (id INT);;"));
+        assert!(pg_dump.contains("INSERT INTO \"public\".\"users\""));
+        assert!(!pg_dump.contains("INSERT INTO \"public\".\"empty_logs\""));
+
+        // MsSql: BEGIN TRANSACTION; / COMMIT TRANSACTION; and N'...' string literal
+        let mssql_tables = vec![(
+            make_table("dbo", "users"),
+            "CREATE TABLE dbo.users (id INT, name NVARCHAR(100))".to_string(),
+            res1,
+        )];
+        let mssql_dump = build_sql_dump(&mssql_tables, EngineKind::MsSql);
+        assert!(mssql_dump.contains("BEGIN TRANSACTION;\n"));
+        assert!(mssql_dump.ends_with("COMMIT TRANSACTION;\n"));
+        assert!(mssql_dump.contains("N'Alice'"));
+
+        // SQLite: BEGIN; / COMMIT;
+        let sqlite_dump = build_sql_dump(&tables, EngineKind::Sqlite);
+        assert!(sqlite_dump.contains("BEGIN;\n"));
+        assert!(sqlite_dump.ends_with("COMMIT;\n"));
+    }
+
+    #[test]
+    fn parse_import_file_covers_xlsx_jsonl_ndjson_tsv_csv_json_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file
+        assert!(parse_import_file(&dir.path().join("missing.csv")).is_err());
+
+        // .xlsx (and uppercase .XLSX)
+        let xlsx_path = dir.path().join("data.XLSX");
+        let qr = QueryResult {
+            columns: vec![make_col("k"), make_col("v")],
+            rows: vec![vec![CellValue::Text("a".into()), CellValue::Int(10)]],
+            rows_affected: None,
+            elapsed_ms: 0,
+            truncated: false,
+            messages: vec![],
+        };
+        crate::xlsx::write_xlsx_file(&xlsx_path, "Sheet1", &qr).unwrap();
+        let parsed_xlsx = parse_import_file(&xlsx_path).unwrap();
+        assert_eq!(parsed_xlsx.source_format, "Excel (.xlsx)");
+        assert_eq!(parsed_xlsx.headers, vec!["k", "v"]);
+        assert_eq!(parsed_xlsx.rows, vec![vec!["a", "10"]]);
+
+        // .jsonl with blank lines & heterogeneous keys & null value
+        let jsonl_path = dir.path().join("events.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            "\n{\"a\": 1, \"b\": \"hi\"}\n   \n{\"b\": null, \"c\": true}\n",
+        )
+        .unwrap();
+        let parsed_jsonl = parse_import_file(&jsonl_path).unwrap();
+        assert_eq!(parsed_jsonl.source_format, "JSONL");
+        assert_eq!(parsed_jsonl.headers, vec!["a", "b", "c"]);
+        assert_eq!(parsed_jsonl.rows[0], vec!["1", "hi", ""]);
+        assert_eq!(parsed_jsonl.rows[1], vec!["", "", "true"]);
+
+        // .ndjson valid + bad JSON line error
+        let ndjson_path = dir.path().join("stream.NDJSON");
+        std::fs::write(&ndjson_path, "{\"x\":42}\n").unwrap();
+        let parsed_nd = parse_import_file(&ndjson_path).unwrap();
+        assert_eq!(parsed_nd.source_format, "JSONL");
+        assert_eq!(parsed_nd.rows, vec![vec!["42"]]);
+
+        let bad_jsonl = dir.path().join("bad.jsonl");
+        std::fs::write(&bad_jsonl, "{\"ok\":1}\n{not-json}\n").unwrap();
+        assert!(parse_import_file(&bad_jsonl).is_err());
+
+        // .tsv valid + <2 lines error
+        let tsv_path = dir.path().join("items.TSV");
+        std::fs::write(&tsv_path, "id\tname\n\n1\tWidget\n2\tGadget\n").unwrap();
+        let parsed_tsv = parse_import_file(&tsv_path).unwrap();
+        assert_eq!(parsed_tsv.source_format, "TSV");
+        assert_eq!(parsed_tsv.headers, vec!["id", "name"]);
+        assert_eq!(parsed_tsv.rows.len(), 2);
+
+        let short_tsv = dir.path().join("short.tsv");
+        std::fs::write(&short_tsv, "only_header\tcol2\n").unwrap();
+        assert!(parse_import_file(&short_tsv).is_err());
+
+        // .csv valid + header-only error
+        let csv_path = dir.path().join("people.csv");
+        std::fs::write(&csv_path, "id,name\n1,Alice\n2,Bob\n").unwrap();
+        let parsed_csv = parse_import_file(&csv_path).unwrap();
+        assert_eq!(parsed_csv.source_format, "CSV");
+        assert_eq!(parsed_csv.rows.len(), 2);
+
+        let empty_csv = dir.path().join("header_only.csv");
+        std::fs::write(&empty_csv, "id,name\n").unwrap();
+        assert!(parse_import_file(&empty_csv).is_err());
+
+        // .json errors: non-array, empty array, non-object elements
+        let non_array = dir.path().join("obj.JSON");
+        std::fs::write(&non_array, r#"{"a":1}"#).unwrap();
+        assert!(parse_import_file(&non_array).is_err());
+
+        let empty_arr = dir.path().join("empty.json");
+        std::fs::write(&empty_arr, "[]").unwrap();
+        assert!(parse_import_file(&empty_arr).is_err());
+
+        let non_obj = dir.path().join("nums.json");
+        std::fs::write(&non_obj, "[1, 2, 3]").unwrap();
+        assert!(parse_import_file(&non_obj).is_err());
+    }
+
+    #[test]
+    fn infer_create_table_sql_handles_empty_mssql_mixed_types_and_50_row_cap() {
+        let mut rows = Vec::new();
+        for i in 0..50 {
+            rows.push(vec![
+                "".to_string(),                                 // all_empty
+                if i == 0 { "1".into() } else { "2.5".into() }, // mixed int+float
+                if i == 0 { "1".into() } else { "abc".into() }, // mixed int+text
+                i.to_string(),                                  // int for first 50 rows
+            ]);
+        }
+        // Row 51 (index 50) has non-int in col 3; should be ignored due to 50-row sample cap
+        rows.push(vec![
+            "".into(),
+            "1.0".into(),
+            "xyz".into(),
+            "not-an-int".into(),
+        ]);
+
+        let data = ParsedImportData {
+            source_format: "CSV".into(),
+            headers: vec![
+                "empty_col".into(),
+                "num_col".into(),
+                "mixed_col".into(),
+                "capped_int".into(),
+            ],
+            rows,
+        };
+
+        let pg_ddl = infer_create_table_sql("public", "metrics", &data, EngineKind::Postgres);
+        assert!(pg_ddl.contains("\"empty_col\" TEXT"));
+        assert!(pg_ddl.contains("\"num_col\" DOUBLE PRECISION"));
+        assert!(pg_ddl.contains("\"mixed_col\" TEXT"));
+        assert!(pg_ddl.contains("\"capped_int\" INTEGER"));
+
+        let mssql_ddl = infer_create_table_sql("dbo", "metrics", &data, EngineKind::MsSql);
+        assert!(mssql_ddl.contains("[empty_col] NVARCHAR(MAX)"));
+        assert!(mssql_ddl.contains("[mixed_col] NVARCHAR(MAX)"));
+        assert!(mssql_ddl.contains("[num_col] DOUBLE PRECISION"));
+        assert!(mssql_ddl.contains("[capped_int] INTEGER"));
+    }
+
+    #[test]
+    fn build_import_inserts_handles_nulls_short_rows_and_mssql_unicode() {
+        let data = ParsedImportData {
+            source_format: "CSV".into(),
+            headers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            rows: vec![
+                vec!["10".into(), "3.25".into(), "hello".into(), "NULL".into()],
+                vec!["".into(), "null".into()], // short row + empty + lowercase null
+            ],
+        };
+
+        let mssql = build_import_inserts("dbo", "tbl", &data, EngineKind::MsSql);
+        assert_eq!(mssql.len(), 2);
+        assert_eq!(
+            mssql[0],
+            "INSERT INTO [dbo].[tbl] ([a], [b], [c], [d]) VALUES (10, 3.25, N'hello', NULL);"
+        );
+        assert_eq!(
+            mssql[1],
+            "INSERT INTO [dbo].[tbl] ([a], [b], [c], [d]) VALUES (NULL, NULL, NULL, NULL);"
+        );
     }
 }

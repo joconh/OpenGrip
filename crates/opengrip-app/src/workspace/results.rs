@@ -1,5 +1,153 @@
 use super::*;
 
+pub(super) fn parse_date_picker_seed(value: &str) -> (Option<(i32, u32)>, Option<String>) {
+    let trimmed = value.trim();
+    let date_part = trimmed.split(|c| c == ' ' || c == 'T').next().unwrap_or("");
+    let parts: Vec<&str> = date_part.split('-').collect();
+    let mut year_month = None;
+    if parts.len() == 3 {
+        if let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>()) {
+            if (1900..=2200).contains(&y) && (1..=12).contains(&m) {
+                year_month = Some((y, m));
+            }
+        }
+    }
+    let mut time_out = None;
+    if let Some(time_part) = trimmed.split(|c| c == ' ' || c == 'T').nth(1) {
+        let clean = time_part
+            .split(|c| c == '+' || c == '-' || c == 'Z' || c == '.')
+            .next()
+            .unwrap_or("00:00:00");
+        if clean.len() >= 5 {
+            time_out = Some(if clean.len() == 5 {
+                format!("{clean}:00")
+            } else {
+                clean[..8.min(clean.len())].to_string()
+            });
+        }
+    }
+    (year_month, time_out)
+}
+
+pub(super) fn calendar_prev_month(year: i32, month: u32) -> (i32, u32) {
+    if month <= 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    }
+}
+
+pub(super) fn calendar_next_month(year: i32, month: u32) -> (i32, u32) {
+    if month >= 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    }
+}
+
+pub(super) fn format_inspector_cell(val: &CellValue) -> String {
+    match val {
+        CellValue::Null => "NULL".to_string(),
+        CellValue::Json(raw) => serde_json::from_str::<serde_json::Value>(raw)
+            .and_then(|v| serde_json::to_string_pretty(&v))
+            .unwrap_or_else(|_| raw.to_string()),
+        CellValue::Bytes(bytes) => {
+            let hex: String = bytes
+                .chunks(16)
+                .enumerate()
+                .map(|(line, chunk)| {
+                    let cols: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("{:04x}: {}", line * 16, cols.join(" "))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("-- {} bytes (hex)\n{hex}", bytes.len())
+        }
+        _ => val.display_text(),
+    }
+}
+
+pub(super) fn build_insert_row_template(info: &TableInfo) -> String {
+    let mut obj = serde_json::Map::new();
+    for col in &info.columns {
+        if col.is_primary_key && col.data_type.to_uppercase().contains("INT") {
+            continue;
+        }
+        let sample = if col.nullable {
+            serde_json::Value::Null
+        } else if col.data_type.to_uppercase().contains("INT") {
+            serde_json::Value::Number(0.into())
+        } else if col.data_type.to_uppercase().contains("BOOL") {
+            serde_json::Value::Bool(true)
+        } else {
+            serde_json::Value::String(String::new())
+        };
+        obj.insert(col.name.clone(), sample);
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+        .unwrap_or_else(|_| "{\n  \n}".to_string())
+}
+
+pub(super) fn parse_insert_row_json(raw: &str) -> Result<Vec<(String, CellValue)>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| format!("Invalid JSON object: {err}"))?;
+    let Some(map) = parsed.as_object() else {
+        return Err("Expected a JSON object mapping column -> value".to_string());
+    };
+    let values = map
+        .iter()
+        .map(|(k, v)| {
+            let cell = match v {
+                serde_json::Value::Null => CellValue::Null,
+                serde_json::Value::Bool(b) => CellValue::Bool(*b),
+                serde_json::Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        CellValue::Int(i)
+                    } else if let Some(f) = n.as_f64() {
+                        CellValue::Float(f)
+                    } else {
+                        CellValue::Decimal(Arc::from(n.to_string()))
+                    }
+                }
+                serde_json::Value::String(s) => CellValue::Text(Arc::from(s.as_str())),
+                other => CellValue::Json(Arc::from(other.to_string())),
+            };
+            (k.clone(), cell)
+        })
+        .collect();
+    Ok(values)
+}
+
+pub(super) fn build_unlimited_export_sql(
+    kind: TabKind,
+    table_info: Option<&TableInfo>,
+    engine: EngineKind,
+    where_clause: &str,
+    order_clause: &str,
+    source_sql: Option<&str>,
+) -> Option<String> {
+    if kind == TabKind::TableViewer {
+        if let Some(tbl) = table_info {
+            let mut sql = format!(
+                "SELECT * FROM {}",
+                qualified_table(&tbl.schema, &tbl.name, engine)
+            );
+            let where_trimmed = where_clause.trim();
+            if !where_trimmed.is_empty() {
+                sql.push_str(&format!(" WHERE {where_trimmed}"));
+            }
+            let order_trimmed = order_clause.trim();
+            if !order_trimmed.is_empty() {
+                sql.push_str(&format!(" ORDER BY {order_trimmed}"));
+            }
+            return Some(sql);
+        }
+    }
+    source_sql
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 impl OpenGripWorkspace {
     pub(super) fn selected_cell_fk_context(
         &self,
@@ -161,29 +309,13 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn seed_date_picker_from_value(&mut self, value: &str) {
-        let trimmed = value.trim();
-        let date_part = trimmed.split(|c| c == ' ' || c == 'T').next().unwrap_or("");
-        let parts: Vec<&str> = date_part.split('-').collect();
-        if parts.len() == 3 {
-            if let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>()) {
-                if (1900..=2200).contains(&y) && (1..=12).contains(&m) {
-                    self.date_picker_year = y;
-                    self.date_picker_month = m;
-                }
-            }
+        let (ym, time) = parse_date_picker_seed(value);
+        if let Some((y, m)) = ym {
+            self.date_picker_year = y;
+            self.date_picker_month = m;
         }
-        if let Some(time_part) = trimmed.split(|c| c == ' ' || c == 'T').nth(1) {
-            let clean = time_part
-                .split(|c| c == '+' || c == '-' || c == 'Z' || c == '.')
-                .next()
-                .unwrap_or("00:00:00");
-            if clean.len() >= 5 {
-                self.date_picker_time = if clean.len() == 5 {
-                    format!("{clean}:00")
-                } else {
-                    clean[..8.min(clean.len())].to_string()
-                };
-            }
+        if let Some(t) = time {
+            self.date_picker_time = t;
         }
     }
 
@@ -471,25 +603,7 @@ impl OpenGripWorkspace {
             return;
         };
 
-        let formatted = match &val {
-            CellValue::Null => "NULL".to_string(),
-            CellValue::Json(raw) => serde_json::from_str::<serde_json::Value>(raw)
-                .and_then(|v| serde_json::to_string_pretty(&v))
-                .unwrap_or_else(|_| raw.to_string()),
-            CellValue::Bytes(bytes) => {
-                let hex: String = bytes
-                    .chunks(16)
-                    .enumerate()
-                    .map(|(line, chunk)| {
-                        let cols: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-                        format!("{:04x}: {}", line * 16, cols.join(" "))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!("-- {} bytes (hex)\n{hex}", bytes.len())
-            }
-            _ => val.display_text(),
-        };
+        let formatted = format_inspector_cell(&val);
 
         self.inspector_editor.update(cx, |ed, cx| {
             ed.set_value(formatted, window, cx);
@@ -954,24 +1068,7 @@ impl OpenGripWorkspace {
         let Some(info) = self.active_tab().table_info.as_ref() else {
             return;
         };
-        let mut obj = serde_json::Map::new();
-        for col in &info.columns {
-            if col.is_primary_key && col.data_type.to_uppercase().contains("INT") {
-                continue;
-            }
-            let sample = if col.nullable {
-                serde_json::Value::Null
-            } else if col.data_type.to_uppercase().contains("INT") {
-                serde_json::Value::Number(0.into())
-            } else if col.data_type.to_uppercase().contains("BOOL") {
-                serde_json::Value::Bool(true)
-            } else {
-                serde_json::Value::String(String::new())
-            };
-            obj.insert(col.name.clone(), sample);
-        }
-        let template = serde_json::to_string_pretty(&serde_json::Value::Object(obj))
-            .unwrap_or_else(|_| "{\n  \n}".to_string());
+        let template = build_insert_row_template(info);
         self.close_all_modals();
         self.insert_row_editor.update(cx, |ed, cx| {
             ed.set_value(template, window, cx);
@@ -983,41 +1080,14 @@ impl OpenGripWorkspace {
 
     pub(super) fn stage_insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.insert_row_editor.read(cx).value().to_string();
-        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        let values = match parse_insert_row_json(&raw) {
             Ok(v) => v,
             Err(err) => {
-                self.insert_error = Some(format!("Invalid JSON object: {err}"));
+                self.insert_error = Some(err);
                 cx.notify();
                 return;
             }
         };
-        let Some(map) = parsed.as_object() else {
-            self.insert_error = Some("Expected a JSON object mapping column -> value".to_string());
-            cx.notify();
-            return;
-        };
-
-        let values: Vec<(String, CellValue)> = map
-            .iter()
-            .map(|(k, v)| {
-                let cell = match v {
-                    serde_json::Value::Null => CellValue::Null,
-                    serde_json::Value::Bool(b) => CellValue::Bool(*b),
-                    serde_json::Value::Number(n) => {
-                        if let Some(i) = n.as_i64() {
-                            CellValue::Int(i)
-                        } else if let Some(f) = n.as_f64() {
-                            CellValue::Float(f)
-                        } else {
-                            CellValue::Decimal(Arc::from(n.to_string()))
-                        }
-                    }
-                    serde_json::Value::String(s) => CellValue::Text(Arc::from(s.as_str())),
-                    other => CellValue::Json(Arc::from(other.to_string())),
-                };
-                (k.clone(), cell)
-            })
-            .collect();
 
         if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
             cs.add_insert_row(values);
@@ -1533,27 +1603,17 @@ impl OpenGripWorkspace {
 
     pub(super) fn active_unlimited_export_sql(&self, cx: &App) -> Option<String> {
         let tab = self.active_tab();
-        if tab.kind == TabKind::TableViewer {
-            if let Some(ref tbl) = tab.table_info {
-                let engine = self.active_engine();
-                let mut sql = format!(
-                    "SELECT * FROM {}",
-                    qualified_table(&tbl.schema, &tbl.name, engine)
-                );
-                let where_clause = tab.filter_where_input.read(cx).value().trim().to_string();
-                if !where_clause.is_empty() {
-                    sql.push_str(&format!(" WHERE {where_clause}"));
-                }
-                let order_clause = tab.filter_order_input.read(cx).value().trim().to_string();
-                if !order_clause.is_empty() {
-                    sql.push_str(&format!(" ORDER BY {order_clause}"));
-                }
-                return Some(sql);
-            }
-        }
-        tab.active_statement_result()
-            .map(|r| r.source_sql.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let where_clause = tab.filter_where_input.read(cx).value().to_string();
+        let order_clause = tab.filter_order_input.read(cx).value().to_string();
+        let source_sql = tab.active_statement_result().map(|r| r.source_sql.as_str());
+        build_unlimited_export_sql(
+            tab.kind,
+            tab.table_info.as_ref(),
+            self.active_engine(),
+            &where_clause,
+            &order_clause,
+            source_sql,
+        )
     }
 
     pub(super) fn format_query_result_for_export(
@@ -4213,12 +4273,10 @@ impl OpenGripWorkspace {
                         .xsmall()
                         .label("◀")
                         .on_click(cx.listener(|ws, _, _, cx| {
-                            if ws.date_picker_month <= 1 {
-                                ws.date_picker_month = 12;
-                                ws.date_picker_year -= 1;
-                            } else {
-                                ws.date_picker_month -= 1;
-                            }
+                            let (y, m) =
+                                calendar_prev_month(ws.date_picker_year, ws.date_picker_month);
+                            ws.date_picker_year = y;
+                            ws.date_picker_month = m;
                             cx.notify();
                         })),
                     )
@@ -4238,12 +4296,10 @@ impl OpenGripWorkspace {
                         .xsmall()
                         .label("▶")
                         .on_click(cx.listener(|ws, _, _, cx| {
-                            if ws.date_picker_month >= 12 {
-                                ws.date_picker_month = 1;
-                                ws.date_picker_year += 1;
-                            } else {
-                                ws.date_picker_month += 1;
-                            }
+                            let (y, m) =
+                                calendar_next_month(ws.date_picker_year, ws.date_picker_month);
+                            ws.date_picker_year = y;
+                            ws.date_picker_month = m;
                             cx.notify();
                         })),
                     ),
@@ -5324,5 +5380,205 @@ impl OpenGripWorkspace {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_insert_row_template, build_unlimited_export_sql, calendar_next_month,
+        calendar_prev_month, format_inspector_cell, parse_date_picker_seed, parse_insert_row_json,
+    };
+    use crate::tabs::TabKind;
+    use opengrip_core::{CellValue, ColumnInfo, EngineKind, TableInfo, TableKind};
+    use std::prelude::v1::test;
+    use std::sync::Arc;
+
+    #[test]
+    fn parse_date_picker_seed_handles_iso_rfc3339_bounds_and_invalid() {
+        assert_eq!(
+            parse_date_picker_seed("2025-07-19"),
+            (Some((2025, 7)), None)
+        );
+        assert_eq!(
+            parse_date_picker_seed("2025-07-19 14:35:09"),
+            (Some((2025, 7)), Some("14:35:09".to_string()))
+        );
+        assert_eq!(
+            parse_date_picker_seed("2025-07-19T08:15:42.123456Z"),
+            (Some((2025, 7)), Some("08:15:42".to_string()))
+        );
+        assert_eq!(
+            parse_date_picker_seed("2025-07-19T08:15+02:00"),
+            (Some((2025, 7)), Some("08:15:00".to_string()))
+        );
+        // Bounds: 1900..=2200 and 1..=12
+        assert_eq!(
+            parse_date_picker_seed("1900-01-01"),
+            (Some((1900, 1)), None)
+        );
+        assert_eq!(
+            parse_date_picker_seed("2200-12-31"),
+            (Some((2200, 12)), None)
+        );
+        assert_eq!(parse_date_picker_seed("1899-12-31"), (None, None));
+        assert_eq!(parse_date_picker_seed("2201-01-01"), (None, None));
+        assert_eq!(parse_date_picker_seed("2025-00-10"), (None, None));
+        assert_eq!(parse_date_picker_seed("2025-13-10"), (None, None));
+        assert_eq!(parse_date_picker_seed("not-a-date"), (None, None));
+    }
+
+    #[test]
+    fn calendar_month_rollover_wraps_years_cleanly() {
+        assert_eq!(calendar_prev_month(2026, 1), (2025, 12));
+        assert_eq!(calendar_prev_month(2026, 5), (2026, 4));
+        assert_eq!(calendar_next_month(2026, 12), (2027, 1));
+        assert_eq!(calendar_next_month(2026, 5), (2026, 6));
+    }
+
+    #[test]
+    fn build_insert_row_template_skips_int_pk_and_types_defaults() {
+        let info = TableInfo {
+            schema: "public".into(),
+            name: "items".into(),
+            kind: TableKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "count".into(),
+                    data_type: "INTEGER".into(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "active".into(),
+                    data_type: "BOOLEAN".into(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "title".into(),
+                    data_type: "TEXT".into(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "notes".into(),
+                    data_type: "TEXT".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+            ],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        let tpl = build_insert_row_template(&info);
+        let parsed: serde_json::Value = serde_json::from_str(&tpl).expect("valid json");
+        let obj = parsed.as_object().unwrap();
+        assert!(!obj.contains_key("id"), "auto-inc INT PK should be omitted");
+        assert_eq!(obj["count"], serde_json::json!(0));
+        assert_eq!(obj["active"], serde_json::json!(true));
+        assert_eq!(obj["title"], serde_json::json!(""));
+        assert_eq!(obj["notes"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn parse_insert_row_json_maps_all_types_and_rejects_non_objects() {
+        let raw = r#"{"a": null, "b": true, "c": 42, "d": 3.5, "e": "hi", "f": {"k": 1}}"#;
+        let parsed = parse_insert_row_json(raw).expect("valid object");
+        let map: std::collections::HashMap<String, CellValue> = parsed.into_iter().collect();
+        assert_eq!(map["a"], CellValue::Null);
+        assert_eq!(map["b"], CellValue::Bool(true));
+        assert_eq!(map["c"], CellValue::Int(42));
+        assert_eq!(map["d"], CellValue::Float(3.5));
+        assert_eq!(map["e"], CellValue::Text(Arc::from("hi")));
+        assert_eq!(map["f"], CellValue::Json(Arc::from("{\"k\":1}")));
+
+        assert!(parse_insert_row_json("[1, 2, 3]").is_err());
+        assert!(parse_insert_row_json("{broken").is_err());
+    }
+
+    #[test]
+    fn format_inspector_cell_formats_null_json_bytes_and_text() {
+        assert_eq!(format_inspector_cell(&CellValue::Null), "NULL");
+        assert_eq!(format_inspector_cell(&CellValue::Int(99)), "99");
+
+        let pretty = format_inspector_cell(&CellValue::Json(Arc::from(r#"{"a":1}"#)));
+        assert!(pretty.contains('\n') && pretty.contains("\"a\": 1"));
+
+        let bad_json = format_inspector_cell(&CellValue::Json(Arc::from("{raw")));
+        assert_eq!(bad_json, "{raw");
+
+        let bytes =
+            format_inspector_cell(&CellValue::Bytes(Arc::from((0u8..18).collect::<Vec<u8>>())));
+        assert!(bytes.starts_with("-- 18 bytes (hex)\n0000: 00 01"));
+        assert!(bytes.contains("\n0010: 10 11"));
+    }
+
+    #[test]
+    fn build_unlimited_export_sql_handles_table_viewer_filters_and_console_source() {
+        let tbl = TableInfo {
+            schema: "public".into(),
+            name: "orders".into(),
+            kind: TableKind::Table,
+            columns: vec![],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        let full = build_unlimited_export_sql(
+            TabKind::TableViewer,
+            Some(&tbl),
+            EngineKind::Postgres,
+            " total > 10 ",
+            " id DESC ",
+            Some("SELECT 1"),
+        );
+        assert_eq!(
+            full.as_deref(),
+            Some("SELECT * FROM \"public\".\"orders\" WHERE total > 10 ORDER BY id DESC")
+        );
+
+        let console = build_unlimited_export_sql(
+            TabKind::Console,
+            None,
+            EngineKind::Sqlite,
+            "",
+            "",
+            Some("  SELECT * FROM users  "),
+        );
+        assert_eq!(console.as_deref(), Some("SELECT * FROM users"));
+
+        assert_eq!(
+            build_unlimited_export_sql(
+                TabKind::Console,
+                None,
+                EngineKind::Sqlite,
+                "",
+                "",
+                Some("   ")
+            ),
+            None
+        );
     }
 }

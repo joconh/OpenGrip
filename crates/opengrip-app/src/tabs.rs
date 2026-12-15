@@ -450,9 +450,70 @@ impl QueryTab {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputContent, ResultPageInfo, StatementResult};
-    use opengrip_core::{EngineKind, QueryResult};
+    extern crate gpui_kit as gpui;
+
+    use super::{OutputContent, QueryTab, ResultPageInfo, StatementResult, TabKind};
+    use crate::sql_lsp::SqlLspProvider;
+    use opengrip_core::{
+        CellEdit, CellValue, ColumnInfo, ColumnMeta, EngineKind, QueryResult, TableInfo, TableKind,
+    };
     use opengrip_sql::parse_explain_result;
+    use std::rc::Rc;
+    use std::sync::{Arc, RwLock};
+    use uuid::Uuid;
+
+    fn make_table_with_pks(name: &str, pks: &[&str], others: &[&str]) -> TableInfo {
+        let mut cols: Vec<ColumnInfo> = pks
+            .iter()
+            .map(|c| ColumnInfo {
+                name: (*c).into(),
+                data_type: "bigint".into(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+            })
+            .collect();
+        for c in others {
+            cols.push(ColumnInfo {
+                name: (*c).into(),
+                data_type: "text".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+            });
+        }
+        TableInfo {
+            schema: "public".into(),
+            name: name.into(),
+            kind: TableKind::Table,
+            columns: cols,
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        }
+    }
+
+    fn make_query_result(cols: &[&str], rows: Vec<Vec<CellValue>>) -> QueryResult {
+        QueryResult {
+            columns: cols
+                .iter()
+                .map(|c| ColumnMeta {
+                    name: (*c).into(),
+                    type_name: "text".into(),
+                    nullable: Some(true),
+                })
+                .collect(),
+            rows,
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+            messages: Vec::new(),
+        }
+    }
 
     #[test]
     fn computes_result_page_ranges_and_nav_flags() {
@@ -490,6 +551,82 @@ mod tests {
         assert!(!single_small.has_prev());
         assert!(!single_small.has_next());
         assert_eq!(single_small.range_label(), "1–6");
+
+        // Empty page 0 vs empty later page
+        let empty_p0 = ResultPageInfo {
+            page_index: 0,
+            page_size: 50,
+            row_count: 0,
+            has_next_page: false,
+            can_paginate: true,
+        };
+        assert_eq!(empty_p0.range_label(), "0 rows");
+
+        let empty_p2 = ResultPageInfo {
+            page_index: 2,
+            page_size: 50,
+            row_count: 0,
+            has_next_page: false,
+            can_paginate: true,
+        };
+        assert!(empty_p2.has_prev());
+        assert_eq!(empty_p2.row_offset(), 100);
+        assert_eq!(empty_p2.range_label(), "Page 3 · 0 rows");
+
+        // Non-paginatable disables both nav flags regardless of page_index / has_next_page
+        let non_paginatable = ResultPageInfo {
+            page_index: 3,
+            page_size: 100,
+            row_count: 100,
+            has_next_page: true,
+            can_paginate: false,
+        };
+        assert!(!non_paginatable.has_prev());
+        assert!(!non_paginatable.has_next());
+    }
+
+    #[test]
+    fn statement_result_accessors_for_query_and_explain() {
+        let tbl = make_table_with_pks("users", &["id"], &["name"]);
+        let res = make_query_result(
+            &["id", "name"],
+            vec![vec![CellValue::Int(1), CellValue::Text(Arc::from("A"))]],
+        );
+        let stmt = StatementResult::new_query_paged(
+            "users",
+            "SELECT * FROM users;",
+            res,
+            Some(tbl),
+            2,
+            50,
+            true,
+            true,
+        );
+        assert!(!stmt.is_explain());
+        assert!(stmt.query_result().is_some());
+        assert_eq!(
+            stmt.resolved_table().map(|t| t.name.as_str()),
+            Some("users")
+        );
+        assert!(stmt.explain_plan().is_none());
+        let pi = stmt.page_info().expect("page info");
+        assert_eq!(pi.page_index, 2);
+        assert_eq!(pi.page_size, 50);
+        assert_eq!(pi.row_count, 1);
+        assert!(pi.has_prev());
+        assert!(pi.has_next());
+
+        let plan = parse_explain_result(
+            "SELECT * FROM users;",
+            EngineKind::Sqlite,
+            &QueryResult::empty(1),
+        );
+        let explain = StatementResult::new_explain("Explain · users", "SELECT * FROM users;", plan);
+        assert!(explain.is_explain());
+        assert!(explain.query_result().is_none());
+        assert!(explain.resolved_table().is_none());
+        assert!(explain.explain_plan().is_some());
+        assert!(explain.page_info().is_none());
     }
 
     #[test]
@@ -526,5 +663,245 @@ mod tests {
         assert!(matches!(list[0].content, OutputContent::Explain(_)));
         assert!(!list[1].pinned);
         assert_eq!(list[1].label, "projects");
+    }
+
+    struct DummyView;
+
+    impl gpui::Render for DummyView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    #[gpui::test]
+    fn query_tab_results_pinning_closing_editing_pks_and_table_sync(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let lsp = Rc::new(SqlLspProvider::new(
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(RwLock::new(EngineKind::Postgres)),
+        ));
+
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let conn_id = Uuid::new_v4();
+            let users_tbl = make_table_with_pks("users", &["id"], &["name"]);
+            let comp_tbl = make_table_with_pks("memberships", &["org_id", "user_id"], &["role"]);
+            let no_pk_tbl = make_table_with_pks("logs", &[], &["msg"]);
+
+            // --- Console tab ---
+            let mut tab = QueryTab::new(
+                "Console 1",
+                TabKind::Console,
+                conn_id,
+                "SELECT * FROM users;",
+                None,
+                None,
+                lsp.clone(),
+                window,
+                cx,
+            );
+            assert_eq!(tab.pending_edits_count(), 0);
+            assert!(!tab.has_editable_result());
+            assert!(tab.active_result().is_none());
+            assert!(tab.active_explain().is_none());
+            assert!(tab.extract_pk_values(0).is_none());
+
+            // Empty push is a no-op
+            tab.push_replacing_unpinned(vec![]);
+            assert!(tab.results.is_empty());
+
+            // Push initial query + explain
+            let plan = parse_explain_result(
+                "SELECT * FROM users;",
+                EngineKind::Sqlite,
+                &QueryResult::empty(1),
+            );
+            let users_res = make_query_result(
+                &["ID", "name"], // uppercase "ID" tests case-insensitive PK lookup
+                vec![
+                    vec![CellValue::Int(101), CellValue::Text(Arc::from("Alice"))],
+                    vec![CellValue::Int(102), CellValue::Text(Arc::from("Bob"))],
+                ],
+            );
+            tab.push_replacing_unpinned(vec![
+                StatementResult::new_query_paged(
+                    "users",
+                    "SELECT * FROM users;",
+                    users_res,
+                    Some(users_tbl.clone()),
+                    1,
+                    50,
+                    false,
+                    true,
+                ),
+                StatementResult::new_explain("Explain", "SELECT 1;", plan),
+            ]);
+            assert_eq!(tab.results.len(), 2);
+            assert_eq!(tab.active_result_idx, 0);
+            assert!(tab.has_editable_result());
+            assert_eq!(
+                tab.extract_pk_values(0),
+                Some(vec![("id".to_string(), CellValue::Int(101))])
+            );
+            assert_eq!(tab.extract_pk_values(99), None);
+
+            // Stage an edit and sync to table_state
+            if let Some(cs) = tab.changeset.as_mut() {
+                cs.set_cell_edit(CellEdit {
+                    row_ix: 0,
+                    col_ix: 1,
+                    column: "name".into(),
+                    pk_values: vec![("id".into(), CellValue::Int(101))],
+                    old_value: CellValue::Text(Arc::from("Alice")),
+                    new_value: CellValue::Text(Arc::from("Alicia")),
+                });
+            }
+            assert_eq!(tab.pending_edits_count(), 1);
+            tab.sync_active_result_to_table(cx);
+            tab.sync_overlays_to_table(cx);
+            tab.set_grid_font_size(14.0, cx);
+            tab.table_state.read_with(cx, |table, _| {
+                assert_eq!(table.delegate().current_result().rows.len(), 2);
+                assert_eq!(
+                    table.delegate().display_value(0, 1),
+                    Some(&CellValue::Text(Arc::from("Alicia")))
+                );
+            });
+
+            // Pin Explain tab (index 1), verify toggle_pin_result + out-of-bounds
+            assert_eq!(tab.toggle_pin_result(1), Some(true));
+            assert_eq!(tab.toggle_pin_result(99), None);
+
+            // Push new results: pinned Explain preserved at index 0, new results appended starting at index 1
+            let comp_res = make_query_result(
+                &["ORG_ID", "user_id", "role"],
+                vec![vec![
+                    CellValue::Int(7),
+                    CellValue::Int(42),
+                    CellValue::Text(Arc::from("admin")),
+                ]],
+            );
+            let missing_pk_res =
+                make_query_result(&["role"], vec![vec![CellValue::Text(Arc::from("x"))]]);
+            tab.push_replacing_unpinned(vec![
+                StatementResult::new_query(
+                    "memberships",
+                    "SELECT * FROM memberships;",
+                    comp_res,
+                    Some(comp_tbl.clone()),
+                ),
+                StatementResult::new_query(
+                    "partial",
+                    "SELECT role FROM memberships;",
+                    missing_pk_res,
+                    Some(comp_tbl),
+                ),
+                StatementResult::new_query(
+                    "logs",
+                    "SELECT * FROM logs;",
+                    make_query_result(&["msg"], vec![]),
+                    Some(no_pk_tbl),
+                ),
+            ]);
+            assert_eq!(tab.results.len(), 4);
+            assert!(tab.results[0].is_explain() && tab.results[0].pinned);
+            assert_eq!(tab.active_result_idx, 1);
+
+            // Composite PK extraction works case-insensitively
+            assert!(tab.has_editable_result());
+            assert_eq!(
+                tab.extract_pk_values(0),
+                Some(vec![
+                    ("org_id".to_string(), CellValue::Int(7)),
+                    ("user_id".to_string(), CellValue::Int(42)),
+                ])
+            );
+
+            // Result missing PK columns is not editable and extract_pk_values returns None
+            tab.active_result_idx = 2;
+            tab.sync_editable_table_from_active_result();
+            assert!(!tab.has_editable_result());
+            assert_eq!(tab.extract_pk_values(0), None);
+
+            // Table with no PK is not editable
+            tab.active_result_idx = 3;
+            tab.sync_editable_table_from_active_result();
+            assert!(!tab.has_editable_result());
+
+            // Explain tab active -> active_explain() is Some
+            tab.active_result_idx = 0;
+            assert!(tab.active_explain().is_some());
+
+            // close_result_tab: out-of-bounds is no-op
+            tab.close_result_tab(99);
+            assert_eq!(tab.results.len(), 4);
+
+            // Close before active shifts active_result_idx down
+            tab.active_result_idx = 2;
+            tab.close_result_tab(1);
+            assert_eq!(tab.active_result_idx, 1);
+            assert_eq!(tab.results.len(), 3);
+
+            // Close at end clamps active_result_idx
+            tab.active_result_idx = 2;
+            tab.close_result_tab(2);
+            assert_eq!(tab.active_result_idx, 1);
+
+            // Close remaining tabs resets to 0
+            tab.close_result_tab(1);
+            tab.close_result_tab(0);
+            assert!(tab.results.is_empty());
+            assert_eq!(tab.active_result_idx, 0);
+
+            // Unpin / next_page_size cycling: 500 -> 1000 -> 50 -> 200 -> 500, resets page_index
+            tab.page_index = 4;
+            assert_eq!(tab.page_size, 500);
+            tab.next_page_size();
+            assert_eq!(tab.page_size, 1000);
+            assert_eq!(tab.page_index, 0);
+            tab.next_page_size();
+            assert_eq!(tab.page_size, 50);
+            tab.next_page_size();
+            assert_eq!(tab.page_size, 200);
+            tab.next_page_size();
+            assert_eq!(tab.page_size, 500);
+
+            // --- TableViewer tab ---
+            let mut tv = QueryTab::new(
+                "users",
+                TabKind::TableViewer,
+                conn_id,
+                "",
+                None,
+                Some(users_tbl.clone()),
+                lsp,
+                window,
+                cx,
+            );
+            // TableViewer with PK table is editable even before results load
+            assert!(tv.has_editable_result());
+            // sync_editable_table_from_active_result is a no-op for TableViewer
+            tv.sync_editable_table_from_active_result();
+            assert!(tv.table_info.is_some());
+
+            tv.page_index = 2;
+            tv.page_size = 50;
+            tv.results.push(StatementResult::new_query(
+                "users",
+                "SELECT * FROM users;",
+                make_query_result(
+                    &["id", "name"],
+                    vec![vec![CellValue::Int(1), CellValue::Text(Arc::from("A"))]],
+                ),
+                Some(users_tbl),
+            ));
+            tv.sync_active_result_to_table(cx);
+
+            DummyView
+        });
+        cx.run_until_parked();
     }
 }

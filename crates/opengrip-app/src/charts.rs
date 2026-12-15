@@ -536,34 +536,73 @@ fn xml_esc(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChartKind, build_chart_svg, extract_chart_series};
+    extern crate gpui_kit as gpui;
+
+    use super::{
+        ChartKind, build_chart_svg, cell_as_f64, extract_chart_series, fmt_val,
+        render_chart_canvas, truncate_label, xml_esc,
+    };
     use opengrip_core::{CellValue, ColumnMeta, QueryResult};
     use std::sync::Arc;
 
-    #[test]
-    fn extracts_chart_series_and_exports_svg() {
-        let res = QueryResult {
-            columns: vec![
-                ColumnMeta {
-                    name: "region".to_string(),
-                    type_name: "text".to_string(),
-                    nullable: Some(false),
-                },
-                ColumnMeta {
-                    name: "revenue".to_string(),
-                    type_name: "float8".to_string(),
-                    nullable: Some(false),
-                },
-            ],
-            rows: vec![
-                vec![CellValue::Text(Arc::from("US")), CellValue::Float(1250.5)],
-                vec![CellValue::Text(Arc::from("EU")), CellValue::Float(980.0)],
-            ],
+    fn col(name: &str, ty: &str) -> ColumnMeta {
+        ColumnMeta {
+            name: name.to_string(),
+            type_name: ty.to_string(),
+            nullable: Some(true),
+        }
+    }
+
+    fn make_result(columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) -> QueryResult {
+        QueryResult {
+            columns,
+            rows,
             rows_affected: None,
             elapsed_ms: 2,
             truncated: false,
             messages: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn chart_kind_all_default_and_labels() {
+        assert_eq!(ChartKind::default(), ChartKind::Bar);
+        assert_eq!(ChartKind::ALL.len(), 4);
+        assert_eq!(ChartKind::Bar.label(), "Bar");
+        assert_eq!(ChartKind::HorizontalBar.label(), "H-Bar");
+        assert_eq!(ChartKind::Line.label(), "Line");
+        assert_eq!(ChartKind::Scatter.label(), "Scatter");
+    }
+
+    #[test]
+    fn cell_as_f64_handles_all_variants_and_non_finite_values() {
+        assert_eq!(cell_as_f64(&CellValue::Int(-42)), Some(-42.0));
+        assert_eq!(cell_as_f64(&CellValue::Float(3.5)), Some(3.5));
+        assert_eq!(cell_as_f64(&CellValue::Float(f64::NAN)), None);
+        assert_eq!(cell_as_f64(&CellValue::Float(f64::INFINITY)), None);
+        assert_eq!(cell_as_f64(&CellValue::Float(f64::NEG_INFINITY)), None);
+        assert_eq!(
+            cell_as_f64(&CellValue::Decimal(Arc::from("  123.45 "))),
+            Some(123.45)
+        );
+        assert_eq!(cell_as_f64(&CellValue::Decimal(Arc::from("NaN"))), None);
+        assert_eq!(cell_as_f64(&CellValue::Decimal(Arc::from("inf"))), None);
+        assert_eq!(cell_as_f64(&CellValue::Decimal(Arc::from("nope"))), None);
+        assert_eq!(cell_as_f64(&CellValue::Text(Arc::from("123"))), None);
+        assert_eq!(cell_as_f64(&CellValue::Bool(true)), None);
+        assert_eq!(cell_as_f64(&CellValue::Null), None);
+        assert_eq!(cell_as_f64(&CellValue::Bytes(Arc::from([1u8, 2]))), None);
+    }
+
+    #[test]
+    fn extracts_chart_series_and_exports_svg() {
+        let res = make_result(
+            vec![col("region", "text"), col("revenue", "float8")],
+            vec![
+                vec![CellValue::Text(Arc::from("US")), CellValue::Float(1250.5)],
+                vec![CellValue::Text(Arc::from("EU")), CellValue::Float(980.0)],
+            ],
+        );
         let series = extract_chart_series(&res, None, 50).expect("series");
         assert_eq!(series.x_col_name, "region");
         assert_eq!(series.y_col_name, "revenue");
@@ -571,5 +610,197 @@ mod tests {
         let svg = build_chart_svg(&series, ChartKind::Bar);
         assert!(svg.contains("<svg"));
         assert!(svg.contains("revenue"));
+    }
+
+    #[test]
+    fn extract_series_handles_empty_non_numeric_and_all_null_results() {
+        assert!(extract_chart_series(&QueryResult::empty(0), None, 50).is_none());
+
+        let no_rows = make_result(vec![col("x", "int")], vec![]);
+        assert!(extract_chart_series(&no_rows, None, 50).is_none());
+
+        let text_only = make_result(
+            vec![col("a", "text"), col("b", "bool")],
+            vec![vec![
+                CellValue::Text(Arc::from("hi")),
+                CellValue::Bool(true),
+            ]],
+        );
+        assert!(extract_chart_series(&text_only, None, 50).is_none());
+
+        // Numeric column detected within sample window (>0 hits), but max_points=0 yields empty points -> None
+        let numeric = make_result(vec![col("v", "int")], vec![vec![CellValue::Int(10)]]);
+        assert!(extract_chart_series(&numeric, None, 0).is_none());
+
+        // Row 0 is NaN, row 1 is Null, row 2 is valid -> max_points=2 skips both non-numeric rows -> None
+        let delayed_valid = make_result(
+            vec![col("v", "float8")],
+            vec![
+                vec![CellValue::Float(f64::NAN)],
+                vec![CellValue::Null],
+                vec![CellValue::Float(7.5)],
+            ],
+        );
+        assert!(extract_chart_series(&delayed_valid, None, 2).is_none());
+        let valid_series = extract_chart_series(&delayed_valid, None, 10).expect("row 2 valid");
+        assert_eq!(valid_series.points.len(), 1);
+        assert_eq!(valid_series.x_col_name, "row");
+        assert_eq!(valid_series.points[0].label, "#3");
+    }
+
+    #[test]
+    fn extract_series_deprioritizes_id_honors_preferred_y_and_caps_max_points() {
+        let res = make_result(
+            vec![
+                col("ID", "bigint"),
+                col("amount", "numeric"),
+                col("label", "text"),
+            ],
+            vec![
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Decimal(Arc::from("-25.5")),
+                    CellValue::Text(Arc::from("")),
+                ],
+                vec![
+                    CellValue::Int(2),
+                    CellValue::Float(0.0),
+                    CellValue::Text(Arc::from("Beta")),
+                ],
+                vec![
+                    CellValue::Int(3),
+                    CellValue::Float(f64::INFINITY),
+                    CellValue::Text(Arc::from("Skipped")),
+                ],
+                vec![
+                    CellValue::Int(4),
+                    CellValue::Decimal(Arc::from("100.0")),
+                    CellValue::Text(Arc::from("Delta")),
+                ],
+            ],
+        );
+
+        // Deprioritizes "ID" automatically and picks "amount"
+        let auto = extract_chart_series(&res, None, 10).expect("auto series");
+        assert_eq!(auto.y_col_ix, 1);
+        assert_eq!(auto.y_col_name, "amount");
+        assert_eq!(auto.x_col_name, "label");
+        assert_eq!(auto.points.len(), 3);
+        assert_eq!(auto.points[0].label, "#1"); // empty label falls back to row number
+        assert_eq!(auto.min_val, -25.5);
+        assert_eq!(auto.max_val, 100.0);
+
+        // Preferred valid numeric column ("ID") is honored
+        let pref = extract_chart_series(&res, Some(0), 2).expect("pref series");
+        assert_eq!(pref.y_col_ix, 0);
+        assert_eq!(pref.y_col_name, "ID");
+        assert_eq!(pref.points.len(), 2); // capped by max_points=2
+
+        // Preferred non-numeric column (index 2 = text) falls back to non-id numeric column
+        let bad_pref = extract_chart_series(&res, Some(2), 10).expect("fallback series");
+        assert_eq!(bad_pref.y_col_ix, 1);
+
+        // Only numeric column is "id" -> falls back to "id" and picks another numeric col for X if present
+        let all_numeric = make_result(
+            vec![col("id", "int"), col("score", "int")],
+            vec![vec![CellValue::Int(10), CellValue::Int(20)]],
+        );
+        let s = extract_chart_series(&all_numeric, None, 10).expect("all numeric");
+        assert_eq!(s.y_col_name, "score");
+        assert_eq!(s.x_col_name, "id");
+
+        let only_id = make_result(vec![col("id", "int")], vec![vec![CellValue::Int(7)]]);
+        let s_id = extract_chart_series(&only_id, None, 10).expect("only id");
+        assert_eq!(s_id.y_col_name, "id");
+        assert_eq!(s_id.x_col_name, "row");
+    }
+
+    #[test]
+    fn fmt_val_truncate_label_and_xml_esc_cover_all_branches() {
+        assert_eq!(fmt_val(0.0), "0");
+        assert_eq!(fmt_val(42.0), "42");
+        assert_eq!(fmt_val(-15.0), "-15");
+        assert_eq!(fmt_val(1234.56), "1234.6");
+        assert_eq!(fmt_val(-2500.25), "-2500.2");
+        assert_eq!(fmt_val(12.345), "12.35");
+        assert_eq!(fmt_val(-0.5), "-0.50");
+        assert_eq!(fmt_val(2e12), "2000000000000.0");
+
+        assert_eq!(truncate_label("short", 8), "short");
+        assert_eq!(truncate_label("exactlen", 8), "exactlen");
+        assert_eq!(truncate_label("long_label_here", 8), "long_la…");
+        assert_eq!(truncate_label("🚀αβγδεζηθ", 5), "🚀αβγ…");
+        assert_eq!(truncate_label("abcdef", 1), "…");
+
+        assert_eq!(
+            xml_esc(r#"A & B < "C" > D"#),
+            "A &amp; B &lt; &quot;C&quot; &gt; D"
+        );
+    }
+
+    #[test]
+    fn build_chart_svg_renders_all_four_kinds_with_negatives_and_xml_escaping() {
+        let res = make_result(
+            vec![col("cat <A&B>", "text"), col("net \"profit\"", "float8")],
+            vec![
+                vec![
+                    CellValue::Text(Arc::from("Q1 & <1>")),
+                    CellValue::Float(-50.0),
+                ],
+                vec![CellValue::Text(Arc::from("Q2")), CellValue::Float(0.0)],
+                vec![
+                    CellValue::Text(Arc::from("Q3 \"hi\"")),
+                    CellValue::Float(120.25),
+                ],
+            ],
+        );
+        let series = extract_chart_series(&res, None, 50).expect("series");
+
+        for &kind in ChartKind::ALL {
+            let svg = build_chart_svg(&series, kind);
+            assert!(svg.starts_with("<svg "), "missing <svg for {kind:?}");
+            assert!(svg.ends_with("</svg>\n"), "missing </svg> for {kind:?}");
+            assert!(svg.contains("net &quot;profit&quot;"));
+            assert!(svg.contains("cat &lt;A&amp;B&gt;"));
+            assert!(svg.contains(kind.label()));
+            match kind {
+                ChartKind::Bar | ChartKind::HorizontalBar => {
+                    assert!(svg.contains("<rect x="));
+                    assert!(svg.contains("Q1 &amp; &lt;1&gt;"));
+                }
+                ChartKind::Line => {
+                    assert!(svg.contains("<polyline "));
+                    assert!(svg.contains("<circle "));
+                }
+                ChartKind::Scatter => {
+                    assert!(!svg.contains("<polyline "));
+                    assert!(svg.contains("<circle "));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn render_chart_canvas_builds_elements_for_all_kinds_and_densities(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for count in [5usize, 16, 30] {
+                let rows = (0..count)
+                    .map(|i| {
+                        vec![
+                            CellValue::Text(Arc::from(format!("item_{i}"))),
+                            CellValue::Float((i as f64) * 10.0 - 20.0),
+                        ]
+                    })
+                    .collect();
+                let res = make_result(vec![col("item", "text"), col("val", "float8")], rows);
+                let series = extract_chart_series(&res, None, 64).expect("series");
+                for &kind in ChartKind::ALL {
+                    let _el = render_chart_canvas(&series, kind, cx);
+                }
+            }
+        });
     }
 }

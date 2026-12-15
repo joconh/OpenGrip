@@ -1074,4 +1074,513 @@ mod tests {
         assert!(custom.contains("<li>#1 1: a@example.com (admin)</li>"));
         assert!(custom.ends_with("</ul>"));
     }
+
+    fn sample_result() -> QueryResult {
+        QueryResult {
+            columns: vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    type_name: "int4".to_string(),
+                    nullable: Some(false),
+                },
+                ColumnMeta {
+                    name: "name|tag".to_string(),
+                    type_name: "text".to_string(),
+                    nullable: Some(true),
+                },
+                ColumnMeta {
+                    name: "score".to_string(),
+                    type_name: "numeric".to_string(),
+                    nullable: Some(true),
+                },
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Text(Arc::from("Alpha|One\nLine2")),
+                    CellValue::Float(10.5),
+                ],
+                vec![
+                    CellValue::Int(2),
+                    CellValue::Null,
+                    CellValue::Decimal(Arc::from("20.5")),
+                ],
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Text(Arc::from("Gamma, \"quoted\"")),
+                    CellValue::Float(f64::NAN),
+                ],
+            ],
+            rows_affected: None,
+            elapsed_ms: 4,
+            truncated: false,
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extractor_format_delimiter_and_export_options_metadata() {
+        assert_eq!(DataExtractorFormat::ALL.len(), 9);
+        for &fmt in DataExtractorFormat::ALL {
+            assert_eq!(DataExtractorFormat::from_id(fmt.id()), fmt);
+            assert!(!fmt.label().is_empty());
+            assert!(!fmt.short_label().is_empty());
+            assert!(!fmt.extension().is_empty());
+            assert!(!fmt.preview_language().is_empty());
+        }
+        assert_eq!(
+            DataExtractorFormat::from_id("unknown-format"),
+            DataExtractorFormat::Csv
+        );
+        assert_eq!(DataExtractorFormat::Json.preview_language(), "json");
+        assert_eq!(DataExtractorFormat::Jsonl.preview_language(), "json");
+        assert_eq!(DataExtractorFormat::SqlInsert.preview_language(), "sql");
+        assert_eq!(DataExtractorFormat::SqlWhere.preview_language(), "sql");
+        assert_eq!(DataExtractorFormat::SqlUpdate.preview_language(), "sql");
+        assert_eq!(DataExtractorFormat::Markdown.preview_language(), "markdown");
+        assert_eq!(DataExtractorFormat::Csv.preview_language(), "text");
+        assert_eq!(DataExtractorFormat::PlainValues.extension(), "txt");
+        assert_eq!(DataExtractorFormat::Tsv.extension(), "tsv");
+        assert_eq!(DataExtractorFormat::Markdown.extension(), "md");
+
+        assert_eq!(CsvDelimiter::ALL.len(), 3);
+        assert_eq!(CsvDelimiter::Comma.as_char(), ',');
+        assert_eq!(CsvDelimiter::Semicolon.as_char(), ';');
+        assert_eq!(CsvDelimiter::Tab.as_char(), '\t');
+        assert_eq!(CsvDelimiter::Comma.label(), "Comma (,)");
+        assert_eq!(CsvDelimiter::Semicolon.label(), "Semicolon (;)");
+        assert_eq!(CsvDelimiter::Tab.label(), "Tab (\\t)");
+
+        let opts = ExportOptions::default();
+        assert_eq!(opts.format, DataExtractorFormat::Csv);
+        assert!(opts.include_headers);
+        assert_eq!(opts.delimiter, CsvDelimiter::Comma);
+        assert_eq!(opts.table, "table_name");
+        assert_eq!(opts.engine, EngineKind::Postgres);
+        assert_eq!(opts.max_rows, None);
+    }
+
+    #[test]
+    fn cell_selection_operations_and_summary() {
+        let mut sel = CellSelection::default();
+        assert!(sel.is_empty());
+        assert_eq!(sel.cell_count(), 0);
+        assert_eq!(sel.summary(), None);
+
+        // toggle_cell adds and removes
+        sel.toggle_cell(1, 2);
+        assert!(sel.contains(1, 2));
+        assert_eq!(sel.summary(), Some("1×1".to_string()));
+        sel.toggle_cell(1, 2);
+        assert!(!sel.contains(1, 2));
+        assert!(sel.is_empty());
+
+        // select_row (non-additive and additive) + col_count=0
+        sel.select_row(0, 3, false);
+        assert_eq!(sel.cell_count(), 3);
+        sel.select_row(2, 3, true);
+        assert_eq!(sel.cell_count(), 6);
+        assert_eq!(sel.summary(), Some("2×3".to_string()));
+        sel.select_row(1, 0, true);
+        assert_eq!(sel.cell_count(), 6);
+
+        // toggle_row: partial row fills to full, full row clears row
+        sel.clear();
+        assert!(sel.is_empty());
+        assert_eq!(sel.anchor, None);
+        sel.toggle_cell(1, 0);
+        sel.toggle_row(1, 3); // partial -> full
+        assert_eq!(sel.cell_count(), 3);
+        assert!(sel.contains(1, 2));
+        sel.toggle_row(1, 3); // full -> cleared
+        assert!(sel.is_empty());
+        sel.toggle_row(1, 0); // zero cols no-op
+        assert!(sel.is_empty());
+
+        // select_row_range forward and reverse
+        sel.select_single(2, 1);
+        sel.select_row_range(0, 2); // reverse
+        assert_eq!(sel.cell_count(), 6);
+        assert_eq!(sel.summary(), Some("3×2".to_string()));
+        sel.clear();
+        sel.select_row_range(1, 2); // no anchor -> anchor=(1,0)
+        assert_eq!(sel.cell_count(), 2);
+
+        // select_range_to reverse in both dimensions and with no anchor
+        sel.select_single(2, 2);
+        sel.select_range_to(0, 0);
+        assert_eq!(sel.cell_count(), 9);
+        sel.clear();
+        sel.select_range_to(1, 1);
+        assert_eq!(sel.cell_count(), 1);
+
+        // select_column additive and row_count=0
+        sel.select_column(0, 2, false);
+        sel.select_column(2, 2, true);
+        assert_eq!(sel.cell_count(), 4);
+        sel.select_column(1, 0, true);
+        assert_eq!(sel.cell_count(), 4);
+
+        // select_all non-empty and zero-dim
+        sel.select_all(2, 3);
+        assert_eq!(sel.cell_count(), 6);
+        assert_eq!(sel.anchor, Some((0, 0)));
+        sel.select_all(0, 3);
+        assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn cell_selection_stats_compute_and_format_bar() {
+        let res = sample_result();
+
+        // Fewer than 2 cells -> None
+        let mut sel = CellSelection::default();
+        assert!(CellSelectionStats::compute(&res, &sel).is_none());
+        sel.select_single(0, 0);
+        assert!(CellSelectionStats::compute(&res, &sel).is_none());
+
+        // 2 cells selected but one is OOB -> <2 valid cells -> None
+        sel.toggle_cell(99, 99);
+        assert!(CellSelectionStats::compute(&res, &sel).is_none());
+
+        // Mixed numeric (Int, Float, Decimal, NaN) + Null + Text
+        sel.clear();
+        sel.select_all(3, 3);
+        let stats = CellSelectionStats::compute(&res, &sel).unwrap();
+        assert_eq!(stats.total_cells, 9);
+        assert_eq!(stats.non_null_count, 8);
+        // Distinct non-null display_text: "1", "2", "Alpha|One\nLine2", "Gamma, \"quoted\"", "10.5", "20.5", "NaN" => 7
+        assert_eq!(stats.distinct_count, 7);
+        // Finite numerics: 1, 2, 1, 10.5, 20.5 => count=5, sum=35.0, avg=7.0, min=1.0, max=20.5
+        assert_eq!(stats.numeric_count, 5);
+        assert!((stats.sum - 35.0).abs() < 1e-9);
+        assert!((stats.avg.unwrap() - 7.0).abs() < 1e-9);
+        assert_eq!(stats.min, Some(1.0));
+        assert_eq!(stats.max, Some(20.5));
+        let bar = stats.format_bar();
+        assert!(bar.contains("Count: 9"));
+        assert!(bar.contains("Non-null: 8"));
+        assert!(bar.contains("Distinct: 7"));
+        assert!(bar.contains("Sum: 35"));
+        assert!(bar.contains("Avg: 7"));
+        assert!(bar.contains("Min: 1"));
+        assert!(bar.contains("Max: 20.50"));
+
+        // Text-only selection omits numeric stats in format_bar
+        let mut text_sel = CellSelection::default();
+        text_sel.select_column(1, 3, false);
+        let text_stats = CellSelectionStats::compute(&res, &text_sel).unwrap();
+        assert_eq!(text_stats.numeric_count, 0);
+        let text_bar = text_stats.format_bar();
+        assert!(text_bar.contains("Count: 3"));
+        assert!(!text_bar.contains("Sum:"));
+    }
+
+    #[test]
+    fn extract_formatted_covers_all_nine_formats_and_edge_cases() {
+        let res = sample_result();
+
+        // Empty result -> ""
+        let empty = QueryResult::empty(0);
+        assert_eq!(empty.extract_formatted(None, &ExportOptions::default()), "");
+        assert_eq!(empty.to_markdown(), "");
+        assert_eq!(empty.to_sql_inserts("s", "t", EngineKind::Postgres), "");
+
+        // Out-of-bounds selection -> ""
+        let mut oob = CellSelection::default();
+        oob.select_single(50, 50);
+        assert_eq!(
+            res.extract_formatted(Some(&oob), &ExportOptions::default()),
+            ""
+        );
+
+        // max_rows = Some(0) -> ""
+        assert_eq!(
+            res.extract_formatted(
+                None,
+                &ExportOptions {
+                    max_rows: Some(0),
+                    ..Default::default()
+                }
+            ),
+            ""
+        );
+
+        // CSV with headers & escaping + max_rows=1
+        let csv = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::Csv,
+                include_headers: true,
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(csv, "id,name|tag,score\n1,\"Alpha|One\nLine2\",10.5\n");
+
+        // TSV
+        let tsv = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::Tsv,
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tsv, "id\tname|tag\tscore\n1\t\"Alpha|One\nLine2\"\t10.5\n");
+
+        // JSON & JSONL
+        let json = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::Json,
+                max_rows: Some(2),
+                ..Default::default()
+            },
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+
+        let jsonl = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::Jsonl,
+                max_rows: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(jsonl.lines().count(), 2);
+
+        // SqlInsert with empty table fallback to "table_name"
+        let ins = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::SqlInsert,
+                table: String::new(),
+                engine: EngineKind::Postgres,
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(ins.starts_with(
+            "INSERT INTO \"table_name\" (\"id\", \"name|tag\", \"score\") VALUES (1,"
+        ));
+
+        // Markdown escaping | and \n, with and without headers
+        let md_hdr = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::Markdown,
+                include_headers: true,
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            md_hdr,
+            "| id | name\\|tag | score |\n| --- | --- | --- |\n| 1 | Alpha\\|One Line2 | 10.5 |\n"
+        );
+        let md_no_hdr = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::Markdown,
+                include_headers: false,
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(md_no_hdr, "| 1 | Alpha\\|One Line2 | 10.5 |\n");
+
+        // PlainValues 1x1 vs multi-cell grid
+        let mut single = CellSelection::default();
+        single.select_single(0, 0);
+        assert_eq!(
+            res.extract_formatted(
+                Some(&single),
+                &ExportOptions {
+                    format: DataExtractorFormat::PlainValues,
+                    ..Default::default()
+                }
+            ),
+            "1"
+        );
+        let plain_grid = res.extract_formatted(
+            None,
+            &ExportOptions {
+                format: DataExtractorFormat::PlainValues,
+                max_rows: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(plain_grid, "1\tAlpha|One\nLine2\t10.5\n2\tNULL\t20.5");
+
+        // SqlWhere single col: single non-null (=)
+        assert_eq!(
+            res.extract_formatted(
+                Some(&single),
+                &ExportOptions {
+                    format: DataExtractorFormat::SqlWhere,
+                    ..Default::default()
+                }
+            ),
+            "WHERE \"id\" = 1"
+        );
+
+        // SqlWhere single col: deduplication (rows 0, 1, 2 have id=1, 2, 1 -> IN (1, 2))
+        let mut col0 = CellSelection::default();
+        col0.select_column(0, 3, false);
+        assert_eq!(
+            res.extract_formatted(
+                Some(&col0),
+                &ExportOptions {
+                    format: DataExtractorFormat::SqlWhere,
+                    ..Default::default()
+                }
+            ),
+            "WHERE \"id\" IN (1, 2)"
+        );
+
+        // SqlWhere single col: NULL + non-null -> IN (...) OR ... IS NULL
+        let mut col1 = CellSelection::default();
+        col1.select_column(1, 3, false);
+        let where_null = res.extract_formatted(
+            Some(&col1),
+            &ExportOptions {
+                format: DataExtractorFormat::SqlWhere,
+                ..Default::default()
+            },
+        );
+        assert!(where_null.contains("IN ("));
+        assert!(where_null.ends_with(" OR \"name|tag\" IS NULL"));
+
+        // SqlWhere single col: NULL only
+        let mut null_only = CellSelection::default();
+        null_only.select_single(1, 1);
+        assert_eq!(
+            res.extract_formatted(
+                Some(&null_only),
+                &ExportOptions {
+                    format: DataExtractorFormat::SqlWhere,
+                    ..Default::default()
+                }
+            ),
+            "WHERE \"name|tag\" IS NULL"
+        );
+
+        // SqlWhere multi-col single row (no outer parentheses)
+        let mut row0 = CellSelection::default();
+        row0.select_row(0, 2, false);
+        assert_eq!(
+            res.extract_formatted(
+                Some(&row0),
+                &ExportOptions {
+                    format: DataExtractorFormat::SqlWhere,
+                    ..Default::default()
+                }
+            ),
+            "WHERE \"id\" = 1 AND \"name|tag\" = 'Alpha|One\nLine2'"
+        );
+
+        // SqlUpdate: 1-col with NULL key and empty table fallback
+        let upd_single_null = res.extract_formatted(
+            Some(&null_only),
+            &ExportOptions {
+                format: DataExtractorFormat::SqlUpdate,
+                table: String::new(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            upd_single_null,
+            "UPDATE \"table_name\" SET \"name|tag\" = NULL WHERE \"name|tag\" IS NULL;\n"
+        );
+    }
+
+    #[test]
+    fn row_helpers_and_render_custom_template_edge_cases() {
+        let res = sample_result();
+        let empty = QueryResult::empty(0);
+
+        // Valid row_ix
+        let row_json: serde_json::Value =
+            serde_json::from_str(&res.row_to_json_pretty(0).unwrap()).unwrap();
+        assert_eq!(row_json["id"], 1);
+        assert_eq!(
+            res.row_to_sql_insert(1, "public", "items", EngineKind::Postgres)
+                .unwrap(),
+            "INSERT INTO \"public\".\"items\" (\"id\", \"name|tag\", \"score\") VALUES (2, NULL, 20.5);"
+        );
+        let row_md = res.row_to_markdown(1).unwrap();
+        assert_eq!(
+            row_md,
+            "| id | name\\|tag | score |\n| --- | --- | --- |\n| 2 | NULL | 20.5 |"
+        );
+
+        // OOB row_ix -> None
+        assert!(res.row_to_json_pretty(99).is_none());
+        assert!(
+            res.row_to_sql_insert(99, "public", "items", EngineKind::Postgres)
+                .is_none()
+        );
+        assert!(res.row_to_markdown(99).is_none());
+
+        // render_custom_template edge cases
+        assert_eq!(
+            empty.render_custom_template(None, "h", "{{0}}", "f", None),
+            ""
+        );
+        assert_eq!(
+            res.render_custom_template(None, "h", "{{0}}", "f", Some(0)),
+            ""
+        );
+        let mut sel = CellSelection::default();
+        sel.select_single(1, 0);
+        let rendered =
+            res.render_custom_template(Some(&sel), "H\n", "row={{_row}} id={{id}}\n", "", Some(5));
+        assert_eq!(rendered, "H\nrow=1 id=2\n");
+    }
+
+    #[test]
+    fn parse_csv_and_csv_to_insert_statements_edge_cases() {
+        // CRLF, blank lines, multiline quoted field, missing trailing newline, floats & empty -> NULL
+        let csv_crlf = "id,note,price\r\n\r\n1,\"line1\nline2\",19.95\r\n2,,NULL";
+        let (headers, rows) = parse_csv(csv_crlf).unwrap();
+        assert_eq!(headers, vec!["id", "note", "price"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], vec!["1", "line1\nline2", "19.95"]);
+        assert_eq!(rows[1], vec!["2", "", "NULL"]);
+
+        let stmts =
+            csv_to_insert_statements("public", "products", EngineKind::Postgres, csv_crlf).unwrap();
+        assert_eq!(
+            stmts[0],
+            "INSERT INTO \"public\".\"products\" (\"id\", \"note\", \"price\") VALUES (1, 'line1\nline2', 19.95);"
+        );
+        assert_eq!(
+            stmts[1],
+            "INSERT INTO \"public\".\"products\" (\"id\", \"note\", \"price\") VALUES (2, NULL, NULL);"
+        );
+
+        // Lone CR line endings & blank LF lines skipped
+        let csv_cr = "a,b\r\r1,2\n\n3,4";
+        let (h_cr, r_cr) = parse_csv(csv_cr).unwrap();
+        assert_eq!(h_cr, vec!["a", "b"]);
+        assert_eq!(r_cr, vec![vec!["1", "2"], vec!["3", "4"]]);
+
+        // Unterminated quote error
+        assert!(parse_csv("a,b\n\"unterminated,2").is_err());
+
+        // Empty file error (empty and blank-lines only)
+        assert!(parse_csv("").is_err());
+        assert!(parse_csv("\n\r\n").is_err());
+
+        // Blank header row error
+        assert!(parse_csv(" ,  \n1,2").is_err());
+
+        // Column count mismatch error
+        let err = csv_to_insert_statements("public", "t", EngineKind::Postgres, "a,b\n1,2,3")
+            .unwrap_err();
+        assert!(err.contains("row 2"));
+        assert!(err.contains("3 column(s), expected 2"));
+    }
 }

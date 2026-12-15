@@ -160,6 +160,24 @@ mod tests {
         assert_eq!(visible_range(0., 0., 260., 26., 0), 0..0);
     }
 
+    #[test]
+    fn visible_range_handles_degenerate_geometry_and_partial_overlap() {
+        // Non-positive stride returns empty range
+        assert_eq!(visible_range(0., 0., 260., 0., 100), 0..0);
+        assert_eq!(visible_range(0., 0., 260., -10., 100), 0..0);
+
+        // Inverted or zero-height viewport returns empty range
+        assert_eq!(visible_range(0., 100., 100., 26., 100), 0..0);
+        assert_eq!(visible_range(0., 200., 100., 26., 100), 0..0);
+
+        // Partial overlap where list starts below viewport top (list_top > view_top)
+        // Visible slice of list is 0..(260 - 130) = 0..130 => 5 rows, plus OVERSCAN (4) => 0..9
+        assert_eq!(visible_range(130., 0., 260., 26., 100), 0..9);
+
+        // Clamped when count is smaller than visible + overscan
+        assert_eq!(visible_range(130., 0., 260., 26., 3), 0..3);
+    }
+
     type Log = Rc<RefCell<Vec<Range<usize>>>>;
 
     /// The explorer's shape in miniature: a scroll area holding one long virtual list.

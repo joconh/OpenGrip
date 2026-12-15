@@ -303,18 +303,35 @@ impl SecretStore for MacOsKeychain {
 /// popups) and optional macOS Keychain mode.
 pub struct SwitchableSecretStore {
     mode: RwLock<PasswordStorageBackend>,
-    local_vault: Arc<LocalEncryptedVault>,
-    #[cfg(target_os = "macos")]
-    keychain: Arc<MacOsKeychain>,
+    local_vault: Arc<dyn SecretStore>,
+    keychain: Arc<dyn SecretStore>,
 }
 
 impl SwitchableSecretStore {
     pub fn new(dir: impl AsRef<Path>, initial: PasswordStorageBackend) -> Self {
+        let local_vault: Arc<dyn SecretStore> = Arc::new(LocalEncryptedVault::open_in_dir(dir));
+        #[cfg(target_os = "macos")]
+        let keychain: Arc<dyn SecretStore> = Arc::new(MacOsKeychain);
+        #[cfg(not(target_os = "macos"))]
+        let keychain: Arc<dyn SecretStore> = Arc::clone(&local_vault);
+
         Self {
             mode: RwLock::new(initial),
-            local_vault: Arc::new(LocalEncryptedVault::open_in_dir(dir)),
-            #[cfg(target_os = "macos")]
-            keychain: Arc::new(MacOsKeychain),
+            local_vault,
+            keychain,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backends(
+        initial: PasswordStorageBackend,
+        local_vault: Arc<dyn SecretStore>,
+        keychain: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self {
+            mode: RwLock::new(initial),
+            local_vault,
+            keychain,
         }
     }
 
@@ -330,48 +347,21 @@ impl SecretStore for SwitchableSecretStore {
     fn set_secret(&self, account: &str, secret: &str) -> Result<()> {
         match self.active_mode() {
             PasswordStorageBackend::LocalVault => self.local_vault.set_secret(account, secret),
-            PasswordStorageBackend::MacOsKeychain => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.keychain.set_secret(account, secret)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.local_vault.set_secret(account, secret)
-                }
-            }
+            PasswordStorageBackend::MacOsKeychain => self.keychain.set_secret(account, secret),
         }
     }
 
     fn get_secret(&self, account: &str) -> Result<Option<String>> {
         match self.active_mode() {
             PasswordStorageBackend::LocalVault => self.local_vault.get_secret(account),
-            PasswordStorageBackend::MacOsKeychain => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.keychain.get_secret(account)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.local_vault.get_secret(account)
-                }
-            }
+            PasswordStorageBackend::MacOsKeychain => self.keychain.get_secret(account),
         }
     }
 
     fn delete_secret(&self, account: &str) -> Result<()> {
         match self.active_mode() {
             PasswordStorageBackend::LocalVault => self.local_vault.delete_secret(account),
-            PasswordStorageBackend::MacOsKeychain => {
-                #[cfg(target_os = "macos")]
-                {
-                    self.keychain.delete_secret(account)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.local_vault.delete_secret(account)
-                }
-            }
+            PasswordStorageBackend::MacOsKeychain => self.keychain.delete_secret(account),
         }
     }
 
@@ -398,12 +388,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_encrypted_vault_roundtrips_and_persists_encrypted() {
-        let dir =
-            std::env::temp_dir().join(format!("opengrip_vault_test_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn password_storage_backend_id_from_id_and_label() {
+        assert_eq!(
+            PasswordStorageBackend::default(),
+            PasswordStorageBackend::LocalVault
+        );
+        assert_eq!(PasswordStorageBackend::LocalVault.id(), "local_vault");
+        assert_eq!(PasswordStorageBackend::MacOsKeychain.id(), "macos_keychain");
 
-        let vault = LocalEncryptedVault::open_in_dir(&dir);
+        assert_eq!(
+            PasswordStorageBackend::from_id("local_vault"),
+            PasswordStorageBackend::LocalVault
+        );
+        assert_eq!(
+            PasswordStorageBackend::from_id("macos_keychain"),
+            PasswordStorageBackend::MacOsKeychain
+        );
+        assert_eq!(
+            PasswordStorageBackend::from_id("unknown_backend"),
+            PasswordStorageBackend::LocalVault
+        );
+        assert_eq!(
+            PasswordStorageBackend::from_id(""),
+            PasswordStorageBackend::LocalVault
+        );
+
+        assert!(
+            PasswordStorageBackend::LocalVault
+                .label()
+                .contains("AES-256-GCM")
+        );
+        assert!(
+            PasswordStorageBackend::MacOsKeychain
+                .label()
+                .contains("Keychain")
+        );
+    }
+
+    #[test]
+    fn memory_secret_store_crud_and_default_backend() {
+        let store = MemorySecretStore::default();
+        assert_eq!(store.backend(), PasswordStorageBackend::LocalVault);
+        store.set_backend(PasswordStorageBackend::MacOsKeychain);
+        assert_eq!(store.backend(), PasswordStorageBackend::LocalVault);
+
+        assert_eq!(store.get_secret("missing").unwrap(), None);
+        store.set_secret("acct", "pw1").unwrap();
+        assert_eq!(store.get_secret("acct").unwrap().as_deref(), Some("pw1"));
+
+        store.set_secret("acct", "pw2").unwrap();
+        assert_eq!(store.get_secret("acct").unwrap().as_deref(), Some("pw2"));
+
+        store.delete_secret("acct").unwrap();
+        assert_eq!(store.get_secret("acct").unwrap(), None);
+        // Deleting missing key is a no-op
+        store.delete_secret("acct").unwrap();
+    }
+
+    #[test]
+    fn local_encrypted_vault_roundtrips_and_persists_encrypted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = LocalEncryptedVault::open_in_dir(tmp.path());
+
         vault.set_secret("conn:1:db_password", "s3cr3t!").unwrap();
         assert_eq!(
             vault.get_secret("conn:1:db_password").unwrap().as_deref(),
@@ -415,7 +461,7 @@ mod tests {
         assert!(!raw.contains("s3cr3t!"));
 
         // Re-open fresh instance from disk and decrypt
-        let vault2 = LocalEncryptedVault::open_in_dir(&dir);
+        let vault2 = LocalEncryptedVault::open_in_dir(tmp.path());
         assert_eq!(
             vault2.get_secret("conn:1:db_password").unwrap().as_deref(),
             Some("s3cr3t!")
@@ -424,6 +470,256 @@ mod tests {
         vault2.delete_secret("conn:1:db_password").unwrap();
         assert_eq!(vault2.get_secret("conn:1:db_password").unwrap(), None);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Re-open after deletion confirms persistence
+        let vault3 = LocalEncryptedVault::open_in_dir(tmp.path());
+        assert_eq!(vault3.get_secret("conn:1:db_password").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_encrypted_vault_enforces_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = LocalEncryptedVault::open_in_dir(tmp.path());
+        vault.set_secret("k", "v").unwrap();
+
+        let vault_mode = std::fs::metadata(vault.vault_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let key_mode = std::fs::metadata(tmp.path().join("vault.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(vault_mode, 0o600);
+        assert_eq!(key_mode, 0o600);
+    }
+
+    #[test]
+    fn local_encrypted_vault_uses_unique_nonces_and_multi_key_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = LocalEncryptedVault::open_in_dir(tmp.path());
+
+        vault.set_secret("k1", "val1").unwrap();
+        let env1: VaultEnvelope =
+            serde_json::from_str(&std::fs::read_to_string(vault.vault_path()).unwrap()).unwrap();
+
+        vault.set_secret("k2", "val2").unwrap();
+        let env2: VaultEnvelope =
+            serde_json::from_str(&std::fs::read_to_string(vault.vault_path()).unwrap()).unwrap();
+
+        vault.set_secret("k1", "val1_updated").unwrap();
+        let env3: VaultEnvelope =
+            serde_json::from_str(&std::fs::read_to_string(vault.vault_path()).unwrap()).unwrap();
+
+        assert_ne!(env1.nonce_b64, env2.nonce_b64);
+        assert_ne!(env2.nonce_b64, env3.nonce_b64);
+        assert_ne!(env1.nonce_b64, env3.nonce_b64);
+
+        let reopened = LocalEncryptedVault::open_in_dir(tmp.path());
+        assert_eq!(
+            reopened.get_secret("k1").unwrap().as_deref(),
+            Some("val1_updated")
+        );
+        assert_eq!(reopened.get_secret("k2").unwrap().as_deref(), Some("val2"));
+    }
+
+    #[test]
+    fn local_encrypted_vault_delete_missing_noop_and_nested_dir_autocreate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("a").join("b").join("vault_dir");
+        let vault = LocalEncryptedVault::open_in_dir(&nested);
+
+        // Deleting when vault doesn't exist is a no-op and does not create files
+        vault.delete_secret("nonexistent").unwrap();
+        assert!(!vault.vault_path().exists());
+
+        // Setting auto-creates nested directories
+        vault.set_secret("alpha", "secret").unwrap();
+        assert!(vault.vault_path().exists());
+
+        // Deleting a missing key when vault exists is a no-op
+        let before = std::fs::read_to_string(vault.vault_path()).unwrap();
+        vault.delete_secret("does_not_exist").unwrap();
+        let after = std::fs::read_to_string(vault.vault_path()).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn local_encrypted_vault_load_map_unlocked_error_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = LocalEncryptedVault::open_in_dir(tmp.path());
+        vault.set_secret("k", "v").unwrap();
+
+        let orig_vault_json = std::fs::read_to_string(vault.vault_path()).unwrap();
+        let orig_key = std::fs::read(&vault.key_path).unwrap();
+
+        // 1. Tampered ciphertext
+        let mut env: VaultEnvelope = serde_json::from_str(&orig_vault_json).unwrap();
+        let mut ct = B64.decode(&env.ciphertext_b64).unwrap();
+        ct[0] ^= 0xFF;
+        env.ciphertext_b64 = B64.encode(&ct);
+        std::fs::write(vault.vault_path(), serde_json::to_vec(&env).unwrap()).unwrap();
+        assert!(vault.load_map_unlocked().is_err());
+
+        // 2. Wrong key (valid 32 bytes, different from encryption key)
+        std::fs::write(vault.vault_path(), &orig_vault_json).unwrap();
+        let wrong_key = [0x42u8; 32];
+        std::fs::write(&vault.key_path, B64.encode(wrong_key)).unwrap();
+        assert!(vault.load_map_unlocked().is_err());
+
+        // 3. Invalid key length (16 bytes instead of 32)
+        std::fs::write(&vault.key_path, B64.encode([1u8; 16])).unwrap();
+        let err = vault.load_map_unlocked().unwrap_err();
+        assert!(err.to_string().contains("Invalid local vault key length"));
+
+        // 4. Malformed base64 key
+        std::fs::write(&vault.key_path, "!!!not-base64!!!").unwrap();
+        assert!(vault.load_map_unlocked().is_err());
+
+        // Restore valid key
+        std::fs::write(&vault.key_path, &orig_key).unwrap();
+
+        // 5. Invalid envelope JSON
+        std::fs::write(vault.vault_path(), "{not json").unwrap();
+        assert!(vault.load_map_unlocked().is_err());
+
+        // 6. Malformed nonce base64
+        let bad_nonce_b64 = VaultEnvelope {
+            v: 1,
+            nonce_b64: "%%%bad%%%".into(),
+            ciphertext_b64: B64.encode(b"abc"),
+        };
+        std::fs::write(
+            vault.vault_path(),
+            serde_json::to_vec(&bad_nonce_b64).unwrap(),
+        )
+        .unwrap();
+        assert!(vault.load_map_unlocked().is_err());
+
+        // 7. Invalid nonce length (8 bytes instead of 12)
+        let bad_nonce_len = VaultEnvelope {
+            v: 1,
+            nonce_b64: B64.encode([0u8; 8]),
+            ciphertext_b64: B64.encode(b"abc"),
+        };
+        std::fs::write(
+            vault.vault_path(),
+            serde_json::to_vec(&bad_nonce_len).unwrap(),
+        )
+        .unwrap();
+        let err = vault.load_map_unlocked().unwrap_err();
+        assert!(err.to_string().contains("Invalid AES-GCM nonce length"));
+
+        // 8. Malformed ciphertext base64
+        let bad_ct_b64 = VaultEnvelope {
+            v: 1,
+            nonce_b64: B64.encode([0u8; 12]),
+            ciphertext_b64: "@@@bad@@@".into(),
+        };
+        std::fs::write(vault.vault_path(), serde_json::to_vec(&bad_ct_b64).unwrap()).unwrap();
+        assert!(vault.load_map_unlocked().is_err());
+
+        // 9. Validly encrypted non-JSON payload
+        let key_bytes = B64
+            .decode(String::from_utf8_lossy(&orig_key).trim())
+            .unwrap();
+        let mut key_arr = [0u8; 32];
+        key_arr.copy_from_slice(&key_bytes);
+        let cipher = Aes256Gcm::new(&key_arr.into());
+        let nonce = [7u8; 12];
+        let bad_json_ct = cipher
+            .encrypt(&nonce.into(), b"not-a-json-map".as_ref())
+            .unwrap();
+        let bad_payload_env = VaultEnvelope {
+            v: 1,
+            nonce_b64: B64.encode(nonce),
+            ciphertext_b64: B64.encode(bad_json_ct),
+        };
+        std::fs::write(
+            vault.vault_path(),
+            serde_json::to_vec(&bad_payload_env).unwrap(),
+        )
+        .unwrap();
+        let err = vault.load_map_unlocked().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Corrupted local vault JSON payload")
+        );
+    }
+
+    #[test]
+    fn switchable_secret_store_routes_between_backends() {
+        let local = Arc::new(MemorySecretStore::default());
+        let mock_keychain = Arc::new(MemorySecretStore::default());
+
+        let switchable = SwitchableSecretStore::with_backends(
+            PasswordStorageBackend::LocalVault,
+            local.clone(),
+            mock_keychain.clone(),
+        );
+        assert_eq!(switchable.backend(), PasswordStorageBackend::LocalVault);
+
+        // Operations go to local vault
+        switchable.set_secret("acct1", "local_pw").unwrap();
+        assert_eq!(
+            switchable.get_secret("acct1").unwrap().as_deref(),
+            Some("local_pw")
+        );
+        assert_eq!(
+            local.get_secret("acct1").unwrap().as_deref(),
+            Some("local_pw")
+        );
+        assert_eq!(mock_keychain.get_secret("acct1").unwrap(), None);
+
+        // Switch to MacOsKeychain mode (backed by mock, never touches host OS keychain)
+        switchable.set_backend(PasswordStorageBackend::MacOsKeychain);
+        assert_eq!(switchable.backend(), PasswordStorageBackend::MacOsKeychain);
+        assert_eq!(switchable.get_secret("acct1").unwrap(), None);
+
+        switchable.set_secret("acct1", "kc_pw").unwrap();
+        assert_eq!(
+            switchable.get_secret("acct1").unwrap().as_deref(),
+            Some("kc_pw")
+        );
+        assert_eq!(
+            mock_keychain.get_secret("acct1").unwrap().as_deref(),
+            Some("kc_pw")
+        );
+        assert_eq!(
+            local.get_secret("acct1").unwrap().as_deref(),
+            Some("local_pw")
+        );
+
+        switchable.delete_secret("acct1").unwrap();
+        assert_eq!(mock_keychain.get_secret("acct1").unwrap(), None);
+        // Local vault unaffected
+        assert_eq!(
+            local.get_secret("acct1").unwrap().as_deref(),
+            Some("local_pw")
+        );
+
+        // Switch back and delete from local vault
+        switchable.set_backend(PasswordStorageBackend::LocalVault);
+        switchable.delete_secret("acct1").unwrap();
+        assert_eq!(local.get_secret("acct1").unwrap(), None);
+    }
+
+    #[test]
+    fn default_secret_store_in_dir_works_in_local_vault_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = default_secret_store_in_dir(tmp.path(), PasswordStorageBackend::LocalVault);
+        assert_eq!(store.backend(), PasswordStorageBackend::LocalVault);
+
+        store.set_secret("k", "secret_val").unwrap();
+        assert_eq!(
+            store.get_secret("k").unwrap().as_deref(),
+            Some("secret_val")
+        );
+        store.delete_secret("k").unwrap();
+        assert_eq!(store.get_secret("k").unwrap(), None);
     }
 }

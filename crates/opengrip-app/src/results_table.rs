@@ -448,6 +448,47 @@ impl QueryTableDelegate {
         }
         self.result.rows.get(row_ix).and_then(|r| r.get(col_ix))
     }
+
+    pub fn sort_by_visual_col(&mut self, col_ix: usize, sort: ColumnSort) -> bool {
+        if self.transposed || col_ix == 0 {
+            return false;
+        }
+        let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
+            return false;
+        };
+        self.sort_col = Some(data_col);
+        self.sort_dir = sort;
+        for (i, col) in self.columns.iter_mut().enumerate() {
+            if i == 0 {
+                continue;
+            }
+            col.sort = Some(if i == col_ix {
+                sort
+            } else {
+                ColumnSort::Default
+            });
+        }
+
+        match sort {
+            ColumnSort::Ascending => {
+                self.result.rows.sort_by(|a, b| {
+                    let va = a.get(data_col).unwrap_or(&CellValue::Null);
+                    let vb = b.get(data_col).unwrap_or(&CellValue::Null);
+                    compare_cells(va, vb)
+                });
+            }
+            ColumnSort::Descending => {
+                self.result.rows.sort_by(|a, b| {
+                    let va = a.get(data_col).unwrap_or(&CellValue::Null);
+                    let vb = b.get(data_col).unwrap_or(&CellValue::Null);
+                    compare_cells(vb, va)
+                });
+            }
+            ColumnSort::Default => {}
+        }
+
+        true
+    }
 }
 
 fn build_transposed_columns(result: &QueryResult, row_offset: usize, scale: f32) -> Vec<Column> {
@@ -598,44 +639,9 @@ impl TableDelegate for QueryTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if self.transposed || col_ix == 0 {
-            return;
+        if self.sort_by_visual_col(col_ix, sort) {
+            cx.notify();
         }
-        let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
-            return;
-        };
-        self.sort_col = Some(data_col);
-        self.sort_dir = sort;
-        for (i, col) in self.columns.iter_mut().enumerate() {
-            if i == 0 {
-                continue;
-            }
-            col.sort = Some(if i == col_ix {
-                sort
-            } else {
-                ColumnSort::Default
-            });
-        }
-
-        match sort {
-            ColumnSort::Ascending => {
-                self.result.rows.sort_by(|a, b| {
-                    let va = a.get(data_col).unwrap_or(&CellValue::Null);
-                    let vb = b.get(data_col).unwrap_or(&CellValue::Null);
-                    compare_cells(va, vb)
-                });
-            }
-            ColumnSort::Descending => {
-                self.result.rows.sort_by(|a, b| {
-                    let va = a.get(data_col).unwrap_or(&CellValue::Null);
-                    let vb = b.get(data_col).unwrap_or(&CellValue::Null);
-                    compare_cells(vb, va)
-                });
-            }
-            ColumnSort::Default => {}
-        }
-
-        cx.notify();
     }
 
     fn render_th(
@@ -1103,8 +1109,18 @@ impl TableDelegate for QueryTableDelegate {
 
 #[cfg(test)]
 mod tests {
-    use super::QueryTableDelegate;
-    use opengrip_core::{CellValue, ColumnMeta, QueryResult};
+    extern crate gpui_kit as gpui;
+
+    use super::{QueryTableDelegate, build_columns, build_transposed_columns, compare_cells};
+    use gpui_kit::component::table::{ColumnFixed, ColumnSort, TableDelegate as _, TableState};
+    use gpui_kit::{TextAlign, px};
+    use opengrip_core::{
+        CellValue, ColumnInfo, ColumnMeta, ForeignKeyInfo, IndexInfo, QueryResult, TableInfo,
+        TableKind,
+    };
+    use std::cmp::Ordering;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     fn sample_result(names: &[&str]) -> QueryResult {
         QueryResult {
@@ -1124,6 +1140,57 @@ mod tests {
         }
     }
 
+    fn typed_result() -> QueryResult {
+        QueryResult {
+            columns: vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    type_name: "bigint".into(),
+                    nullable: Some(false),
+                },
+                ColumnMeta {
+                    name: "name".into(),
+                    type_name: "text".into(),
+                    nullable: Some(true),
+                },
+                ColumnMeta {
+                    name: "score".into(),
+                    type_name: "float8".into(),
+                    nullable: Some(true),
+                },
+                ColumnMeta {
+                    name: "active".into(),
+                    type_name: "bool".into(),
+                    nullable: Some(false),
+                },
+            ],
+            rows: vec![
+                vec![
+                    CellValue::Int(30),
+                    CellValue::Text(Arc::from("Charlie")),
+                    CellValue::Float(1.5),
+                    CellValue::Bool(true),
+                ],
+                vec![
+                    CellValue::Int(10),
+                    CellValue::Null,
+                    CellValue::Float(9.25),
+                    CellValue::Bool(false),
+                ],
+                vec![
+                    CellValue::Int(20),
+                    CellValue::Text(Arc::from("Alice")),
+                    CellValue::Float(4.0),
+                    CellValue::Bool(true),
+                ],
+            ],
+            elapsed_ms: 3,
+            rows_affected: None,
+            truncated: false,
+            messages: Vec::new(),
+        }
+    }
+
     #[test]
     fn moves_columns_and_preserves_order_across_same_schema_pages() {
         let mut del = QueryTableDelegate::empty();
@@ -1133,10 +1200,13 @@ mod tests {
         // Gutter column 0 cannot be moved or targeted
         assert!(!del.reorder_visible_column(0, 2));
         assert!(!del.reorder_visible_column(2, 0));
+        assert!(!del.reorder_visible_column(1, 1));
+        assert!(!del.reorder_visible_column(99, 1));
 
         // Drag "email" (visual index 3) before "id" (visual index 1)
         assert!(del.reorder_visible_column(3, 1));
         assert_eq!(del.visible_data_cols, vec![2, 0, 1]);
+        assert_eq!(del.visual_to_data_col(0), None);
         assert_eq!(del.visual_to_data_col(1), Some(2));
         assert_eq!(del.visual_to_data_col(2), Some(0));
         assert_eq!(del.visual_to_data_col(3), Some(1));
@@ -1152,5 +1222,380 @@ mod tests {
         // Different query schema resets to default order
         del.set_result_with_offset(sample_result(&["org_id", "slug"]), 0);
         assert_eq!(del.visible_data_cols, vec![0, 1]);
+    }
+
+    #[test]
+    fn freeze_hide_show_and_transpose_columns() {
+        let mut del = QueryTableDelegate::empty();
+        assert!(!del.is_transposed());
+        assert_eq!(del.hidden_col_count(), 0);
+        assert!(del.current_result().columns.is_empty());
+
+        del.set_result_with_offset(sample_result(&["a", "b", "c"]), 0);
+        // Font size clamps between 10 and 20
+        del.set_font_size(4.0);
+        assert_eq!(del.font_size, 10.0);
+        del.set_font_size(99.0);
+        assert_eq!(del.font_size, 20.0);
+
+        // Freeze column 2 ("c") -> moves to first visual data slot with pin
+        del.toggle_freeze_col(2);
+        assert_eq!(del.visible_data_cols, vec![2, 0, 1]);
+        assert!(del.columns[1].name.contains("📌"));
+        assert_eq!(del.columns[1].fixed, Some(ColumnFixed::Left));
+
+        // Out-of-bounds freeze is ignored
+        del.toggle_freeze_col(99);
+        assert_eq!(del.frozen_cols, vec![2]);
+
+        // Hide frozen column 2 -> also unfreezes it
+        del.hide_col(2);
+        assert_eq!(del.hidden_col_count(), 1);
+        assert!(del.frozen_cols.is_empty());
+        assert_eq!(del.visible_data_cols, vec![0, 1]);
+
+        // Hide column 0 -> 1 column remains
+        del.hide_col(0);
+        assert_eq!(del.hidden_col_count(), 2);
+        assert_eq!(del.visible_data_cols, vec![1]);
+
+        // Guard: cannot hide the last remaining visible column
+        del.hide_col(1);
+        assert_eq!(del.hidden_col_count(), 2);
+        assert_eq!(del.visible_data_cols, vec![1]);
+
+        // Show all restores every column
+        del.show_all_cols();
+        assert_eq!(del.hidden_col_count(), 0);
+        assert_eq!(del.visible_data_cols.len(), 3);
+
+        // Unfreezing a frozen column works
+        del.toggle_freeze_col(1);
+        assert_eq!(del.frozen_cols, vec![1]);
+        del.toggle_freeze_col(1);
+        assert!(del.frozen_cols.is_empty());
+
+        // Transposed mode disables visual_to_data_col & reorder_visible_column, caps at 60 rows
+        let mut many = sample_result(&["k", "v"]);
+        many.rows = (0..80)
+            .map(|i| vec![CellValue::Int(i), CellValue::Text(Arc::from("x"))])
+            .collect();
+        del.set_result_with_offset(many, 100);
+        del.set_transposed(true);
+        assert!(del.is_transposed());
+        assert_eq!(del.visual_to_data_col(1), None);
+        assert!(!del.reorder_visible_column(1, 2));
+        // 1 header column ("Column") + 60 capped row columns
+        assert_eq!(del.columns.len(), 61);
+        assert_eq!(del.columns[1].name.as_ref(), "Row 101");
+        assert_eq!(del.columns[60].name.as_ref(), "Row 160");
+
+        assert!(build_transposed_columns(&QueryResult::empty(0), 0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn overlays_display_value_selection_and_table_info() {
+        let mut del = QueryTableDelegate::empty();
+        let info = TableInfo {
+            schema: "public".into(),
+            name: "users".into(),
+            kind: TableKind::Table,
+            columns: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: "bigint".into(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: Some("nextval('id')".into()),
+                comment: Some("Primary identifier".into()),
+            }],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        del.set_table_info(Some(info));
+        assert!(del.table_info.is_some());
+
+        del.set_result_with_offset(typed_result(), 0);
+        assert_eq!(
+            del.display_value(0, 1),
+            Some(&CellValue::Text(Arc::from("Charlie")))
+        );
+        assert_eq!(del.display_value(99, 0), None);
+
+        let mut dirty = HashMap::new();
+        dirty.insert((0, 1), CellValue::Text(Arc::from("Edited")));
+        let mut deleted = HashSet::new();
+        deleted.insert(2);
+        del.set_overlays(dirty, deleted);
+        assert_eq!(
+            del.display_value(0, 1),
+            Some(&CellValue::Text(Arc::from("Edited")))
+        );
+        assert_eq!(
+            del.display_value(2, 1),
+            Some(&CellValue::Text(Arc::from("Alice")))
+        );
+
+        // Selection helpers
+        assert!(del.selection().is_empty());
+        del.select_all();
+        assert!(!del.selection().is_empty());
+        assert!(del.selection().contains(0, 0));
+        assert!(del.selection().contains(2, 3));
+        del.clear_selection();
+        assert!(del.selection().is_empty());
+    }
+
+    #[test]
+    fn compare_cells_and_build_columns_cover_all_types() {
+        assert_eq!(
+            compare_cells(&CellValue::Null, &CellValue::Null),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_cells(&CellValue::Null, &CellValue::Int(1)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_cells(&CellValue::Int(1), &CellValue::Null),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(&CellValue::Int(1), &CellValue::Int(2)),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(&CellValue::Float(1.0), &CellValue::Float(2.0)),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(&CellValue::Float(f64::NAN), &CellValue::Float(1.0)),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_cells(&CellValue::Bool(false), &CellValue::Bool(true)),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(
+                &CellValue::Decimal(Arc::from("10.5")),
+                &CellValue::Decimal(Arc::from("20.5"))
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(
+                &CellValue::Text(Arc::from("a")),
+                &CellValue::Text(Arc::from("b"))
+            ),
+            Ordering::Less
+        );
+
+        // build_columns empty
+        assert!(build_columns(&QueryResult::empty(0), 0, &[], &[], 1.0).is_empty());
+
+        // Width clamp (8..=36), numeric right-align, frozen fixed_left
+        let res = QueryResult {
+            columns: vec![
+                ColumnMeta {
+                    name: "x".into(),
+                    type_name: "int".into(),
+                    nullable: Some(false),
+                },
+                ColumnMeta {
+                    name: "long_text".into(),
+                    type_name: "text".into(),
+                    nullable: Some(true),
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Int(1),
+                CellValue::Text(Arc::from("a".repeat(100))),
+            ]],
+            elapsed_ms: 1,
+            rows_affected: None,
+            truncated: false,
+            messages: Vec::new(),
+        };
+        let cols = build_columns(&res, 1000, &[0, 1, 99], &[0], 1.0);
+        // gutter + 2 valid cols (out-of-bounds 99 skipped)
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].name.as_ref(), "#");
+        assert_eq!(cols[1].fixed, Some(ColumnFixed::Left));
+        assert_eq!(cols[1].align, TextAlign::Right);
+        assert_eq!(cols[1].width, px(8.0 * 8.5 + 36.0)); // min clamp = 8 chars
+        assert_eq!(cols[2].width, px(36.0 * 8.5 + 36.0)); // max clamp = 36 chars
+    }
+
+    #[test]
+    fn sort_by_visual_col_handles_asc_desc_default_and_guards() {
+        let mut del = QueryTableDelegate::empty();
+        del.set_result_with_offset(typed_result(), 0);
+
+        // Gutter col 0 and out-of-bounds return false
+        assert!(!del.sort_by_visual_col(0, ColumnSort::Ascending));
+        assert!(!del.sort_by_visual_col(99, ColumnSort::Ascending));
+
+        // Sort by "id" (visual col 1) ascending -> 10, 20, 30
+        assert!(del.sort_by_visual_col(1, ColumnSort::Ascending));
+        let ids: Vec<&CellValue> = del.current_result().rows.iter().map(|r| &r[0]).collect();
+        assert_eq!(
+            ids,
+            vec![
+                &CellValue::Int(10),
+                &CellValue::Int(20),
+                &CellValue::Int(30)
+            ]
+        );
+        assert_eq!(del.columns[1].sort, Some(ColumnSort::Ascending));
+        assert_eq!(del.columns[2].sort, Some(ColumnSort::Default));
+
+        // Sort by "name" (visual col 2) descending -> Null comes first in desc (compare_cells(Null, _) = Greater)
+        assert!(del.sort_by_visual_col(2, ColumnSort::Descending));
+        assert_eq!(del.current_result().rows[0][1], CellValue::Null);
+        assert_eq!(
+            del.current_result().rows[1][1],
+            CellValue::Text(Arc::from("Charlie"))
+        );
+        assert_eq!(
+            del.current_result().rows[2][1],
+            CellValue::Text(Arc::from("Alice"))
+        );
+        assert_eq!(del.columns[1].sort, Some(ColumnSort::Default));
+        assert_eq!(del.columns[2].sort, Some(ColumnSort::Descending));
+
+        // ColumnSort::Default preserves current row order and updates indicator
+        assert!(del.sort_by_visual_col(2, ColumnSort::Default));
+        assert_eq!(del.columns[2].sort, Some(ColumnSort::Default));
+
+        // Transposed returns false
+        del.set_transposed(true);
+        assert!(!del.sort_by_visual_col(1, ColumnSort::Ascending));
+    }
+
+    #[gpui::test]
+    fn table_delegate_renders_normal_and_transposed_cells_in_table_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (table_entity, cx) = cx.add_window_view(|window, cx| {
+            let mut del = QueryTableDelegate::empty();
+            del.set_table_info(Some(TableInfo {
+                schema: "public".into(),
+                name: "users".into(),
+                kind: TableKind::Table,
+                columns: vec![
+                    ColumnInfo {
+                        name: "id".into(),
+                        data_type: "bigint".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        default_value: None,
+                        comment: Some("pk".into()),
+                    },
+                    ColumnInfo {
+                        name: "org_id".into(),
+                        data_type: "bigint".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                    ColumnInfo {
+                        name: "name".into(),
+                        data_type: "text".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                ],
+                foreign_keys: vec![ForeignKeyInfo {
+                    column: "org_id".into(),
+                    target_schema: "public".into(),
+                    target_table: "orgs".into(),
+                    target_column: "id".into(),
+                }],
+                indexes: vec![IndexInfo {
+                    name: "idx_users_name".into(),
+                    columns: vec!["name".into()],
+                    is_unique: true,
+                    is_primary: false,
+                }],
+                triggers: vec![],
+                row_estimate: None,
+                comment: None,
+            }));
+
+            let res = QueryResult {
+                columns: vec![
+                    ColumnMeta {
+                        name: "id".into(),
+                        type_name: "bigint".into(),
+                        nullable: Some(false),
+                    },
+                    ColumnMeta {
+                        name: "org_id".into(),
+                        type_name: "bigint".into(),
+                        nullable: Some(true),
+                    },
+                    ColumnMeta {
+                        name: "name".into(),
+                        type_name: "text".into(),
+                        nullable: Some(true),
+                    },
+                    ColumnMeta {
+                        name: "payload".into(),
+                        type_name: "jsonb".into(),
+                        nullable: Some(true),
+                    },
+                    ColumnMeta {
+                        name: "active".into(),
+                        type_name: "bool".into(),
+                        nullable: Some(false),
+                    },
+                ],
+                rows: vec![
+                    vec![
+                        CellValue::Int(1),
+                        CellValue::Int(10),
+                        CellValue::Text(Arc::from("Alice")),
+                        CellValue::Json(Arc::from("{}")),
+                        CellValue::Bool(true),
+                    ],
+                    vec![
+                        CellValue::Int(2),
+                        CellValue::Null,
+                        CellValue::Text(Arc::from("Bob")),
+                        CellValue::Bytes(Arc::from([0xde, 0xad])),
+                        CellValue::Bool(false),
+                    ],
+                ],
+                elapsed_ms: 1,
+                rows_affected: None,
+                truncated: false,
+                messages: Vec::new(),
+            };
+            del.set_result_with_offset(res, 0);
+            let mut dirty = HashMap::new();
+            dirty.insert((0, 2), CellValue::Text(Arc::from("Alicia")));
+            let mut deleted = HashSet::new();
+            deleted.insert(1);
+            del.set_overlays(dirty, deleted);
+            TableState::new(del, window, cx)
+        });
+        cx.run_until_parked();
+
+        table_entity.update(cx, |table, cx| {
+            assert_eq!(table.delegate().columns_count(cx), 6);
+            assert_eq!(table.delegate().rows_count(cx), 2);
+            assert_eq!(table.delegate().column(0, cx).name.as_ref(), "#");
+            table.delegate_mut().set_transposed(true);
+            assert_eq!(table.delegate().rows_count(cx), 5);
+            table.refresh(cx);
+        });
+        cx.run_until_parked();
     }
 }

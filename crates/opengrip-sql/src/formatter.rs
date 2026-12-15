@@ -103,8 +103,9 @@ fn lex_for_format(sql: &str) -> Vec<FmtTok> {
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
+        let ch = sql[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
             continue;
         }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
@@ -143,16 +144,22 @@ fn lex_for_format(sql: &str) -> Vec<FmtTok> {
             out.push(FmtTok::Literal(sql[start..i].to_string()));
             continue;
         }
-        if b.is_ascii_alphanumeric() || b == b'_' {
+        if ch.is_alphanumeric() || ch == '_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next_ch = sql[i..].chars().next().unwrap();
+                if next_ch.is_alphanumeric() || next_ch == '_' {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             out.push(FmtTok::Word(sql[start..i].to_string()));
             continue;
         }
-        out.push(FmtTok::Punct(b as char));
-        i += 1;
+        out.push(FmtTok::Punct(ch));
+        i += ch.len_utf8();
     }
 
     out
@@ -350,5 +357,108 @@ mod tests {
         assert!(formatted.contains("\nLEFT JOIN organizations o"));
         assert!(formatted.contains("\nWHERE u.active = 1\n    AND o.plan = 'pro'"));
         assert!(formatted.contains("\nORDER BY u.id DESC\nLIMIT 20;"));
+    }
+
+    #[test]
+    fn preserves_multibyte_utf8_identifiers_literals_comments_and_punct() {
+        let sql = "select u.año, u.café, '€10 🚀' as moneda -- ñoño\n /* résumé */ from naïve u where u.símbolo ≠ '—';";
+        let formatted = format_sql(sql);
+        assert!(formatted.contains("u.año"), "got: {formatted}");
+        assert!(formatted.contains("u.café"), "got: {formatted}");
+        assert!(formatted.contains("'€10 🚀'"), "got: {formatted}");
+        assert!(formatted.contains("-- ñoño"), "got: {formatted}");
+        assert!(formatted.contains("/* résumé */"), "got: {formatted}");
+        assert!(formatted.contains("FROM naïve u"), "got: {formatted}");
+        assert!(formatted.contains("u.símbolo ≠ '—'"), "got: {formatted}");
+    }
+
+    #[test]
+    fn formats_tsql_go_batches_without_merging() {
+        let sql =
+            "select 1 from a\nGO\nselect 2 from b\ngo 2\nGO -- batch separator\nselect 3 from c";
+        let formatted = format_sql(sql);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert!(lines.contains(&"GO"));
+        assert!(lines.contains(&"go 2"));
+        assert!(lines.contains(&"GO -- batch separator"));
+        assert!(formatted.contains("FROM a\nGO\nSELECT"));
+        assert!(formatted.contains("FROM b\ngo 2\nGO -- batch separator\nSELECT"));
+    }
+
+    #[test]
+    fn handles_empty_whitespace_and_multi_statements() {
+        assert_eq!(format_sql(""), "");
+        assert_eq!(format_sql("   \n\t  "), "   \n\t  ");
+
+        let multi = "select 1; select 2; select 3;";
+        let formatted = format_sql(multi);
+        assert_eq!(
+            formatted,
+            "SELECT\n    1;\n\nSELECT\n    2;\n\nSELECT\n    3;"
+        );
+    }
+
+    #[test]
+    fn formats_comments_parens_functions_and_subqueries() {
+        let sql = "/* top */ select count(id), sum(amount) from orders where id in (select user_id from users where active = true) -- tail";
+        let formatted = format_sql(sql);
+        assert!(formatted.starts_with("/* top */\nSELECT\n    count(id),\n    sum(amount)"));
+        assert!(formatted.contains("IN (SELECT user_id FROM users WHERE active = TRUE)"));
+        assert!(formatted.contains("\n-- tail"));
+    }
+
+    #[test]
+    fn formats_compound_clauses_dml_and_escaped_quotes() {
+        let joins = "select a.id from a right join b on a.id = b.id inner join c on c.id = b.id cross join d full join e on e.id = d.id group by a.id having count(a.id) > 1 union select id from f except select id from g intersect select id from h offset 5;";
+        let fj = format_sql(joins);
+        for clause in [
+            "\nRIGHT JOIN b",
+            "\nINNER JOIN c",
+            "\nCROSS JOIN d",
+            "\nFULL JOIN e",
+            "\nGROUP BY a.id",
+            "\nHAVING count(a.id) > 1",
+            "\nUNION\nSELECT",
+            "\nEXCEPT\nSELECT",
+            "\nINTERSECT\nSELECT",
+            "\nOFFSET 5;",
+        ] {
+            assert!(fj.contains(clause), "missing {clause:?} in:\n{fj}");
+        }
+
+        let ins = "insert into \"my\"\"tbl\" (a, b) values ('o''brien', 'ok') returning id;";
+        let fi = format_sql(ins);
+        assert!(fi.contains("INSERT INTO \"my\"\"tbl\" (a, b)"));
+        assert!(fi.contains("\nVALUES ('o''brien', 'ok')"));
+        assert!(fi.contains("\nRETURNING id;"));
+
+        let upd = "update users set active = false where id = 1 or id = 2 returning id;";
+        let fu = format_sql(upd);
+        assert!(fu.contains(
+            "UPDATE users\nSET active = FALSE\nWHERE id = 1\n    OR id = 2\nRETURNING id;"
+        ));
+
+        let del = "delete from users where id = 1;";
+        let fd = format_sql(del);
+        assert!(fd.contains("DELETE\nFROM users\nWHERE id = 1;"));
+    }
+
+    #[test]
+    fn format_sql_is_idempotent_across_query_corpus() {
+        let corpus = [
+            "select u.id, u.email from users u left join orgs o on o.id = u.org_id where u.active = 1 and o.plan = 'pro' order by u.id desc limit 20;",
+            "select count(id), coalesce(name, 'anon') from users where id in (1, 2, 3) group by name having count(id) > 1;",
+            "insert into users (id, name) values (1, 'O''Brien') returning id;",
+            "update users set name = 'café' where id = 1 or id = 2;",
+            "delete from users where active = false;",
+            "select 1;\nselect 2;",
+            "select 1 from a\nGO\nselect 2 from b",
+            "/* header */\nselect a.año from tbl a -- inline\nwhere a.x = '€';",
+        ];
+        for sql in corpus {
+            let once = format_sql(sql);
+            let twice = format_sql(&once);
+            assert_eq!(once, twice, "format_sql not idempotent for:\n{sql}");
+        }
     }
 }

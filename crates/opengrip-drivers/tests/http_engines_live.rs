@@ -1,6 +1,8 @@
 //! libSQL and ClickHouse integration tests. They need live servers, so they are ignored by
 //! default: `OPENGRIP_TEST_LIBSQL=http://127.0.0.1:18080 OPENGRIP_TEST_CLICKHOUSE=http://user:pw@127.0.0.1:18123/default cargo test -p opengrip-drivers --test http_engines_live -- --ignored`
 
+#![cfg(all(feature = "clickhouse", feature = "libsql"))]
+
 use opengrip_core::{CellValue, ConnectionConfig, DatabaseDriver, DbError};
 use opengrip_drivers::{ClickHouseDriver, LibSqlDriver};
 

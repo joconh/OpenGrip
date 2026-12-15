@@ -479,3 +479,326 @@ fn decode_json_cell(val: serde_json::Value) -> CellValue {
         other => CellValue::Json(Arc::from(other.to_string())),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockHttpResponse, MockHttpServer};
+    use opengrip_core::{EnterpriseAuthConfig, EnvironmentTag};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn ch_config(
+        url: &str,
+        database: &str,
+        user: &str,
+        password: &str,
+        read_only: bool,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "CH Test".into(),
+            folder: None,
+            target: ConnectionTarget::ClickHouse {
+                url: url.into(),
+                database: database.into(),
+                user: user.into(),
+                password: password.into(),
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only,
+            environment: EnvironmentTag::Development,
+        }
+    }
+
+    #[test]
+    fn pure_helpers_decode_and_classify_sql() {
+        assert!(returns_rows("SELECT 1"));
+        assert!(returns_rows(
+            "  -- comment\n  /* block */ (WITH cte AS (SELECT 1) SELECT * FROM cte)"
+        ));
+        assert!(returns_rows("SHOW TABLES"));
+        assert!(returns_rows("DESCRIBE t"));
+        assert!(returns_rows("DESC t"));
+        assert!(returns_rows("EXPLAIN SELECT 1"));
+        assert!(returns_rows("EXISTS TABLE t"));
+        assert!(!returns_rows("INSERT INTO t VALUES (1)"));
+        assert!(!returns_rows("CREATE TABLE t (id Int32) ENGINE = Memory"));
+        assert!(!returns_rows("-- only a comment"));
+
+        assert_eq!(json_as_string(&json!("abc")), "abc");
+        assert_eq!(json_as_string(&json!(null)), "");
+        assert_eq!(json_as_string(&json!(42)), "42");
+
+        assert_eq!(decode_json_cell(json!(null)), CellValue::Null);
+        assert_eq!(decode_json_cell(json!(true)), CellValue::Bool(true));
+        assert_eq!(decode_json_cell(json!(-9)), CellValue::Int(-9));
+        assert_eq!(decode_json_cell(json!(2.5)), CellValue::Float(2.5));
+        assert_eq!(decode_json_cell(json!("hi")), CellValue::Text("hi".into()));
+        assert_eq!(
+            decode_json_cell(json!([1, 2])),
+            CellValue::Json("[1,2]".into())
+        );
+    }
+
+    #[test]
+    fn connect_validates_target_and_trims_trailing_slash() {
+        assert!(matches!(
+            ClickHouseDriver::connect(&ConnectionConfig::demo_sqlite()),
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        let drv = ClickHouseDriver::connect(&ch_config(
+            "http://127.0.0.1:8123///",
+            "analytics",
+            "default",
+            "pw",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(drv.engine(), EngineKind::ClickHouse);
+        assert_eq!(drv.label(), "CH Test");
+        assert!(drv.is_read_only());
+        assert_eq!(drv.endpoint, "http://127.0.0.1:8123");
+    }
+
+    #[tokio::test]
+    async fn send_sql_auth_readonly_headers_live_messages_and_errors() {
+        let server = MockHttpServer::with_responses(vec![
+            MockHttpResponse::text(200, "1\n")
+                .with_header("x-clickhouse-query-id", "qid-123")
+                .with_header("x-clickhouse-summary", r#"{"read_rows":"1"}"#),
+            MockHttpResponse::text(403, "Code: 164. Read-only mode"),
+            MockHttpResponse::text(200, "not-valid-json"),
+        ])
+        .await;
+
+        let drv = ClickHouseDriver::connect(&ch_config(
+            &format!("{}/", server.base_url()),
+            "mydb",
+            "alice",
+            "s3cr3t",
+            true,
+        ))
+        .unwrap();
+        let rx = drv.subscribe_server_messages().unwrap();
+
+        drv.test_connection().await.unwrap();
+        let live_msg = rx.try_recv().unwrap();
+        assert!(live_msg.contains("query_id=qid-123"));
+        assert!(live_msg.contains("summary="));
+
+        // Non-2xx error
+        let err = drv.test_connection().await.unwrap_err();
+        assert!(err.to_string().contains("403"));
+        assert!(err.to_string().contains("Read-only mode"));
+
+        // Invalid JSON compact error
+        let bad = drv.execute_query("SELECT 1", 10).await.unwrap_err();
+        assert!(bad.to_string().contains("Failed to parse ClickHouse JSON"));
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].path, "/?database=mydb&readonly=1");
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:s3cr3t")
+        );
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some(expected_auth.as_str())
+        );
+        assert!(reqs[2].body.ends_with("\nFORMAT JSONCompact"));
+    }
+
+    #[tokio::test]
+    async fn load_schema_and_set_active_schema() {
+        let server = MockHttpServer::with_responses(vec![
+            // system.tables
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "meta": [
+                        {"name": "database", "type": "String"},
+                        {"name": "name", "type": "String"},
+                        {"name": "engine", "type": "String"},
+                        {"name": "total_rows", "type": "Nullable(UInt64)"},
+                        {"name": "comment", "type": "String"}
+                    ],
+                    "data": [
+                        ["prod", "events", "MergeTree", "1200", "event log"],
+                        ["prod", "v_events", "View", null, ""],
+                        ["prod", "mv_events", "MaterializedView", 50, "mv note"],
+                        ["short"]
+                    ]
+                })
+                .to_string(),
+            ),
+            // system.columns
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "meta": [
+                        {"name": "database", "type": "String"},
+                        {"name": "table", "type": "String"},
+                        {"name": "name", "type": "String"},
+                        {"name": "type", "type": "String"},
+                        {"name": "is_in_primary_key", "type": "UInt8"},
+                        {"name": "default_expression", "type": "String"},
+                        {"name": "comment", "type": "String"}
+                    ],
+                    "data": [
+                        ["prod", "events", "id", "UInt64", 1, "", "primary"],
+                        ["prod", "events", "tag", "Nullable(String)", 0, "'none'", ""],
+                        ["short"]
+                    ]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+
+        let drv =
+            ClickHouseDriver::connect(&ch_config(&server.base_url(), "default", "", "", false))
+                .unwrap();
+        // Empty schema is a no-op
+        drv.set_active_schema("   ").await.unwrap();
+        assert_eq!(drv.current_database(), "default");
+        drv.set_active_schema("prod").await.unwrap();
+        assert_eq!(drv.current_database(), "prod");
+
+        let schemas = drv.load_schema().await.unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].name, "prod");
+        assert_eq!(schemas[0].tables.len(), 3);
+
+        let events = &schemas[0].tables[0];
+        assert_eq!(events.kind, TableKind::Table);
+        assert_eq!(events.row_estimate, Some(1200));
+        assert_eq!(events.comment.as_deref(), Some("event log"));
+        assert_eq!(events.columns.len(), 2);
+        assert!(events.columns[0].is_primary_key);
+        assert!(!events.columns[0].nullable);
+        assert_eq!(events.columns[0].comment.as_deref(), Some("primary"));
+        assert!(events.columns[1].nullable);
+        assert_eq!(events.columns[1].default_value.as_deref(), Some("'none'"));
+
+        assert_eq!(schemas[0].tables[1].kind, TableKind::View);
+        assert_eq!(schemas[0].tables[1].row_estimate, None);
+        assert_eq!(schemas[0].tables[2].kind, TableKind::MaterializedView);
+        assert_eq!(schemas[0].tables[2].row_estimate, Some(50));
+    }
+
+    #[tokio::test]
+    async fn execute_query_preview_transaction_and_sessions() {
+        let server = MockHttpServer::with_responses(vec![
+            // Non-row DDL
+            MockHttpResponse::text(200, ""),
+            // Row query with FORMAT already present, truncation, statistics
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "meta": [
+                        {"name": "id", "type": "Int64"},
+                        {"name": "name", "type": "String"}
+                    ],
+                    "data": [[1, "a"], [2, "b"], [3, "c"]],
+                    "statistics": {"elapsed": 0.012, "rows_read": 3, "bytes_read": 128}
+                })
+                .to_string(),
+            ),
+            // preview_table (with schema)
+            MockHttpResponse::json(200, json!({"meta": [], "data": []}).to_string()),
+            // preview_table (without schema)
+            MockHttpResponse::json(200, json!({"meta": [], "data": []}).to_string()),
+            // execute_transaction x2
+            MockHttpResponse::text(200, ""),
+            MockHttpResponse::text(200, ""),
+            // load_sessions
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "meta": [],
+                    "data": [["q-1", "default", "prod", "running", "1.5s", "SELECT * FROM big"]]
+                })
+                .to_string(),
+            ),
+            // kill_session
+            MockHttpResponse::text(200, ""),
+        ])
+        .await;
+
+        // Read-only checks
+        let ro = ClickHouseDriver::connect(&ch_config(&server.base_url(), "default", "", "", true))
+            .unwrap();
+        assert!(matches!(
+            ro.execute_query("DROP TABLE t", 10).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.execute_transaction(&["INSERT INTO t VALUES (1)".into()])
+                .await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.kill_session("q-1").await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+
+        let drv =
+            ClickHouseDriver::connect(&ch_config(&server.base_url(), "default", "", "", false))
+                .unwrap();
+        let rx = drv.subscribe_server_messages().unwrap();
+
+        // Empty SQL
+        assert!(drv.execute_query("   ", 10).await.unwrap().rows.is_empty());
+
+        // Non-row DDL/DML
+        let ddl = drv
+            .execute_query("INSERT INTO t VALUES (1)", 10)
+            .await
+            .unwrap();
+        assert_eq!(ddl.rows_affected, Some(0));
+
+        // Query with explicit FORMAT skips appending another FORMAT
+        let res = drv
+            .execute_query("SELECT id, name FROM t FORMAT JSONCompact;", 2)
+            .await
+            .unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0][0], CellValue::Int(1));
+        assert_eq!(res.messages.len(), 1);
+        assert!(res.messages[0].contains("rows_read=3"));
+        assert_eq!(rx.try_recv().unwrap(), res.messages[0]);
+
+        drv.preview_table("prod", "events", 5).await.unwrap();
+        drv.preview_table("", "events", 5).await.unwrap();
+
+        let tx_count = drv
+            .execute_transaction(&[
+                "INSERT INTO t VALUES (1)".into(),
+                "INSERT INTO t VALUES (2)".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(tx_count, 2);
+
+        let sessions = drv.load_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].pid, "q-1");
+        assert_eq!(sessions[0].state, "running");
+
+        drv.kill_session("q'1").await.unwrap();
+
+        let reqs = server.requests();
+        // Verify explicit FORMAT was not duplicated
+        assert_eq!(reqs[1].body, "SELECT id, name FROM t FORMAT JSONCompact");
+        // Verify quote escaping in KILL QUERY
+        assert_eq!(
+            reqs.last().unwrap().body,
+            "KILL QUERY WHERE query_id = 'q''1' SYNC"
+        );
+    }
+}

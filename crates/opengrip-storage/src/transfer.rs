@@ -838,7 +838,8 @@ mod tests {
 
     #[test]
     fn imports_datagrip_datasources_and_linked_consoles() {
-        let tmp = std::env::temp_dir().join(format!("opengrip-dg-test-{}", Uuid::new_v4()));
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path();
         let options_dir = tmp.join("options");
         let consoles_pg = tmp.join("consoles").join("db").join("uuid-pg-1");
         let consoles_ora = tmp.join("consoles").join("db").join("uuid-ora-2");
@@ -881,7 +882,7 @@ mod tests {
         .unwrap();
         std::fs::write(consoles_ora.join("hr_check.sql"), "SELECT 1 FROM dual;").unwrap();
 
-        let res = import_from_datagrip_path(&tmp).unwrap();
+        let res = import_from_datagrip_path(tmp).unwrap();
         assert_eq!(res.connections.len(), 4);
         assert_eq!(res.consoles.len(), 3);
         assert!(res.skipped.is_empty());
@@ -922,13 +923,12 @@ mod tests {
                 .count(),
             1
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn merges_usernames_from_datagrip_local_xml() {
-        let tmp = std::env::temp_dir().join(format!("opengrip-dg-local-{}", Uuid::new_v4()));
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path();
         let idea_dir = tmp.join(".idea");
         std::fs::create_dir_all(&idea_dir).unwrap();
 
@@ -960,7 +960,7 @@ mod tests {
         std::fs::write(idea_dir.join("dataSources.xml"), ds_xml).unwrap();
         std::fs::write(idea_dir.join("dataSources.local.xml"), local_xml).unwrap();
 
-        let res = import_from_datagrip_path(&tmp).unwrap();
+        let res = import_from_datagrip_path(tmp).unwrap();
         assert_eq!(res.connections.len(), 2);
 
         let pg = res
@@ -983,7 +983,330 @@ mod tests {
             ora.connection_string(),
             "oracle://erp_admin@erp.internal:1521/ERPDB"
         );
+    }
 
-        let _ = std::fs::remove_dir_all(&tmp);
+    #[test]
+    fn import_connections_json_handles_all_formats_uuid_dedup_and_errors() {
+        let empty_existing = HashSet::new();
+        assert!(import_connections_json("", &empty_existing).is_err());
+        assert!(import_connections_json("   \n ", &empty_existing).is_err());
+        assert!(import_connections_json("{\"invalid\": true}", &empty_existing).is_err());
+
+        // Single object with nil UUID -> gets fresh non-nil UUID
+        let mut single = ConnectionConfig::sqlite_file("Single", "/tmp/s.db");
+        single.id = Uuid::nil();
+        let single_json = serde_json::to_string(&single).unwrap();
+        let imp_single = import_connections_json(&single_json, &empty_existing).unwrap();
+        assert_eq!(imp_single.len(), 1);
+        assert_ne!(imp_single[0].id, Uuid::nil());
+
+        // JSON array with DEMO_CONNECTION_ID + intra-file duplicate UUID + unique UUID
+        let mut demo_id_conn = ConnectionConfig::sqlite_file("WasDemo", "/tmp/d.db");
+        demo_id_conn.id = DEMO_CONNECTION_ID;
+        let dup_a = ConnectionConfig::sqlite_file("DupA", "/tmp/a.db");
+        let mut dup_b = ConnectionConfig::sqlite_file("DupB", "/tmp/b.db");
+        dup_b.id = dup_a.id;
+
+        let arr_json = serde_json::to_string(&vec![demo_id_conn, dup_a.clone(), dup_b]).unwrap();
+        let imp_arr = import_connections_json(&arr_json, &empty_existing).unwrap();
+        assert_eq!(imp_arr.len(), 3);
+        assert_ne!(imp_arr[0].id, DEMO_CONNECTION_ID);
+        assert_eq!(imp_arr[1].id, dup_a.id);
+        assert_ne!(imp_arr[2].id, dup_a.id);
+        let unique: HashSet<Uuid> = imp_arr.iter().map(|c| c.id).collect();
+        assert_eq!(unique.len(), 3);
+    }
+
+    #[test]
+    fn jdbc_url_to_connection_covers_all_drivers_oracle_forms_and_errors() {
+        // MariaDB
+        let maria = jdbc_url_to_connection(
+            "Maria",
+            "jdbc:mariadb://db.local:3307/shop",
+            Some("maria_user"),
+        )
+        .unwrap();
+        assert_eq!(maria.engine(), EngineKind::MySql);
+        assert!(maria.connection_string().contains("maria_user"));
+
+        // Postgres short prefix
+        let pg =
+            jdbc_url_to_connection("PG", "jdbc:postgres://pg.local:5432/app", Some("u")).unwrap();
+        assert_eq!(pg.engine(), EngineKind::Postgres);
+
+        // SQLite memory (both explicit and empty) & file: prefix with query params
+        let sq_mem1 = jdbc_url_to_connection("SQ1", "jdbc:sqlite::memory:", None).unwrap();
+        assert!(matches!(
+            sq_mem1.target,
+            ConnectionTarget::Sqlite {
+                in_memory: true,
+                ..
+            }
+        ));
+        let sq_mem2 = jdbc_url_to_connection("SQ2", "jdbc:sqlite:", None).unwrap();
+        assert!(matches!(
+            sq_mem2.target,
+            ConnectionTarget::Sqlite {
+                in_memory: true,
+                ..
+            }
+        ));
+        let sq_file =
+            jdbc_url_to_connection("SQ3", "jdbc:sqlite:file:/data/app.db?mode=ro", None).unwrap();
+        assert!(matches!(
+            sq_file.target,
+            ConnectionTarget::Sqlite { ref path, in_memory: false } if path == Path::new("/data/app.db")
+        ));
+
+        // DuckDB memory & file
+        let dd_mem = jdbc_url_to_connection("DD1", "jdbc:duckdb::memory:", None).unwrap();
+        assert!(matches!(
+            dd_mem.target,
+            ConnectionTarget::DuckDb {
+                in_memory: true,
+                ..
+            }
+        ));
+        let dd_empty = jdbc_url_to_connection("DD2", "jdbc:duckdb:", None).unwrap();
+        assert!(matches!(
+            dd_empty.target,
+            ConnectionTarget::DuckDb {
+                in_memory: true,
+                ..
+            }
+        ));
+        let dd_file =
+            jdbc_url_to_connection("DD3", "jdbc:duckdb:/data/analytics.duckdb?ro=1", None).unwrap();
+        assert!(matches!(
+            dd_file.target,
+            ConnectionTarget::DuckDb { ref path, in_memory: false } if path == Path::new("/data/analytics.duckdb")
+        ));
+
+        // ClickHouse http / https / ch
+        let ch_http = jdbc_url_to_connection(
+            "CH1",
+            "jdbc:clickhouse:http://ch.local:8123/default",
+            Some("analyst"),
+        )
+        .unwrap();
+        assert_eq!(ch_http.engine(), EngineKind::ClickHouse);
+        let ch_short =
+            jdbc_url_to_connection("CH2", "jdbc:ch://ch.local:8123/logs", Some("ops")).unwrap();
+        assert_eq!(ch_short.engine(), EngineKind::ClickHouse);
+        let ch_https = jdbc_url_to_connection(
+            "CH3",
+            "jdbc:clickhouse:https://ch.cloud:8443/prod",
+            Some("sec"),
+        )
+        .unwrap();
+        assert_eq!(ch_https.engine(), EngineKind::ClickHouse);
+        assert!(matches!(
+            ch_https.target,
+            ConnectionTarget::ClickHouse { ref url, ref user, .. }
+                if url.starts_with("https://") && user == "sec"
+        ));
+
+        // Oracle all 4 forms:
+        // 1) host:port/service
+        let ora1 = jdbc_url_to_connection(
+            "Ora1",
+            "jdbc:oracle:thin:@//ora.local:1522/ORCL?foo=bar",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            ora1.target,
+            ConnectionTarget::Oracle { ref host, port: 1522, ref service, ref user, .. }
+                if host == "ora.local" && service == "ORCL" && user == "system"
+        ));
+        // 2) host/service with embedded user/pass (default port 1521)
+        let ora2 = jdbc_url_to_connection(
+            "Ora2",
+            "jdbc:oracle:thin:scott/tiger@//ora.local/SVC1",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            ora2.target,
+            ConnectionTarget::Oracle { ref host, port: 1521, ref service, ref user, .. }
+                if host == "ora.local" && service == "SVC1" && user == "scott"
+        ));
+        // 3) oci host:port:sid
+        let ora3 = jdbc_url_to_connection(
+            "Ora3",
+            "jdbc:oracle:oci:@ora.local:1525:MYSID",
+            Some("override_u"),
+        )
+        .unwrap();
+        assert!(matches!(
+            ora3.target,
+            ConnectionTarget::Oracle { ref host, port: 1525, ref service, ref user, .. }
+                if host == "ora.local" && service == "MYSID" && user == "override_u"
+        ));
+        // 4) host:port (defaults service to FREEPDB1)
+        let ora4 =
+            jdbc_url_to_connection("Ora4", "jdbc:oracle:thin:@ora.local:1526", None).unwrap();
+        assert!(matches!(
+            ora4.target,
+            ConnectionTarget::Oracle { ref host, port: 1526, ref service, .. }
+                if host == "ora.local" && service == "FREEPDB1"
+        ));
+
+        // Error cases
+        assert!(jdbc_url_to_connection("NoJdbc", "postgres://localhost/db", None).is_err());
+        assert!(jdbc_url_to_connection("Unsup", "jdbc:db2://host:50000/db", None).is_err());
+        assert!(
+            jdbc_url_to_connection("OraNoAt", "jdbc:oracle:thin://host:1521/svc", None).is_err()
+        );
+        assert!(
+            jdbc_url_to_connection("OraBadPort1", "jdbc:oracle:thin:@//host:abc/svc", None)
+                .is_err()
+        );
+        assert!(
+            jdbc_url_to_connection("OraBadPort2", "jdbc:oracle:thin:@host:abc:SID", None).is_err()
+        );
+        assert!(jdbc_url_to_connection("OraBadPort3", "jdbc:oracle:thin:@host:abc", None).is_err());
+        assert!(jdbc_url_to_connection("OraNoParts", "jdbc:oracle:thin:@justhost", None).is_err());
+    }
+
+    #[test]
+    fn import_from_datagrip_path_edge_cases_projects_dedup_properties_entities_and_consoles() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+
+        // Missing path error
+        assert!(import_from_datagrip_path(&root.join("does_not_exist")).is_err());
+
+        // Directory with no XML files error
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(import_from_datagrip_path(&empty_dir).is_err());
+
+        // Direct dataSources.local.xml with sibling dataSources.xml vs without sibling
+        let direct_dir = root.join("direct");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let local_only = direct_dir.join("dataSources.local.xml");
+        std::fs::write(
+            &local_only,
+            r#"<project><data-source name="OnlyLocal" uuid="u1"><jdbc-url>jdbc:sqlite:/tmp/local.db</jdbc-url></data-source></project>"#,
+        )
+        .unwrap();
+        let res_local_only = import_from_datagrip_path(&local_only).unwrap();
+        assert_eq!(res_local_only.connections.len(), 1);
+        assert_eq!(res_local_only.connections[0].name, "OnlyLocal");
+
+        // Now add sibling dataSources.xml and pass dataSources.local.xml -> picks up sibling
+        std::fs::write(
+            direct_dir.join("dataSources.xml"),
+            r#"<project><data-source name="FromSibling" uuid="u2"><jdbc-url>jdbc:sqlite:/tmp/sib.db</jdbc-url></data-source></project>"#,
+        )
+        .unwrap();
+        let res_sibling = import_from_datagrip_path(&local_only).unwrap();
+        assert_eq!(res_sibling.connections.len(), 1);
+        assert_eq!(res_sibling.connections[0].name, "FromSibling");
+
+        // Full DataGrip root exercising:
+        // - options/dataSources.xml + projects/projA/.idea/dataSources.xml dedup
+        // - projects/projA/.idea/dataSources.local.xml matching by name without UUID
+        // - skipped entries (missing jdbc-url, unsupported driver)
+        // - <property name="user" value="..."/> and ?user=... query fallback
+        // - XML entity unescaping, single-quoted attributes, self-closing <data-source/>, <data-source-ref> ignored
+        // - nested console subdirs and skipping empty .sql files
+        let dg = root.join("DataGrip2025");
+        let opts = dg.join("options");
+        let proj_idea = dg.join("projects").join("projA").join(".idea");
+        let nested_console = dg
+            .join("consoles")
+            .join("db")
+            .join("uuid-dup-proj")
+            .join("sub");
+        std::fs::create_dir_all(&opts).unwrap();
+        std::fs::create_dir_all(&proj_idea).unwrap();
+        std::fs::create_dir_all(&nested_console).unwrap();
+
+        let global_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <data-source-ref id="ignored-tag"/>
+  <data-source name='R&amp;D &lt;PG&gt; &quot;1&quot; &apos;A&apos;' uuid='uuid-global-1'>
+    <jdbc-url>jdbc:postgresql://pg1.local:5432/rd</jdbc-url>
+    <property name="user" value="prop_user"/>
+  </data-source>
+  <data-source name="QueryUserPG" uuid="uuid-q">
+    <jdbc-url>jdbc:postgresql://pg2.local:5432/app?sslmode=disable&amp;user=query_u</jdbc-url>
+  </data-source>
+  <data-source name="MatchByName">
+    <jdbc-url>jdbc:postgresql://pg3.local:5432/named</jdbc-url>
+  </data-source>
+  <data-source name="SelfClosing" uuid="uuid-sc"/>
+  <data-source name="BadDriver" uuid="uuid-bad">
+    <jdbc-url>jdbc:db2://bad.local:50000/db</jdbc-url>
+  </data-source>
+</project>"#;
+        std::fs::write(opts.join("dataSources.xml"), global_xml).unwrap();
+
+        // Project XML duplicates R&D PG with a different DataGrip UUID so dedup maps its UUID for consoles
+        let proj_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <data-source name='R&amp;D &lt;PG&gt; &quot;1&quot; &apos;A&apos;' uuid='uuid-dup-proj'>
+    <jdbc-url>jdbc:postgresql://pg1.local:5432/rd</jdbc-url>
+    <property name="user" value="prop_user"/>
+  </data-source>
+</project>"#;
+        std::fs::write(proj_idea.join("dataSources.xml"), proj_xml).unwrap();
+
+        // Project local XML matches "MatchByName" by name without UUID
+        let proj_local = r#"<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <data-source name="matchbyname">
+    <user-name>matched_by_name_user</user-name>
+    <read-only>true</read-only>
+  </data-source>
+</project>"#;
+        std::fs::write(proj_idea.join("dataSources.local.xml"), proj_local).unwrap();
+
+        // Consoles under the deduplicated project UUID: one nested valid .sql, one empty .sql (skipped), one .txt (ignored)
+        std::fs::write(nested_console.join("nested.sql"), "SELECT 42;").unwrap();
+        std::fs::write(nested_console.join("empty.sql"), "   \n\t  ").unwrap();
+        std::fs::write(nested_console.join("readme.txt"), "not sql").unwrap();
+
+        let res = import_from_datagrip_path(&dg).unwrap();
+        // 3 unique valid connections (R&D deduped, QueryUserPG, MatchByName)
+        assert_eq!(res.connections.len(), 3);
+        // 2 skipped (SelfClosing missing jdbc-url, BadDriver unsupported driver)
+        assert_eq!(res.skipped.len(), 2);
+        assert!(res.skipped.iter().any(|s| s.contains("SelfClosing")));
+        assert!(res.skipped.iter().any(|s| s.contains("BadDriver")));
+
+        let rd = res
+            .connections
+            .iter()
+            .find(|c| c.name == "R&D <PG> \"1\" 'A'")
+            .expect("XML entities should be unescaped");
+        assert!(rd.connection_string().contains("prop_user@pg1.local"));
+
+        let q_pg = res
+            .connections
+            .iter()
+            .find(|c| c.name == "QueryUserPG")
+            .unwrap();
+        assert!(q_pg.connection_string().contains("query_u@pg2.local"));
+
+        let by_name = res
+            .connections
+            .iter()
+            .find(|c| c.name == "MatchByName")
+            .unwrap();
+        assert!(
+            by_name
+                .connection_string()
+                .contains("matched_by_name_user@pg3.local")
+        );
+        assert!(by_name.read_only);
+
+        // Nested console from deduplicated UUID should be attached to rd.id, empty.sql skipped
+        assert_eq!(res.consoles.len(), 1);
+        assert_eq!(res.consoles[0].connection_id, rd.id);
+        assert_eq!(res.consoles[0].title, "nested.sql");
+        assert_eq!(res.consoles[0].sql, "SELECT 42;");
     }
 }

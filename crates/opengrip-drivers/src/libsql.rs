@@ -476,3 +476,434 @@ impl DatabaseDriver for LibSqlDriver {
         transaction_outcome(result.unwrap_or(&Value::Null), statements.len())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockHttpResponse, MockHttpServer};
+    use opengrip_core::{EnterpriseAuthConfig, EnvironmentTag};
+    use uuid::Uuid;
+
+    fn libsql_config(url: &str, token: &str, read_only: bool) -> ConnectionConfig {
+        ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "LibSQL Test".into(),
+            folder: None,
+            target: ConnectionTarget::LibSql {
+                url: url.into(),
+                auth_token: token.into(),
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only,
+            environment: EnvironmentTag::Development,
+        }
+    }
+
+    fn hrana_ok(result: Value) -> Value {
+        json!({ "type": "ok", "response": { "type": "execute", "result": result } })
+    }
+
+    #[test]
+    fn pure_helpers_handle_errors_batches_cells_and_results() {
+        assert_eq!(error_message(&json!({"message": "boom"})), "boom");
+        assert_eq!(error_message(&json!({})), "LibSQL error");
+
+        let err_frame = json!({"type": "error", "error": {"message": "syntax bad"}});
+        assert!(
+            response_result(&err_frame)
+                .unwrap_err()
+                .to_string()
+                .contains("syntax bad")
+        );
+        let ok_frame = hrana_ok(json!({"affected_row_count": 2}));
+        assert!(response_result(&ok_frame).unwrap().is_some());
+
+        // transaction_batch structure: BEGIN, stmt1, stmt2, COMMIT, ROLLBACK
+        let batch = transaction_batch(&["INSERT 1".into(), "INSERT 2".into()]);
+        let steps = batch["batch"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0]["stmt"]["sql"], "BEGIN");
+        assert_eq!(steps[1]["stmt"]["sql"], "INSERT 1");
+        assert_eq!(steps[1]["condition"]["step"], 0);
+        assert_eq!(steps[2]["stmt"]["sql"], "INSERT 2");
+        assert_eq!(steps[2]["condition"]["step"], 1);
+        assert_eq!(steps[3]["stmt"]["sql"], "COMMIT");
+        assert_eq!(steps[3]["condition"]["step"], 2);
+        assert_eq!(steps[4]["stmt"]["sql"], "ROLLBACK");
+        assert_eq!(steps[4]["condition"]["type"], "not");
+        assert_eq!(steps[4]["condition"]["cond"]["step"], 3);
+
+        // transaction_outcome success
+        let ok_tx = json!({
+            "step_results": [
+                {},
+                {"affected_row_count": 2},
+                {"affected_row_count": 3},
+                {},
+                null
+            ],
+            "step_errors": [null, null, null, null, null]
+        });
+        assert_eq!(transaction_outcome(&ok_tx, 2).unwrap(), 5);
+
+        // transaction_outcome failure on step 2 (ignoring ROLLBACK error)
+        let err_tx = json!({
+            "step_results": [{}, {"affected_row_count": 1}, null, null, {}],
+            "step_errors": [null, null, {"message": "constraint failed"}, null, null]
+        });
+        assert!(
+            transaction_outcome(&err_tx, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("constraint failed")
+        );
+
+        // transaction_outcome missing COMMIT result
+        let no_commit = json!({
+            "step_results": [{}, {}, null, null],
+            "step_errors": [null, null, null, null]
+        });
+        assert!(
+            transaction_outcome(&no_commit, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("did not commit")
+        );
+
+        // hrana_cell_to_value variants including padded, unpadded, and invalid base64
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "null"})),
+            CellValue::Null
+        );
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "integer", "value": "42"})),
+            CellValue::Int(42)
+        );
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "integer", "value": "bad"})),
+            CellValue::Null
+        );
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "float", "value": 3.25})),
+            CellValue::Float(3.25)
+        );
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "text", "value": "hello"})),
+            CellValue::Text("hello".into())
+        );
+        // Unpadded base64 for "hi" -> "aGk"
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "blob", "base64": "aGk"})),
+            CellValue::Bytes(b"hi".as_slice().into())
+        );
+        // Padded base64 for "hi" -> "aGk="
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "blob", "base64": "aGk="})),
+            CellValue::Bytes(b"hi".as_slice().into())
+        );
+        // Invalid base64
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "blob", "base64": "!!!not-base64!!!"})),
+            CellValue::Null
+        );
+        // Unknown type
+        assert_eq!(
+            hrana_cell_to_value(&json!({"type": "weird"})),
+            CellValue::Null
+        );
+
+        // hrana_result_to_query_result: command_ok when cols empty
+        let cmd_res = hrana_result_to_query_result(&json!({"affected_row_count": 7}), 10, 5);
+        assert_eq!(cmd_res.rows_affected, Some(7));
+        assert!(cmd_res.columns.is_empty());
+
+        // hrana_result_to_query_result: rows + truncation
+        let row_res = hrana_result_to_query_result(
+            &json!({
+                "cols": [{"name": "id", "decltype": "INTEGER"}, {"name": "v"}],
+                "rows": [
+                    [{"type": "integer", "value": "1"}, {"type": "text", "value": "a"}],
+                    [{"type": "integer", "value": "2"}, {"type": "text", "value": "b"}]
+                ]
+            }),
+            1,
+            3,
+        );
+        assert!(row_res.truncated);
+        assert_eq!(row_res.rows.len(), 1);
+        assert_eq!(row_res.columns[1].type_name, "TEXT");
+    }
+
+    #[test]
+    fn connect_rewrites_libsql_scheme_trims_slash_and_checks_target() {
+        assert!(matches!(
+            LibSqlDriver::connect(&ConnectionConfig::demo_sqlite()),
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        let drv = LibSqlDriver::connect(&libsql_config("libsql://db-org.turso.io///", "tok", true))
+            .unwrap();
+        assert_eq!(drv.endpoint, "https://db-org.turso.io/v2/pipeline");
+        assert_eq!(drv.engine(), EngineKind::LibSql);
+        assert_eq!(drv.label(), "LibSQL Test");
+        assert!(drv.is_read_only());
+    }
+
+    #[tokio::test]
+    async fn test_connection_auth_pipeline_close_and_http_errors() {
+        let server = MockHttpServer::with_responses(vec![
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [
+                        hrana_ok(json!({"cols": [{"name": "1"}], "rows": [[{"type": "integer", "value": "1"}]]})),
+                        {"type": "ok", "response": {"type": "close"}}
+                    ]
+                })
+                .to_string(),
+            ),
+            MockHttpResponse::text(401, "unauthorized"),
+            MockHttpResponse::text(200, "{broken json"),
+        ])
+        .await;
+
+        let drv =
+            LibSqlDriver::connect(&libsql_config(&server.base_url(), "my-jwt", false)).unwrap();
+        drv.test_connection().await.unwrap();
+
+        let err401 = drv.test_connection().await.unwrap_err();
+        assert!(err401.to_string().contains("401"));
+        let err_json = drv.test_connection().await.unwrap_err();
+        assert!(
+            err_json
+                .to_string()
+                .contains("Invalid LibSQL response JSON")
+        );
+
+        let reqs = server.requests();
+        assert_eq!(reqs[0].path, "/v2/pipeline");
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer my-jwt")
+        );
+        let body0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let frames = body0["requests"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["type"], "execute");
+        assert_eq!(frames[1]["type"], "close");
+    }
+
+    #[tokio::test]
+    async fn load_schema_inspects_tables_views_pragmas_fks_and_indexes() {
+        let server = MockHttpServer::with_responses(vec![
+            // sqlite_master
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [hrana_ok(json!({
+                        "cols": [{"name": "name"}, {"name": "type"}],
+                        "rows": [
+                            [{"type": "text", "value": "orders"}, {"type": "text", "value": "table"}],
+                            [{"type": "text", "value": "active_orders"}, {"type": "text", "value": "view"}]
+                        ]
+                    }))]
+                })
+                .to_string(),
+            ),
+            // PRAGMA table_info("orders")
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [hrana_ok(json!({
+                        "cols": [{"name": "cid"}, {"name": "name"}, {"name": "type"}, {"name": "notnull"}, {"name": "dflt_value"}, {"name": "pk"}],
+                        "rows": [
+                            [
+                                {"type": "integer", "value": "0"},
+                                {"type": "text", "value": "id"},
+                                {"type": "text", "value": "INTEGER"},
+                                {"type": "integer", "value": "1"},
+                                {"type": "null"},
+                                {"type": "integer", "value": "1"}
+                            ],
+                            [
+                                {"type": "integer", "value": "1"},
+                                {"type": "text", "value": "user_id"},
+                                {"type": "text", "value": ""},
+                                {"type": "integer", "value": "0"},
+                                {"type": "text", "value": "0"},
+                                {"type": "integer", "value": "0"}
+                            ]
+                        ]
+                    }))]
+                })
+                .to_string(),
+            ),
+            // PRAGMA foreign_key_list("orders")
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [hrana_ok(json!({
+                        "cols": [{"name": "id"}, {"name": "seq"}, {"name": "table"}, {"name": "from"}, {"name": "to"}],
+                        "rows": [[
+                            {"type": "integer", "value": "0"},
+                            {"type": "integer", "value": "0"},
+                            {"type": "text", "value": "users"},
+                            {"type": "text", "value": "user_id"},
+                            {"type": "text", "value": "id"}
+                        ]]
+                    }))]
+                })
+                .to_string(),
+            ),
+            // PRAGMA index_list("orders")
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [hrana_ok(json!({
+                        "cols": [{"name": "seq"}, {"name": "name"}, {"name": "unique"}, {"name": "origin"}],
+                        "rows": [[
+                            {"type": "integer", "value": "0"},
+                            {"type": "text", "value": "idx_orders_user"},
+                            {"type": "integer", "value": "1"},
+                            {"type": "text", "value": "pk"}
+                        ]]
+                    }))]
+                })
+                .to_string(),
+            ),
+            // PRAGMA table_info/fk/index for active_orders view
+            MockHttpResponse::json(200, json!({"results": [hrana_ok(json!({"cols": [], "rows": []}))]}).to_string()),
+            MockHttpResponse::json(200, json!({"results": [hrana_ok(json!({"cols": [], "rows": []}))]}).to_string()),
+            MockHttpResponse::json(200, json!({"results": [hrana_ok(json!({"cols": [], "rows": []}))]}).to_string()),
+        ])
+        .await;
+
+        let drv = LibSqlDriver::connect(&libsql_config(&server.base_url(), "", false)).unwrap();
+        let schemas = drv.load_schema().await.unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0].tables.len(), 2);
+        let orders = &schemas[0].tables[0];
+        assert_eq!(orders.kind, TableKind::Table);
+        assert_eq!(orders.columns.len(), 2);
+        assert!(orders.columns[0].is_primary_key);
+        assert!(!orders.columns[0].nullable);
+        assert_eq!(orders.columns[1].data_type, "ANY");
+        assert!(orders.columns[1].nullable);
+        assert_eq!(orders.columns[1].default_value.as_deref(), Some("0"));
+        assert_eq!(orders.foreign_keys.len(), 1);
+        assert_eq!(orders.foreign_keys[0].target_table, "users");
+        assert_eq!(orders.indexes.len(), 1);
+        assert!(orders.indexes[0].is_unique);
+        assert!(orders.indexes[0].is_primary);
+        assert_eq!(schemas[0].tables[1].kind, TableKind::View);
+    }
+
+    #[tokio::test]
+    async fn execute_query_preview_and_atomic_transaction_end_to_end() {
+        let server = MockHttpServer::with_responses(vec![
+            // INSERT live message
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [hrana_ok(json!({
+                        "cols": [],
+                        "rows": [],
+                        "affected_row_count": 1,
+                        "last_insert_rowid": "99",
+                        "replication_index": "1001"
+                    }))]
+                })
+                .to_string(),
+            ),
+            // preview_table
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [hrana_ok(json!({
+                        "cols": [{"name": "id", "decltype": "INTEGER"}],
+                        "rows": [[{"type": "integer", "value": "1"}]]
+                    }))]
+                })
+                .to_string(),
+            ),
+            // execute_transaction success
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [{
+                        "type": "ok",
+                        "response": {
+                            "type": "batch",
+                            "result": {
+                                "step_results": [{}, {"affected_row_count": 2}, {"affected_row_count": 1}, {}, null],
+                                "step_errors": [null, null, null, null, null]
+                            }
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+            // execute_transaction failure (rollback)
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": [{
+                        "type": "ok",
+                        "response": {
+                            "type": "batch",
+                            "result": {
+                                "step_results": [{}, {"affected_row_count": 1}, null, null, {}],
+                                "step_errors": [null, null, {"message": "UNIQUE constraint failed"}, null, null]
+                            }
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+
+        let ro = LibSqlDriver::connect(&libsql_config(&server.base_url(), "", true)).unwrap();
+        assert!(matches!(
+            ro.execute_query("DELETE FROM t", 10).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.execute_transaction(&["DELETE FROM t".into()]).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+
+        let drv = LibSqlDriver::connect(&libsql_config(&server.base_url(), "", false)).unwrap();
+        let rx = drv.subscribe_server_messages().unwrap();
+
+        assert!(drv.execute_query("   ", 10).await.unwrap().rows.is_empty());
+        assert_eq!(drv.execute_transaction(&[]).await.unwrap(), 0);
+
+        let ins = drv
+            .execute_query("INSERT INTO t VALUES (1)", 10)
+            .await
+            .unwrap();
+        assert_eq!(ins.rows_affected, Some(1));
+        assert_eq!(ins.messages.len(), 1);
+        assert!(ins.messages[0].contains("affected=1"));
+        assert!(ins.messages[0].contains("last_insert_rowid=99"));
+        assert!(ins.messages[0].contains("replication_index=1001"));
+        assert_eq!(rx.try_recv().unwrap(), ins.messages[0]);
+
+        let prev = drv.preview_table("main", "orders", 5).await.unwrap();
+        assert_eq!(prev.rows.len(), 1);
+
+        let affected = drv
+            .execute_transaction(&["UPDATE t SET x=1".into(), "UPDATE t SET x=2".into()])
+            .await
+            .unwrap();
+        assert_eq!(affected, 3);
+
+        let tx_err = drv
+            .execute_transaction(&["INSERT 1".into(), "INSERT dup".into()])
+            .await
+            .unwrap_err();
+        assert!(tx_err.to_string().contains("UNIQUE constraint failed"));
+    }
+}

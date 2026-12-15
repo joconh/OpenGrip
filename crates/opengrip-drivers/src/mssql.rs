@@ -577,3 +577,44 @@ impl DatabaseDriver for MsSqlDriver {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_connection_and_endpoint_config_variants() {
+        assert!(keeps_connection(&DbError::QueryFailed(
+            "[208] Invalid object name".into()
+        )));
+        assert!(!keeps_connection(&DbError::QueryFailed("I/O error".into())));
+        assert!(!keeps_connection(&DbError::Cancelled));
+        assert!(!keeps_connection(&DbError::ConnectionFailed(
+            "closed".into()
+        )));
+
+        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
+            let ep = Endpoint {
+                host: "127.0.0.1".into(),
+                port: 1433,
+                server_name: "sql.example.com".into(),
+                user: "sa".into(),
+                password: "pw".into(),
+                ssl_mode: mode,
+            };
+            let cfg_with_db = ep.config("appdb");
+            assert_eq!(cfg_with_db.get_addr(), "127.0.0.1:1433");
+            let cfg_empty_db = ep.config("");
+            assert_eq!(cfg_empty_db.get_addr(), "127.0.0.1:1433");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_wrong_target() {
+        let wrong = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            MsSqlDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+    }
+}

@@ -796,4 +796,220 @@ mod tests {
             .unwrap();
         assert_eq!(after_commit.rows[0][0].display_text(), "committed-plan");
     }
+
+    #[test]
+    fn sqlite_helpers_quote_ident_and_parse_trigger_meta() {
+        assert_eq!(quote_sqlite_ident("users"), "\"users\"");
+        assert_eq!(quote_sqlite_ident("a\"b"), "\"a\"\"b\"");
+
+        assert_eq!(
+            parse_sqlite_trigger_meta("CREATE TRIGGER t BEFORE DELETE ON x BEGIN SELECT 1; END"),
+            ("BEFORE".into(), "DELETE".into())
+        );
+        assert_eq!(
+            parse_sqlite_trigger_meta("CREATE TRIGGER t BEFORE DELETE\nON x BEGIN SELECT 1; END"),
+            ("BEFORE".into(), "DELETE".into())
+        );
+        assert_eq!(
+            parse_sqlite_trigger_meta(
+                "CREATE TRIGGER t INSTEAD OF UPDATE ON v BEGIN SELECT 1; END"
+            ),
+            ("INSTEAD OF".into(), "UPDATE".into())
+        );
+        assert_eq!(
+            parse_sqlite_trigger_meta("CREATE TRIGGER t AFTER UPDATE\nON x BEGIN SELECT 1; END"),
+            ("AFTER".into(), "UPDATE".into())
+        );
+        assert_eq!(
+            parse_sqlite_trigger_meta("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END"),
+            ("AFTER".into(), "INSERT".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_wrong_target_and_file_backed_read_only() {
+        let wrong = ConnectionConfig::postgres("pg", "localhost", 5432, "db", "u", "p");
+        assert!(matches!(
+            SqliteDriver::connect(&wrong),
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.sqlite");
+        let rw_cfg = ConnectionConfig::sqlite_file("RW SQLite", &db_path);
+        let rw = SqliteDriver::connect(&rw_cfg).unwrap();
+        assert_eq!(rw.engine(), EngineKind::Sqlite);
+        assert_eq!(rw.label(), "RW SQLite");
+        assert!(!rw.is_read_only());
+
+        rw.execute_transaction(&[
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);".into(),
+            "INSERT INTO notes (body) VALUES ('hello');".into(),
+        ])
+        .await
+        .unwrap();
+        drop(rw);
+
+        let mut ro_cfg = ConnectionConfig::sqlite_file("RO SQLite", &db_path);
+        ro_cfg.read_only = true;
+        let ro = SqliteDriver::connect(&ro_cfg).unwrap();
+        assert!(ro.is_read_only());
+
+        let rows = ro
+            .execute_query("SELECT body FROM notes;", 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.rows[0][0], CellValue::Text("hello".into()));
+
+        assert!(matches!(
+            ro.execute_query("INSERT INTO notes (body) VALUES ('blocked');", 10)
+                .await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert!(matches!(
+            ro.execute_transaction(&["DELETE FROM notes;".into()]).await,
+            Err(DbError::ReadOnlyViolation(_))
+        ));
+        assert_eq!(ro.execute_transaction(&[]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_ddl_preview_types_truncation_messages_and_savepoint_rollback() {
+        let driver = SqliteDriver::demo().unwrap();
+        let rx = driver.subscribe_server_messages().unwrap();
+
+        // Empty query
+        assert!(
+            driver
+                .execute_query("   ", 10)
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        // AUTOINCREMENT table -> populates sqlite_sequence
+        let ddl_res = driver
+            .execute_query(
+                "CREATE TABLE \"odd\"\"tbl\" (id INTEGER PRIMARY KEY AUTOINCREMENT, b BLOB, r REAL, t TEXT);",
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(ddl_res.columns.is_empty());
+        assert!(ddl_res.rows_affected.is_some());
+        assert!(
+            rx.try_recv()
+                .unwrap()
+                .contains("[SQLITE] Command completed")
+        );
+
+        let ins = driver
+            .execute_query(
+                "INSERT INTO \"odd\"\"tbl\" (b, r, t) VALUES (X'DEADBEEF', 3.5, 'ok'), (NULL, 1.25, NULL);",
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ins.rows_affected, Some(2));
+        assert!(ins.messages[0].contains("last_insert_rowid="));
+        assert_eq!(rx.try_recv().unwrap(), ins.messages[0]);
+
+        // load_schema picks up sqlite_sequence
+        let schemas = driver.load_schema().await.unwrap();
+        assert!(schemas[0].sequences.iter().any(|s| s.name == "odd\"tbl"));
+
+        // load_object_ddl for table, view, index, trigger, sequence, and missing object
+        let tbl_ddl = driver
+            .load_object_ddl("main", "users", "table")
+            .await
+            .unwrap();
+        assert!(tbl_ddl.contains("CREATE TABLE users"));
+        let view_ddl = driver
+            .load_object_ddl("main", "active_project_metrics", "view")
+            .await
+            .unwrap();
+        assert!(view_ddl.contains("CREATE VIEW active_project_metrics"));
+        let idx_ddl = driver
+            .load_object_ddl("main", "idx_users_org_id", "index")
+            .await
+            .unwrap();
+        assert!(idx_ddl.contains("CREATE INDEX idx_users_org_id"));
+        let trg_ddl = driver
+            .load_object_ddl("main", "trg_deployments_audit", "trigger")
+            .await
+            .unwrap();
+        assert!(trg_ddl.contains("CREATE TRIGGER trg_deployments_audit"));
+        let seq_ddl = driver
+            .load_object_ddl("main", "odd\"tbl", "sequence")
+            .await
+            .unwrap();
+        assert!(seq_ddl.contains("Current value: 2"));
+        let missing_ddl = driver
+            .load_object_ddl("main", "does_not_exist", "table")
+            .await
+            .unwrap();
+        assert!(missing_ddl.contains("No DDL stored"));
+
+        // preview_table quotes identifier and decodes BLOB, REAL, NULL, INTEGER, TEXT
+        let prev = driver.preview_table("main", "odd\"tbl", 10).await.unwrap();
+        assert_eq!(prev.rows.len(), 2);
+        assert_eq!(prev.rows[0][0], CellValue::Int(1));
+        assert_eq!(
+            prev.rows[0][1],
+            CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF].into())
+        );
+        assert_eq!(prev.rows[0][2], CellValue::Float(3.5));
+        assert_eq!(prev.rows[0][3], CellValue::Text("ok".into()));
+        assert_eq!(prev.rows[1][1], CellValue::Null);
+        assert_eq!(prev.rows[1][3], CellValue::Null);
+
+        // max_rows truncation
+        let trunc = driver
+            .execute_query("SELECT id FROM deployments ORDER BY id;", 2)
+            .await
+            .unwrap();
+        assert!(trunc.truncated);
+        assert_eq!(trunc.rows.len(), 2);
+
+        // Savepoint rollback inside manual transaction + idempotent begin_transaction
+        driver.begin_transaction().await.unwrap();
+        driver.begin_transaction().await.unwrap(); // idempotent
+        let err = driver
+            .execute_transaction(&[
+                "UPDATE organizations SET plan = 'staged-bad' WHERE id = 1;".into(),
+                "INSERT INTO missing_tbl VALUES (1);".into(),
+            ])
+            .await;
+        assert!(err.is_err());
+        let check = driver
+            .execute_query("SELECT plan FROM organizations WHERE id = 1;", 5)
+            .await
+            .unwrap();
+        assert_eq!(check.rows[0][0].display_text(), "enterprise");
+        driver.rollback_transaction().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_cancel_handle_interrupts_running_query() {
+        let driver = Arc::new(SqliteDriver::demo().unwrap());
+        let cancel = driver.cancel_handle().unwrap();
+
+        let drv_clone = Arc::clone(&driver);
+        let query_task = tokio::spawn(async move {
+            // Large recursive CTE that runs long enough to be interrupted cleanly.
+            drv_clone
+                .execute_query(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT SUM(x) FROM cnt;",
+                    10,
+                )
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cancel.cancel();
+
+        let res = query_task.await.unwrap();
+        assert!(matches!(res, Err(DbError::Cancelled)));
+    }
 }

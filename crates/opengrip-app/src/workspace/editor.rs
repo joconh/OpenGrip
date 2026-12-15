@@ -1,5 +1,109 @@
 use super::*;
 
+pub(super) const MAX_AUDIT_LOG_ENTRIES: usize = 500;
+
+pub(super) fn push_audit_entry(audit_log: &mut Vec<SqlAuditEntry>, entry: SqlAuditEntry) {
+    audit_log.insert(0, entry);
+    if audit_log.len() > MAX_AUDIT_LOG_ENTRIES {
+        audit_log.truncate(MAX_AUDIT_LOG_ENTRIES);
+    }
+}
+
+pub(super) fn parse_terminal_log_tag(msg: &str) -> (Option<&str>, &str) {
+    if msg.starts_with('[') {
+        if let Some(close) = msg.find(']') {
+            return (Some(&msg[..=close]), msg[close + 1..].trim_start());
+        }
+    }
+    (None, msg)
+}
+
+pub(super) fn format_audit_transcript(chronological: &[&SqlAuditEntry]) -> String {
+    chronological
+        .iter()
+        .map(|e| {
+            if e.category == SqlAuditCategory::ServerLog {
+                format!("{}  {}", e.timestamp, e.sql)
+            } else {
+                let single_line = e.sql.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                let suffix = if let Some(ref err) = e.error {
+                    format!(" -- ERROR: {err}")
+                } else if let Some(rc) = e.row_count {
+                    format!(" -- {rc} rows in {} ms", e.elapsed_ms)
+                } else {
+                    format!(" -- OK in {} ms", e.elapsed_ms)
+                };
+                format!(
+                    "{}  {}> {single_line}{suffix}",
+                    e.timestamp, e.connection_name
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn identifier_at_offset(sql: &str, cursor: usize) -> String {
+    let bytes = sql.as_bytes();
+    let mut c = cursor.min(sql.len());
+    while c > 0 && !sql.is_char_boundary(c) {
+        c -= 1;
+    }
+    let mut s = c;
+    while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') {
+        s -= 1;
+    }
+    let mut e = c;
+    while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
+        e += 1;
+    }
+    sql[s..e].trim().to_string()
+}
+
+pub(super) fn duplicate_tab_title(title: &str) -> String {
+    if let Some(stem) = title.strip_suffix(".sql") {
+        format!("{stem}-copy.sql")
+    } else {
+        format!("{title} (Copy)")
+    }
+}
+
+pub(super) fn apply_statement_replacement(
+    full_sql: &str,
+    range: std::ops::Range<usize>,
+    replacement: &str,
+    cursor: usize,
+) -> (String, gpui_kit::component::input::Position) {
+    let mut updated = String::with_capacity(full_sql.len() + replacement.len());
+    updated.push_str(&full_sql[..range.start]);
+    updated.push_str(replacement);
+    updated.push_str(&full_sql[range.end..]);
+    let new_cursor_offset = if cursor < range.start {
+        cursor
+    } else if cursor <= range.end {
+        range.start + (cursor - range.start).min(replacement.len())
+    } else {
+        range.start + replacement.len() + (cursor - range.end)
+    };
+    let mut clamped = new_cursor_offset.min(updated.len());
+    while clamped > 0 && !updated.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let mut line = 0u32;
+    let mut line_start = 0usize;
+    for (idx, ch) in updated[..clamped].char_indices() {
+        if ch == '\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let character = updated[line_start..clamped].encode_utf16().count() as u32;
+    (
+        updated,
+        gpui_kit::component::input::Position::new(line, character),
+    )
+}
+
 impl OpenGripWorkspace {
     pub(super) fn subscribe_tab_events(
         &mut self,
@@ -282,8 +386,8 @@ impl OpenGripWorkspace {
             (secs / 60) % 60,
             secs % 60
         );
-        self.audit_log.insert(
-            0,
+        push_audit_entry(
+            &mut self.audit_log,
             SqlAuditEntry {
                 id,
                 timestamp: ts,
@@ -295,9 +399,6 @@ impl OpenGripWorkspace {
                 error,
             },
         );
-        if self.audit_log.len() > 500 {
-            self.audit_log.truncate(500);
-        }
         if self.bottom_tab == BottomTab::AuditLog {
             self.pending_scroll_audit_log_bottom = true;
         }
@@ -311,15 +412,7 @@ impl OpenGripWorkspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let (tag_opt, body) = if msg.starts_with('[') {
-            if let Some(close) = msg.find(']') {
-                (Some(&msg[..=close]), msg[close + 1..].trim_start())
-            } else {
-                (None, msg)
-            }
-        } else {
-            (None, msg)
-        };
+        let (tag_opt, body) = parse_terminal_log_tag(msg);
 
         let tag_color = match tag_opt {
             Some(t) if t.contains("ERR") => cx.theme().danger,
@@ -383,28 +476,7 @@ impl OpenGripWorkspace {
 
         // Render oldest -> newest like a real DataGrip Output terminal
         let chronological: Vec<&SqlAuditEntry> = self.audit_log.iter().take(300).rev().collect();
-        let full_transcript = chronological
-            .iter()
-            .map(|e| {
-                if e.category == SqlAuditCategory::ServerLog {
-                    format!("{}  {}", e.timestamp, e.sql)
-                } else {
-                    let single_line = e.sql.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-                    let suffix = if let Some(ref err) = e.error {
-                        format!(" -- ERROR: {err}")
-                    } else if let Some(rc) = e.row_count {
-                        format!(" -- {rc} rows in {} ms", e.elapsed_ms)
-                    } else {
-                        format!(" -- OK in {} ms", e.elapsed_ms)
-                    };
-                    format!(
-                        "{}  {}> {single_line}{suffix}",
-                        e.timestamp, e.connection_name
-                    )
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let full_transcript = format_audit_transcript(&chronological);
 
         let mut terminal_lines = v_flex().w_full().px_3().py_2().gap_0p5();
         if chronological.is_empty() {
@@ -606,20 +678,7 @@ impl OpenGripWorkspace {
             let ed = self.active_tab().editor_state.read(cx);
             (ed.value().to_string(), ed.cursor())
         };
-        let bytes = sql.as_bytes();
-        let mut c = cursor.min(sql.len());
-        while c > 0 && !sql.is_char_boundary(c) {
-            c -= 1;
-        }
-        let mut s = c;
-        while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') {
-            s -= 1;
-        }
-        let mut e = c;
-        while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
-            e += 1;
-        }
-        let ident = sql[s..e].trim().to_string();
+        let ident = identifier_at_offset(&sql, cursor);
         if ident.is_empty() {
             self.status_notice = Some("Place cursor on an identifier to Find Usages".to_string());
             cx.notify();
@@ -2892,11 +2951,7 @@ impl OpenGripWorkspace {
         else {
             return;
         };
-        let copy_title = if let Some(stem) = title.strip_suffix(".sql") {
-            format!("{stem}-copy.sql")
-        } else {
-            format!("{title} (Copy)")
-        };
+        let copy_title = duplicate_tab_title(&title);
         self.open_sql_in_new_tab(&copy_title, sql, window, cx);
     }
 
@@ -3848,33 +3903,8 @@ impl OpenGripWorkspace {
         let Some(replacement) = transform(target_stmt) else {
             return false;
         };
-        let mut updated = String::with_capacity(full_sql.len() + replacement.len());
-        updated.push_str(&full_sql[..range.start]);
-        updated.push_str(&replacement);
-        updated.push_str(&full_sql[range.end..]);
-        let new_cursor_offset = if cursor < range.start {
-            cursor
-        } else if cursor <= range.end {
-            range.start + (cursor - range.start).min(replacement.len())
-        } else {
-            range.start + replacement.len() + (cursor - range.end)
-        };
-        let target_pos = {
-            let mut clamped = new_cursor_offset.min(updated.len());
-            while clamped > 0 && !updated.is_char_boundary(clamped) {
-                clamped -= 1;
-            }
-            let mut line = 0u32;
-            let mut line_start = 0usize;
-            for (idx, ch) in updated[..clamped].char_indices() {
-                if ch == '\n' {
-                    line += 1;
-                    line_start = idx + 1;
-                }
-            }
-            let character = updated[line_start..clamped].encode_utf16().count() as u32;
-            gpui_kit::component::input::Position::new(line, character)
-        };
+        let (updated, target_pos) =
+            apply_statement_replacement(&full_sql, range, &replacement, cursor);
         let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.replace_all(updated, window, cx);
@@ -5019,5 +5049,181 @@ impl OpenGripWorkspace {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_AUDIT_LOG_ENTRIES, apply_statement_replacement, duplicate_tab_title,
+        format_audit_transcript, identifier_at_offset, parse_terminal_log_tag, push_audit_entry,
+    };
+    use opengrip_core::{SqlAuditCategory, SqlAuditEntry};
+    use std::prelude::v1::test;
+
+    #[test]
+    fn apply_statement_replacement_handles_utf16_and_cursor_positions() {
+        // Multi-line + non-BMP emoji (2 UTF-16 code units, 4 UTF-8 bytes)
+        let full = "SELECT '🚀';\nSELECT * FROM users;\nSELECT 1;";
+        let start = full.find("SELECT * FROM users").unwrap();
+        let end = start + "SELECT * FROM users".len();
+
+        // Cursor inside replaced range -> preserved when replacement is longer
+        let (updated, pos) =
+            apply_statement_replacement(full, start..end, "SELECT id FROM users", end);
+        assert_eq!(updated, "SELECT '🚀';\nSELECT id FROM users;\nSELECT 1;");
+        assert_eq!(pos.line, 1);
+        assert_eq!(pos.character, (end - start) as u32);
+
+        // Cursor inside replaced range -> clamped to replacement length when replacement is shorter
+        let (shorter, pos_shorter) = apply_statement_replacement(full, start..end, "SELECT 1", end);
+        assert_eq!(shorter, "SELECT '🚀';\nSELECT 1;\nSELECT 1;");
+        assert_eq!(pos_shorter.line, 1);
+        assert_eq!(pos_shorter.character, "SELECT 1".len() as u32);
+
+        // Cursor before replaced range (right after emoji on line 0)
+        let after_emoji = "SELECT '🚀'".len();
+        let (_, pos_before) =
+            apply_statement_replacement(full, start..end, "SELECT id FROM users", after_emoji);
+        assert_eq!(pos_before.line, 0);
+        // "SELECT '" (8) + '🚀' (2 UTF-16 units) + '\'' (1) = 11
+        assert_eq!(pos_before.character, 11);
+
+        // Cursor after replaced range shifts by delta
+        let (_, pos_after) =
+            apply_statement_replacement(full, start..end, "SELECT id, name FROM users", full.len());
+        assert_eq!(pos_after.line, 2);
+        assert_eq!(pos_after.character, "SELECT 1;".len() as u32);
+
+        // Mid-codepoint cursor safety
+        let mid_emoji = "SELECT '".len() + 2;
+        let (_, pos_mid) = apply_statement_replacement(full, start..end, "SELECT 1", mid_emoji);
+        assert_eq!(pos_mid.line, 0);
+        assert_eq!(pos_mid.character, "SELECT '".len() as u32);
+    }
+
+    #[test]
+    fn identifier_at_offset_extracts_words_and_handles_boundaries() {
+        let sql = "SELECT user_id, '🚀' FROM public.order_items;";
+        let uid_pos = sql.find("user_id").unwrap() + 3;
+        assert_eq!(identifier_at_offset(sql, uid_pos), "user_id");
+        assert_eq!(
+            identifier_at_offset(sql, sql.find("order_items").unwrap()),
+            "order_items"
+        );
+        // On whitespace / punctuation
+        assert_eq!(identifier_at_offset(sql, sql.find(',').unwrap() + 1), "");
+        // Out of bounds clamped cleanly
+        assert_eq!(identifier_at_offset(sql, 9999), "");
+        // Mid-UTF-8 char does not panic
+        let emoji_start = sql.find('🚀').unwrap();
+        assert_eq!(identifier_at_offset(sql, emoji_start + 1), "");
+    }
+
+    #[test]
+    fn parse_terminal_log_tag_splits_valid_and_malformed_prefixes() {
+        assert_eq!(
+            parse_terminal_log_tag("[ERR]   connection refused"),
+            (Some("[ERR]"), "connection refused")
+        );
+        assert_eq!(
+            parse_terminal_log_tag("[NOTICE] vacuum completed"),
+            (Some("[NOTICE]"), "vacuum completed")
+        );
+        assert_eq!(
+            parse_terminal_log_tag("[unclosed tag"),
+            (None, "[unclosed tag")
+        );
+        assert_eq!(parse_terminal_log_tag("plain line"), (None, "plain line"));
+    }
+
+    #[test]
+    fn format_audit_transcript_formats_server_logs_rows_ok_and_errors() {
+        let e1 = SqlAuditEntry {
+            id: 1,
+            timestamp: "10:00:00".into(),
+            connection_name: "Demo".into(),
+            category: SqlAuditCategory::ServerLog,
+            sql: "[INFO] connected".into(),
+            elapsed_ms: 0,
+            row_count: None,
+            error: None,
+        };
+        let e2 = SqlAuditEntry {
+            id: 2,
+            timestamp: "10:00:01".into(),
+            connection_name: "Demo".into(),
+            category: SqlAuditCategory::UserQuery,
+            sql: "SELECT *\n  FROM users".into(),
+            elapsed_ms: 14,
+            row_count: Some(5),
+            error: None,
+        };
+        let e3 = SqlAuditEntry {
+            id: 3,
+            timestamp: "10:00:02".into(),
+            connection_name: "Demo".into(),
+            category: SqlAuditCategory::Commit,
+            sql: "UPDATE users SET active = 1".into(),
+            elapsed_ms: 8,
+            row_count: None,
+            error: None,
+        };
+        let e4 = SqlAuditEntry {
+            id: 4,
+            timestamp: "10:00:03".into(),
+            connection_name: "Demo".into(),
+            category: SqlAuditCategory::UserQuery,
+            sql: "SELECT * FROM missing".into(),
+            elapsed_ms: 2,
+            row_count: None,
+            error: Some("no such table".into()),
+        };
+
+        let transcript = format_audit_transcript(&[&e1, &e2, &e3, &e4]);
+        let lines: Vec<&str> = transcript.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "10:00:00  [INFO] connected");
+        assert_eq!(
+            lines[1],
+            "10:00:01  Demo> SELECT * FROM users -- 5 rows in 14 ms"
+        );
+        assert_eq!(
+            lines[2],
+            "10:00:02  Demo> UPDATE users SET active = 1 -- OK in 8 ms"
+        );
+        assert_eq!(
+            lines[3],
+            "10:00:03  Demo> SELECT * FROM missing -- ERROR: no such table"
+        );
+    }
+
+    #[test]
+    fn duplicate_tab_title_handles_sql_and_non_sql_names() {
+        assert_eq!(duplicate_tab_title("console-1.sql"), "console-1-copy.sql");
+        assert_eq!(duplicate_tab_title("users"), "users (Copy)");
+    }
+
+    #[test]
+    fn audit_ring_buffer_caps_at_500_newest_entries() {
+        let mut log = Vec::new();
+        for i in 0..520u64 {
+            push_audit_entry(
+                &mut log,
+                SqlAuditEntry {
+                    id: i,
+                    timestamp: "00:00:00".into(),
+                    connection_name: "Demo".into(),
+                    category: SqlAuditCategory::UserQuery,
+                    sql: format!("SELECT {i}"),
+                    elapsed_ms: 1,
+                    row_count: Some(1),
+                    error: None,
+                },
+            );
+        }
+        assert_eq!(log.len(), MAX_AUDIT_LOG_ENTRIES);
+        assert_eq!(log.first().unwrap().id, 519);
+        assert_eq!(log.last().unwrap().id, 20);
     }
 }

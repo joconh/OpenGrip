@@ -125,4 +125,71 @@ mod tests {
         assert!(hex.starts_with("0000: 48 65 6C 6C 6F 21"));
         assert!(hex.contains("| Hello!"));
     }
+
+    #[test]
+    fn json_preview_and_minify_handle_empty_and_invalid_inputs() {
+        assert_eq!(format_json_preview(""), (String::new(), false));
+        assert_eq!(format_json_preview("   \n\t "), (String::new(), false));
+
+        let (msg, valid) = format_json_preview("{not json");
+        assert!(!valid);
+        assert!(msg.starts_with("Invalid JSON:"));
+        assert!(msg.contains("{not json"));
+
+        assert_eq!(minify_json_value(""), None);
+        assert_eq!(minify_json_value("{broken"), None);
+        assert_eq!(
+            minify_json_value("  [ 1, 2, 3 ] ").as_deref(),
+            Some("[1,2,3]")
+        );
+    }
+
+    #[test]
+    fn xml_preview_handles_passthrough_special_tags_and_unclosed_tag() {
+        // Non-XML passthrough preserves original string untouched
+        assert_eq!(format_xml_preview("  plain text  "), "  plain text  ");
+
+        // Processing instruction, comment/DOCTYPE, self-closing, nested, and whitespace text
+        let raw = r#"<?xml version="1.0"?><!DOCTYPE note><!-- hi --><root><empty/>  <child>ok</child></root>"#;
+        let formatted = format_xml_preview(raw);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert_eq!(lines[0], r#"<?xml version="1.0"?>"#);
+        assert_eq!(lines[1], "<!DOCTYPE note>");
+        assert_eq!(lines[2], "<!-- hi -->");
+        assert_eq!(lines[3], "<root>");
+        assert_eq!(lines[4], "  <empty/>");
+        assert_eq!(lines[5], "  <child>ok");
+        assert_eq!(lines[6], "  </child>");
+        assert_eq!(lines[7], "</root>");
+
+        // Unclosed `<` tag breaks cleanly and appends the remainder
+        let unclosed = format_xml_preview("<root><dangling attr=\"1\"");
+        assert!(unclosed.contains("<root>"));
+        assert!(unclosed.contains("<dangling attr=\"1\""));
+    }
+
+    #[test]
+    fn hex_dump_handles_empty_non_ascii_multi_row_and_truncation() {
+        assert_eq!(format_hex_dump(&[]), "(empty — 0 bytes)");
+
+        // Control bytes and non-ASCII bytes map to '.', space & printable ASCII preserved
+        let sample: Vec<u8> = vec![
+            0x00, 0x09, 0x20, b'A', b'z', 0x7f, 0x80, 0xff, // 8 bytes
+            b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', // 8 bytes (row 0 full)
+            b'X', // row 1 (offset 0010)
+        ];
+        let dump = format_hex_dump(&sample);
+        assert!(dump.contains(
+            "0000: 00 09 20 41 7A 7F 80 FF  30 31 32 33 34 35 36 37  | .. Az...01234567"
+        ));
+        assert!(dump.contains("0010: 58 "));
+        assert!(dump.contains("| X\n"));
+
+        // Truncates payloads larger than 4096 bytes
+        let large = vec![b'A'; 4106];
+        let large_dump = format_hex_dump(&large);
+        assert!(large_dump.contains("0FF0:"));
+        assert!(!large_dump.contains("1000:"));
+        assert!(large_dump.ends_with("... (10 more bytes truncated)\n"));
+    }
 }

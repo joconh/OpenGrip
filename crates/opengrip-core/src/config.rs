@@ -1907,4 +1907,554 @@ mod tests {
             "oracles://scott@db:2484/ORCL"
         );
     }
+
+    const ALL_ENGINES: [EngineKind; 12] = [
+        EngineKind::Sqlite,
+        EngineKind::Postgres,
+        EngineKind::MySql,
+        EngineKind::DuckDb,
+        EngineKind::ClickHouse,
+        EngineKind::Oracle,
+        EngineKind::LibSql,
+        EngineKind::MsSql,
+        EngineKind::Snowflake,
+        EngineKind::BigQuery,
+        EngineKind::Redis,
+        EngineKind::MongoDb,
+    ];
+
+    #[test]
+    fn engine_kind_environment_tag_ssl_mode_and_ssh_tunnel_helpers() {
+        for engine in ALL_ENGINES {
+            assert!(!engine.display_name().is_empty());
+            assert!(!engine.short_tag().is_empty());
+            assert!(!engine.database_field_label().is_empty());
+            assert_eq!(
+                engine.is_file_based(),
+                matches!(engine, EngineKind::Sqlite | EngineKind::DuckDb)
+            );
+            assert_eq!(engine.default_port().is_none(), engine.is_file_based());
+        }
+        assert_eq!(EngineKind::Oracle.database_field_label(), "Service / SID");
+        assert_eq!(EngineKind::LibSql.database_field_label(), "Auth Token / DB");
+        assert_eq!(
+            EngineKind::Snowflake.database_field_label(),
+            "Database / Warehouse"
+        );
+        assert_eq!(
+            EngineKind::BigQuery.database_field_label(),
+            "Project / Dataset"
+        );
+        assert_eq!(EngineKind::Redis.database_field_label(), "DB Index (0-15)");
+        assert_eq!(EngineKind::Postgres.database_field_label(), "Database");
+
+        // EnvironmentTag full cycle
+        let envs = [
+            (EnvironmentTag::Local, "LOCAL", EnvironmentTag::Development),
+            (EnvironmentTag::Development, "DEV", EnvironmentTag::Staging),
+            (
+                EnvironmentTag::Staging,
+                "STAGING",
+                EnvironmentTag::Production,
+            ),
+            (EnvironmentTag::Production, "PROD", EnvironmentTag::Local),
+        ];
+        for (tag, label, next) in envs {
+            assert_eq!(tag.label(), label);
+            assert_eq!(tag.next(), next);
+        }
+
+        // SslMode full cycle
+        let modes = [
+            (SslMode::Disable, "Disable", SslMode::Prefer),
+            (SslMode::Prefer, "Prefer", SslMode::Require),
+            (SslMode::Require, "Require", SslMode::Disable),
+        ];
+        for (mode, label, next) in modes {
+            assert_eq!(mode.label(), label);
+            assert_eq!(mode.next(), next);
+        }
+
+        // SshTunnelConfig constructors & summary
+        let kf = SshTunnelConfig::key_file("bastion.local", 2222, "ops", "/keys/id_ed25519", "sec");
+        assert_eq!(kf.summary(), "ssh://ops@bastion.local:2222");
+        assert!(matches!(kf.auth, SshAuth::KeyFile { ref passphrase, .. } if passphrase == "sec"));
+
+        let pw = SshTunnelConfig::password("jump.local", 22, "admin", "pw123");
+        assert_eq!(pw.summary(), "ssh://admin@jump.local:22");
+        assert_eq!(pw.auth, SshAuth::Password("pw123".to_string()));
+    }
+
+    #[test]
+    fn parse_ssh_config_handles_comments_wildcards_multi_alias_and_errors() {
+        let raw = r#"
+# Directives before first Host are ignored
+User ignored_user
+Port 2200
+
+Host *
+    ServerAliveInterval 60
+
+Host bastion-?
+    HostName skip.example.com
+
+Host prod prod-backup # inline comment
+    HostName 10.0.0.5
+    User deploy
+    Port 2222
+    IdentityFile ~/.ssh/prod_key
+    ProxyJump jump.internal
+    UnknownDirective value
+    User
+
+Host badport
+    HostName 10.0.0.6
+    Port not_a_port
+
+Host *.internal
+    User wildcard_eof
+"#;
+        let hosts = parse_ssh_config(raw);
+        assert_eq!(hosts.len(), 2);
+
+        assert_eq!(hosts[0].alias, "prod");
+        assert_eq!(hosts[0].hostname, "10.0.0.5");
+        assert_eq!(hosts[0].user, "deploy");
+        assert_eq!(hosts[0].port, 2222);
+        assert_eq!(hosts[0].identity_file.as_deref(), Some("~/.ssh/prod_key"));
+        assert_eq!(hosts[0].proxy_jump.as_deref(), Some("jump.internal"));
+
+        assert_eq!(hosts[1].alias, "badport");
+        assert_eq!(hosts[1].hostname, "10.0.0.6");
+        assert_eq!(hosts[1].port, 22);
+        assert_eq!(hosts[1].identity_file, None);
+        assert_eq!(hosts[1].proxy_jump, None);
+
+        // Trailing non-wildcard host at EOF is also flushed
+        let single = parse_ssh_config("Host solo\n  HostName solo.local\n");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].hostname, "solo.local");
+    }
+
+    #[test]
+    fn parses_libsql_mssql_snowflake_bigquery_and_uri_error_cases() {
+        // LibSQL
+        let lib1 = ConnectionConfig::from_libsql_url(
+            "Turso",
+            "libsql://mydb-org.turso.io/?authToken=tok123&other=1",
+        )
+        .unwrap();
+        assert_eq!(lib1.engine(), EngineKind::LibSql);
+        assert_eq!(lib1.db_password(), Some("tok123"));
+        assert_eq!(
+            lib1.connection_string(),
+            "libsql://mydb-org.turso.io?authToken=tok123"
+        );
+        assert_eq!(
+            lib1.redacted_connection_string(),
+            "libsql://mydb-org.turso.io"
+        );
+
+        let lib2 =
+            ConnectionConfig::from_libsql_url("Local", "http://127.0.0.1:8080?token=t2").unwrap();
+        assert_eq!(lib2.db_password(), Some("t2"));
+        let lib3 = ConnectionConfig::from_libsql_url("HTTPS", "https://db.turso.io").unwrap();
+        assert_eq!(lib3.db_password(), None);
+        assert!(ConnectionConfig::from_libsql_url("Bad", "postgres://host").is_err());
+
+        // MSSQL (mssql:// and sqlserver://)
+        let ms1 = ConnectionConfig::from_mssql_uri(
+            "MS1",
+            "mssql://sa:P@ss:word@sql.local:1434/app?sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(ms1.engine(), EngineKind::MsSql);
+        assert_eq!(ms1.db_password(), Some("P@ss:word"));
+        assert_eq!(
+            ms1.connection_string(),
+            "mssql://sa:P@ss:word@sql.local:1434/app"
+        );
+        let ms2 = ConnectionConfig::from_mssql_uri("MS2", "sqlserver://sql.local").unwrap();
+        assert!(matches!(
+            ms2.target,
+            ConnectionTarget::MsSql {
+                port: 1433,
+                ref database,
+                ref user,
+                ..
+            } if database == "master" && user == "sa"
+        ));
+
+        // Snowflake
+        let sf = ConnectionConfig::from_snowflake_url(
+            "SF",
+            "snowflake://acct.snowflakecomputing.com/ANALYTICS?warehouse=WH_XL&schema=RAW&token=sftok&x=1",
+        )
+        .unwrap();
+        assert_eq!(sf.engine(), EngineKind::Snowflake);
+        assert_eq!(sf.db_password(), Some("sftok"));
+        assert_eq!(
+            sf.connection_string(),
+            "snowflake://acct.snowflakecomputing.com/ANALYTICS?warehouse=WH_XL"
+        );
+        let sf2 =
+            ConnectionConfig::from_snowflake_url("SF2", "https://acct.snowflakecomputing.com")
+                .unwrap();
+        assert!(matches!(
+            sf2.target,
+            ConnectionTarget::Snowflake {
+                ref database,
+                ref warehouse,
+                ref schema,
+                ..
+            } if database == "MY_DB" && warehouse == "COMPUTE_WH" && schema == "PUBLIC"
+        ));
+
+        // BigQuery
+        let bq = ConnectionConfig::from_bigquery_url("BQ", "bigquery://my-proj/events/").unwrap();
+        assert_eq!(bq.engine(), EngineKind::BigQuery);
+        assert_eq!(bq.connection_string(), "bigquery://my-proj/events");
+        let bq2 = ConnectionConfig::from_bigquery_url("BQ2", "my-proj").unwrap();
+        assert!(matches!(
+            bq2.target,
+            ConnectionTarget::BigQuery {
+                ref project_id,
+                ref dataset,
+                ..
+            } if project_id == "my-proj" && dataset.is_empty()
+        ));
+        assert!(ConnectionConfig::from_bigquery_url("BQErr", "bigquery:///").is_err());
+
+        // postgresql:// and mariadb:// aliases, ClickHouse http/clickhouse/errors
+        assert!(
+            ConnectionConfig::from_postgres_uri(
+                "PG",
+                "postgresql://u:p@h:5432/d?ssl-mode=disabled"
+            )
+            .is_ok()
+        );
+        assert!(ConnectionConfig::from_postgres_uri("PG", "mysql://h/d").is_err());
+        assert!(
+            ConnectionConfig::from_mysql_uri("MY", "mariadb://u:p@h/d?sslmode=preferred").is_ok()
+        );
+        assert!(ConnectionConfig::from_mysql_uri("MY", "postgres://h/d").is_err());
+        assert!(ConnectionConfig::from_oracle_uri("OR", "http://h/d").is_err());
+
+        let ch_http =
+            ConnectionConfig::from_clickhouse_url("CH1", "http://user@ch.local/").unwrap();
+        assert_eq!(
+            ch_http.connection_string(),
+            "http://user@ch.local:8123/default"
+        );
+        let ch_scheme =
+            ConnectionConfig::from_clickhouse_url("CH2", "clickhouse://ch.local:9000/logs?k=v")
+                .unwrap();
+        assert_eq!(
+            ch_scheme.connection_string(),
+            "http://default@ch.local:9000/logs"
+        );
+        assert!(ConnectionConfig::from_clickhouse_url("CHErr1", "ftp://ch.local").is_err());
+        assert!(ConnectionConfig::from_clickhouse_url("CHErr2", "http:///db").is_err());
+
+        // All sslmode aliases & parse_sql_uri_parts errors
+        for (alias, expected) in [
+            ("disable", SslMode::Disable),
+            ("disabled", SslMode::Disable),
+            ("prefer", SslMode::Prefer),
+            ("preferred", SslMode::Prefer),
+            ("allow", SslMode::Prefer),
+            ("require", SslMode::Require),
+            ("required", SslMode::Require),
+            ("verify-ca", SslMode::Require),
+            ("verify-full", SslMode::Require),
+        ] {
+            let cfg = ConnectionConfig::from_postgres_uri(
+                "PG",
+                &format!("postgres://u:a:b@c@host:5432/db?foo=bar&sslmode={alias}"),
+            )
+            .unwrap();
+            assert!(matches!(
+                cfg.target,
+                ConnectionTarget::Postgres {
+                    ssl_mode,
+                    ref password,
+                    ..
+                } if ssl_mode == expected && password == "a:b@c"
+            ));
+        }
+        assert!(
+            ConnectionConfig::from_postgres_uri("PG", "postgres://host/db?sslmode=bogus").is_err()
+        );
+        assert!(ConnectionConfig::from_postgres_uri("PG", "postgres://host:notaport/db").is_err());
+        assert!(ConnectionConfig::from_postgres_uri("PG", "postgres://:5432/db").is_err());
+        assert!(ConnectionConfig::from_postgres_uri("PG", "postgres://u@host/").is_ok());
+    }
+
+    #[test]
+    fn structured_connection_fields_across_all_twelve_engines() {
+        for engine in ALL_ENGINES {
+            let defaults = StructuredConnectionFields::defaults_for(engine);
+            let url = defaults.to_url(engine);
+            if engine.is_file_based() {
+                assert!(url.is_empty());
+                assert!(StructuredConnectionFields::from_url(engine, "anything").is_none());
+            } else {
+                assert!(!url.is_empty());
+                let parsed = StructuredConnectionFields::from_url(engine, &url).unwrap();
+                assert_eq!(
+                    parsed.to_redacted_url(engine),
+                    defaults.to_redacted_url(engine)
+                );
+            }
+        }
+
+        // Specific edge branches in to_url & from_config
+        let empty_fields = StructuredConnectionFields {
+            host: String::new(),
+            port: String::new(),
+            database: String::new(),
+            user: String::new(),
+            password: String::new(),
+            use_https: true,
+        };
+        assert_eq!(
+            empty_fields.to_url(EngineKind::Postgres),
+            "postgres://localhost:5432"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::Oracle),
+            "oracles://localhost:1521"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::ClickHouse),
+            "https://localhost:8123"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::LibSql),
+            "libsql://localhost"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::Snowflake),
+            "snowflake://localhost/?warehouse=COMPUTE_WH"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::BigQuery),
+            "bigquery:///default"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::Redis),
+            "rediss://localhost:6379"
+        );
+        assert_eq!(
+            empty_fields.to_url(EngineKind::MongoDb),
+            "mongodb+srv://localhost/"
+        );
+
+        let mut lib_http = empty_fields.clone();
+        lib_http.use_https = false;
+        lib_http.port = "8080".into();
+        lib_http.password = "tok".into();
+        assert_eq!(
+            lib_http.to_url(EngineKind::LibSql),
+            "http://localhost:8080?authToken=tok"
+        );
+        assert_eq!(
+            lib_http.to_redacted_url(EngineKind::LibSql),
+            "http://localhost:8080"
+        );
+
+        // from_config branches for ClickHouse / LibSql (bare, http, https, no port) & Sqlite/DuckDb
+        for (url, expect_https, expect_port) in [
+            ("https://ch.local", true, "8443"),
+            ("http://ch.local", false, "8123"),
+            ("ch.local:9999/", false, "9999"),
+        ] {
+            let cfg = ConnectionConfig {
+                id: Uuid::new_v4(),
+                name: "ch".into(),
+                folder: None,
+                target: ConnectionTarget::ClickHouse {
+                    url: url.into(),
+                    database: "d".into(),
+                    user: "u".into(),
+                    password: "p".into(),
+                },
+                ssh_tunnel: None,
+                enterprise_auth: EnterpriseAuthConfig::default(),
+                read_only: false,
+                environment: EnvironmentTag::Local,
+            };
+            let f = StructuredConnectionFields::from_config(&cfg);
+            assert_eq!(f.use_https, expect_https);
+            assert_eq!(f.port, expect_port);
+        }
+
+        for (url, expect_https, expect_port) in [
+            ("libsql://db.turso.io", true, "443"),
+            ("https://db.turso.io:8443", true, "8443"),
+            ("http://127.0.0.1", false, "8080"),
+            ("bare.turso.io", true, "443"),
+        ] {
+            let cfg = ConnectionConfig {
+                id: Uuid::new_v4(),
+                name: "lib".into(),
+                folder: None,
+                target: ConnectionTarget::LibSql {
+                    url: url.into(),
+                    auth_token: "t".into(),
+                },
+                ssh_tunnel: None,
+                enterprise_auth: EnterpriseAuthConfig::default(),
+                read_only: false,
+                environment: EnvironmentTag::Local,
+            };
+            let f = StructuredConnectionFields::from_config(&cfg);
+            assert_eq!(f.use_https, expect_https);
+            assert_eq!(f.port, expect_port);
+        }
+
+        assert_eq!(
+            StructuredConnectionFields::from_config(&ConnectionConfig::demo_sqlite()),
+            StructuredConnectionFields::defaults_for(EngineKind::Sqlite)
+        );
+        assert_eq!(
+            StructuredConnectionFields::from_config(&ConnectionConfig::duckdb_memory("d")),
+            StructuredConnectionFields::defaults_for(EngineKind::DuckDb)
+        );
+    }
+
+    #[test]
+    fn connection_config_constructors_secrets_subtitles_and_strings_all_twelve_targets() {
+        let mut all_configs = vec![
+            ConnectionConfig::demo_sqlite(),
+            ConnectionConfig::sqlite_file("Local SQLite", "/tmp/test.db"),
+            ConnectionConfig::duckdb_file("Local DuckDB", "/tmp/data.duckdb"),
+            ConnectionConfig::duckdb_memory("Mem DuckDB"),
+            ConnectionConfig::postgres("PG", "pg.local", 5432, "app", "alice", "pgpw"),
+            ConnectionConfig::mysql("MY", "my.local", 3306, "shop", "root", "mypw"),
+            ConnectionConfig::from_clickhouse_url("CH", "http://u:chpw@ch.local:8123/analytics")
+                .unwrap(),
+            ConnectionConfig::from_oracle_uri("OR", "oracle://hr:orapw@ora.local:1521/ORCL")
+                .unwrap(),
+            ConnectionConfig::from_libsql_url("LS", "libsql://db.turso.io?authToken=lstok")
+                .unwrap(),
+            ConnectionConfig::from_mssql_uri("MS", "mssql://sa:mspw@ms.local:1433/master").unwrap(),
+            ConnectionConfig::from_snowflake_url(
+                "SF",
+                "snowflake://acct.snowflakecomputing.com/DB?warehouse=WH&token=sftok",
+            )
+            .unwrap(),
+            ConnectionConfig::from_bigquery_url("BQ", "bigquery://proj/ds").unwrap(),
+            ConnectionConfig::from_redis_uri("RD", "redis://u:rdpw@rd.local:6379/1").unwrap(),
+            ConnectionConfig::from_mongodb_uri(
+                "MG",
+                "mongodb://u:mgpw@mg.local:27017/app?authSource=admin",
+            )
+            .unwrap(),
+        ];
+
+        // Set password on BigQuery so we verify set_db_password + db_password + redaction on all 10 secret-bearing targets
+        all_configs[11].set_db_password("bqtok");
+        // Calling set_db_password on file-based engines is a safe no-op
+        all_configs[0].set_db_password("ignored");
+        all_configs[2].set_db_password("ignored");
+        assert_eq!(all_configs[0].db_password(), None);
+        assert_eq!(all_configs[2].db_password(), None);
+
+        for cfg in &mut all_configs {
+            let engine = cfg.engine();
+            assert!(!cfg.subtitle().is_empty());
+            assert!(!cfg.connection_string().is_empty());
+            assert!(!cfg.redacted_connection_string().is_empty());
+
+            if !engine.is_file_based() {
+                assert!(
+                    cfg.db_password().is_some(),
+                    "expected secret for {engine:?}"
+                );
+                let redacted = cfg.redacted_for_storage();
+                assert_eq!(redacted.db_password(), None);
+                let mut restored = redacted.clone();
+                restored.set_db_password("new-secret");
+                assert_eq!(restored.db_password(), Some("new-secret"));
+            }
+        }
+
+        // Verify specific subtitle / connection_string formats
+        assert_eq!(all_configs[0].subtitle(), "sqlite://:memory:");
+        assert_eq!(all_configs[0].connection_string(), ":memory:");
+        assert_eq!(all_configs[1].subtitle(), "/tmp/test.db");
+        assert_eq!(all_configs[1].connection_string(), "/tmp/test.db");
+        assert_eq!(all_configs[2].subtitle(), "duckdb:///tmp/data.duckdb");
+        assert_eq!(all_configs[3].subtitle(), "duckdb://:memory:");
+        assert_eq!(all_configs[3].connection_string(), ":memory:");
+
+        // Postgres empty DB subtitle
+        let pg_all = ConnectionConfig::postgres("PG All", "h", 5432, "", "u", "");
+        assert!(pg_all.subtitle().contains("(all DBs)"));
+
+        // Redis without username subtitle & connection_string
+        let rd_no_user =
+            ConnectionConfig::from_redis_uri("RD2", "rediss://r.local:6379/3").unwrap();
+        assert_eq!(rd_no_user.subtitle(), "rediss://r.local:6379/3");
+        assert_eq!(rd_no_user.connection_string(), "rediss://r.local:6379/3");
+
+        // ClickHouse bare URL (no http:// prefix) in connection_string
+        let ch_bare = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "ch_bare".into(),
+            folder: None,
+            target: ConnectionTarget::ClickHouse {
+                url: "ch.local:8123/".into(),
+                database: "d".into(),
+                user: "u".into(),
+                password: String::new(),
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Local,
+        };
+        assert_eq!(ch_bare.connection_string(), "http://u@ch.local:8123/d");
+
+        // MongoDB user-only, no-user, and SRV connection_string
+        let mg_srv =
+            ConnectionConfig::from_mongodb_uri("M1", "mongodb+srv://alice@cluster.local/db")
+                .unwrap();
+        assert_eq!(
+            mg_srv.connection_string(),
+            "mongodb+srv://alice@cluster.local/db"
+        );
+        let mg_anon =
+            ConnectionConfig::from_mongodb_uri("M2", "mongodb://host.local:27017/db").unwrap();
+        assert_eq!(mg_anon.connection_string(), "mongodb://host.local:27017/db");
+
+        // SSH tunnel secrets, redaction, and subtitle suffix across all 3 SshAuth variants
+        let mut with_ssh = ConnectionConfig::postgres("PG", "db.local", 5432, "app", "u", "p");
+        assert_eq!(with_ssh.ssh_secret(), None);
+
+        with_ssh.ssh_tunnel = Some(SshTunnelConfig::password("bastion", 22, "ops", "sshpw"));
+        assert_eq!(with_ssh.ssh_secret(), Some("sshpw"));
+        assert!(with_ssh.subtitle().ends_with(" via ssh://ops@bastion:22"));
+        assert_eq!(with_ssh.redacted_for_storage().ssh_secret(), None);
+
+        with_ssh.ssh_tunnel = Some(SshTunnelConfig::key_file(
+            "bastion",
+            22,
+            "ops",
+            "/id_rsa",
+            "passphrase",
+        ));
+        assert_eq!(with_ssh.ssh_secret(), Some("passphrase"));
+        assert_eq!(with_ssh.redacted_for_storage().ssh_secret(), None);
+
+        with_ssh.ssh_tunnel = Some(SshTunnelConfig {
+            host: "bastion".into(),
+            port: 22,
+            username: "ops".into(),
+            auth: SshAuth::Agent,
+        });
+        assert_eq!(with_ssh.ssh_secret(), None);
+        assert_eq!(with_ssh.redacted_for_storage().ssh_secret(), None);
+    }
 }

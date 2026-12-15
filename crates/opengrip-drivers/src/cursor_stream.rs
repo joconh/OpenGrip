@@ -106,9 +106,39 @@ pub async fn stream_postgres_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{FakeCall, FakeDriver};
+    use opengrip_core::{CellValue, ColumnMeta};
+
+    fn chunk_result(rows: usize, elapsed_ms: u64) -> QueryResult {
+        QueryResult {
+            columns: vec![ColumnMeta {
+                name: "id".into(),
+                type_name: "int4".into(),
+                nullable: Some(false),
+            }],
+            rows: (0..rows).map(|i| vec![CellValue::Int(i as i64)]).collect(),
+            rows_affected: None,
+            elapsed_ms,
+            truncated: false,
+            messages: Vec::new(),
+        }
+    }
 
     #[test]
-    fn builds_postgres_and_mssql_cursor_statements() {
+    fn default_config_and_build_cursor_statements() {
+        let def = ServerCursorConfig::default();
+        assert_eq!(def.cursor_name, "opengrip_cur");
+        assert_eq!(def.fetch_size, 500);
+
+        // Empty / whitespace / semicolon-only -> None
+        assert!(build_cursor_statements("", &def, EngineKind::Postgres).is_none());
+        assert!(build_cursor_statements("   ;  ", &def, EngineKind::Postgres).is_none());
+
+        // Non-PG/MSSQL engines -> None
+        assert!(build_cursor_statements("SELECT 1", &def, EngineKind::Sqlite).is_none());
+        assert!(build_cursor_statements("SELECT 1", &def, EngineKind::MySql).is_none());
+        assert!(build_cursor_statements("SELECT 1", &def, EngineKind::DuckDb).is_none());
+
         let cfg = ServerCursorConfig {
             cursor_name: "c1".into(),
             fetch_size: 250,
@@ -119,9 +149,175 @@ mod tests {
         assert_eq!(fetch, "FETCH FORWARD 250 FROM c1");
         assert_eq!(close, "CLOSE c1");
 
-        let (m_decl, _, m_close) =
+        let (m_decl, m_fetch, m_close) =
             build_cursor_statements("SELECT * FROM orders;", &cfg, EngineKind::MsSql).unwrap();
         assert!(m_decl.contains("FAST_FORWARD"));
+        assert!(m_decl.contains("OPEN c1"));
+        assert_eq!(m_fetch, "FETCH NEXT FROM c1");
         assert!(m_close.contains("DEALLOCATE c1"));
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_combines_multiple_chunks_until_short_read() {
+        let cfg = ServerCursorConfig {
+            cursor_name: "cur".into(),
+            fetch_size: 2,
+        };
+        let driver = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![
+                Ok(QueryResult::empty(0)), // DECLARE
+                Ok(chunk_result(2, 10)),   // FETCH #1 (full)
+                Ok(chunk_result(1, 5)),    // FETCH #2 (short -> stops)
+                Ok(QueryResult::empty(0)), // CLOSE
+            ],
+        );
+
+        let res = stream_postgres_cursor(&driver, "SELECT id FROM t;", &cfg, 5)
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 3);
+        assert_eq!(res.elapsed_ms, 15);
+        assert_eq!(
+            driver.calls(),
+            vec![
+                FakeCall::Begin,
+                FakeCall::Query(
+                    "DECLARE cur NO SCROLL CURSOR FOR SELECT id FROM t".into(),
+                    1
+                ),
+                FakeCall::Query("FETCH FORWARD 2 FROM cur".into(), 2),
+                FakeCall::Query("FETCH FORWARD 2 FROM cur".into(), 2),
+                FakeCall::Query("CLOSE cur".into(), 1),
+                FakeCall::Commit,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_respects_max_chunks_and_zero_clamp() {
+        let cfg = ServerCursorConfig {
+            cursor_name: "cur".into(),
+            fetch_size: 2,
+        };
+        // max_chunks = 2 stops after 2 full chunks
+        let driver = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![
+                Ok(QueryResult::empty(0)),
+                Ok(chunk_result(2, 3)),
+                Ok(chunk_result(2, 4)),
+                Ok(QueryResult::empty(0)),
+            ],
+        );
+        let res = stream_postgres_cursor(&driver, "SELECT 1", &cfg, 2)
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 4);
+        assert_eq!(res.elapsed_ms, 7);
+
+        // max_chunks = 0 clamps to 1
+        let driver0 = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![
+                Ok(QueryResult::empty(0)),
+                Ok(chunk_result(2, 9)),
+                Ok(QueryResult::empty(0)),
+            ],
+        );
+        let res0 = stream_postgres_cursor(&driver0, "SELECT 1", &cfg, 0)
+            .await
+            .unwrap();
+        assert_eq!(res0.rows.len(), 2);
+        assert_eq!(driver0.calls().len(), 5); // Begin, DECLARE, 1x FETCH, CLOSE, Commit
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_empty_sql_falls_back_to_execute_query() {
+        let cfg = ServerCursorConfig::default();
+        let driver = FakeDriver::new(EngineKind::Postgres, vec![Ok(QueryResult::empty(1))]);
+
+        let res = stream_postgres_cursor(&driver, "   ", &cfg, 3)
+            .await
+            .unwrap();
+        assert!(res.rows.is_empty());
+        assert_eq!(
+            driver.calls(),
+            vec![FakeCall::Query("   ".into(), cfg.fetch_size)]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_propagates_begin_transaction_error() {
+        let cfg = ServerCursorConfig::default();
+        let driver = FakeDriver::new(EngineKind::Postgres, vec![])
+            .with_begin_error(DbError::ConnectionFailed("tx failed".into()));
+
+        let err = stream_postgres_cursor(&driver, "SELECT 1", &cfg, 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::ConnectionFailed(_)));
+        assert_eq!(driver.calls(), vec![FakeCall::Begin]);
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_rolls_back_on_declare_error() {
+        let cfg = ServerCursorConfig {
+            cursor_name: "cur".into(),
+            fetch_size: 10,
+        };
+        let driver = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![Err(DbError::QueryFailed("bad sql".into()))],
+        );
+
+        let err = stream_postgres_cursor(&driver, "SELECT nope", &cfg, 2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::QueryFailed(_)));
+        assert_eq!(
+            driver.calls(),
+            vec![
+                FakeCall::Begin,
+                FakeCall::Query("DECLARE cur NO SCROLL CURSOR FOR SELECT nope".into(), 1),
+                FakeCall::Rollback,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_closes_and_rolls_back_on_mid_stream_fetch_error() {
+        let cfg = ServerCursorConfig {
+            cursor_name: "cur".into(),
+            fetch_size: 2,
+        };
+        let driver = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![
+                Ok(QueryResult::empty(0)),                         // DECLARE
+                Ok(chunk_result(2, 4)),                            // FETCH #1 ok
+                Err(DbError::QueryFailed("cursor broken".into())), // FETCH #2 fails
+                Ok(QueryResult::empty(0)),                         // CLOSE
+            ],
+        );
+
+        let err = stream_postgres_cursor(&driver, "SELECT id FROM t", &cfg, 5)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::QueryFailed(_)));
+        assert_eq!(
+            driver.calls(),
+            vec![
+                FakeCall::Begin,
+                FakeCall::Query(
+                    "DECLARE cur NO SCROLL CURSOR FOR SELECT id FROM t".into(),
+                    1
+                ),
+                FakeCall::Query("FETCH FORWARD 2 FROM cur".into(), 2),
+                FakeCall::Query("FETCH FORWARD 2 FROM cur".into(), 2),
+                FakeCall::Query("CLOSE cur".into(), 1),
+                FakeCall::Rollback,
+            ]
+        );
     }
 }

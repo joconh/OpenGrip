@@ -315,4 +315,115 @@ mod tests {
             assert!(!prepared(input).is_read(), "{input}");
         }
     }
+
+    #[test]
+    fn parses_all_shell_and_json_command_variants() {
+        // Empty -> ping
+        let ping = prepared("   ; ");
+        assert_eq!(ping.name, "ping");
+        assert!(ping.is_read());
+        assert!(!ping.returns_cursor());
+
+        // show dbs / show databases -> listDatabases on admin
+        for show in ["show dbs", "SHOW DATABASES;"] {
+            let cmd = prepared(show);
+            assert_eq!(cmd.name, "listDatabases");
+            assert_eq!(cmd.database, "admin");
+            assert!(cmd.is_read());
+        }
+
+        // show collections / show tables -> listCollections
+        for show in ["show collections", "SHOW TABLES"] {
+            let cmd = prepared(show);
+            assert_eq!(cmd.name, "listCollections");
+            assert_eq!(cmd.database, "shop");
+            assert!(cmd.returns_cursor());
+        }
+
+        // findOne sets limit=1
+        let f1 = prepared(r#"db."order.items".findOne({"id": 1})"#);
+        assert_eq!(f1.name, "find");
+        assert!(f1.returns_cursor());
+        assert_eq!(f1.document.get_str("find").unwrap(), "order.items");
+        assert_eq!(f1.document.get("limit").and_then(Bson::as_i32), Some(1));
+
+        // count and countDocuments
+        let c1 = prepared("db.users.count()");
+        assert_eq!(c1.name, "count");
+        assert!(c1.is_read());
+        assert!(!c1.returns_cursor());
+        let c2 = prepared(r#"db.users.countDocuments({"active": true})"#);
+        assert!(c2.document.contains_key("query"));
+
+        // insertOne / insertMany
+        let i1 = prepared(r#"db.users.insertOne({"a": 1})"#);
+        assert_eq!(i1.name, "insert");
+        assert_eq!(i1.document.get_array("documents").unwrap().len(), 1);
+        let i2 = prepared(r#"db.users.insertMany([{"a": 1}, {"a": 2}])"#);
+        assert_eq!(i2.document.get_array("documents").unwrap().len(), 2);
+
+        // deleteOne / deleteMany
+        let d1 = prepared(r#"db.users.deleteOne({"a": 1})"#);
+        assert_eq!(d1.name, "delete");
+        let del1 = d1.document.get_array("deletes").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(del1.get("limit").and_then(Bson::as_i32), Some(1));
+
+        let d2 = prepared(r#"db.users.deleteMany({})"#);
+        let del2 = d2.document.get_array("deletes").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert_eq!(del2.get("limit").and_then(Bson::as_i32), Some(0));
+
+        // distinct, getIndexes, drop, dotted collection
+        let dist = prepared(r#"db.app.events.distinct("kind")"#);
+        assert_eq!(dist.name, "distinct");
+        assert_eq!(dist.document.get_str("distinct").unwrap(), "app.events");
+        assert_eq!(dist.document.get_str("key").unwrap(), "kind");
+        assert!(dist.is_read());
+
+        let idx = prepared("db.users.getIndexes()");
+        assert_eq!(idx.name, "listIndexes");
+        assert!(idx.returns_cursor());
+        assert!(idx.is_read());
+
+        let drop = prepared("db.users.drop()");
+        assert_eq!(drop.name, "drop");
+        assert!(!drop.is_read());
+
+        // Extended JSON ($oid)
+        let ext = prepared(r#"db.users.find({"_id": {"$oid": "507f1f77bcf86cd799439011"}})"#);
+        let filter = ext.document.get_document("filter").unwrap();
+        assert!(matches!(filter.get("_id"), Some(Bson::ObjectId(_))));
+    }
+
+    #[test]
+    fn select_variants_and_error_cases() {
+        let s1 = prepared("SELECT * FROM users");
+        assert_eq!(s1.document.get_str("find").unwrap(), "users");
+        assert_eq!(s1.document.get("limit").and_then(Bson::as_i32), Some(100));
+        assert!(!s1.document.contains_key("skip"));
+
+        let s2 = prepared("SELECT * FROM `users` LIMIT 25");
+        assert_eq!(s2.document.get_str("find").unwrap(), "users");
+        assert_eq!(s2.document.get("limit").and_then(Bson::as_i32), Some(25));
+        assert!(!s2.document.contains_key("skip"));
+
+        // Empty doc, only $db, invalid JSON, unsupported syntax
+        for bad in [
+            "{}",
+            r#"{"$db": "only"}"#,
+            "{not-json}",
+            "something random",
+            "db.users.unknown()",
+            "db.users.getIndexes(1)",
+            "db.users.drop(1)",
+            "db.no_method()",
+            "SELECT * FROM users LIMIT abc",
+            "SELECT * FROM",
+        ] {
+            assert!(prepare(bad, 100, "shop").is_err(), "expected err: {bad}");
+        }
+    }
 }

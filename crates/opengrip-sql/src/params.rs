@@ -177,8 +177,8 @@ pub fn unique_param_names(sql: &str) -> Vec<String> {
 }
 
 /// Substitute parameter occurrences with formatted SQL literals.
-/// Numeric values, booleans (`true`/`false`), `NULL`, and already single-quoted literals are
-/// inserted directly; plain text values are safely single-quoted.
+/// Finite numeric values, booleans (`true`/`false`), and `NULL` are inserted directly;
+/// all other values (including strings containing quotes or non-finite floats) are safely single-quoted.
 pub fn bind_query_params(sql: &str, values: &HashMap<String, String>) -> String {
     let params = extract_query_params(sql);
     if params.is_empty() {
@@ -204,10 +204,7 @@ fn format_param_literal(raw: &str) -> String {
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return trimmed.to_ascii_uppercase();
     }
-    if trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok() {
-        return trimmed.to_string();
-    }
-    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+    if trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
         return trimmed.to_string();
     }
     format!("'{}'", trimmed.replace('\'', "''"))
@@ -251,5 +248,69 @@ mod tests {
         assert!(bound.contains("email = 'o''brien@acme.dev'"));
         assert!(bound.contains("created_at::date >= '2026-01-01'"));
         assert!(bound.contains("note <> ':literal'"));
+    }
+
+    #[test]
+    fn extracts_positional_dedup_and_skips_quotes_comments_and_casts() {
+        let sql = r#"
+            SELECT :id, :id, $1, $1, ?, ?, ?
+            FROM ":not_a_param"
+            WHERE a = 'it''s :not_here'
+              AND b = "escaped "" :no"
+              AND c = $tag$ :in_dollar $2 ? $tag$
+              AND d = $$ :in_empty_dollar $$
+              /* outer :x /* nested :y ? $3 */ still_comment :z */
+              AND e::text = 'ok'
+              AND f := 10
+              AND g = $unclosed_tag
+        "#;
+        let params = extract_query_params(sql);
+        let all_names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(all_names, vec!["id", "id", "$1", "$1", "?1", "?2", "?3"]);
+        assert_eq!(unique_param_names(sql), vec!["id", "$1", "?1", "?2", "?3"]);
+
+        // Span invariants
+        for p in &params {
+            assert!(p.start < p.end);
+            assert!(p.end <= sql.len());
+            assert!(sql.is_char_boundary(p.start));
+            assert!(sql.is_char_boundary(p.end));
+            let slice = &sql[p.start..p.end];
+            if p.name.starts_with('?') {
+                assert_eq!(slice, "?");
+            } else if p.name.starts_with('$') {
+                assert_eq!(slice, p.name);
+            } else {
+                assert_eq!(slice, format!(":{}", p.name));
+            }
+        }
+
+        // SQL without params returns unchanged
+        assert_eq!(bind_query_params("SELECT 1", &HashMap::new()), "SELECT 1");
+    }
+
+    #[test]
+    fn formats_all_param_literal_branches_and_blocks_injection_and_non_finite_floats() {
+        let sql = "SELECT :missing, :empty, :null_kw, :t, :f, :neg_int, :pos_float, :neg_float, :nan_val, :inf_val, :neg_inf, :infinity, :inject, :quoted_text";
+        let mut vals = HashMap::new();
+        vals.insert("empty".into(), "   ".into());
+        vals.insert("null_kw".into(), "NuLl".into());
+        vals.insert("t".into(), "true".into());
+        vals.insert("f".into(), "False".into());
+        vals.insert("neg_int".into(), "-42".into());
+        vals.insert("pos_float".into(), "3.14".into());
+        vals.insert("neg_float".into(), "-0.5".into());
+        vals.insert("nan_val".into(), "NaN".into());
+        vals.insert("inf_val".into(), "inf".into());
+        vals.insert("neg_inf".into(), "-inf".into());
+        vals.insert("infinity".into(), "infinity".into());
+        vals.insert("inject".into(), "'a' OR '1'='1'".into());
+        vals.insert("quoted_text".into(), "'hello'".into());
+
+        let bound = bind_query_params(sql, &vals);
+        assert_eq!(
+            bound,
+            "SELECT NULL, NULL, NULL, TRUE, FALSE, -42, 3.14, -0.5, 'NaN', 'inf', '-inf', 'infinity', '''a'' OR ''1''=''1''', '''hello'''"
+        );
     }
 }

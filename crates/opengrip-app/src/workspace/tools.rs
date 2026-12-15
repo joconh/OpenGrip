@@ -1,5 +1,174 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SchemaSearchHit {
+    Table(TableInfo),
+    Column {
+        table: TableInfo,
+        col_name: String,
+        data_type: String,
+    },
+    Index {
+        schema: String,
+        table_name: String,
+        index_name: String,
+    },
+    Routine {
+        schema: String,
+        name: String,
+        kind: String,
+    },
+}
+
+pub(super) fn search_schema_objects(
+    schemas: &[SchemaInfo],
+    raw_query: &str,
+    limit: usize,
+) -> Vec<SchemaSearchHit> {
+    let query = raw_query.trim().to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for schema in schemas {
+        for tbl in &schema.tables {
+            if hits.len() >= limit {
+                break;
+            }
+            if query.is_empty() || tbl.name.to_ascii_lowercase().contains(&query) {
+                hits.push(SchemaSearchHit::Table(tbl.clone()));
+            }
+            if !query.is_empty() {
+                for col in &tbl.columns {
+                    if hits.len() < limit && col.name.to_ascii_lowercase().contains(&query) {
+                        hits.push(SchemaSearchHit::Column {
+                            table: tbl.clone(),
+                            col_name: col.name.clone(),
+                            data_type: col.data_type.clone(),
+                        });
+                    }
+                }
+                for ix in &tbl.indexes {
+                    if hits.len() < limit && ix.name.to_ascii_lowercase().contains(&query) {
+                        hits.push(SchemaSearchHit::Index {
+                            schema: tbl.schema.clone(),
+                            table_name: tbl.name.clone(),
+                            index_name: ix.name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for r in &schema.routines {
+            if hits.len() < limit
+                && (query.is_empty() || r.name.to_ascii_lowercase().contains(&query))
+            {
+                hits.push(SchemaSearchHit::Routine {
+                    schema: schema.name.clone(),
+                    name: r.name.clone(),
+                    kind: r.kind.clone(),
+                });
+            }
+        }
+    }
+    hits
+}
+
+pub(super) fn build_designer_ddl_pure(
+    engine: EngineKind,
+    alter_target: Option<&TableInfo>,
+    alter_ops: &[AlterTableOp],
+    active_schema: Option<&str>,
+    table_name: &str,
+    columns: &[DesignerColumn],
+) -> String {
+    if let Some(orig) = alter_target {
+        let mut ops = alter_ops.to_vec();
+        // Diff current designer_columns against original table columns
+        for orig_col in &orig.columns {
+            if !columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&orig_col.name))
+            {
+                ops.push(AlterTableOp::DropColumn {
+                    name: orig_col.name.clone(),
+                });
+            }
+        }
+        for cur_col in columns {
+            if let Some(orig_col) = orig
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&cur_col.name))
+            {
+                if !orig_col.data_type.eq_ignore_ascii_case(&cur_col.data_type) {
+                    ops.push(AlterTableOp::AlterColumnType {
+                        name: cur_col.name.clone(),
+                        new_type: cur_col.data_type.clone(),
+                        nullable: cur_col.nullable,
+                    });
+                }
+                if orig_col.nullable != cur_col.nullable {
+                    ops.push(AlterTableOp::SetColumnNullable {
+                        name: cur_col.name.clone(),
+                        nullable: cur_col.nullable,
+                        data_type: cur_col.data_type.clone(),
+                    });
+                }
+            } else {
+                ops.push(AlterTableOp::AddColumn {
+                    name: cur_col.name.clone(),
+                    data_type: cur_col.data_type.clone(),
+                    nullable: cur_col.nullable,
+                    default_value: if cur_col.default_val.trim().is_empty() {
+                        None
+                    } else {
+                        Some(cur_col.default_val.trim().to_string())
+                    },
+                });
+            }
+        }
+        let stmts = generate_alter_table_sql(&orig.schema, &orig.name, &ops, engine);
+        if stmts.is_empty() {
+            return format!(
+                "-- No changes yet for {}. Add, drop, or modify columns above.",
+                orig.qualified_name()
+            );
+        }
+        return stmts.join("\n");
+    }
+
+    let schema = active_schema.unwrap_or("main");
+    let trimmed_name = table_name.trim();
+    let tbl_name = if trimmed_name.is_empty() {
+        "new_table"
+    } else {
+        trimmed_name
+    };
+    let qtable = qualified_table(schema, tbl_name, engine);
+
+    let mut lines = Vec::new();
+    let mut pks = Vec::new();
+    for col in columns {
+        let mut def = format!(
+            "    {} {}",
+            quote_ident_for(&col.name, engine),
+            col.data_type
+        );
+        if !col.nullable || col.is_pk {
+            def.push_str(" NOT NULL");
+        }
+        if !col.default_val.trim().is_empty() {
+            def.push_str(&format!(" DEFAULT {}", col.default_val.trim()));
+        }
+        lines.push(def);
+        if col.is_pk {
+            pks.push(quote_ident_for(&col.name, engine));
+        }
+    }
+    if !pks.is_empty() {
+        lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
+    }
+    format!("CREATE TABLE {qtable} (\n{}\n);", lines.join(",\n"))
+}
+
 impl OpenGripWorkspace {
     pub(super) fn execute_copy_table_to_connection(&mut self, cx: &mut Context<Self>) {
         let Some(src_tbl) = self.copy_table_source.clone() else {
@@ -1567,31 +1736,20 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn render_db_search_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self
-            .db_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
+        let query = self.db_search_input.read(cx).value().to_string();
+        let hits = search_schema_objects(&self.schemas, &query, 60);
+        let match_count = hits.len();
 
         let mut results_list = v_flex().w_full().gap_1();
-        let mut match_count = 0usize;
-
-        for schema in &self.schemas {
-            for tbl in &schema.tables {
-                if match_count >= 60 {
-                    break;
-                }
-                if query.is_empty() || tbl.name.to_ascii_lowercase().contains(&query) {
-                    let tbl_clone = tbl.clone();
+        for hit in hits {
+            match hit {
+                SchemaSearchHit::Table(tbl) => {
                     let kind_label = tbl.kind.badge();
-                    match_count += 1;
+                    let qname = tbl.qualified_name();
+                    let col_count = tbl.columns.len();
                     results_list = results_list.child(
                         h_flex()
-                            .id(SharedString::from(format!(
-                                "dbs-tbl-{}",
-                                tbl.qualified_name()
-                            )))
+                            .id(SharedString::from(format!("dbs-tbl-{qname}")))
                             .w_full()
                             .px_2p5()
                             .py_1()
@@ -1602,7 +1760,7 @@ impl OpenGripWorkspace {
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.show_db_search_modal = false;
-                                ws.preview_table(&tbl_clone, window, cx);
+                                ws.preview_table(&tbl, window, cx);
                             }))
                             .child(
                                 h_flex()
@@ -1619,134 +1777,74 @@ impl OpenGripWorkspace {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().foreground)
-                                            .child(tbl.qualified_name()),
+                                            .child(qname),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} cols", tbl.columns.len())),
+                                    .child(format!("{col_count} cols")),
                             ),
                     );
                 }
-                if !query.is_empty() {
-                    for col in &tbl.columns {
-                        if match_count < 60 && col.name.to_ascii_lowercase().contains(&query) {
-                            let tbl_clone = tbl.clone();
-                            match_count += 1;
-                            results_list = results_list.child(
-                                h_flex()
-                                    .id(SharedString::from(format!(
-                                        "dbs-col-{}-{}",
-                                        tbl.qualified_name(),
-                                        col.name
-                                    )))
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .justify_between()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().list_hover))
-                                    .on_click(cx.listener(move |ws, _, window, cx| {
-                                        ws.show_db_search_modal = false;
-                                        ws.preview_table(&tbl_clone, window, cx);
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(cx.theme().info)
-                                                    .child("COL"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(format!("{}.{}", tbl.name, col.name)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(col.data_type.to_lowercase()),
-                                    ),
-                            );
-                        }
-                    }
-                    for ix in &tbl.indexes {
-                        if match_count < 60 && ix.name.to_ascii_lowercase().contains(&query) {
-                            let s = tbl.schema.clone();
-                            let n = ix.name.clone();
-                            match_count += 1;
-                            results_list = results_list.child(
-                                h_flex()
-                                    .id(SharedString::from(format!("dbs-ix-{n}")))
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .justify_between()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().list_hover))
-                                    .on_click(cx.listener(move |ws, _, window, cx| {
-                                        ws.show_db_search_modal = false;
-                                        ws.open_object_ddl_modal(
-                                            s.clone(),
-                                            n.clone(),
-                                            "INDEX".into(),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(cx.theme().success)
-                                                    .child("IDX"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(ix.name.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(tbl.name.clone()),
-                                    ),
-                            );
-                        }
-                    }
-                }
-            }
-            for r in &schema.routines {
-                if match_count < 60
-                    && (query.is_empty() || r.name.to_ascii_lowercase().contains(&query))
-                {
-                    let s = schema.name.clone();
-                    let n = r.name.clone();
-                    let k = r.kind.clone();
-                    match_count += 1;
+                SchemaSearchHit::Column {
+                    table,
+                    col_name,
+                    data_type,
+                } => {
+                    let qname = table.qualified_name();
+                    let tbl_name = table.name.clone();
                     results_list = results_list.child(
                         h_flex()
-                            .id(SharedString::from(format!("dbs-rout-{s}-{n}")))
+                            .id(SharedString::from(format!("dbs-col-{qname}-{col_name}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_db_search_modal = false;
+                                ws.preview_table(&table, window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().info)
+                                            .child("COL"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("{tbl_name}.{col_name}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(data_type.to_lowercase()),
+                            ),
+                    );
+                }
+                SchemaSearchHit::Index {
+                    schema,
+                    table_name,
+                    index_name,
+                } => {
+                    let display_idx = index_name.clone();
+                    results_list = results_list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("dbs-ix-{index_name}")))
                             .w_full()
                             .px_2p5()
                             .py_1()
@@ -1758,9 +1856,59 @@ impl OpenGripWorkspace {
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.show_db_search_modal = false;
                                 ws.open_object_ddl_modal(
-                                    s.clone(),
-                                    n.clone(),
-                                    k.clone(),
+                                    schema.clone(),
+                                    index_name.clone(),
+                                    "INDEX".into(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(cx.theme().success)
+                                            .child("IDX"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground)
+                                            .child(display_idx),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(table_name),
+                            ),
+                    );
+                }
+                SchemaSearchHit::Routine { schema, name, kind } => {
+                    let display_kind = kind.clone();
+                    let display_label = format!("{schema}.{name}");
+                    results_list = results_list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("dbs-rout-{schema}-{name}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_db_search_modal = false;
+                                ws.open_object_ddl_modal(
+                                    schema.clone(),
+                                    name.clone(),
+                                    kind.clone(),
                                     window,
                                     cx,
                                 );
@@ -1774,13 +1922,13 @@ impl OpenGripWorkspace {
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(cx.theme().warning)
-                                            .child(r.kind.clone()),
+                                            .child(display_kind),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().foreground)
-                                            .child(format!("{}.{}", schema.name, r.name)),
+                                            .child(display_label),
                                     ),
                             ),
                     );
@@ -1839,94 +1987,15 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn build_designer_ddl(&self, cx: &App) -> String {
-        let engine = self.active_engine();
-        if let Some(orig) = &self.designer_alter_target {
-            let mut ops = self.designer_alter_ops.clone();
-            // Diff current designer_columns against original table columns
-            for orig_col in &orig.columns {
-                if !self
-                    .designer_columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(&orig_col.name))
-                {
-                    ops.push(AlterTableOp::DropColumn {
-                        name: orig_col.name.clone(),
-                    });
-                }
-            }
-            for cur_col in &self.designer_columns {
-                if let Some(orig_col) = orig
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&cur_col.name))
-                {
-                    if !orig_col.data_type.eq_ignore_ascii_case(&cur_col.data_type) {
-                        ops.push(AlterTableOp::AlterColumnType {
-                            name: cur_col.name.clone(),
-                            new_type: cur_col.data_type.clone(),
-                            nullable: cur_col.nullable,
-                        });
-                    }
-                    if orig_col.nullable != cur_col.nullable {
-                        ops.push(AlterTableOp::SetColumnNullable {
-                            name: cur_col.name.clone(),
-                            nullable: cur_col.nullable,
-                            data_type: cur_col.data_type.clone(),
-                        });
-                    }
-                } else {
-                    ops.push(AlterTableOp::AddColumn {
-                        name: cur_col.name.clone(),
-                        data_type: cur_col.data_type.clone(),
-                        nullable: cur_col.nullable,
-                        default_value: if cur_col.default_val.trim().is_empty() {
-                            None
-                        } else {
-                            Some(cur_col.default_val.trim().to_string())
-                        },
-                    });
-                }
-            }
-            let stmts = generate_alter_table_sql(&orig.schema, &orig.name, &ops, engine);
-            if stmts.is_empty() {
-                return format!(
-                    "-- No changes yet for {}. Add, drop, or modify columns above.",
-                    orig.qualified_name()
-                );
-            }
-            return stmts.join("\n");
-        }
-        let schema = self
-            .active_schema
-            .clone()
-            .unwrap_or_else(|| "main".to_string());
-        let name = self.designer_table_name.read(cx).value().trim().to_string();
-        let tbl_name = if name.is_empty() { "new_table" } else { &name };
-        let qtable = qualified_table(&schema, tbl_name, engine);
-
-        let mut lines = Vec::new();
-        let mut pks = Vec::new();
-        for col in &self.designer_columns {
-            let mut def = format!(
-                "    {} {}",
-                quote_ident_for(&col.name, engine),
-                col.data_type
-            );
-            if !col.nullable || col.is_pk {
-                def.push_str(" NOT NULL");
-            }
-            if !col.default_val.trim().is_empty() {
-                def.push_str(&format!(" DEFAULT {}", col.default_val.trim()));
-            }
-            lines.push(def);
-            if col.is_pk {
-                pks.push(quote_ident_for(&col.name, engine));
-            }
-        }
-        if !pks.is_empty() {
-            lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
-        }
-        format!("CREATE TABLE {qtable} (\n{}\n);", lines.join(",\n"))
+        let name = self.designer_table_name.read(cx).value().to_string();
+        build_designer_ddl_pure(
+            self.active_engine(),
+            self.designer_alter_target.as_ref(),
+            &self.designer_alter_ops,
+            self.active_schema.as_deref(),
+            &name,
+            &self.designer_columns,
+        )
     }
 
     pub(super) fn render_table_designer_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2990,5 +3059,285 @@ impl OpenGripWorkspace {
             );
 
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SchemaSearchHit, build_designer_ddl_pure, search_schema_objects};
+    use crate::workspace::DesignerColumn;
+    use opengrip_core::{
+        ColumnInfo, EngineKind, IndexInfo, RoutineInfo, SchemaInfo, TableInfo, TableKind,
+    };
+    use std::prelude::v1::test;
+
+    #[test]
+    fn build_designer_ddl_pure_generates_create_table_with_pk_not_null_and_default() {
+        let cols = vec![
+            DesignerColumn {
+                name: "id".into(),
+                data_type: "BIGINT".into(),
+                is_pk: true,
+                nullable: true, // PK implies NOT NULL
+                default_val: String::new(),
+            },
+            DesignerColumn {
+                name: "email".into(),
+                data_type: "TEXT".into(),
+                is_pk: false,
+                nullable: false,
+                default_val: String::new(),
+            },
+            DesignerColumn {
+                name: "created_at".into(),
+                data_type: "TIMESTAMPTZ".into(),
+                is_pk: false,
+                nullable: true,
+                default_val: " NOW() ".into(),
+            },
+        ];
+
+        let ddl = build_designer_ddl_pure(
+            EngineKind::Postgres,
+            None,
+            &[],
+            Some("public"),
+            "users",
+            &cols,
+        );
+        assert!(ddl.starts_with("CREATE TABLE \"public\".\"users\" ("));
+        assert!(ddl.contains("\"id\" BIGINT NOT NULL"));
+        assert!(ddl.contains("\"email\" TEXT NOT NULL"));
+        assert!(ddl.contains("\"created_at\" TIMESTAMPTZ DEFAULT NOW()"));
+        assert!(ddl.contains("PRIMARY KEY (\"id\")"));
+
+        // Empty table name falls back to new_table and default schema "main"
+        let fallback =
+            build_designer_ddl_pure(EngineKind::Sqlite, None, &[], None, "   ", &cols[..1]);
+        assert!(fallback.contains("new_table"));
+    }
+
+    #[test]
+    fn build_designer_ddl_pure_diffs_alter_table_columns() {
+        let orig = TableInfo {
+            schema: "public".into(),
+            name: "accounts".into(),
+            kind: TableKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    data_type: "INTEGER".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "legacy_col".into(),
+                    data_type: "TEXT".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "balance".into(),
+                    data_type: "INTEGER".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+            ],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+
+        // Unchanged columns -> no-changes comment
+        let unchanged: Vec<DesignerColumn> = orig
+            .columns
+            .iter()
+            .map(|c| DesignerColumn {
+                name: c.name.clone(),
+                data_type: c.data_type.clone(),
+                is_pk: c.is_primary_key,
+                nullable: c.nullable,
+                default_val: String::new(),
+            })
+            .collect();
+        let no_change = build_designer_ddl_pure(
+            EngineKind::Postgres,
+            Some(&orig),
+            &[],
+            Some("public"),
+            "accounts",
+            &unchanged,
+        );
+        assert!(no_change.starts_with("-- No changes yet for public.accounts"));
+
+        // Drop legacy_col, change balance type & nullability, add status column with default
+        let modified = vec![
+            DesignerColumn {
+                name: "id".into(),
+                data_type: "INTEGER".into(),
+                is_pk: true,
+                nullable: false,
+                default_val: String::new(),
+            },
+            DesignerColumn {
+                name: "balance".into(),
+                data_type: "NUMERIC(12,2)".into(),
+                is_pk: false,
+                nullable: false,
+                default_val: String::new(),
+            },
+            DesignerColumn {
+                name: "status".into(),
+                data_type: "TEXT".into(),
+                is_pk: false,
+                nullable: false,
+                default_val: "'active'".into(),
+            },
+        ];
+        let alter_sql = build_designer_ddl_pure(
+            EngineKind::Postgres,
+            Some(&orig),
+            &[],
+            Some("public"),
+            "accounts",
+            &modified,
+        );
+        assert!(
+            alter_sql.contains("DROP COLUMN \"legacy_col\""),
+            "{alter_sql}"
+        );
+        assert!(
+            alter_sql.contains("ALTER COLUMN \"balance\" TYPE NUMERIC(12,2)"),
+            "{alter_sql}"
+        );
+        assert!(
+            alter_sql.contains("ALTER COLUMN \"balance\" SET NOT NULL"),
+            "{alter_sql}"
+        );
+        assert!(
+            alter_sql.contains("ADD COLUMN \"status\" TEXT NOT NULL DEFAULT 'active'"),
+            "{alter_sql}"
+        );
+    }
+
+    #[test]
+    fn search_schema_objects_matches_all_object_kinds_and_respects_limit() {
+        let mut tables = vec![
+            TableInfo {
+                schema: "public".into(),
+                name: "user_orders".into(),
+                kind: TableKind::Table,
+                columns: vec![
+                    ColumnInfo {
+                        name: "order_id".into(),
+                        data_type: "INTEGER".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        default_value: None,
+                        comment: None,
+                    },
+                    ColumnInfo {
+                        name: "email".into(),
+                        data_type: "TEXT".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                ],
+                foreign_keys: vec![],
+                indexes: vec![IndexInfo {
+                    name: "idx_order_email".into(),
+                    columns: vec!["email".into()],
+                    is_unique: false,
+                    is_primary: false,
+                }],
+                triggers: vec![],
+                row_estimate: None,
+                comment: None,
+            },
+            TableInfo {
+                schema: "public".into(),
+                name: "v_order_summary".into(),
+                kind: TableKind::View,
+                columns: vec![],
+                foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
+                row_estimate: None,
+                comment: None,
+            },
+        ];
+
+        let schemas = vec![SchemaInfo {
+            name: "public".into(),
+            tables: tables.clone().into(),
+            routines: vec![RoutineInfo {
+                name: "recalc_order_totals".into(),
+                kind: "FUNCTION".into(),
+                return_type: Some("void".into()),
+                arguments: String::new(),
+            }]
+            .into(),
+            sequences: vec![].into(),
+        }];
+
+        // Empty query returns tables, views, and routines (not columns/indexes)
+        let empty_hits = search_schema_objects(&schemas, "  ", 60);
+        assert_eq!(empty_hits.len(), 3);
+        assert!(matches!(empty_hits[0], SchemaSearchHit::Table(_)));
+        assert!(matches!(empty_hits[1], SchemaSearchHit::Table(_)));
+        assert!(matches!(empty_hits[2], SchemaSearchHit::Routine { .. }));
+
+        // Query "order" matches table, column, index, view, and routine
+        let order_hits = search_schema_objects(&schemas, "ORDER", 60);
+        assert!(
+            order_hits
+                .iter()
+                .any(|h| matches!(h, SchemaSearchHit::Table(t) if t.name == "user_orders"))
+        );
+        assert!(order_hits.iter().any(
+            |h| matches!(h, SchemaSearchHit::Column { col_name, .. } if col_name == "order_id")
+        ));
+        assert!(order_hits.iter().any(|h| matches!(h, SchemaSearchHit::Index { index_name, .. } if index_name == "idx_order_email")));
+        assert!(
+            order_hits
+                .iter()
+                .any(|h| matches!(h, SchemaSearchHit::Table(t) if t.name == "v_order_summary"))
+        );
+        assert!(order_hits.iter().any(
+            |h| matches!(h, SchemaSearchHit::Routine { name, .. } if name == "recalc_order_totals")
+        ));
+
+        // 60-hit cap enforcement with 80 matching tables
+        for i in 0..80 {
+            tables.push(TableInfo {
+                schema: "public".into(),
+                name: format!("metric_{i}"),
+                kind: TableKind::Table,
+                columns: vec![],
+                foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
+                row_estimate: None,
+                comment: None,
+            });
+        }
+        let large_schemas = vec![SchemaInfo {
+            name: "public".into(),
+            tables: tables.into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let capped = search_schema_objects(&large_schemas, "metric", 60);
+        assert_eq!(capped.len(), 60);
     }
 }

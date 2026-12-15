@@ -108,3 +108,148 @@ pub(super) fn documents_to_result(
         messages,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mongodb::bson::{Binary, DateTime, Decimal128, Regex, Timestamp, doc, oid::ObjectId};
+    use std::str::FromStr;
+
+    #[test]
+    fn type_name_and_cell_cover_all_bson_variants() {
+        let oid = ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap();
+        let dt = DateTime::from_millis(1_700_000_000_000);
+        let dec = Decimal128::from_str("123.45").unwrap();
+        let uuid_bytes = vec![
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let uuid_bin = Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: uuid_bytes,
+        });
+        let short_uuid_bin = Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes: vec![1, 2, 3],
+        });
+        let raw_bin = Bson::Binary(Binary {
+            subtype: BinarySubtype::Generic,
+            bytes: vec![0xde, 0xad],
+        });
+        let regex = Bson::RegularExpression(Regex {
+            pattern: mongodb::bson::raw::CString::try_from("^foo".to_string()).unwrap(),
+            options: mongodb::bson::raw::CString::try_from("i".to_string()).unwrap(),
+        });
+        let ts = Bson::Timestamp(Timestamp {
+            time: 100,
+            increment: 2,
+        });
+
+        assert_eq!(type_name(&Bson::Double(1.5)), "Double");
+        assert_eq!(type_name(&Bson::String("s".into())), "String");
+        assert_eq!(type_name(&Bson::Array(vec![])), "Array");
+        assert_eq!(type_name(&Bson::Document(doc! {})), "Document");
+        assert_eq!(type_name(&Bson::Boolean(true)), "Bool");
+        assert_eq!(type_name(&Bson::Null), "Null");
+        assert_eq!(type_name(&Bson::Int32(1)), "Int");
+        assert_eq!(type_name(&Bson::Int64(2)), "Int");
+        assert_eq!(type_name(&Bson::ObjectId(oid)), "ObjectId");
+        assert_eq!(type_name(&Bson::DateTime(dt)), "Date");
+        assert_eq!(type_name(&Bson::Decimal128(dec)), "Decimal");
+        assert_eq!(type_name(&uuid_bin), "UUID");
+        assert_eq!(type_name(&raw_bin), "Binary");
+        assert_eq!(type_name(&ts), "Timestamp");
+        assert_eq!(type_name(&regex), "Regex");
+        assert_eq!(type_name(&Bson::Undefined), "Other");
+
+        assert_eq!(cell(&Bson::Null), CellValue::Null);
+        assert_eq!(cell(&Bson::Undefined), CellValue::Null);
+        assert_eq!(cell(&Bson::Boolean(false)), CellValue::Bool(false));
+        assert_eq!(cell(&Bson::Int32(7)), CellValue::Int(7));
+        assert_eq!(cell(&Bson::Int64(-99)), CellValue::Int(-99));
+        assert_eq!(cell(&Bson::Double(2.5)), CellValue::Float(2.5));
+        assert_eq!(
+            cell(&Bson::String("hi".into())),
+            CellValue::Text("hi".into())
+        );
+        assert_eq!(
+            cell(&Bson::Symbol("sym".into())),
+            CellValue::Text("sym".into())
+        );
+        assert_eq!(
+            cell(&Bson::ObjectId(oid)),
+            CellValue::Text("507f1f77bcf86cd799439011".into())
+        );
+        assert!(matches!(cell(&Bson::DateTime(dt)), CellValue::Timestamp(_)));
+        assert_eq!(
+            cell(&Bson::Decimal128(dec)),
+            CellValue::Decimal("123.45".into())
+        );
+        assert_eq!(
+            cell(&uuid_bin),
+            CellValue::Uuid("01234567-89ab-cdef-fedc-ba9876543210".into())
+        );
+        // UUID binary with wrong length falls back to Bytes
+        assert_eq!(
+            cell(&short_uuid_bin),
+            CellValue::Bytes(vec![1, 2, 3].as_slice().into())
+        );
+        assert_eq!(
+            cell(&raw_bin),
+            CellValue::Bytes(vec![0xde, 0xad].as_slice().into())
+        );
+        assert!(matches!(
+            cell(&Bson::Array(vec![Bson::Int32(1)])),
+            CellValue::Json(_)
+        ));
+        assert!(matches!(
+            cell(&Bson::Document(doc! { "k": 1 })),
+            CellValue::Json(_)
+        ));
+        assert!(matches!(cell(&ts), CellValue::Json(_)));
+        assert!(matches!(cell(&regex), CellValue::Json(_)));
+
+        assert_eq!(uuid(&[0; 15]), None);
+        assert!(uuid(&[0; 16]).is_some());
+    }
+
+    #[test]
+    fn documents_to_result_pins_id_first_and_handles_heterogeneous_and_empty_docs() {
+        let empty = documents_to_result(&[], 4, vec!["ok".into()]);
+        assert!(empty.columns.is_empty());
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.elapsed_ms, 4);
+        assert_eq!(empty.messages, vec!["ok"]);
+
+        let docs = vec![
+            doc! { "zeta": "last", "_id": 1_i32, "alpha": true },
+            doc! { "beta": 3.5_f64, "_id": 2_i32 },
+        ];
+        let res = documents_to_result(&docs, 12, vec![]);
+        let col_names: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(col_names, ["_id", "alpha", "beta", "zeta"]);
+        assert_eq!(res.columns[0].nullable, Some(false));
+        assert_eq!(res.columns[1].nullable, Some(true));
+        assert_eq!(res.rows.len(), 2);
+        // Row 0: _id=1, alpha=true, beta=Null, zeta="last"
+        assert_eq!(
+            res.rows[0],
+            vec![
+                CellValue::Int(1),
+                CellValue::Bool(true),
+                CellValue::Null,
+                CellValue::Text("last".into()),
+            ]
+        );
+        // Row 1: _id=2, alpha=Null, beta=3.5, zeta=Null
+        assert_eq!(
+            res.rows[1],
+            vec![
+                CellValue::Int(2),
+                CellValue::Null,
+                CellValue::Float(3.5),
+                CellValue::Null,
+            ]
+        );
+    }
+}

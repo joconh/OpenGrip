@@ -183,4 +183,170 @@ mod tests {
         assert_eq!(format_time(time(997_000_000)), "01:02:03.997");
         assert_eq!(format_time(time(123_456_700)), "01:02:03.1234567");
     }
+
+    #[test]
+    fn type_name_covers_all_column_types() {
+        use ColumnType as T;
+        let pairs = [
+            (T::Null, "null"),
+            (T::Bit, "bit"),
+            (T::Bitn, "bit"),
+            (T::Int1, "tinyint"),
+            (T::Int2, "smallint"),
+            (T::Int4, "int"),
+            (T::Intn, "int"),
+            (T::Int8, "bigint"),
+            (T::Float4, "real"),
+            (T::Float8, "float"),
+            (T::Floatn, "float"),
+            (T::Money, "money"),
+            (T::Money4, "smallmoney"),
+            (T::Datetime, "datetime"),
+            (T::Datetimen, "datetime"),
+            (T::Datetime4, "smalldatetime"),
+            (T::Datetime2, "datetime2"),
+            (T::DatetimeOffsetn, "datetimeoffset"),
+            (T::Daten, "date"),
+            (T::Timen, "time"),
+            (T::Decimaln, "decimal"),
+            (T::Numericn, "numeric"),
+            (T::Guid, "uniqueidentifier"),
+            (T::BigVarBin, "varbinary"),
+            (T::BigBinary, "binary"),
+            (T::BigVarChar, "varchar"),
+            (T::BigChar, "char"),
+            (T::NVarchar, "nvarchar"),
+            (T::NChar, "nchar"),
+            (T::Text, "text"),
+            (T::NText, "ntext"),
+            (T::Image, "image"),
+            (T::Xml, "xml"),
+            (T::Udt, "udt"),
+            (T::SSVariant, "sql_variant"),
+        ];
+        for (ty, expected) in pairs {
+            assert_eq!(type_name(ty), expected);
+        }
+    }
+
+    #[test]
+    fn decodes_all_constructible_column_data_variants_and_helpers() {
+        use std::borrow::Cow;
+        use tiberius::IntoSql;
+
+        assert_eq!(cell(&ColumnData::U8(Some(7))), CellValue::Int(7));
+        assert_eq!(cell(&ColumnData::U8(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::I16(Some(-12))), CellValue::Int(-12));
+        assert_eq!(cell(&ColumnData::I16(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::I32(Some(100))), CellValue::Int(100));
+        assert_eq!(cell(&ColumnData::I32(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::I64(Some(-999))), CellValue::Int(-999));
+        assert_eq!(cell(&ColumnData::I64(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::F32(Some(0.1_f32))), CellValue::Float(0.1));
+        assert_eq!(cell(&ColumnData::F32(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::F64(Some(2.5))), CellValue::Float(2.5));
+        assert_eq!(cell(&ColumnData::F64(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::Bit(Some(true))), CellValue::Bool(true));
+        assert_eq!(cell(&ColumnData::Bit(None)), CellValue::Null);
+        assert_eq!(
+            cell(&ColumnData::String(Some(Cow::Borrowed("hi")))),
+            CellValue::Text("hi".into())
+        );
+        assert_eq!(cell(&ColumnData::String(None)), CellValue::Null);
+
+        let id = uuid::Uuid::nil();
+        assert_eq!(
+            cell(&ColumnData::Guid(Some(id))),
+            CellValue::Uuid(id.to_string().into())
+        );
+        assert_eq!(cell(&ColumnData::Guid(None)), CellValue::Null);
+
+        assert_eq!(
+            cell(&ColumnData::Binary(Some(Cow::Borrowed(&[1, 2])))),
+            CellValue::Bytes(vec![1, 2].into())
+        );
+        assert_eq!(cell(&ColumnData::Binary(None)), CellValue::Null);
+
+        let num = tiberius::numeric::Numeric::new_with_scale(-12345, 2);
+        assert_eq!(
+            cell(&ColumnData::Numeric(Some(num))),
+            CellValue::Decimal("-123.45".into())
+        );
+        assert_eq!(cell(&ColumnData::Numeric(None)), CellValue::Null);
+
+        let xml = tiberius::xml::XmlData::new("<root/>");
+        assert_eq!(
+            cell(&ColumnData::Xml(Some(Cow::Owned(xml)))),
+            CellValue::Text("<root/>".into())
+        );
+        assert_eq!(cell(&ColumnData::Xml(None)), CellValue::Null);
+
+        // Temporal types (Some via IntoSql & None)
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        assert_eq!(
+            cell(&d.into_sql()),
+            CellValue::Timestamp("2026-12-06".into())
+        );
+        assert_eq!(cell(&ColumnData::Date(None)), CellValue::Null);
+
+        let t = NaiveTime::from_hms_nano_opt(8, 9, 10, 500_000_000).unwrap();
+        assert_eq!(
+            cell(&t.into_sql()),
+            CellValue::Timestamp("08:09:10.5".into())
+        );
+        assert_eq!(cell(&ColumnData::Time(None)), CellValue::Null);
+
+        let dt = NaiveDateTime::new(d, t);
+        assert_eq!(
+            cell(&dt.into_sql()),
+            CellValue::Timestamp("2026-12-06 08:09:10.5".into())
+        );
+        assert_eq!(cell(&ColumnData::DateTime2(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::DateTime(None)), CellValue::Null);
+        assert_eq!(cell(&ColumnData::SmallDateTime(None)), CellValue::Null);
+
+        let dto = DateTime::<FixedOffset>::parse_from_rfc3339("2026-12-06T08:09:10+02:00").unwrap();
+        assert_eq!(
+            cell(&dto.into_sql()),
+            CellValue::Timestamp("2026-12-06 08:09:10 +02:00".into())
+        );
+        assert_eq!(cell(&ColumnData::DateTimeOffset(None)), CellValue::Null);
+
+        // DateTime / SmallDateTime Some
+        let tds_dt = tiberius::time::DateTime::new(0, 300); // 1900-01-01 00:00:01
+        assert_eq!(
+            cell(&ColumnData::DateTime(Some(tds_dt))),
+            CellValue::Timestamp("1900-01-01 00:00:01".into())
+        );
+        let tds_sdt = tiberius::time::SmallDateTime::new(0, 1); // 1900-01-01 00:01:00
+        assert_eq!(
+            cell(&ColumnData::SmallDateTime(Some(tds_sdt))),
+            CellValue::Timestamp("1900-01-01 00:01:00".into())
+        );
+
+        // round_to_millis & format_date_time
+        let sub_ms = NaiveDateTime::new(
+            d,
+            NaiveTime::from_hms_nano_opt(12, 0, 0, 996_666_667).unwrap(),
+        );
+        assert_eq!(
+            format_date_time(round_to_millis(sub_ms)),
+            "2026-12-06 12:00:00.997"
+        );
+
+        // timestamp helper for Ok(Some), Ok(None), Err
+        assert_eq!(
+            timestamp(Ok(Some("ok")), |s| s.to_string()),
+            CellValue::Timestamp("ok".into())
+        );
+        assert_eq!(
+            timestamp::<&str>(Ok(None), |s| s.to_string()),
+            CellValue::Null
+        );
+        let err_cell = timestamp::<&str>(
+            Err(tiberius::error::Error::Conversion("bad date".into())),
+            |s| s.to_string(),
+        );
+        assert!(err_cell.display_text().contains("<unreadable date:"));
+    }
 }

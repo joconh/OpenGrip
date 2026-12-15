@@ -573,9 +573,26 @@ pub fn render_app_icon(size_px: f32) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenGripAssets, UiIcon, engine_icon_path};
-    use gpui_kit::AssetSource as _;
+    use super::{
+        OpenGripAssets, SchemaObjectIcon, UiIcon, engine_icon_path, render_app_icon,
+        render_engine_icon, render_object_icon, render_tree_chevron, render_ui_icon,
+    };
+    use gpui_kit::{AssetSource as _, hsla};
     use opengrip_core::EngineKind;
+
+    const ALL_SCHEMA_OBJECT_ICONS: &[SchemaObjectIcon] = &[
+        SchemaObjectIcon::Database,
+        SchemaObjectIcon::Schema,
+        SchemaObjectIcon::Folder,
+        SchemaObjectIcon::Table,
+        SchemaObjectIcon::View,
+        SchemaObjectIcon::Column,
+        SchemaObjectIcon::Key,
+        SchemaObjectIcon::Index,
+        SchemaObjectIcon::Trigger,
+        SchemaObjectIcon::Routine,
+        SchemaObjectIcon::Sequence,
+    ];
 
     #[test]
     fn all_ui_icons_resolve_to_valid_svg() {
@@ -623,5 +640,46 @@ mod tests {
                 icon.path()
             );
         }
+    }
+
+    #[test]
+    fn all_schema_object_icons_resolve_to_valid_svg() {
+        let assets = OpenGripAssets;
+        assert_eq!(ALL_SCHEMA_OBJECT_ICONS.len(), 11);
+        for &icon in ALL_SCHEMA_OBJECT_ICONS {
+            let bytes = assets
+                .load(icon.path())
+                .expect("schema object asset load")
+                .expect("schema object svg present");
+            let text = std::str::from_utf8(&bytes).expect("utf8 svg");
+            assert!(
+                text.contains("<svg") && text.contains("</svg>"),
+                "schema object icon {} is not valid svg",
+                icon.path()
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_path_falls_back_and_list_delegates() {
+        let assets = OpenGripAssets;
+        let missing = assets.load("icons/does/not/exist.svg");
+        assert!(
+            matches!(missing, Ok(None) | Err(_)),
+            "unknown path should not return asset bytes"
+        );
+
+        let listed = assets.list("icons").expect("list delegates to gpui_kit");
+        // Verify delegation succeeds without error (exact contents depend on gpui_kit assets)
+        let _ = listed.len();
+
+        // Exercise element constructors cleanly
+        let color = hsla(0.5, 0.5, 0.5, 1.0);
+        let _ = render_object_icon(SchemaObjectIcon::Table, 14., color);
+        let _ = render_ui_icon(UiIcon::Play, 14., color);
+        let _ = render_tree_chevron(true, color);
+        let _ = render_tree_chevron(false, color);
+        let _ = render_engine_icon(EngineKind::Postgres, 16.);
+        let _ = render_app_icon(24.);
     }
 }

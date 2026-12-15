@@ -145,27 +145,29 @@ fn build_app_menus() -> Vec<Menu> {
     ]
 }
 
-fn load_saved_window_size() -> Size<Pixels> {
+fn clamp_window_size(width: Option<&str>, height: Option<&str>) -> Size<Pixels> {
     let default_w = 1360.0_f32;
     let default_h = 860.0_f32;
-    let Ok(store) = opengrip_storage::WorkspaceStore::open_default() else {
-        return size(px(default_w), px(default_h));
-    };
-    let w = store
-        .get_setting(WINDOW_WIDTH_KEY)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<f32>().ok())
+    let w = width
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
         .map(|v| v.clamp(960.0, 2560.0))
         .unwrap_or(default_w);
-    let h = store
-        .get_setting(WINDOW_HEIGHT_KEY)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<f32>().ok())
+    let h = height
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
         .map(|v| v.clamp(640.0, 1600.0))
         .unwrap_or(default_h);
     size(px(w), px(h))
+}
+
+fn load_saved_window_size() -> Size<Pixels> {
+    let Ok(store) = opengrip_storage::WorkspaceStore::open_default() else {
+        return clamp_window_size(None, None);
+    };
+    let w = store.get_setting(WINDOW_WIDTH_KEY).ok().flatten();
+    let h = store.get_setting(WINDOW_HEIGHT_KEY).ok().flatten();
+    clamp_window_size(w.as_deref(), h.as_deref())
 }
 
 fn configure_sql_editor(cx: &mut App) {
@@ -297,8 +299,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    extern crate gpui_kit as gpui;
+
+    use super::{build_app_menus, clamp_window_size, configure_sql_editor};
     use gpui_kit::component::Rope;
     use gpui_kit::component::highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter};
+    use gpui_kit::px;
 
     #[test]
     fn tree_sitter_sql_highlighter_produces_spans() {
@@ -321,5 +327,56 @@ mod tests {
             "Expected multiple SQL syntax highlight spans, got {}",
             spans.len()
         );
+    }
+
+    #[test]
+    fn build_app_menus_contains_expected_top_level_menus() {
+        let menus = build_app_menus();
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "OpenGrip", "File", "Edit", "Query", "Tools", "View", "Window"
+            ]
+        );
+        for menu in &menus {
+            assert!(!menu.disabled, "menu {} should be enabled", menu.name);
+            assert!(
+                !menu.items.is_empty(),
+                "menu {} should have items",
+                menu.name
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_window_size_applies_defaults_and_bounds() {
+        let def = clamp_window_size(None, None);
+        assert_eq!(def.width, px(1360.0));
+        assert_eq!(def.height, px(860.0));
+
+        let too_small = clamp_window_size(Some("200"), Some("100"));
+        assert_eq!(too_small.width, px(960.0));
+        assert_eq!(too_small.height, px(640.0));
+
+        let too_large = clamp_window_size(Some("9999"), Some("4000"));
+        assert_eq!(too_large.width, px(2560.0));
+        assert_eq!(too_large.height, px(1600.0));
+
+        let in_range = clamp_window_size(Some(" 1440.5 "), Some("900"));
+        assert_eq!(in_range.width, px(1440.5));
+        assert_eq!(in_range.height, px(900.0));
+
+        let invalid = clamp_window_size(Some("not-a-num"), Some("NaN"));
+        assert_eq!(invalid.width, px(1360.0));
+        assert_eq!(invalid.height, px(860.0));
+    }
+
+    #[gpui::test]
+    fn configure_sql_editor_registers_sql_language_config(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            configure_sql_editor(cx);
+        });
     }
 }

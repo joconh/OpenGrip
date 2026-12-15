@@ -1003,4 +1003,56 @@ mod lock_role_tests {
                 .any(|r| r.name.starts_with("root") && r.is_superuser)
         );
     }
+
+    #[test]
+    fn decode_mysql_value_covers_all_variants() {
+        assert_eq!(decode_mysql_value(Value::NULL), CellValue::Null);
+        assert_eq!(decode_mysql_value(Value::Int(-42)), CellValue::Int(-42));
+        assert_eq!(decode_mysql_value(Value::UInt(99)), CellValue::Int(99));
+        assert_eq!(
+            decode_mysql_value(Value::UInt(u64::MAX)),
+            CellValue::Decimal(u64::MAX.to_string().into())
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Float(1.5_f32)),
+            CellValue::Float(1.5)
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Double(2.75)),
+            CellValue::Float(2.75)
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Date(2026, 12, 6, 0, 0, 0, 0)),
+            CellValue::Timestamp("2026-12-06".into())
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Date(2026, 12, 6, 9, 5, 3, 123)),
+            CellValue::Timestamp("2026-12-06 09:05:03".into())
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Time(false, 0, 4, 5, 6, 0)),
+            CellValue::Timestamp("04:05:06".into())
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Time(true, 2, 3, 15, 30, 0)),
+            CellValue::Timestamp("-51:15:30".into())
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Bytes(b"hello".to_vec())),
+            CellValue::Text("hello".into())
+        );
+        assert_eq!(
+            decode_mysql_value(Value::Bytes(vec![0xff, 0xfe])),
+            CellValue::Bytes(vec![0xff, 0xfe].into())
+        );
+    }
+
+    #[tokio::test]
+    async fn mysql_connect_rejects_wrong_target() {
+        let wrong = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            MySqlDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+    }
 }

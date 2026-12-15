@@ -1,9 +1,15 @@
 use super::*;
 
+pub(super) fn clamp_window_size(width: f32, height: f32) -> (f32, f32) {
+    (
+        width.round().clamp(960.0, 2560.0),
+        height.round().clamp(640.0, 1600.0),
+    )
+}
+
 impl OpenGripWorkspace {
     pub(crate) fn persist_window_size(&self, size: Size<Pixels>) {
-        let width = f32::from(size.width).round().clamp(960.0, 2560.0);
-        let height = f32::from(size.height).round().clamp(640.0, 1600.0);
+        let (width, height) = clamp_window_size(f32::from(size.width), f32::from(size.height));
         let _ = self
             .store
             .set_setting(WINDOW_WIDTH_KEY, &format!("{width:.0}"));
@@ -3101,5 +3107,20 @@ impl OpenGripWorkspace {
             custom_themes_dir().display()
         ));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_window_size;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn clamp_window_size_enforces_bounds_and_rounds() {
+        assert_eq!(clamp_window_size(400.0, 300.0), (960.0, 640.0));
+        assert_eq!(clamp_window_size(5000.0, 3000.0), (2560.0, 1600.0));
+        assert_eq!(clamp_window_size(1440.6, 900.4), (1441.0, 900.0));
+        assert_eq!(clamp_window_size(960.0, 640.0), (960.0, 640.0));
+        assert_eq!(clamp_window_size(2560.0, 1600.0), (2560.0, 1600.0));
     }
 }

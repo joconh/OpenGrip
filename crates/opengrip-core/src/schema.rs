@@ -336,4 +336,259 @@ mod shared_list_tests {
             r#"{"name":"s","tables":[],"routines":[],"sequences":[]}"#
         );
     }
+
+    #[test]
+    fn shared_list_default_from_iterator_and_into_iterator() {
+        let empty: SharedList<i32> = SharedList::default();
+        assert!(empty.is_empty());
+
+        let list: SharedList<i32> = [10, 20, 30].into_iter().collect();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[1], 20);
+
+        let collected: Vec<i32> = (&list).into_iter().copied().collect();
+        assert_eq!(collected, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn table_kind_badges_and_sql_audit_category_labels() {
+        assert_eq!(TableKind::Table.badge(), "TBL");
+        assert_eq!(TableKind::View.badge(), "VIEW");
+        assert_eq!(TableKind::MaterializedView.badge(), "MVIEW");
+
+        assert_eq!(SqlAuditCategory::UserQuery.label(), "QUERY");
+        assert_eq!(SqlAuditCategory::Ddl.label(), "DDL");
+        assert_eq!(SqlAuditCategory::Commit.label(), "COMMIT");
+        assert_eq!(SqlAuditCategory::FkNavigation.label(), "FK JUMP");
+        assert_eq!(SqlAuditCategory::Import.label(), "IMPORT");
+        assert_eq!(SqlAuditCategory::Introspection.label(), "META");
+        assert_eq!(SqlAuditCategory::ServerLog.label(), "LOG");
+        assert_eq!(SqlAuditCategory::Connection.label(), "CONN");
+    }
+
+    fn sample_table(schema: &str, name: &str) -> TableInfo {
+        TableInfo {
+            schema: schema.to_string(),
+            name: name.to_string(),
+            kind: TableKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".to_string(),
+                    data_type: "int8".to_string(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "org_id".to_string(),
+                    data_type: "int8".to_string(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "email".to_string(),
+                    data_type: "text".to_string(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                },
+            ],
+            foreign_keys: vec![ForeignKeyInfo {
+                column: "org_id".to_string(),
+                target_schema: "public".to_string(),
+                target_table: "orgs".to_string(),
+                target_column: "id".to_string(),
+            }],
+            indexes: vec![
+                IndexInfo {
+                    name: "users_pkey".to_string(),
+                    columns: vec!["id".to_string()],
+                    is_unique: true,
+                    is_primary: true,
+                },
+                IndexInfo {
+                    name: "idx_users_org_email".to_string(),
+                    columns: vec!["org_id".to_string(), "email".to_string()],
+                    is_unique: true,
+                    is_primary: false,
+                },
+                IndexInfo {
+                    name: "idx_users_org".to_string(),
+                    columns: vec!["org_id".to_string()],
+                    is_unique: false,
+                    is_primary: false,
+                },
+            ],
+            triggers: Vec::new(),
+            row_estimate: Some(100),
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn table_info_helpers_handle_schemas_case_insensitivity_and_indexes() {
+        let t_empty = sample_table("", "users");
+        assert_eq!(t_empty.qualified_name(), "users");
+
+        let t_main = sample_table("main", "users");
+        assert_eq!(t_main.qualified_name(), "users");
+
+        let t_pub = sample_table("public", "users");
+        assert_eq!(t_pub.qualified_name(), "public.users");
+
+        // foreign_key_for_column (case-insensitive)
+        let fk = t_pub.foreign_key_for_column("ORG_ID").unwrap();
+        assert_eq!(fk.target_table, "orgs");
+        assert!(t_pub.foreign_key_for_column("email").is_none());
+
+        // indexes_for_column excludes primary key and finds composite + single indexes
+        assert!(t_pub.indexes_for_column("ID").is_empty());
+        let org_ixs = t_pub.indexes_for_column("ORG_ID");
+        assert_eq!(org_ixs.len(), 2);
+        assert_eq!(org_ixs[0].name, "idx_users_org_email");
+        assert_eq!(org_ixs[1].name, "idx_users_org");
+        let email_ixs = t_pub.indexes_for_column("EMAIL");
+        assert_eq!(email_ixs.len(), 1);
+        assert_eq!(email_ixs[0].name, "idx_users_org_email");
+
+        // column lookup (case-insensitive)
+        assert_eq!(t_pub.column("EMAIL").unwrap().data_type, "text");
+        assert!(t_pub.column("missing").is_none());
+    }
+
+    #[test]
+    fn find_table_in_schemas_disambiguates_and_falls_back() {
+        let schemas = vec![
+            SchemaInfo {
+                name: "public".into(),
+                tables: vec![
+                    sample_table("public", "users"),
+                    sample_table("public", "orgs"),
+                ]
+                .into(),
+                routines: SharedList::default(),
+                sequences: SharedList::default(),
+            },
+            SchemaInfo {
+                name: "billing".into(),
+                tables: vec![
+                    sample_table("billing", "users"),
+                    sample_table("billing", "invoices"),
+                ]
+                .into(),
+                routines: SharedList::default(),
+                sequences: SharedList::default(),
+            },
+        ];
+
+        // Exact schema disambiguation (case-insensitive)
+        let billing_users = find_table_in_schemas(&schemas, "BILLING", "USERS").unwrap();
+        assert_eq!(billing_users.schema, "billing");
+
+        let public_users = find_table_in_schemas(&schemas, "public", "users").unwrap();
+        assert_eq!(public_users.schema, "public");
+
+        // Fallback when schema name is empty or does not match
+        let inv_empty_schema = find_table_in_schemas(&schemas, "", "invoices").unwrap();
+        assert_eq!(inv_empty_schema.schema, "billing");
+
+        let inv_wrong_schema = find_table_in_schemas(&schemas, "nonexistent", "INVOICES").unwrap();
+        assert_eq!(inv_wrong_schema.schema, "billing");
+
+        // Missing table returns None
+        assert!(find_table_in_schemas(&schemas, "public", "does_not_exist").is_none());
+    }
+
+    #[test]
+    fn find_referencing_foreign_keys_handles_cross_schema_wildcards_and_self_refs() {
+        let mut employees = sample_table("hr", "employees");
+        employees.foreign_keys = vec![
+            // Self-referencing FK
+            ForeignKeyInfo {
+                column: "manager_id".into(),
+                target_schema: "HR".into(),
+                target_table: "EMPLOYEES".into(),
+                target_column: "ID".into(),
+            },
+            // Cross-schema FK
+            ForeignKeyInfo {
+                column: "org_id".into(),
+                target_schema: "public".into(),
+                target_table: "orgs".into(),
+                target_column: "id".into(),
+            },
+        ];
+
+        let mut audit = sample_table("audit", "events");
+        audit.foreign_keys = vec![
+            // Empty target_schema wildcard
+            ForeignKeyInfo {
+                column: "org_id".into(),
+                target_schema: String::new(),
+                target_table: "orgs".into(),
+                target_column: "id".into(),
+            },
+            // Different schema same table name (should not match "public")
+            ForeignKeyInfo {
+                column: "other_org_id".into(),
+                target_schema: "archive".into(),
+                target_table: "orgs".into(),
+                target_column: "id".into(),
+            },
+        ];
+
+        let schemas = vec![
+            SchemaInfo {
+                name: "hr".into(),
+                tables: vec![employees].into(),
+                routines: SharedList::default(),
+                sequences: SharedList::default(),
+            },
+            SchemaInfo {
+                name: "audit".into(),
+                tables: vec![audit].into(),
+                routines: SharedList::default(),
+                sequences: SharedList::default(),
+            },
+        ];
+
+        // Cross-schema + empty fk.target_schema wildcard; excludes "archive"
+        let refs_public = find_referencing_foreign_keys(&schemas, "PUBLIC", "ORGS", "ID");
+        assert_eq!(refs_public.len(), 2);
+        assert_eq!(
+            refs_public[0],
+            ReverseForeignKeyRef {
+                source_schema: "hr".into(),
+                source_table: "employees".into(),
+                source_column: "org_id".into(),
+                target_column: "id".into(),
+            }
+        );
+        assert_eq!(
+            refs_public[1],
+            ReverseForeignKeyRef {
+                source_schema: "audit".into(),
+                source_table: "events".into(),
+                source_column: "org_id".into(),
+                target_column: "id".into(),
+            }
+        );
+
+        // Empty target_schema query parameter matches all schemas (public, empty, archive)
+        let refs_any_schema = find_referencing_foreign_keys(&schemas, "", "orgs", "id");
+        assert_eq!(refs_any_schema.len(), 3);
+
+        // Self-referencing FK (case-insensitive)
+        let self_refs = find_referencing_foreign_keys(&schemas, "hr", "employees", "id");
+        assert_eq!(self_refs.len(), 1);
+        assert_eq!(self_refs[0].source_table, "employees");
+        assert_eq!(self_refs[0].source_column, "manager_id");
+
+        // Non-matching column
+        assert!(find_referencing_foreign_keys(&schemas, "hr", "employees", "email").is_empty());
+    }
 }

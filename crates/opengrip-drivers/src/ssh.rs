@@ -232,3 +232,232 @@ fn expand_tilde(path: &std::path::Path) -> std::path::PathBuf {
     }
     path.to_path_buf()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::Channel;
+    use russh::keys::{PrivateKey, ssh_key};
+    use russh::server::{self, Auth, Msg, Session};
+    use std::path::Path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn test_ed25519_key(seed: [u8; 32]) -> PrivateKey {
+        let priv_key = ssh_key::private::Ed25519PrivateKey::from_bytes(&seed);
+        let keypair = ssh_key::private::Ed25519Keypair::from(priv_key);
+        PrivateKey::from(keypair)
+    }
+
+    #[test]
+    fn expand_tilde_resolves_home_prefix_and_leaves_others() {
+        assert_eq!(
+            expand_tilde(Path::new("/abs/id_ed25519")),
+            std::path::PathBuf::from("/abs/id_ed25519")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("rel/key")),
+            std::path::PathBuf::from("rel/key")
+        );
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(
+                expand_tilde(Path::new("~/.ssh/id_ed25519")),
+                std::path::PathBuf::from(home).join(".ssh/id_ed25519")
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestSshServer {
+        expected_user: String,
+        expected_password: String,
+        authorized_key: PublicKey,
+    }
+
+    impl server::Server for TestSshServer {
+        type Handler = TestSshHandler;
+
+        fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
+            TestSshHandler {
+                expected_user: self.expected_user.clone(),
+                expected_password: self.expected_password.clone(),
+                authorized_key: self.authorized_key.clone(),
+            }
+        }
+    }
+
+    struct TestSshHandler {
+        expected_user: String,
+        expected_password: String,
+        authorized_key: PublicKey,
+    }
+
+    impl server::Handler for TestSshHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+            if user == self.expected_user && password == self.expected_password {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            public_key: &PublicKey,
+        ) -> Result<Auth, Self::Error> {
+            if user == self.expected_user && public_key == &self.authorized_key {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: Channel<Msg>,
+            host_to_connect: &str,
+            port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            _session: &mut Session,
+        ) -> Result<bool, Self::Error> {
+            let target = format!("{host_to_connect}:{port_to_connect}");
+            let Ok(mut upstream) = TcpStream::connect(&target).await else {
+                return Ok(false);
+            };
+            tokio::spawn(async move {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            });
+            Ok(true)
+        }
+    }
+
+    async fn spawn_echo_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    async fn spawn_ssh_server(authorized_key: PublicKey) -> (u16, tokio::task::JoinHandle<()>) {
+        let host_key = test_ed25519_key([0x11; 32]);
+        let mut cfg = server::Config::default();
+        cfg.keys.push(host_key);
+        let cfg = Arc::new(cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut srv = TestSshServer {
+            expected_user: "ops".into(),
+            expected_password: "secret".into(),
+            authorized_key,
+        };
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, addr)) = listener.accept().await {
+                let handler = server::Server::new_client(&mut srv, Some(addr));
+                let cfg = Arc::clone(&cfg);
+                tokio::spawn(async move {
+                    let _ = server::run_stream(cfg, stream, handler).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_password_keyfile_bidirectional_echo_and_drop_shutdown() {
+        let client_key = test_ed25519_key([0x22; 32]);
+        let pub_key = client_key.public_key().clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let openssh_pem = client_key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        std::fs::write(&key_path, openssh_pem.as_bytes()).unwrap();
+
+        let (echo_port, echo_task) = spawn_echo_server().await;
+        let (ssh_port, ssh_task) = spawn_ssh_server(pub_key).await;
+
+        // 1. Password auth rejected
+        let bad_pw = SshTunnelConfig::password("127.0.0.1", ssh_port, "ops", "wrong");
+        let err = SshTunnel::start(&bad_pw, "127.0.0.1", echo_port)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("rejected username/password"));
+
+        // 2. Password auth accepted + bidirectional TCP echo + shutdown on Drop
+        let good_pw = SshTunnelConfig::password("127.0.0.1", ssh_port, "ops", "secret");
+        let tunnel = SshTunnel::start(&good_pw, "127.0.0.1", echo_port)
+            .await
+            .unwrap();
+        let local_port = tunnel.local_port();
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
+            client.write_all(b"ping-over-ssh").await.unwrap();
+            let mut buf = [0u8; 13];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping-over-ssh");
+        }
+        drop(tunnel);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(TcpStream::connect(("127.0.0.1", local_port)).await.is_err());
+
+        // 3. KeyFile auth accepted + bidirectional echo
+        let key_cfg = SshTunnelConfig::key_file("127.0.0.1", ssh_port, "ops", &key_path, "");
+        let key_tunnel = SshTunnel::start(&key_cfg, "127.0.0.1", echo_port)
+            .await
+            .unwrap();
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", key_tunnel.local_port()))
+                .await
+                .unwrap();
+            client.write_all(b"key-auth-ok").await.unwrap();
+            let mut buf = [0u8; 11];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"key-auth-ok");
+        }
+        drop(key_tunnel);
+
+        // 4. Missing key file returns ConnectionFailed
+        let missing_key = SshTunnelConfig::key_file(
+            "127.0.0.1",
+            ssh_port,
+            "ops",
+            tmp.path().join("does_not_exist"),
+            "",
+        );
+        let err = SshTunnel::start(&missing_key, "127.0.0.1", echo_port)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("Failed to load SSH key"));
+
+        echo_task.abort();
+        ssh_task.abort();
+    }
+}

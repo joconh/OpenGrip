@@ -457,6 +457,12 @@ pub fn generate_alter_table_sql(
                         let nc = if *nullable { "NULL" } else { "NOT NULL" };
                         format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} {data_type} {nc};")
                     }
+                    EngineKind::Sqlite | EngineKind::LibSql => {
+                        let nc = if *nullable { "NULL" } else { "NOT NULL" };
+                        format!(
+                            "-- SQLite/LibSQL requires table rebuild to change nullability of {qcol} -> {nc};"
+                        )
+                    }
                     _ => {
                         let action = if *nullable {
                             "DROP NOT NULL"
@@ -615,5 +621,412 @@ mod tests {
             diff.migration_sql
                 .contains("ALTER COLUMN \"id\" TYPE BIGINT")
         );
+    }
+
+    #[test]
+    fn generates_table_ddl_with_composite_pk_fks_defaults_and_views() {
+        use opengrip_core::ForeignKeyInfo;
+
+        let tbl = TableInfo {
+            schema: "public".to_string(),
+            name: "memberships".to_string(),
+            kind: TableKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "org_id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "user_id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "role".into(),
+                    data_type: "TEXT".into(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: Some("'member'".into()),
+                    comment: None,
+                },
+            ],
+            foreign_keys: vec![ForeignKeyInfo {
+                column: "org_id".into(),
+                target_schema: "public".into(),
+                target_table: "organizations".into(),
+                target_column: "id".into(),
+            }],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        let ddl = generate_table_ddl(&tbl, EngineKind::Postgres);
+        assert!(ddl.contains("PRIMARY KEY (\"org_id\", \"user_id\")"));
+        assert!(ddl.contains("DEFAULT 'member'"));
+        assert!(ddl.contains("NOT NULL"));
+        assert!(
+            ddl.contains(
+                "FOREIGN KEY (\"org_id\") REFERENCES \"public\".\"organizations\" (\"id\")"
+            )
+        );
+
+        let view = TableInfo {
+            schema: "public".into(),
+            name: "active_users".into(),
+            kind: TableKind::View,
+            columns: vec![mk_col("id", "BIGINT", false)],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        let vddl = generate_table_ddl(&view, EngineKind::Postgres);
+        assert!(vddl.contains("-- VIEW public.active_users"));
+        assert!(vddl.contains("-- id BIGINT"));
+        assert!(vddl.contains("LIMIT 100"));
+
+        let mat_view = TableInfo {
+            kind: TableKind::MaterializedView,
+            ..view
+        };
+        let mvddl = generate_table_ddl(&mat_view, EngineKind::Oracle);
+        assert!(mvddl.contains("-- MVIEW public.active_users"));
+        assert!(mvddl.contains("FETCH FIRST 100 ROWS ONLY"));
+    }
+
+    #[test]
+    fn generates_add_column_sql_across_dialects_and_whitespace_default() {
+        let tbl = TableInfo {
+            schema: "dbo".into(),
+            name: "users".into(),
+            kind: TableKind::Table,
+            columns: vec![],
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        let mssql =
+            generate_add_column_sql(&tbl, "active", "BIT", false, Some("1"), EngineKind::MsSql);
+        assert_eq!(
+            mssql,
+            "ALTER TABLE [dbo].[users] ADD [active] BIT NOT NULL DEFAULT 1;"
+        );
+
+        let pg_ws_default =
+            generate_add_column_sql(&tbl, "bio", "TEXT", true, Some("   "), EngineKind::Postgres);
+        assert_eq!(
+            pg_ws_default,
+            "ALTER TABLE \"dbo\".\"users\" ADD COLUMN \"bio\" TEXT;"
+        );
+    }
+
+    #[test]
+    fn diff_schemas_handles_identical_drops_views_summaries_and_engine_alters() {
+        let mk_tbl = |name: &str, kind: TableKind, cols: Vec<ColumnInfo>| TableInfo {
+            schema: "app".into(),
+            name: name.into(),
+            kind,
+            columns: cols,
+            foreign_keys: vec![],
+            indexes: vec![],
+            triggers: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+
+        let s1 = vec![SchemaInfo {
+            name: "app".into(),
+            tables: vec![
+                mk_tbl("users", TableKind::Table, vec![mk_col("id", "INT", true)]),
+                mk_tbl("v_only", TableKind::View, vec![mk_col("id", "INT", false)]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        // Identical (extra view in desired should be skipped)
+        let s1_with_view = vec![SchemaInfo {
+            name: "app".into(),
+            tables: vec![
+                mk_tbl("users", TableKind::Table, vec![mk_col("id", "INT", true)]),
+                mk_tbl("v_extra", TableKind::View, vec![mk_col("x", "TEXT", false)]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let identical = diff_schemas(&s1_with_view, &s1, EngineKind::Postgres);
+        assert!(identical.is_empty());
+        assert!(identical.migration_sql.contains("identical"));
+
+        // DropTable, DropColumn, AlterColumnType across MySql, MsSql, Sqlite
+        let desired = vec![SchemaInfo {
+            name: "app".into(),
+            tables: vec![mk_tbl(
+                "users",
+                TableKind::Table,
+                vec![
+                    mk_col("id", "BIGINT", true),
+                    ColumnInfo {
+                        name: "note".into(),
+                        data_type: "VARCHAR(500)".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    },
+                ],
+            )]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let current = vec![SchemaInfo {
+            name: "app".into(),
+            tables: vec![
+                mk_tbl(
+                    "users",
+                    TableKind::Table,
+                    vec![
+                        mk_col("id", "INT", true),
+                        mk_col("note", "VARCHAR(100)", false),
+                        mk_col("legacy", "TEXT", false),
+                    ],
+                ),
+                mk_tbl("old_tbl", TableKind::Table, vec![mk_col("id", "INT", true)]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        let mysql_diff = diff_schemas(&desired, &current, EngineKind::MySql);
+        assert!(!mysql_diff.is_empty());
+        assert!(
+            mysql_diff
+                .migration_sql
+                .contains("MODIFY COLUMN `id` BIGINT;")
+        );
+        assert!(
+            mysql_diff
+                .migration_sql
+                .contains("-- ALTER TABLE `app`.`users` DROP COLUMN `legacy`;")
+        );
+        assert!(
+            mysql_diff
+                .migration_sql
+                .contains("-- DROP TABLE `app`.`old_tbl`;")
+        );
+
+        let mssql_diff = diff_schemas(&desired, &current, EngineKind::MsSql);
+        assert!(
+            mssql_diff
+                .migration_sql
+                .contains("ALTER COLUMN [id] BIGINT NOT NULL;")
+        );
+        assert!(
+            mssql_diff
+                .migration_sql
+                .contains("ALTER COLUMN [note] VARCHAR(500) NULL;")
+        );
+
+        let sqlite_diff = diff_schemas(&desired, &current, EngineKind::Sqlite);
+        assert!(
+            sqlite_diff
+                .migration_sql
+                .contains("-- Review column type change")
+        );
+
+        // DiffChange::summary() for all 5 variants
+        assert_eq!(
+            DiffChange::CreateTable("app.t".into()).summary(),
+            "+ CREATE TABLE app.t"
+        );
+        assert_eq!(
+            DiffChange::DropTable("app.t".into()).summary(),
+            "- DROP TABLE app.t (commented for safety)"
+        );
+        assert_eq!(
+            DiffChange::AddColumn {
+                table: "app.t".into(),
+                column: "c".into(),
+                data_type: "INT".into(),
+            }
+            .summary(),
+            "+ ALTER TABLE app.t ADD COLUMN c INT"
+        );
+        assert_eq!(
+            DiffChange::DropColumn {
+                table: "app.t".into(),
+                column: "c".into(),
+            }
+            .summary(),
+            "- ALTER TABLE app.t DROP COLUMN c (commented)"
+        );
+        assert_eq!(
+            DiffChange::AlterColumnType {
+                table: "app.t".into(),
+                column: "c".into(),
+                from_type: "INT".into(),
+                to_type: "BIGINT".into(),
+            }
+            .summary(),
+            "~ ALTER TABLE app.t.c: INT -> BIGINT"
+        );
+    }
+
+    #[test]
+    fn generate_alter_table_sql_covers_full_op_x_dialect_matrix() {
+        let ops = vec![
+            AlterTableOp::AddColumn {
+                name: "status".into(),
+                data_type: "VARCHAR(32)".into(),
+                nullable: false,
+                default_value: Some("'active'".into()),
+            },
+            AlterTableOp::DropColumn {
+                name: "legacy".into(),
+            },
+            AlterTableOp::RenameColumn {
+                from: "o'old".into(),
+                to: "o'new".into(),
+            },
+            AlterTableOp::AlterColumnType {
+                name: "score".into(),
+                new_type: "NUMERIC(10,2)".into(),
+                nullable: true,
+            },
+            AlterTableOp::AlterColumnType {
+                name: "code".into(),
+                new_type: "TEXT".into(),
+                nullable: false,
+            },
+            AlterTableOp::SetColumnNullable {
+                name: "email".into(),
+                nullable: true,
+                data_type: "TEXT".into(),
+            },
+            AlterTableOp::SetColumnNullable {
+                name: "email".into(),
+                nullable: false,
+                data_type: "TEXT".into(),
+            },
+            AlterTableOp::AddForeignKey {
+                constraint_name: "fk_org".into(),
+                column: "org_id".into(),
+                target_table: "orgs".into(),
+                target_column: "id".into(),
+            },
+            AlterTableOp::AddUniqueConstraint {
+                constraint_name: "uq_email".into(),
+                columns: vec!["email".into(), "org_id".into()],
+            },
+            AlterTableOp::AddCheckConstraint {
+                constraint_name: "chk_score".into(),
+                expression: "score >= 0".into(),
+            },
+            AlterTableOp::AddIndex {
+                index_name: "idx_email".into(),
+                columns: vec!["email".into()],
+                unique: true,
+            },
+            AlterTableOp::AddIndex {
+                index_name: "idx_status".into(),
+                columns: vec!["status".into()],
+                unique: false,
+            },
+            AlterTableOp::DropIndex {
+                index_name: "idx_old".into(),
+            },
+        ];
+
+        // Postgres
+        let pg = generate_alter_table_sql("public", "users", &ops, EngineKind::Postgres);
+        assert_eq!(pg.len(), ops.len());
+        assert!(pg[0].contains("ADD COLUMN \"status\" VARCHAR(32) NOT NULL DEFAULT 'active';"));
+        assert!(pg[1].contains("DROP COLUMN \"legacy\";"));
+        assert!(pg[2].contains("RENAME COLUMN \"o'old\" TO \"o'new\";"));
+        assert!(pg[3].contains("ALTER COLUMN \"score\" TYPE NUMERIC(10,2);"));
+        assert!(pg[5].contains("ALTER COLUMN \"email\" DROP NOT NULL;"));
+        assert!(pg[6].contains("ALTER COLUMN \"email\" SET NOT NULL;"));
+        assert!(pg[7].contains(
+            "ADD CONSTRAINT \"fk_org\" FOREIGN KEY (\"org_id\") REFERENCES \"orgs\" (\"id\");"
+        ));
+        assert!(pg[8].contains("ADD CONSTRAINT \"uq_email\" UNIQUE (\"email\", \"org_id\");"));
+        assert!(pg[9].contains("ADD CONSTRAINT \"chk_score\" CHECK (score >= 0);"));
+        assert!(
+            pg[10]
+                .contains("CREATE UNIQUE INDEX \"idx_email\" ON \"public\".\"users\" (\"email\");")
+        );
+        assert!(
+            pg[11].contains("CREATE INDEX \"idx_status\" ON \"public\".\"users\" (\"status\");")
+        );
+        assert_eq!(pg[12], "DROP INDEX IF EXISTS \"idx_old\";");
+
+        // MySQL
+        let my = generate_alter_table_sql("app", "users", &ops, EngineKind::MySql);
+        assert!(my[3].contains("MODIFY COLUMN `score` NUMERIC(10,2) NULL;"));
+        assert!(my[4].contains("MODIFY COLUMN `code` TEXT NOT NULL;"));
+        assert!(my[5].contains("MODIFY COLUMN `email` TEXT NULL;"));
+        assert!(my[6].contains("MODIFY COLUMN `email` TEXT NOT NULL;"));
+        assert_eq!(my[12], "DROP INDEX `idx_old` ON `app`.`users`;");
+
+        // SQLite & LibSQL (regression test for SetColumnNullable table-rebuild comment)
+        for eng in [EngineKind::Sqlite, EngineKind::LibSql] {
+            let sq = generate_alter_table_sql("main", "users", &ops, eng);
+            assert!(
+                sq[3].starts_with("-- SQLite/LibSQL requires table rebuild to change column type")
+            );
+            assert!(
+                sq[5].starts_with("-- SQLite/LibSQL requires table rebuild to change nullability")
+                    && sq[5].contains("-> NULL;"),
+                "unexpected SQLite nullable stmt: {}",
+                sq[5]
+            );
+            assert!(
+                sq[6].starts_with("-- SQLite/LibSQL requires table rebuild to change nullability")
+                    && sq[6].contains("-> NOT NULL;"),
+                "unexpected SQLite not-null stmt: {}",
+                sq[6]
+            );
+            assert!(!sq[5].contains("ALTER COLUMN"));
+            assert!(!sq[6].contains("ALTER COLUMN"));
+        }
+
+        // MsSql (including sp_rename single-quote escaping)
+        let ms = generate_alter_table_sql("dbo", "u'sers", &ops, EngineKind::MsSql);
+        assert!(ms[0].contains(
+            "ALTER TABLE [dbo].[u'sers] ADD [status] VARCHAR(32) NOT NULL DEFAULT 'active';"
+        ));
+        assert_eq!(
+            ms[2],
+            "EXEC sp_rename N'[dbo].[u''sers].[o''old]', N'o''new', N'COLUMN';"
+        );
+        assert!(ms[3].contains("ALTER COLUMN [score] NUMERIC(10,2) NULL;"));
+        assert!(ms[5].contains("ALTER COLUMN [email] TEXT NULL;"));
+        assert!(ms[6].contains("ALTER COLUMN [email] TEXT NOT NULL;"));
+        assert_eq!(ms[12], "DROP INDEX IF EXISTS [idx_old] ON [dbo].[u'sers];");
+
+        // Oracle
+        let ora = generate_alter_table_sql("HR", "USERS", &ops, EngineKind::Oracle);
+        assert!(ora[0].contains("ADD (\"status\" VARCHAR(32) NOT NULL DEFAULT 'active');"));
+        assert!(ora[3].contains("MODIFY (\"score\" NUMERIC(10,2) NULL);"));
+        assert!(ora[5].contains("MODIFY (\"email\" NULL);"));
+        assert!(ora[6].contains("MODIFY (\"email\" NOT NULL);"));
+
+        // ClickHouse
+        let ch = generate_alter_table_sql("analytics", "events", &ops, EngineKind::ClickHouse);
+        assert!(ch[3].contains("MODIFY COLUMN `score` NUMERIC(10,2);"));
     }
 }

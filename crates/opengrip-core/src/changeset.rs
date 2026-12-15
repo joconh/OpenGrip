@@ -791,4 +791,712 @@ mod tests {
         assert_eq!(name, "February");
         assert_eq!(days, 29);
     }
+
+    const ALL_ENGINES: [EngineKind; 12] = [
+        EngineKind::Sqlite,
+        EngineKind::Postgres,
+        EngineKind::MySql,
+        EngineKind::DuckDb,
+        EngineKind::ClickHouse,
+        EngineKind::Oracle,
+        EngineKind::LibSql,
+        EngineKind::MsSql,
+        EngineKind::Snowflake,
+        EngineKind::BigQuery,
+        EngineKind::Redis,
+        EngineKind::MongoDb,
+    ];
+
+    #[test]
+    fn quote_ident_for_escapes_delimiters_per_engine() {
+        for engine in [
+            EngineKind::Sqlite,
+            EngineKind::Postgres,
+            EngineKind::DuckDb,
+            EngineKind::Oracle,
+            EngineKind::LibSql,
+            EngineKind::Snowflake,
+            EngineKind::Redis,
+            EngineKind::MongoDb,
+        ] {
+            assert_eq!(quote_ident_for("a\"b", engine), "\"a\"\"b\"");
+        }
+        for engine in [
+            EngineKind::MySql,
+            EngineKind::ClickHouse,
+            EngineKind::BigQuery,
+        ] {
+            assert_eq!(quote_ident_for("a`b", engine), "`a``b`");
+        }
+        assert_eq!(quote_ident_for("a]b", EngineKind::MsSql), "[a]]b]");
+    }
+
+    #[test]
+    fn qualified_table_handles_all_twelve_engines_and_duckdb_main() {
+        // Engines that always ignore schema
+        for engine in [
+            EngineKind::Sqlite,
+            EngineKind::LibSql,
+            EngineKind::Redis,
+            EngineKind::MongoDb,
+        ] {
+            assert_eq!(qualified_table("ignored", "users", engine), "\"users\"");
+            assert_eq!(qualified_table("", "users", engine), "\"users\"");
+        }
+
+        // DuckDB treats "" and "main" as unqualified, custom schemas as qualified
+        assert_eq!(
+            qualified_table("", "events", EngineKind::DuckDb),
+            "\"events\""
+        );
+        assert_eq!(
+            qualified_table("main", "events", EngineKind::DuckDb),
+            "\"events\""
+        );
+        assert_eq!(
+            qualified_table("analytics", "events", EngineKind::DuckDb),
+            "\"analytics\".\"events\""
+        );
+
+        // Double-quoted schema.table engines
+        for engine in [
+            EngineKind::Postgres,
+            EngineKind::Oracle,
+            EngineKind::Snowflake,
+        ] {
+            assert_eq!(qualified_table("", "orders", engine), "\"orders\"");
+            assert_eq!(
+                qualified_table("sales", "orders", engine),
+                "\"sales\".\"orders\""
+            );
+        }
+
+        // Backtick schema.table engines
+        for engine in [
+            EngineKind::MySql,
+            EngineKind::ClickHouse,
+            EngineKind::BigQuery,
+        ] {
+            assert_eq!(qualified_table("", "orders", engine), "`orders`");
+            assert_eq!(
+                qualified_table("sales", "orders", engine),
+                "`sales`.`orders`"
+            );
+        }
+
+        // Bracket schema.table engine (MSSQL)
+        assert_eq!(qualified_table("", "orders", EngineKind::MsSql), "[orders]");
+        assert_eq!(
+            qualified_table("dbo", "orders", EngineKind::MsSql),
+            "[dbo].[orders]"
+        );
+    }
+
+    #[test]
+    fn sql_literal_covers_all_variants_and_all_twelve_engines() {
+        for engine in ALL_ENGINES {
+            assert_eq!(sql_literal(&CellValue::Null, engine), "NULL");
+            assert_eq!(sql_literal(&CellValue::Int(-123), engine), "-123");
+            assert_eq!(sql_literal(&CellValue::Float(3.25), engine), "3.25");
+            assert_eq!(sql_literal(&CellValue::Float(f64::NAN), engine), "NULL");
+            assert_eq!(
+                sql_literal(&CellValue::Float(f64::INFINITY), engine),
+                "NULL"
+            );
+            assert_eq!(
+                sql_literal(&CellValue::Float(f64::NEG_INFINITY), engine),
+                "NULL"
+            );
+            assert_eq!(
+                sql_literal(&CellValue::Decimal(Arc::from("99.95")), engine),
+                "99.95"
+            );
+            assert_eq!(
+                sql_literal(
+                    &CellValue::Timestamp(Arc::from("2026-01-01 00:00:00")),
+                    engine
+                ),
+                "'2026-01-01 00:00:00'"
+            );
+            assert_eq!(
+                sql_literal(
+                    &CellValue::Uuid(Arc::from("550e8400-e29b-41d4-a716-446655440000")),
+                    engine
+                ),
+                "'550e8400-e29b-41d4-a716-446655440000'"
+            );
+        }
+
+        // Booleans: TRUE/FALSE vs 1/0
+        for engine in [
+            EngineKind::Postgres,
+            EngineKind::MySql,
+            EngineKind::DuckDb,
+            EngineKind::ClickHouse,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+            EngineKind::Redis,
+            EngineKind::MongoDb,
+        ] {
+            assert_eq!(sql_literal(&CellValue::Bool(true), engine), "TRUE");
+            assert_eq!(sql_literal(&CellValue::Bool(false), engine), "FALSE");
+        }
+        for engine in [
+            EngineKind::Sqlite,
+            EngineKind::Oracle,
+            EngineKind::LibSql,
+            EngineKind::MsSql,
+        ] {
+            assert_eq!(sql_literal(&CellValue::Bool(true), engine), "1");
+            assert_eq!(sql_literal(&CellValue::Bool(false), engine), "0");
+        }
+
+        // MsSql uses N'...' for Text and Json
+        let json = CellValue::Json(Arc::from("{\"k\":\"a'b\"}"));
+        assert_eq!(sql_literal(&json, EngineKind::MsSql), "N'{\"k\":\"a''b\"}'");
+        assert_eq!(
+            sql_literal(&json, EngineKind::Postgres),
+            "'{\"k\":\"a''b\"}'"
+        );
+
+        // Bytes across all 6 dialect encodings (covering all 12 engines)
+        let raw = CellValue::Bytes(Arc::from(&[0xde_u8, 0xad, 0x05][..]));
+        for engine in [
+            EngineKind::Sqlite,
+            EngineKind::MySql,
+            EngineKind::LibSql,
+            EngineKind::Snowflake,
+            EngineKind::BigQuery,
+        ] {
+            assert_eq!(sql_literal(&raw, engine), "X'dead05'");
+        }
+        assert_eq!(sql_literal(&raw, EngineKind::MsSql), "0xdead05");
+        assert_eq!(
+            sql_literal(&raw, EngineKind::Postgres),
+            "'\\xdead05'::bytea"
+        );
+        assert_eq!(sql_literal(&raw, EngineKind::DuckDb), "'\\xdead05'::bytea");
+        assert_eq!(sql_literal(&raw, EngineKind::ClickHouse), "unhex('dead05')");
+        assert_eq!(sql_literal(&raw, EngineKind::Oracle), "HEXTORAW('dead05')");
+        assert_eq!(sql_literal(&raw, EngineKind::Redis), "'dead05'");
+        assert_eq!(sql_literal(&raw, EngineKind::MongoDb), "'dead05'");
+    }
+
+    #[test]
+    fn parse_cell_input_handles_all_variants_and_fallbacks() {
+        assert_eq!(
+            parse_cell_input("  null ", &CellValue::Int(1)),
+            CellValue::Null
+        );
+        assert_eq!(
+            parse_cell_input("42", &CellValue::Int(0)),
+            CellValue::Int(42)
+        );
+        assert_eq!(
+            parse_cell_input("not_int", &CellValue::Int(0)),
+            CellValue::Text(Arc::from("not_int"))
+        );
+
+        assert_eq!(
+            parse_cell_input("2.5", &CellValue::Float(0.0)),
+            CellValue::Float(2.5)
+        );
+        assert_eq!(
+            parse_cell_input("bad_float", &CellValue::Float(0.0)),
+            CellValue::Text(Arc::from("bad_float"))
+        );
+
+        for t in ["true", "T", "1"] {
+            assert_eq!(
+                parse_cell_input(t, &CellValue::Bool(false)),
+                CellValue::Bool(true)
+            );
+        }
+        for f in ["false", "F", "0"] {
+            assert_eq!(
+                parse_cell_input(f, &CellValue::Bool(true)),
+                CellValue::Bool(false)
+            );
+        }
+        assert_eq!(
+            parse_cell_input("maybe", &CellValue::Bool(true)),
+            CellValue::Text(Arc::from("maybe"))
+        );
+
+        assert_eq!(
+            parse_cell_input("{\"x\":1}", &CellValue::Json(Arc::from("{}"))),
+            CellValue::Json(Arc::from("{\"x\":1}"))
+        );
+        assert_eq!(
+            parse_cell_input("2026-01-01", &CellValue::Timestamp(Arc::from(""))),
+            CellValue::Timestamp(Arc::from("2026-01-01"))
+        );
+        assert_eq!(
+            parse_cell_input("abc", &CellValue::Uuid(Arc::from(""))),
+            CellValue::Uuid(Arc::from("abc"))
+        );
+        assert_eq!(
+            parse_cell_input("  12.34  ", &CellValue::Decimal(Arc::from("0"))),
+            CellValue::Decimal(Arc::from("12.34"))
+        );
+        assert_eq!(
+            parse_cell_input("raw", &CellValue::Null),
+            CellValue::Text(Arc::from("raw"))
+        );
+        assert_eq!(
+            parse_cell_input("raw", &CellValue::Text(Arc::from("old"))),
+            CellValue::Text(Arc::from("raw"))
+        );
+        assert_eq!(
+            parse_cell_input("raw", &CellValue::Bytes(Arc::from(&[][..]))),
+            CellValue::Text(Arc::from("raw"))
+        );
+    }
+
+    #[test]
+    fn classify_column_type_covers_all_type_families() {
+        assert_eq!(classify_column_type("bit"), ColumnInputKind::Boolean);
+        assert_eq!(classify_column_type("BOOL"), ColumnInputKind::Boolean);
+
+        assert_eq!(
+            classify_column_type("smallint unsigned"),
+            ColumnInputKind::Integer {
+                min: i16::MIN as i64,
+                max: i16::MAX as i64,
+            }
+        );
+        assert_eq!(
+            classify_column_type("smallserial"),
+            ColumnInputKind::Integer {
+                min: i16::MIN as i64,
+                max: i16::MAX as i64,
+            }
+        );
+        assert_eq!(
+            classify_column_type("int unsigned"),
+            ColumnInputKind::Integer {
+                min: i32::MIN as i64,
+                max: i32::MAX as i64,
+            }
+        );
+        assert_eq!(
+            classify_column_type("mediumint"),
+            ColumnInputKind::Integer {
+                min: i32::MIN as i64,
+                max: i32::MAX as i64,
+            }
+        );
+        for big in ["bigint", "int8", "bigserial", "tinyint", "uint64", "int64"] {
+            assert_eq!(
+                classify_column_type(big),
+                ColumnInputKind::Integer {
+                    min: i64::MIN,
+                    max: i64::MAX,
+                }
+            );
+        }
+
+        for flt in [
+            "numeric(10,2)",
+            "decimal(18, 4)",
+            "double precision",
+            "money",
+            "binary_double",
+        ] {
+            assert_eq!(classify_column_type(flt), ColumnInputKind::Float);
+        }
+
+        assert_eq!(classify_column_type("datetime2"), ColumnInputKind::DateTime);
+        assert_eq!(
+            classify_column_type("timestamp without time zone"),
+            ColumnInputKind::DateTime
+        );
+        assert_eq!(classify_column_type("time"), ColumnInputKind::Time);
+        assert_eq!(
+            classify_column_type("time with time zone"),
+            ColumnInputKind::Time
+        );
+        assert_eq!(classify_column_type("json"), ColumnInputKind::Json);
+        assert_eq!(classify_column_type("jsonb"), ColumnInputKind::Json);
+        assert_eq!(classify_column_type("uuid"), ColumnInputKind::Uuid);
+        assert_eq!(
+            classify_column_type("uniqueidentifier"),
+            ColumnInputKind::Uuid
+        );
+        assert_eq!(
+            classify_column_type("char(0)"),
+            ColumnInputKind::Text { max_len: None }
+        );
+        assert_eq!(
+            classify_column_type("varchar(12)"),
+            ColumnInputKind::Text { max_len: Some(12) }
+        );
+        assert_eq!(
+            classify_column_type("char(8, 2)"),
+            ColumnInputKind::Text { max_len: Some(8) }
+        );
+        assert_eq!(
+            classify_column_type("xml"),
+            ColumnInputKind::Text { max_len: None }
+        );
+    }
+
+    #[test]
+    fn validate_and_parse_cell_input_covers_all_types_and_bounds() {
+        // NULL when nullable
+        assert_eq!(
+            validate_and_parse_cell_input("NULL", "integer", true, "n", &CellValue::Int(1))
+                .unwrap(),
+            CellValue::Null
+        );
+
+        // Booleans: yes/no/1/0/true/false/t/f + invalid
+        for truthy in ["true", "t", "1", "yes", "YES"] {
+            assert_eq!(
+                validate_and_parse_cell_input(truthy, "boolean", false, "b", &CellValue::Null)
+                    .unwrap(),
+                CellValue::Bool(true)
+            );
+        }
+        for falsy in ["false", "f", "0", "no", "NO"] {
+            assert_eq!(
+                validate_and_parse_cell_input(falsy, "boolean", false, "b", &CellValue::Null)
+                    .unwrap(),
+                CellValue::Bool(false)
+            );
+        }
+        assert!(
+            validate_and_parse_cell_input("nope", "boolean", false, "b", &CellValue::Null).is_err()
+        );
+
+        // Integer overflow on i16 and i32
+        assert!(
+            validate_and_parse_cell_input("32768", "smallint", false, "s", &CellValue::Null)
+                .is_err()
+        );
+        assert!(
+            validate_and_parse_cell_input("-32769", "smallint", false, "s", &CellValue::Null)
+                .is_err()
+        );
+        assert_eq!(
+            validate_and_parse_cell_input("32767", "smallint", false, "s", &CellValue::Null)
+                .unwrap(),
+            CellValue::Int(32767)
+        );
+        assert!(
+            validate_and_parse_cell_input("2147483648", "int4", false, "i", &CellValue::Null)
+                .is_err()
+        );
+
+        // Float: invalid string, non-finite rejected, float vs Decimal preservation
+        assert!(
+            validate_and_parse_cell_input("xyz", "double", false, "f", &CellValue::Null).is_err()
+        );
+        assert!(
+            validate_and_parse_cell_input("NaN", "double", false, "f", &CellValue::Null).is_err()
+        );
+        assert!(
+            validate_and_parse_cell_input("inf", "double", false, "f", &CellValue::Null).is_err()
+        );
+        assert_eq!(
+            validate_and_parse_cell_input("3.5", "double", false, "f", &CellValue::Null).unwrap(),
+            CellValue::Float(3.5)
+        );
+        assert_eq!(
+            validate_and_parse_cell_input("12.30", "numeric(10,2)", false, "p", &CellValue::Null)
+                .unwrap(),
+            CellValue::Decimal(Arc::from("12.30"))
+        );
+        assert_eq!(
+            validate_and_parse_cell_input(
+                "12.30",
+                "float8",
+                false,
+                "p",
+                &CellValue::Decimal(Arc::from("1.00"))
+            )
+            .unwrap(),
+            CellValue::Decimal(Arc::from("12.30"))
+        );
+
+        // DateTime: all 7 formats + invalid
+        for dt in [
+            "2026-05-14T12:34:56Z",
+            "2026-05-14 12:34:56",
+            "2026-05-14 12:34:56.123456",
+            "2026-05-14T12:34:56",
+            "2026-05-14T12:34:56.789",
+            "2026-05-14 12:34",
+            "2026-05-14",
+        ] {
+            assert_eq!(
+                validate_and_parse_cell_input(dt, "timestamp", false, "ts", &CellValue::Null)
+                    .unwrap(),
+                CellValue::Timestamp(Arc::from(dt))
+            );
+        }
+        assert!(
+            validate_and_parse_cell_input("not-a-date", "timestamp", false, "ts", &CellValue::Null)
+                .is_err()
+        );
+
+        // Time: all 3 formats + invalid
+        for tm in ["08:30:00", "08:30:00.500", "08:30"] {
+            assert_eq!(
+                validate_and_parse_cell_input(tm, "time", false, "t", &CellValue::Null).unwrap(),
+                CellValue::Timestamp(Arc::from(tm))
+            );
+        }
+        assert!(
+            validate_and_parse_cell_input("25:99:00", "time", false, "t", &CellValue::Null)
+                .is_err()
+        );
+
+        // Json
+        assert_eq!(
+            validate_and_parse_cell_input("[1,2]", "jsonb", false, "j", &CellValue::Null).unwrap(),
+            CellValue::Json(Arc::from("[1,2]"))
+        );
+        assert!(
+            validate_and_parse_cell_input("{bad", "json", false, "j", &CellValue::Null).is_err()
+        );
+
+        // Uuid
+        let u = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(
+            validate_and_parse_cell_input(u, "uuid", false, "id", &CellValue::Null).unwrap(),
+            CellValue::Uuid(Arc::from(u))
+        );
+        assert!(
+            validate_and_parse_cell_input("not-a-uuid", "uuid", false, "id", &CellValue::Null)
+                .is_err()
+        );
+
+        // Multibyte UTF-8 max_len counts characters, not bytes
+        assert_eq!(
+            validate_and_parse_cell_input(
+                "日本語",
+                "varchar(3)",
+                false,
+                "label",
+                &CellValue::Text(Arc::from(""))
+            )
+            .unwrap(),
+            CellValue::Text(Arc::from("日本語"))
+        );
+        assert!(
+            validate_and_parse_cell_input(
+                "日本語!",
+                "varchar(3)",
+                false,
+                "label",
+                &CellValue::Text(Arc::from(""))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn calendar_month_grid_clamping_rollover_and_all_month_names() {
+        let expected = [
+            (1, "January", 31),
+            (2, "February", 28),
+            (3, "March", 31),
+            (4, "April", 30),
+            (5, "May", 31),
+            (6, "June", 30),
+            (7, "July", 31),
+            (8, "August", 31),
+            (9, "September", 30),
+            (10, "October", 31),
+            (11, "November", 30),
+            (12, "December", 31),
+        ];
+        for (m, expected_name, expected_days) in expected {
+            let (name, wd, days) = calendar_month_grid(2025, m);
+            assert_eq!(name, expected_name);
+            assert_eq!(days, expected_days);
+            assert!(wd < 7);
+        }
+
+        // Clamping 0 -> January, 13 -> December (also exercises Dec->Jan rollover)
+        assert_eq!(calendar_month_grid(2025, 0), calendar_month_grid(2025, 1));
+        assert_eq!(calendar_month_grid(2025, 13), calendar_month_grid(2025, 12));
+    }
+
+    #[test]
+    fn limited_select_and_build_table_query_across_dialects() {
+        assert_eq!(
+            limited_select("id, name", "\"users\"", 10, EngineKind::Oracle),
+            "SELECT id, name FROM \"users\" FETCH FIRST 10 ROWS ONLY;"
+        );
+        assert_eq!(
+            limited_select("*", "`items`", 25, EngineKind::MySql),
+            "SELECT * FROM `items` LIMIT 25;"
+        );
+
+        // Oracle offset = 0 vs offset > 0
+        assert_eq!(
+            build_table_query("HR", "EMP", EngineKind::Oracle, None, None, 20, 0),
+            "SELECT * FROM \"HR\".\"EMP\" FETCH FIRST 20 ROWS ONLY;"
+        );
+        assert_eq!(
+            build_table_query(
+                "HR",
+                "EMP",
+                EngineKind::Oracle,
+                Some("   "),
+                Some("  "),
+                20,
+                40
+            ),
+            "SELECT * FROM \"HR\".\"EMP\" OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY;"
+        );
+
+        // DuckDB main vs custom schema, SQLite, MySQL, whitespace clauses ignored
+        assert_eq!(
+            build_table_query("main", "logs", EngineKind::DuckDb, Some("  "), None, 10, 0),
+            "SELECT * FROM \"logs\" LIMIT 10;"
+        );
+        assert_eq!(
+            build_table_query(
+                "raw",
+                "logs",
+                EngineKind::DuckDb,
+                None,
+                Some("ts DESC"),
+                10,
+                5
+            ),
+            "SELECT * FROM \"raw\".\"logs\" ORDER BY ts DESC LIMIT 10 OFFSET 5;"
+        );
+        assert_eq!(
+            build_table_query("main", "notes", EngineKind::Sqlite, None, None, 15, 0),
+            "SELECT * FROM \"notes\" LIMIT 15;"
+        );
+        assert_eq!(
+            build_table_query(
+                "shop",
+                "orders",
+                EngineKind::MySql,
+                Some("total > 0"),
+                None,
+                50,
+                0
+            ),
+            "SELECT * FROM `shop`.`orders` WHERE total > 0 LIMIT 50;"
+        );
+    }
+
+    #[test]
+    fn changeset_lifecycle_noop_revert_delete_suppression_composite_pk_and_preview() {
+        let mut cs = ChangeSet::new("public", "items");
+        assert!(cs.is_empty());
+        assert_eq!(cs.pending_count(), 0);
+        assert_eq!(
+            cs.preview_script(EngineKind::Postgres),
+            "-- No pending changes"
+        );
+
+        let comp_pk = vec![
+            ("tenant_id".to_string(), CellValue::Int(7)),
+            ("sub_id".to_string(), CellValue::Null),
+        ];
+
+        // Normal edit then no-op edit removes it
+        cs.set_cell_edit(CellEdit {
+            row_ix: 0,
+            col_ix: 2,
+            column: "title".to_string(),
+            old_value: CellValue::Text(Arc::from("old")),
+            new_value: CellValue::Text(Arc::from("new")),
+            pk_values: comp_pk.clone(),
+        });
+        assert_eq!(cs.pending_count(), 1);
+        assert!(!cs.is_empty());
+        assert_eq!(
+            cs.dirty_cells_map().get(&(0, 2)),
+            Some(&CellValue::Text(Arc::from("new")))
+        );
+
+        cs.set_cell_edit(CellEdit {
+            row_ix: 0,
+            col_ix: 2,
+            column: "title".to_string(),
+            old_value: CellValue::Text(Arc::from("old")),
+            new_value: CellValue::Text(Arc::from("old")),
+            pk_values: comp_pk.clone(),
+        });
+        assert!(cs.is_empty());
+        assert!(!cs.revert_cell(0, 2));
+
+        // Add two edits on different rows, revert one
+        cs.set_cell_edit(CellEdit {
+            row_ix: 0,
+            col_ix: 2,
+            column: "title".to_string(),
+            old_value: CellValue::Text(Arc::from("old")),
+            new_value: CellValue::Text(Arc::from("updated")),
+            pk_values: comp_pk.clone(),
+        });
+        cs.set_cell_edit(CellEdit {
+            row_ix: 1,
+            col_ix: 2,
+            column: "title".to_string(),
+            old_value: CellValue::Text(Arc::from("x")),
+            new_value: CellValue::Text(Arc::from("y")),
+            pk_values: vec![("tenant_id".to_string(), CellValue::Int(8))],
+        });
+        assert!(cs.revert_cell(1, 2));
+        assert!(!cs.revert_cell(1, 2));
+
+        // Edit on row 2 will be suppressed when row 2 is marked deleted
+        cs.set_cell_edit(CellEdit {
+            row_ix: 2,
+            col_ix: 2,
+            column: "title".to_string(),
+            old_value: CellValue::Text(Arc::from("a")),
+            new_value: CellValue::Text(Arc::from("b")),
+            pk_values: vec![("tenant_id".to_string(), CellValue::Int(9))],
+        });
+        assert!(cs.toggle_delete_row(2, vec![("tenant_id".to_string(), CellValue::Int(9))]));
+        assert!(cs.deleted_rows_set().contains(&2));
+        // Untoggle then re-toggle
+        assert!(!cs.toggle_delete_row(2, vec![("tenant_id".to_string(), CellValue::Int(9))]));
+        assert!(!cs.deleted_rows_set().contains(&2));
+        assert!(cs.toggle_delete_row(2, vec![("tenant_id".to_string(), CellValue::Int(9))]));
+
+        // Empty inserted row is skipped in SQL generation
+        cs.add_insert_row(Vec::new());
+        cs.add_insert_row(vec![(
+            "title".to_string(),
+            CellValue::Text(Arc::from("fresh")),
+        )]);
+
+        let sql = cs.generate_sql(EngineKind::Postgres);
+        assert_eq!(sql.len(), 3);
+        assert_eq!(
+            sql[0],
+            "UPDATE \"public\".\"items\" SET \"title\" = 'updated' WHERE \"tenant_id\" = 7 AND \"sub_id\" IS NULL;"
+        );
+        assert_eq!(
+            sql[1],
+            "DELETE FROM \"public\".\"items\" WHERE \"tenant_id\" = 9;"
+        );
+        assert_eq!(
+            sql[2],
+            "INSERT INTO \"public\".\"items\" (\"title\") VALUES ('fresh');"
+        );
+
+        let script = cs.preview_script(EngineKind::Postgres);
+        assert!(script.starts_with("BEGIN;\n\n"));
+        assert!(script.contains(&sql[0]));
+        assert!(script.ends_with("\nCOMMIT;"));
+
+        cs.clear();
+        assert!(cs.is_empty());
+        assert_eq!(cs.pending_count(), 0);
+        assert!(cs.dirty_cells_map().is_empty());
+        assert!(cs.deleted_rows_set().is_empty());
+    }
 }

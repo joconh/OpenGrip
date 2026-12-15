@@ -1,0 +1,67 @@
+name: Live Driver Integration Tests
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly on Sundays at 04:00 UTC
+    - cron: "0 4 * * 0"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-drivers:
+    name: Live Database Drivers (Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Start database test containers
+        run: docker compose -f docker-compose.test.yml --profile mssql up -d --wait
+
+      - name: Run PostgreSQL, MySQL, and Redis live tests
+        env:
+          OPENGRIP_TEST_PG: postgres://opengrip:opengrip@127.0.0.1:15432/postgres
+          OPENGRIP_TEST_MYSQL: mysql://root:opengrip@127.0.0.1:13306/mysql
+          OPENGRIP_TEST_REDIS: redis://127.0.0.1:16379/15
+        run: |
+          cargo test -p opengrip-drivers --lib -- --ignored --test-threads=1 postgres_
+          cargo test -p opengrip-drivers --lib -- --ignored --test-threads=1 mysql_
+          cargo test -p opengrip-drivers --lib -- --ignored --test-threads=1 redis_read_only_connection_cannot_write
+          cargo test -p opengrip-drivers --lib -- --ignored --test-threads=1 redis_pipelined_schema_load_returns_typed_keys
+          cargo test -p opengrip-drivers --lib -- --ignored --test-threads=1 redis_scan_keys_follows_cursor_past_first_page
+          cargo test -p opengrip-drivers --lib -- --ignored --test-threads=1 redis_key_preview_pages_large_hashes_and_sets
+
+      - name: Run ClickHouse & libSQL live tests
+        env:
+          OPENGRIP_TEST_CLICKHOUSE: http://opengrip:opengrip@127.0.0.1:18123/default
+          OPENGRIP_TEST_LIBSQL: http://127.0.0.1:18080
+        run: cargo test -p opengrip-drivers --test http_engines_live -- --ignored --test-threads=1
+
+      - name: Run MongoDB live tests (standalone & replica set)
+        env:
+          OPENGRIP_TEST_MONGO: mongodb://opengrip:opengrip@127.0.0.1:27018/admin
+          OPENGRIP_TEST_MONGO_RS: mongodb://127.0.0.1:27019/opengrip?directConnection=true
+        run: cargo test -p opengrip-drivers --test mongodb_live -- --ignored --test-threads=1
+
+      - name: Run SQL Server (MSSQL) live tests
+        env:
+          OPENGRIP_TEST_MSSQL: mssql://sa:OpenGrip!Pass123@127.0.0.1:14330/master
+        run: cargo test -p opengrip-drivers --test mssql_live -- --ignored --test-threads=1
+
+      - name: Run bounded-memory streaming tests
+        env:
+          OPENGRIP_TEST_PG: postgres://opengrip:opengrip@127.0.0.1:15432/postgres
+          OPENGRIP_TEST_MYSQL: mysql://root:opengrip@127.0.0.1:13306/mysql
+          OPENGRIP_TEST_MSSQL: mssql://sa:OpenGrip!Pass123@127.0.0.1:14330/master
+        run: cargo test -p opengrip-drivers --test limited_query_memory -- --ignored --test-threads=1
+
+      - name: Tear down database containers
+        if: always()
+        run: docker compose -f docker-compose.test.yml --profile mssql down -v

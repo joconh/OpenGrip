@@ -19,7 +19,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -30,8 +33,8 @@ jobs:
       - name: Clippy (correctness and suspicious lints)
         run: cargo clippy --workspace --all-targets -- -D clippy::correctness -D clippy::suspicious
 
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Run workspace tests with coverage gate
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 55
 
       - name: Build release app binary
         run: cargo build --release -p opengrip-app
@@ -40,19 +43,39 @@ jobs:
         run: bash -n scripts/bundle-macos.sh
 
   linux-core:
-    name: Linux Core & Drivers Test
+    name: Linux Core, Storage, SQL & Drivers Coverage
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Test engine-agnostic crates
-        run: cargo test -p opengrip-core -p opengrip-sql -p opengrip-drivers
+      - name: Verify opengrip-drivers compiles and passes with --no-default-features
+        run: cargo test -p opengrip-drivers --no-default-features
+
+      - name: Enforce per-crate coverage thresholds
+        run: |
+          mkdir -p target/llvm-cov
+          cargo llvm-cov -p opengrip-core --summary-only --fail-under-lines 90
+          cargo llvm-cov -p opengrip-sql --summary-only --fail-under-lines 90
+          cargo llvm-cov -p opengrip-storage --summary-only --fail-under-lines 85
+          cargo llvm-cov -p opengrip-drivers --lib --summary-only --fail-under-lines 65
+          cargo llvm-cov -p opengrip-core -p opengrip-sql -p opengrip-storage -p opengrip-drivers --lib --lcov --output-path target/llvm-cov/lcov.info
+
+      - name: Upload LCOV coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-library-crates
+          path: target/llvm-cov/lcov.info
 
   linux-app:
     name: Linux App Check

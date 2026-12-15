@@ -100,7 +100,7 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
 pub fn parse_explain_result(sql: &str, engine: EngineKind, result: &QueryResult) -> QueryPlan {
     match engine {
         EngineKind::Postgres => parse_postgres_json_plan(sql, result),
-        EngineKind::Sqlite | EngineKind::LibSql => parse_sqlite_query_plan(sql, result),
+        EngineKind::Sqlite | EngineKind::LibSql => parse_sqlite_query_plan(sql, engine, result),
         _ => parse_generic_explain_plan(sql, engine, result),
     }
 }
@@ -193,7 +193,7 @@ fn parse_pg_plan_node(v: &serde_json::Value) -> PlanNode {
     }
 }
 
-fn parse_sqlite_query_plan(sql: &str, result: &QueryResult) -> QueryPlan {
+fn parse_sqlite_query_plan(sql: &str, engine: EngineKind, result: &QueryResult) -> QueryPlan {
     // SQLite EXPLAIN QUERY PLAN returns: id, parent, notused, detail
     let mut nodes_by_id: HashMap<i64, (i64, PlanNode)> = HashMap::new();
     let mut order: Vec<i64> = Vec::new();
@@ -277,7 +277,7 @@ fn parse_sqlite_query_plan(sql: &str, result: &QueryResult) -> QueryPlan {
     roots.reverse();
 
     QueryPlan {
-        engine: EngineKind::Sqlite,
+        engine,
         sql: sql.to_string(),
         total_time_ms: Some(result.elapsed_ms as f64),
         roots,
@@ -481,5 +481,296 @@ mod tests {
         slower.total_time_ms = Some(20.0);
         let cmp = compare_explain_plans(&slower, &faster);
         assert!(cmp.summary.contains("Faster by 80.0%"));
+    }
+
+    #[test]
+    fn build_explain_sql_covers_all_twelve_engines_and_idempotency() {
+        let cases = [
+            (
+                EngineKind::Postgres,
+                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1;",
+            ),
+            (EngineKind::Sqlite, "EXPLAIN QUERY PLAN SELECT 1;"),
+            (EngineKind::LibSql, "EXPLAIN QUERY PLAN SELECT 1;"),
+            (EngineKind::MySql, "EXPLAIN SELECT 1;"),
+            (EngineKind::DuckDb, "EXPLAIN SELECT 1;"),
+            (EngineKind::ClickHouse, "EXPLAIN SELECT 1"),
+            (EngineKind::Oracle, "EXPLAIN PLAN FOR SELECT 1"),
+            (EngineKind::MsSql, "SET SHOWPLAN_TEXT ON;\nSELECT 1;"),
+            (EngineKind::Snowflake, "EXPLAIN SELECT 1;"),
+            (EngineKind::BigQuery, "EXPLAIN SELECT 1;"),
+            (EngineKind::Redis, "SELECT 1"),
+            (EngineKind::MongoDb, "SELECT 1"),
+        ];
+        for (engine, expected) in cases {
+            assert_eq!(
+                build_explain_sql("  SELECT 1;  ", engine),
+                expected,
+                "{engine:?}"
+            );
+        }
+        // Already EXPLAIN is idempotent (case-insensitive) and trims trailing semicolons
+        assert_eq!(
+            build_explain_sql("  explain select * from t; ", EngineKind::Postgres),
+            "explain select * from t;"
+        );
+    }
+
+    #[test]
+    fn parses_postgres_json_edge_cases_and_malformed_fallbacks() {
+        // Row-drift >10x, >50ms slow node, Filter, Shared Read Blocks, missing Execution Time
+        let pg_json = r#"[{
+            "Plan": {
+                "Node Type": "Nested Loop",
+                "Actual Total Time": 62.5,
+                "Startup Cost": 0.1,
+                "Total Cost": 120.5,
+                "Plan Rows": 10,
+                "Actual Rows": 500,
+                "Shared Read Blocks": 44,
+                "Filter": "(active = true)",
+                "Plans": [
+                    {
+                        "Node Type": "Index Scan",
+                        "Relation Name": "users",
+                        "Index Name": "users_pkey",
+                        "Actual Total Time": 55.0,
+                        "Plan Rows": 1000,
+                        "Actual Rows": 5
+                    },
+                    {
+                        "Node Type": "Index Only Scan",
+                        "Actual Total Time": 1.2,
+                        "Plan Rows": 5,
+                        "Actual Rows": 5
+                    }
+                ]
+            }
+        }]"#;
+        let mk_res = |text: &str| QueryResult {
+            columns: vec![],
+            rows: vec![vec![CellValue::Text(Arc::from(text))]],
+            rows_affected: None,
+            elapsed_ms: 7,
+            truncated: false,
+            messages: Vec::new(),
+        };
+        let plan = parse_explain_result("SELECT 1", EngineKind::Postgres, &mk_res(pg_json));
+        assert_eq!(plan.engine, EngineKind::Postgres);
+        // Falls back to root Actual Total Time when Execution Time is absent
+        assert_eq!(plan.total_time_ms, Some(62.5));
+        assert_eq!(plan.node_count(), 3);
+        // Root (row_drift + >50ms) and first child (>50ms + reverse row_drift) are bottlenecks
+        assert_eq!(plan.bottleneck_count(), 2);
+        let root = &plan.roots[0];
+        assert_eq!(root.shared_read_blocks, Some(44));
+        assert_eq!(root.startup_cost, Some(0.1));
+        assert_eq!(root.total_cost, Some(120.5));
+        assert!(
+            root.detail
+                .as_deref()
+                .unwrap()
+                .contains("Filter: (active = true)")
+        );
+        assert!((root.max_time_ms() - 62.5).abs() < 1e-6);
+
+        // Malformed JSON falls back to generic explain plan
+        let bad = parse_explain_result("SELECT 1", EngineKind::Postgres, &mk_res("not json"));
+        assert_eq!(bad.engine, EngineKind::Postgres);
+        assert_eq!(bad.roots.len(), 1);
+        assert_eq!(bad.roots[0].node_type, "PostgreSQL Plan");
+
+        // Non-array JSON object also falls back to generic explain plan
+        let obj = parse_explain_result("SELECT 1", EngineKind::Postgres, &mk_res("{\"a\":1}"));
+        assert_eq!(obj.roots.len(), 1);
+        assert_eq!(obj.roots[0].node_type, "PostgreSQL Plan");
+    }
+
+    #[test]
+    fn parses_sqlite_and_libsql_nested_tree_variants_and_preserves_engine() {
+        let res = QueryResult {
+            columns: vec![],
+            rows: vec![
+                vec![
+                    CellValue::Int(2),
+                    CellValue::Int(0),
+                    CellValue::Int(0),
+                    CellValue::Text(Arc::from("CO-ROUTINE subq")),
+                ],
+                vec![
+                    CellValue::Int(5),
+                    CellValue::Int(2),
+                    CellValue::Int(0),
+                    CellValue::Text(Arc::from("SCAN users USING COVERING INDEX idx_u")),
+                ],
+                vec![
+                    CellValue::Int(7),
+                    CellValue::Int(5),
+                    CellValue::Int(0),
+                    CellValue::Text(Arc::from("USE TEMP B-TREE FOR ORDER BY")),
+                ],
+                vec![
+                    CellValue::Int(9),
+                    CellValue::Int(0),
+                    CellValue::Int(0),
+                    CellValue::Text(Arc::from("COMPOUND QUERY")),
+                ],
+                // Orphan node whose parent does not exist
+                vec![
+                    CellValue::Int(99),
+                    CellValue::Int(888),
+                    CellValue::Int(0),
+                    CellValue::Text(Arc::from("SCAN orphan")),
+                ],
+            ],
+            rows_affected: None,
+            elapsed_ms: 3,
+            truncated: false,
+            messages: Vec::new(),
+        };
+
+        // Regression test: LibSql must preserve EngineKind::LibSql instead of hardcoding Sqlite
+        let plan = parse_explain_result("SELECT ...", EngineKind::LibSql, &res);
+        assert_eq!(plan.engine, EngineKind::LibSql);
+        assert_eq!(plan.roots.len(), 2);
+        assert_eq!(plan.roots[0].node_type, "MATERIALIZE / CTE");
+        assert_eq!(plan.roots[0].children.len(), 1);
+        let child = &plan.roots[0].children[0];
+        assert_eq!(child.node_type, "SCAN (Full Table Scan)");
+        assert!(
+            !child.is_bottleneck,
+            "COVERING INDEX scan is not a bottleneck"
+        );
+        assert_eq!(child.children.len(), 1);
+        assert_eq!(child.children[0].node_type, "TEMP B-TREE (Sort / Group)");
+        assert_eq!(
+            child.children[0].relation, None,
+            "TEMP should be filtered out"
+        );
+        assert_eq!(plan.roots[1].node_type, "STEP");
+    }
+
+    #[test]
+    fn parses_generic_explain_plans_and_compares_all_summary_branches() {
+        let mk_generic = |engine: EngineKind, lines: &[&str]| {
+            let res = QueryResult {
+                columns: vec![],
+                rows: lines
+                    .iter()
+                    .map(|l| vec![CellValue::Text(Arc::from(*l))])
+                    .collect(),
+                rows_affected: None,
+                elapsed_ms: 4,
+                truncated: false,
+                messages: Vec::new(),
+            };
+            parse_explain_result("SELECT 1", engine, &res)
+        };
+
+        let my = mk_generic(
+            EngineKind::MySql,
+            &["1 | SIMPLE | users | ALL | NULL", "2 | eq_ref"],
+        );
+        assert_eq!(my.engine, EngineKind::MySql);
+        assert_eq!(my.bottleneck_count(), 1);
+
+        let duck = mk_generic(EngineKind::DuckDb, &["SEQ_SCAN users"]);
+        assert_eq!(duck.bottleneck_count(), 1);
+
+        let ora = mk_generic(EngineKind::Oracle, &["TABLE ACCESS FULL SCAN USERS"]);
+        assert_eq!(ora.bottleneck_count(), 1);
+
+        let ch = mk_generic(EngineKind::ClickHouse, &["Expression (Projection)"]);
+        assert_eq!(ch.bottleneck_count(), 0);
+
+        let ms = mk_generic(EngineKind::MsSql, &["|--Clustered Index Seek"]);
+        assert_eq!(ms.bottleneck_count(), 0);
+
+        // reference_time_ms fallback to max_time_ms and 0.001 floor
+        let mut plan_no_total = QueryPlan {
+            engine: EngineKind::Postgres,
+            sql: "SELECT 1".into(),
+            total_time_ms: None,
+            roots: vec![PlanNode {
+                node_type: "Root".into(),
+                relation: None,
+                actual_time_ms: Some(2.0),
+                startup_cost: None,
+                total_cost: None,
+                plan_rows: None,
+                actual_rows: None,
+                shared_hit_blocks: None,
+                shared_read_blocks: None,
+                detail: None,
+                is_bottleneck: false,
+                children: vec![PlanNode {
+                    node_type: "Child".into(),
+                    relation: None,
+                    actual_time_ms: Some(9.5),
+                    startup_cost: None,
+                    total_cost: None,
+                    plan_rows: None,
+                    actual_rows: None,
+                    shared_hit_blocks: None,
+                    shared_read_blocks: None,
+                    detail: None,
+                    is_bottleneck: false,
+                    children: vec![],
+                }],
+            }],
+            raw_text: String::new(),
+        };
+        assert!((plan_no_total.reference_time_ms() - 9.5).abs() < 1e-6);
+
+        let empty_plan = QueryPlan {
+            engine: EngineKind::Postgres,
+            sql: String::new(),
+            total_time_ms: None,
+            roots: vec![],
+            raw_text: String::new(),
+        };
+        assert!((empty_plan.reference_time_ms() - 0.001).abs() < 1e-6);
+
+        // compare_explain_plans: all 4 branches (faster, slower, similar, 0.0 / None)
+        let mut a = plan_no_total.clone();
+        let mut b = plan_no_total.clone();
+
+        // Slower (> +1%)
+        a.total_time_ms = Some(10.0);
+        b.total_time_ms = Some(15.0);
+        assert!(
+            compare_explain_plans(&a, &b)
+                .summary
+                .contains("Slower by 50.0%")
+        );
+
+        // Faster (< -1%)
+        assert!(
+            compare_explain_plans(&b, &a)
+                .summary
+                .contains("Faster by 33.3%")
+        );
+
+        // Similar (within ±1%)
+        a.total_time_ms = Some(100.0);
+        b.total_time_ms = Some(100.5);
+        assert!(
+            compare_explain_plans(&a, &b)
+                .summary
+                .contains("Similar timing")
+        );
+
+        // Zero baseline (pct is None -> Similar timing branch)
+        a.total_time_ms = Some(0.0);
+        b.total_time_ms = Some(5.0);
+        let zero_cmp = compare_explain_plans(&a, &b);
+        assert_eq!(zero_cmp.time_delta_pct, None);
+        assert!(zero_cmp.summary.contains("Similar timing"));
+
+        // Missing timing -> Nodes fallback branch
+        plan_no_total.total_time_ms = None;
+        let none_cmp = compare_explain_plans(&plan_no_total, &empty_plan);
+        assert_eq!(none_cmp.time_delta_ms, None);
+        assert!(none_cmp.summary.starts_with("Nodes: 2 → 0"));
     }
 }

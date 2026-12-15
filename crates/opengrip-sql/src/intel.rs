@@ -3488,4 +3488,824 @@ $$;
         );
         assert!(ops.items.iter().any(|i| i.label == "$gte"));
     }
+
+    fn rich_schemas() -> Vec<SchemaInfo> {
+        use opengrip_core::{IndexInfo, RoutineInfo, SequenceInfo};
+
+        let mut wide_cols = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: "BIGSERIAL".into(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: Some("nextval('users_id_seq')".into()),
+                comment: Some("Primary identifier".into()),
+            },
+            ColumnInfo {
+                name: "active".into(),
+                data_type: "BOOLEAN".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: Some("true".into()),
+                comment: None,
+            },
+            ColumnInfo {
+                name: "email".into(),
+                data_type: "VARCHAR(255)".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                comment: Some("User email address".into()),
+            },
+            ColumnInfo {
+                name: "meta".into(),
+                data_type: "JSONB".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+            },
+            ColumnInfo {
+                name: "raw_blob".into(),
+                data_type: "BYTEA".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+            },
+        ];
+        for i in 0..10 {
+            wide_cols.push(ColumnInfo {
+                name: format!("extra_{i}"),
+                data_type: "TEXT".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+            });
+        }
+
+        vec![
+            SchemaInfo {
+                name: "public".into(),
+                tables: vec![
+                    TableInfo {
+                        schema: "public".into(),
+                        name: "users".into(),
+                        kind: TableKind::Table,
+                        columns: wide_cols,
+                        foreign_keys: vec![],
+                        indexes: vec![
+                            IndexInfo {
+                                name: "idx_users_email".into(),
+                                columns: vec!["email".into()],
+                                is_unique: true,
+                                is_primary: false,
+                            },
+                            IndexInfo {
+                                name: "idx_users_email_active".into(),
+                                columns: vec!["email".into(), "active".into()],
+                                is_unique: false,
+                                is_primary: false,
+                            },
+                        ],
+                        triggers: vec![],
+                        row_estimate: Some(1500),
+                        comment: Some("Application user accounts".into()),
+                    },
+                    TableInfo {
+                        schema: "public".into(),
+                        name: "active_users_v".into(),
+                        kind: TableKind::View,
+                        columns: vec![ColumnInfo {
+                            name: "id".into(),
+                            data_type: "BIGINT".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        }],
+                        foreign_keys: vec![],
+                        indexes: vec![],
+                        triggers: vec![],
+                        row_estimate: None,
+                        comment: None,
+                    },
+                ]
+                .into(),
+                routines: vec![RoutineInfo {
+                    name: "calc_total".into(),
+                    kind: "FUNCTION".into(),
+                    return_type: Some("NUMERIC".into()),
+                    arguments: "user_id bigint".into(),
+                }]
+                .into(),
+                sequences: vec![SequenceInfo {
+                    name: "users_id_seq".into(),
+                }]
+                .into(),
+            },
+            SchemaInfo {
+                name: "billing".into(),
+                tables: vec![TableInfo {
+                    schema: "billing".into(),
+                    name: "invoices".into(),
+                    kind: TableKind::Table,
+                    columns: vec![
+                        ColumnInfo {
+                            name: "id".into(),
+                            data_type: "INTEGER".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        },
+                        ColumnInfo {
+                            name: "user_id".into(),
+                            data_type: "BIGINT".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    foreign_keys: vec![ForeignKeyInfo {
+                        column: "user_id".into(),
+                        target_schema: "public".into(),
+                        target_table: "users".into(),
+                        target_column: "id".into(),
+                    }],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: Some(42),
+                    comment: None,
+                }]
+                .into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn resolves_all_definition_targets_and_none_cases() {
+        let schemas = rich_schemas();
+
+        // 1. alias.col -> Column
+        let sql = "SELECT u.email FROM public.users u;";
+        assert_eq!(
+            resolve_definition_at_offset(sql, sql.find("email").unwrap() + 2, &schemas),
+            Some(DefinitionTarget::Column {
+                schema: "public".into(),
+                table: "users".into(),
+                column: "email".into(),
+            })
+        );
+
+        // 2. schema.table -> Table
+        assert_eq!(
+            resolve_definition_at_offset(sql, sql.find("users").unwrap() + 2, &schemas),
+            Some(DefinitionTarget::Table {
+                schema: "public".into(),
+                name: "users".into(),
+            })
+        );
+
+        // 3. schema.routine -> Routine
+        let rsql = "SELECT public.calc_total(1);";
+        assert_eq!(
+            resolve_definition_at_offset(rsql, rsql.find("calc_total").unwrap() + 2, &schemas),
+            Some(DefinitionTarget::Routine {
+                schema: "public".into(),
+                name: "calc_total".into(),
+            })
+        );
+
+        // 4. bound alias -> Table
+        let alias_pos = sql.rfind('u').unwrap();
+        assert_eq!(
+            resolve_definition_at_offset(sql, alias_pos, &schemas),
+            Some(DefinitionTarget::Table {
+                schema: "public".into(),
+                name: "users".into(),
+            })
+        );
+
+        // 5. direct table -> Table
+        let dsql = "SELECT * FROM invoices;";
+        assert_eq!(
+            resolve_definition_at_offset(dsql, dsql.find("invoices").unwrap() + 1, &schemas),
+            Some(DefinitionTarget::Table {
+                schema: "billing".into(),
+                name: "invoices".into(),
+            })
+        );
+
+        // 6. unqualified column in bound table -> Column
+        let csql = "SELECT email FROM users;";
+        assert_eq!(
+            resolve_definition_at_offset(csql, csql.find("email").unwrap() + 1, &schemas),
+            Some(DefinitionTarget::Column {
+                schema: "public".into(),
+                table: "users".into(),
+                column: "email".into(),
+            })
+        );
+
+        // 7. unqualified routine -> Routine
+        let ursql = "SELECT calc_total(1);";
+        assert_eq!(
+            resolve_definition_at_offset(ursql, ursql.find("calc_total").unwrap() + 1, &schemas),
+            Some(DefinitionTarget::Routine {
+                schema: "public".into(),
+                name: "calc_total".into(),
+            })
+        );
+
+        // 8. unqualified sequence -> Sequence
+        let ssql = "SELECT nextval(users_id_seq);";
+        assert_eq!(
+            resolve_definition_at_offset(ssql, ssql.find("users_id_seq").unwrap() + 2, &schemas),
+            Some(DefinitionTarget::Sequence {
+                schema: "public".into(),
+                name: "users_id_seq".into(),
+            })
+        );
+
+        // 9. None cases
+        assert_eq!(resolve_definition_at_offset("", 0, &schemas), None);
+        assert_eq!(resolve_definition_at_offset(sql, 0, &[]), None);
+        assert_eq!(resolve_definition_at_offset("   ", 1, &schemas), None);
+        assert_eq!(
+            resolve_definition_at_offset("SELECT unknown_sym;", 10, &schemas),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_usages_across_sources_skipping_comments_and_strings() {
+        let sources = vec![
+            (
+                "console1.sql".into(),
+                "-- users in comment\nSELECT * FROM users;\nSELECT 'users', \"Users\" /* users */ FROM billing.invoices;".into(),
+            ),
+            (
+                "report.sql".into(),
+                "UPDATE USERS SET active = true;".into(),
+            ),
+        ];
+
+        assert!(find_usages_in_sources("   ", &sources).is_empty());
+
+        let usages = find_usages_in_sources("users", &sources);
+        assert_eq!(usages.len(), 3);
+        assert_eq!(usages[0].source_name, "console1.sql");
+        assert_eq!(usages[0].line, 2);
+        assert_eq!(usages[1].source_name, "console1.sql");
+        assert_eq!(usages[1].line, 3);
+        assert_eq!(usages[2].source_name, "report.sql");
+        assert_eq!(usages[2].line, 1);
+    }
+
+    #[test]
+    fn completes_all_clauses_live_templates_dot_schemas_and_engine_dialects() {
+        let schemas = rich_schemas();
+        let labels = |sql: &str, eng: EngineKind| -> Vec<String> {
+            complete_sql(sql, sql.len(), &schemas, eng)
+                .items
+                .into_iter()
+                .map(|i| i.label)
+                .collect()
+        };
+
+        // Start + live templates
+        let tpl = labels("sel", EngineKind::Postgres);
+        assert!(tpl.iter().any(|l| l.starts_with("sel  →")));
+        assert!(tpl.iter().any(|l| l.starts_with("selc  →")));
+        assert!(tpl.iter().any(|l| l.starts_with("selw  →")));
+
+        // Select: after SELECT -> DISTINCT/ALL; after AS -> empty; no FROM with prefix -> columns + CASE
+        let after_sel = labels("SELECT ", EngineKind::Postgres);
+        assert!(after_sel.iter().any(|l| l == "DISTINCT"));
+        assert!(labels("SELECT id AS ", EngineKind::Postgres).is_empty());
+        let no_from_pref = labels("SELECT em", EngineKind::Postgres);
+        assert!(no_from_pref.iter().any(|l| l == "email"));
+        let case_pref = labels("SELECT ca", EngineKind::Postgres);
+        assert!(case_pref.iter().any(|l| l == "CASE"));
+
+        // Returning clause
+        let ret = labels(
+            "DELETE FROM users WHERE id = 1 RETURNING ",
+            EngineKind::Postgres,
+        );
+        assert!(ret.iter().any(|l| l == "email"));
+        let ret_after = labels(
+            "DELETE FROM users WHERE id = 1 RETURNING id ",
+            EngineKind::Postgres,
+        );
+        assert!(!ret_after.iter().any(|l| l == "FROM"));
+
+        // From + comma + multi-schema + CTE
+        let from_cte = labels(
+            "WITH active AS (SELECT 1) SELECT * FROM ",
+            EngineKind::Postgres,
+        );
+        assert!(from_cte.iter().any(|l| l == "active"));
+        assert!(from_cte.iter().any(|l| l == "public"));
+        assert!(from_cte.iter().any(|l| l == "billing"));
+        let from_comma = labels("SELECT * FROM users, ", EngineKind::Postgres);
+        assert!(from_comma.iter().any(|l| l == "invoices"));
+
+        // Join (before ON -> FK snippet with ON; after ON -> FK snippet without ON)
+        let join_before_on = labels(
+            "SELECT * FROM billing.invoices i JOIN public.users u ",
+            EngineKind::Postgres,
+        );
+        assert!(
+            join_before_on
+                .iter()
+                .any(|l| l.contains("ON u.id = i.user_id"))
+        );
+        let join_after_on = labels(
+            "SELECT * FROM billing.invoices i JOIN public.users u ON ",
+            EngineKind::Postgres,
+        );
+        assert!(join_after_on.iter().any(|l| l == "u.id = i.user_id"));
+        let on_operand = labels(
+            "SELECT * FROM billing.invoices i JOIN public.users u ON u.id = i.user_id ",
+            EngineKind::Postgres,
+        );
+        assert!(on_operand.iter().any(|l| l == "WHERE"));
+
+        // Where: IS -> NULL/NOT NULL; NOT -> IN/LIKE/BETWEEN/EXISTS; prefix CASE
+        let is_kw = labels("SELECT * FROM users WHERE email IS ", EngineKind::Postgres);
+        assert!(is_kw.iter().any(|l| l == "NOT NULL"));
+        let not_kw = labels("SELECT * FROM users WHERE email NOT ", EngineKind::Postgres);
+        assert!(not_kw.iter().any(|l| l == "IN"));
+        let where_pref = labels("SELECT * FROM users WHERE ex", EngineKind::Postgres);
+        assert!(where_pref.iter().any(|l| l == "EXISTS"));
+
+        // GroupBy & Having
+        assert!(
+            labels("SELECT id FROM users GROUP ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "BY")
+        );
+        assert!(
+            labels("SELECT id FROM users GROUP BY ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "email")
+        );
+        assert!(
+            labels("SELECT id FROM users GROUP BY id ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "HAVING")
+        );
+        assert!(
+            labels(
+                "SELECT id FROM users GROUP BY id HAVING COUNT(*) > 1 ",
+                EngineKind::Postgres
+            )
+            .iter()
+            .any(|l| l == "ORDER BY")
+        );
+
+        // OrderBy (MySQL excludes NULLS FIRST/LAST; after ASC no ASC/DESC)
+        assert!(
+            labels("SELECT id FROM users ORDER ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "BY")
+        );
+        assert!(
+            labels("SELECT id FROM users ORDER BY ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "email")
+        );
+        let pg_ord = labels("SELECT id FROM users ORDER BY id ", EngineKind::Postgres);
+        assert!(pg_ord.iter().any(|l| l == "NULLS FIRST"));
+        assert!(pg_ord.iter().any(|l| l == "DESC"));
+        let pg_ord_asc = labels(
+            "SELECT id FROM users ORDER BY id ASC ",
+            EngineKind::Postgres,
+        );
+        assert!(!pg_ord_asc.iter().any(|l| l == "DESC"));
+        let my_ord = labels("SELECT id FROM users ORDER BY id ", EngineKind::MySql);
+        assert!(!my_ord.iter().any(|l| l == "NULLS FIRST"));
+
+        // Limit (Postgres has OFFSET; Oracle excludes OFFSET)
+        assert!(
+            labels("SELECT * FROM users LIMIT 10 ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "OFFSET")
+        );
+        assert!(labels("SELECT * FROM users LIMIT 10 ", EngineKind::Oracle).is_empty());
+
+        // Update / Set / Delete / Values
+        assert!(
+            labels("UPDATE ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "users")
+        );
+        assert!(
+            labels("UPDATE users ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "SET")
+        );
+        assert!(
+            labels("UPDATE users SET ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "email")
+        );
+        assert!(
+            labels("UPDATE users SET active = true ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "WHERE")
+        );
+        assert!(
+            labels("DELETE ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "FROM")
+        );
+        assert!(
+            labels("INSERT INTO users (id) VALUES (", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "NOW()")
+        );
+
+        // Paren / CAST
+        assert!(
+            labels("SELECT (d", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "DISTINCT")
+        );
+        assert!(
+            labels("SELECT (se", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "SELECT")
+        );
+        assert!(
+            labels("SELECT CAST(id ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "AS")
+        );
+
+        // With & Other (ALTER/DROP/TRUNCATE TABLE)
+        assert!(
+            labels("WITH ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "RECURSIVE")
+        );
+        assert!(
+            labels("WITH c AS (SELECT 1) ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "SELECT")
+        );
+        assert!(
+            labels("DROP TABLE ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "users")
+        );
+        assert!(
+            labels("ALTER TABLE ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "users")
+        );
+        assert!(
+            labels("TRUNCATE TABLE ", EngineKind::Postgres)
+                .iter()
+                .any(|l| l == "users")
+        );
+
+        // Dot completion for schema. including INSERT INTO public. (also exercises all placeholder types)
+        let dot_insert = complete_sql("INSERT INTO public.", 19, &schemas, EngineKind::Postgres);
+        assert!(dot_insert.items.iter().any(|i| {
+            i.kind == CompletionKind::InsertSnippet
+                && i.insert_text.contains("VALUES (0, false, '', NULL, ''")
+        }));
+        assert!(
+            dot_insert
+                .items
+                .iter()
+                .any(|i| i.kind == CompletionKind::View && i.label == "active_users_v")
+        );
+        // Qualified schema.table in INSERT INTO public.users (id)
+        let ins_closed = complete_sql(
+            "INSERT INTO public.users (id) ",
+            30,
+            &schemas,
+            EngineKind::Postgres,
+        );
+        assert!(
+            !ins_closed
+                .items
+                .iter()
+                .any(|i| i.kind == CompletionKind::InsertSnippet)
+        );
+
+        // Engine-specific functions & starters across DuckDB, ClickHouse, MsSql, Snowflake, BigQuery, MySql, LibSql
+        assert!(
+            labels("SELECT l", EngineKind::DuckDb)
+                .iter()
+                .any(|l| l == "LIST()")
+        );
+        assert!(
+            labels("", EngineKind::DuckDb)
+                .iter()
+                .any(|l| l == "EXPLAIN ANALYZE")
+        );
+        assert!(
+            labels("SELECT to", EngineKind::ClickHouse)
+                .iter()
+                .any(|l| l == "toDate()")
+        );
+        assert!(
+            labels("", EngineKind::ClickHouse)
+                .iter()
+                .any(|l| l == "EXPLAIN")
+        );
+        assert!(
+            labels("SELECT get", EngineKind::MsSql)
+                .iter()
+                .any(|l| l == "GETDATE()")
+        );
+        assert!(labels("", EngineKind::MsSql).iter().any(|l| l == "EXEC"));
+        assert!(
+            labels("SELECT par", EngineKind::Snowflake)
+                .iter()
+                .any(|l| l == "PARSE_JSON()")
+        );
+        assert!(
+            labels("SELECT safe", EngineKind::BigQuery)
+                .iter()
+                .any(|l| l == "SAFE_DIVIDE()")
+        );
+        assert!(
+            labels("SELECT cur", EngineKind::MySql)
+                .iter()
+                .any(|l| l == "CURDATE()")
+        );
+        assert!(
+            labels("SELECT strf", EngineKind::LibSql)
+                .iter()
+                .any(|l| l == "STRFTIME()")
+        );
+    }
+
+    #[test]
+    fn hover_covers_table_truncation_comments_indexes_schema_alias_and_none() {
+        let schemas = rich_schemas();
+
+        // Table hover with comment, row_estimate, and >12 column truncation
+        let sql_tbl = "SELECT * FROM public.users u;";
+        let h_schema_tbl =
+            hover_sql(sql_tbl, sql_tbl.find("users").unwrap() + 1, &schemas).unwrap();
+        assert!(h_schema_tbl.markdown.contains("Application user accounts"));
+        assert!(h_schema_tbl.markdown.contains("~1500 rows"));
+        assert!(h_schema_tbl.markdown.contains("…and 3 more columns"));
+
+        // Alias hover
+        let h_alias = hover_sql(sql_tbl, sql_tbl.rfind('u').unwrap(), &schemas).unwrap();
+        assert!(h_alias.markdown.contains("public.users"));
+
+        // Direct table hover
+        let h_direct = hover_sql("SELECT * FROM invoices;", 15, &schemas).unwrap();
+        assert!(h_direct.markdown.contains("billing.invoices"));
+
+        // Column hover with default, comment, unique & non-unique indexes
+        let sql_col = "SELECT email, id FROM users;";
+        let h_email = hover_sql(sql_col, sql_col.find("email").unwrap() + 1, &schemas).unwrap();
+        assert!(h_email.markdown.contains("User email address"));
+        assert!(h_email.markdown.contains("`idx_users_email` (unique)"));
+        assert!(h_email.markdown.contains("`idx_users_email_active`"));
+
+        let h_id = hover_sql(sql_col, sql_col.find("id").unwrap(), &schemas).unwrap();
+        assert!(h_id.markdown.contains("PRIMARY KEY"));
+        assert!(h_id.markdown.contains("DEFAULT `nextval('users_id_seq')`"));
+
+        // None cases
+        assert_eq!(hover_sql("", 0, &schemas), None);
+        assert_eq!(hover_sql("SELECT 1", 0, &[]), None);
+        assert_eq!(hover_sql("   ", 1, &schemas), None);
+        assert_eq!(hover_sql("SELECT nope;", 8, &schemas), None);
+    }
+
+    #[test]
+    fn diagnoses_safety_warnings_multiline_offsets_oracle_and_postgres_procedural_and_exemptions() {
+        let schemas = rich_schemas();
+
+        // Redis / MongoDB skipped
+        assert!(diagnose_sql("GET user:1", EngineKind::Redis, &schemas).is_empty());
+        assert!(diagnose_sql("db.orders.find({})", EngineKind::MongoDb, &schemas).is_empty());
+
+        // Safety warnings -> DiagSeverity::Warning
+        let warns = diagnose_sql("DELETE FROM users;", EngineKind::Postgres, &schemas);
+        assert!(
+            warns
+                .iter()
+                .any(|d| d.severity == DiagSeverity::Warning && d.message.contains("WHERE"))
+        );
+
+        // Multi-statement line/col offset accuracy
+        let multi = "SELECT 1;\n\nSELECT FROM;";
+        let diags = diagnose_sql(multi, EngineKind::Postgres, &schemas);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, DiagSeverity::Error);
+        assert_eq!(diags[0].start_line, 2);
+
+        // Oracle PL/SQL exemptions
+        for ora_sql in [
+            "DECLARE x NUMBER := 1; BEGIN NULL; END;",
+            "BEGIN DBMS_OUTPUT.PUT_LINE('hi'); END;",
+            "CREATE OR REPLACE PACKAGE pkg AS PROCEDURE p; END;",
+            "CREATE OR REPLACE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;",
+            "CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END;",
+            "CREATE OR REPLACE TRIGGER tr BEFORE INSERT ON users BEGIN NULL; END;",
+        ] {
+            let d = diagnose_sql(ora_sql, EngineKind::Oracle, &schemas);
+            assert!(
+                d.is_empty(),
+                "expected no Oracle diag for {ora_sql}, got {d:?}"
+            );
+        }
+
+        // Postgres procedural & admin exemptions + unclosed dollar tag in CREATE FUNCTION
+        for pg_ok in [
+            "LISTEN events;",
+            "NOTIFY events, 'payload';",
+            "REFRESH MATERIALIZED VIEW active_users_v;",
+            "/* block */ CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;",
+            "ALTER POLICY p ON users USING (true);",
+        ] {
+            let d = diagnose_sql(pg_ok, EngineKind::Postgres, &schemas);
+            assert!(d.is_empty(), "expected no PG diag for {pg_ok}, got {d:?}");
+        }
+        let unclosed_fn = "CREATE FUNCTION f() RETURNS int AS $body$ BEGIN RETURN 1; END;";
+        let d_unclosed = diagnose_sql(unclosed_fn, EngineKind::Postgres, &schemas);
+        assert_eq!(d_unclosed.len(), 1);
+        assert_eq!(d_unclosed[0].severity, DiagSeverity::Error);
+        assert!(d_unclosed[0].message.contains("$body$"));
+
+        // CTE and system schema/catalog exemptions (pg_*, information_schema.*, sqlite_*)
+        let exempt_sql = "WITH my_cte AS (SELECT 1) SELECT * FROM my_cte JOIN pg_class ON true JOIN information_schema.tables ON true JOIN sqlite_master ON true;";
+        let d_exempt = diagnose_sql(exempt_sql, EngineKind::Postgres, &schemas);
+        assert!(d_exempt.is_empty(), "unexpected diags: {d_exempt:?}");
+    }
+
+    #[test]
+    fn fold_regions_case_end_nested_parens_and_multi_cte_columns() {
+        let sql = "\
+WITH c1 AS (
+    SELECT id,
+           CASE
+               WHEN active THEN 1
+               ELSE 0
+           END AS flag
+    FROM users
+),
+c2 AS (
+    SELECT *, COUNT(id) AS total_cnt, email
+    FROM users
+)
+SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
+
+        let folds = detect_sql_fold_regions(sql);
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.label == "CASE ... END" && f.start_line == 3 && f.end_line == 6)
+        );
+        assert!(folds.iter().any(|f| f.start_line == 1 && f.end_line == 8));
+        assert!(folds.iter().any(|f| f.start_line == 9 && f.end_line == 12));
+
+        let ctes = extract_cte_columns(sql);
+        assert_eq!(
+            ctes.get("c1").map(Vec::as_slice),
+            Some(&["id".to_string(), "flag".to_string()][..])
+        );
+        assert_eq!(
+            ctes.get("c2").map(Vec::as_slice),
+            Some(&["total_cnt".to_string(), "email".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn completes_redis_and_mongodb_edge_cases() {
+        let redis_schemas = vec![SchemaInfo {
+            name: "db0".into(),
+            tables: vec![
+                TableInfo {
+                    schema: "db0".into(),
+                    name: "my spaced key".into(),
+                    kind: TableKind::Table,
+                    columns: vec![],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                },
+                TableInfo {
+                    schema: "db0".into(),
+                    name: "user:42".into(),
+                    kind: TableKind::Table,
+                    columns: vec![ColumnInfo {
+                        name: "email".into(),
+                        data_type: "FIELD".into(),
+                        nullable: true,
+                        is_primary_key: false,
+                        default_value: None,
+                        comment: None,
+                    }],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: Some(1),
+                    comment: Some("HASH".into()),
+                },
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        // Space-quoted Redis key
+        let spaced = complete_sql("GET my", 6, &redis_schemas, EngineKind::Redis);
+        assert!(
+            spaced
+                .items
+                .iter()
+                .any(|i| i.insert_text == "\"my spaced key\"")
+        );
+
+        // HGET with quoted key
+        let quoted = complete_sql("HGET \"user:42\" ", 15, &redis_schemas, EngineKind::Redis);
+        assert!(quoted.items.iter().any(|i| i.label == "email"));
+
+        // Unknown key & non-hash command
+        assert!(
+            complete_sql("HGET ghost:99 ", 14, &redis_schemas, EngineKind::Redis)
+                .items
+                .is_empty()
+        );
+        assert!(
+            complete_sql("GET user:42 ", 12, &redis_schemas, EngineKind::Redis)
+                .items
+                .is_empty()
+        );
+
+        // MongoDB edge cases: top-level `show dbs`, collection without row_estimate, cursor outside `(`
+        let mongo_schemas = vec![SchemaInfo {
+            name: "app".into(),
+            tables: vec![TableInfo {
+                schema: "app".into(),
+                name: "logs".into(),
+                kind: TableKind::Table,
+                columns: vec![ColumnInfo {
+                    name: "msg".into(),
+                    data_type: "String".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                }],
+                foreign_keys: vec![],
+                indexes: vec![],
+                triggers: vec![],
+                row_estimate: None,
+                comment: None,
+            }]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        let top = complete_sql("show", 4, &mongo_schemas, EngineKind::MongoDb);
+        assert!(top.items.iter().any(|i| i.label == "show dbs"));
+        assert!(top.items.iter().any(|i| i.label == "show collections"));
+
+        let no_count = complete_sql("db.", 3, &mongo_schemas, EngineKind::MongoDb);
+        assert!(
+            no_count
+                .items
+                .iter()
+                .any(|i| i.label == "logs" && i.detail == "Collection · 1 fields")
+        );
+
+        // Cursor outside '(' does not suggest BSON fields, suggests top-level/snippets
+        let outside = complete_sql("db.logs.find", 12, &mongo_schemas, EngineKind::MongoDb);
+        assert!(
+            !outside
+                .items
+                .iter()
+                .any(|i| i.kind == CompletionKind::Column)
+        );
+
+        let empty_mongo = complete_sql("", 0, &mongo_schemas, EngineKind::MongoDb);
+        assert!(
+            empty_mongo
+                .items
+                .iter()
+                .any(|i| i.label == "db.logs.find({})")
+        );
+    }
 }

@@ -73,36 +73,77 @@ pub fn rename_sql_identifier(sql: &str, old_ident: &str, new_ident: &str) -> Str
     let mut in_single = false;
     let mut in_double = false;
     let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
+        let ch = sql[i..].chars().next().unwrap();
         if in_line_comment {
-            out.push(b as char);
+            out.push(ch);
             if b == b'\n' {
                 in_line_comment = false;
             }
-            i += 1;
+            i += ch.len_utf8();
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                out.push_str("/*");
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                out.push_str("*/");
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if in_single {
-            out.push(b as char);
             if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push_str("''");
+                    i += 2;
+                    continue;
+                }
                 in_single = false;
+                out.push('\'');
+                i += 1;
+                continue;
             }
-            i += 1;
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if in_double {
-            out.push(b as char);
             if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push_str("\"\"");
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
+                out.push('"');
+                i += 1;
+                continue;
             }
-            i += 1;
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             in_line_comment = true;
             out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            out.push_str("/*");
             i += 2;
             continue;
         }
@@ -118,10 +159,16 @@ pub fn rename_sql_identifier(sql: &str, old_ident: &str, new_ident: &str) -> Str
             i += 1;
             continue;
         }
-        if b.is_ascii_alphanumeric() || b == b'_' {
+        if ch.is_alphanumeric() || ch == '_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next_ch = sql[i..].chars().next().unwrap();
+                if next_ch.is_alphanumeric() || next_ch == '_' {
+                    i += next_ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             let word = &sql[start..i];
             if word.eq_ignore_ascii_case(old) {
@@ -131,8 +178,8 @@ pub fn rename_sql_identifier(sql: &str, old_ident: &str, new_ident: &str) -> Str
             }
             continue;
         }
-        out.push(b as char);
-        i += 1;
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
     out
@@ -332,6 +379,84 @@ mod tests {
         }]
     }
 
+    fn multi_table_schemas() -> Vec<SchemaInfo> {
+        vec![SchemaInfo {
+            name: "public".to_string(),
+            tables: vec![
+                TableInfo {
+                    schema: "public".to_string(),
+                    name: "users".to_string(),
+                    kind: TableKind::Table,
+                    columns: vec![
+                        ColumnInfo {
+                            name: "id".into(),
+                            data_type: "INTEGER".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        },
+                        ColumnInfo {
+                            name: "email".into(),
+                            data_type: "TEXT".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                },
+                TableInfo {
+                    schema: "public".to_string(),
+                    name: "orders".to_string(),
+                    kind: TableKind::Table,
+                    columns: vec![
+                        ColumnInfo {
+                            name: "order_id".into(),
+                            data_type: "INTEGER".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        },
+                        ColumnInfo {
+                            name: "total".into(),
+                            data_type: "NUMERIC".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                },
+                TableInfo {
+                    schema: "public".to_string(),
+                    name: "empty_tbl".to_string(),
+                    kind: TableKind::Table,
+                    columns: vec![],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                },
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }]
+    }
+
     #[test]
     fn expands_star_qualifies_and_extracts_cte() {
         let schemas = test_schemas();
@@ -351,5 +476,163 @@ mod tests {
         .unwrap();
         assert!(cte.starts_with("WITH active_users AS ("));
         assert!(cte.contains("FROM active_users sub;"));
+    }
+
+    #[test]
+    fn expand_select_star_covers_aliases_joins_count_and_edge_cases() {
+        let schemas = multi_table_schemas();
+
+        // alias.*
+        let alias_exp = expand_select_star(
+            "SELECT u.*, o.total FROM public.users AS u JOIN orders o ON o.order_id = u.id;",
+            &schemas,
+        )
+        .unwrap();
+        assert_eq!(
+            alias_exp,
+            "SELECT u.id, u.email, o.total FROM public.users AS u JOIN orders o ON o.order_id = u.id;"
+        );
+
+        // Multi-table JOIN with plain *
+        let join_exp = expand_select_star(
+            "SELECT * FROM public.users u JOIN public.orders o ON o.order_id = u.id;",
+            &schemas,
+        )
+        .unwrap();
+        assert_eq!(
+            join_exp,
+            "SELECT u.id, u.email, o.order_id, o.total FROM public.users u JOIN public.orders o ON o.order_id = u.id;"
+        );
+
+        // COUNT(*) must not be expanded
+        assert_eq!(
+            expand_select_star("SELECT COUNT(*) FROM users;", &schemas),
+            None
+        );
+
+        // Unknown table -> None
+        assert_eq!(
+            expand_select_star("SELECT * FROM nonexistent;", &schemas),
+            None
+        );
+
+        // Wrong schema hint -> None
+        assert_eq!(
+            expand_select_star("SELECT * FROM other_schema.users;", &schemas),
+            None
+        );
+
+        // Table with empty columns -> None (both plain * and alias.*)
+        assert_eq!(
+            expand_select_star("SELECT * FROM empty_tbl;", &schemas),
+            None
+        );
+        assert_eq!(
+            expand_select_star("SELECT e.* FROM empty_tbl e;", &schemas),
+            None
+        );
+    }
+
+    #[test]
+    fn rename_sql_identifier_fixes_utf8_escaped_quotes_and_block_comments() {
+        // Escaped single quotes '' must not flip in_single
+        let escaped_sq = "SELECT 'it''s u here', u.id FROM users u;";
+        assert_eq!(
+            rename_sql_identifier(escaped_sq, "u", "usr"),
+            "SELECT 'it''s u here', usr.id FROM users usr;"
+        );
+
+        // Escaped double quotes "" must not flip in_double
+        let escaped_dq = r#"SELECT "a""u", u.id FROM users u;"#;
+        assert_eq!(
+            rename_sql_identifier(escaped_dq, "u", "usr"),
+            r#"SELECT "a""u", usr.id FROM users usr;"#
+        );
+
+        // Block comments (including nested) must not rename identifiers inside
+        let block = "SELECT /* keep u /* and u */ here */ u.id -- also u\nFROM users u;";
+        assert_eq!(
+            rename_sql_identifier(block, "u", "usr"),
+            "SELECT /* keep u /* and u */ here */ usr.id -- also u\nFROM users usr;"
+        );
+
+        // Multi-byte UTF-8 across identifiers, strings, comments, punctuation
+        let utf8 = "SELECT u.año, 'café — u' -- ñoño u\n/* résumé u */ FROM naïve u WHERE u.símbolo ≠ '€';";
+        assert_eq!(
+            rename_sql_identifier(utf8, "u", "usr"),
+            "SELECT usr.año, 'café — u' -- ñoño u\n/* résumé u */ FROM naïve usr WHERE usr.símbolo ≠ '€';"
+        );
+
+        // Partial word non-matches and no-op cases
+        assert_eq!(
+            rename_sql_identifier("SELECT user_id, u FROM users u;", "u", "usr"),
+            "SELECT user_id, usr FROM users usr;"
+        );
+        assert_eq!(
+            rename_sql_identifier("SELECT u FROM t;", "u", "u"),
+            "SELECT u FROM t;"
+        );
+        assert_eq!(
+            rename_sql_identifier("SELECT u FROM t;", " ", "usr"),
+            "SELECT u FROM t;"
+        );
+        assert_eq!(
+            rename_sql_identifier("SELECT u FROM t;", "u", ""),
+            "SELECT u FROM t;"
+        );
+    }
+
+    #[test]
+    fn qualify_columns_handles_qualified_functions_aliases_and_multitable() {
+        let schemas = multi_table_schemas();
+
+        // Multi-table disambiguation, preserving aliases, skipping already-qualified and functions
+        let sql = "SELECT u.id, email AS mail, COUNT(*), total, unknown_col FROM users u JOIN orders o ON o.order_id = u.id;";
+        let qualified = qualify_columns(sql, &schemas).unwrap();
+        assert_eq!(
+            qualified,
+            "SELECT u.id, u.email AS mail, COUNT(*), o.total, unknown_col FROM users u JOIN orders o ON o.order_id = u.id;"
+        );
+
+        // Already qualified / * / functions only -> None
+        assert_eq!(
+            qualify_columns("SELECT u.id, COUNT(*), * FROM users u;", &schemas),
+            None
+        );
+
+        // Unknown table -> None
+        assert_eq!(qualify_columns("SELECT id FROM ghost;", &schemas), None);
+    }
+
+    #[test]
+    fn extract_subquery_to_cte_handles_nested_parens_and_edge_cases() {
+        // Nested parens + empty cte_name defaults to extracted_cte
+        let nested =
+            "SELECT id FROM (SELECT id, COALESCE(email, 'a') FROM users WHERE id IN (1, 2)) sub;";
+        let extracted = extract_subquery_to_cte(nested, "   ").unwrap();
+        assert!(extracted.starts_with("WITH extracted_cte AS ("));
+        assert!(extracted.contains("WHERE id IN (1, 2)"));
+        assert!(extracted.ends_with("SELECT id FROM extracted_cte sub;"));
+
+        // Non-SELECT subquery -> None
+        assert_eq!(
+            extract_subquery_to_cte("SELECT * FROM (VALUES (1)) v;", "c"),
+            None
+        );
+
+        // Unclosed paren -> None
+        assert_eq!(
+            extract_subquery_to_cte("SELECT * FROM (SELECT 1 FROM t", "c"),
+            None
+        );
+
+        // Non-empty text between FROM and '(' -> None
+        assert_eq!(
+            extract_subquery_to_cte("SELECT * FROM users WHERE id IN (SELECT 1);", "c"),
+            None
+        );
+
+        // No FROM -> None
+        assert_eq!(extract_subquery_to_cte("SELECT 1;", "c"), None);
     }
 }

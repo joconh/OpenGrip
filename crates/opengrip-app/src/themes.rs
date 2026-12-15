@@ -436,9 +436,8 @@ pub fn custom_themes_dir() -> PathBuf {
     }
 }
 
-pub fn load_custom_themes() -> Vec<CustomThemeDef> {
-    let dir = custom_themes_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+pub fn load_custom_themes_from(dir: &std::path::Path) -> Vec<CustomThemeDef> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -458,9 +457,15 @@ pub fn load_custom_themes() -> Vec<CustomThemeDef> {
     out
 }
 
-pub fn export_preset_theme_json(preset: ThemePreset) -> anyhow::Result<PathBuf> {
-    let dir = custom_themes_dir();
-    std::fs::create_dir_all(&dir)?;
+pub fn load_custom_themes() -> Vec<CustomThemeDef> {
+    load_custom_themes_from(&custom_themes_dir())
+}
+
+pub fn export_preset_theme_json_to(
+    preset: ThemePreset,
+    dir: &std::path::Path,
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
     let def = CustomThemeDef::from_preset(preset);
     let path = dir.join(format!("{}.json", def.id));
     let json = serde_json::to_string_pretty(&def)?;
@@ -468,19 +473,134 @@ pub fn export_preset_theme_json(preset: ThemePreset) -> anyhow::Result<PathBuf> 
     Ok(path)
 }
 
+pub fn export_preset_theme_json(preset: ThemePreset) -> anyhow::Result<PathBuf> {
+    export_preset_theme_json_to(preset, &custom_themes_dir())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CustomThemeDef, ThemePreset, parse_hex_rgb};
+    extern crate gpui_kit as gpui;
+
+    use super::{
+        CustomThemeDef, DataGripTokens, ThemePreset, custom_themes_dir,
+        export_preset_theme_json_to, load_custom_themes_from, parse_hex_rgb,
+    };
+    use gpui_kit::component::{Theme, ThemeMode};
+    use gpui_kit::{Hsla, rgb};
 
     #[test]
-    fn roundtrips_all_theme_preset_ids() {
+    fn roundtrips_all_theme_preset_ids_and_metadata() {
+        assert_eq!(ThemePreset::default(), ThemePreset::OpenGripDark);
+        assert_eq!(ThemePreset::ALL.len(), 5);
+        assert_eq!(
+            ThemePreset::from_id("unknown-id"),
+            ThemePreset::OpenGripDark
+        );
+
         for &preset in ThemePreset::ALL {
             assert_eq!(ThemePreset::from_id(preset.id()), preset);
+            assert!(!preset.label().is_empty());
+            assert!(!preset.description().is_empty());
+            let swatches = preset.preview_swatches();
+            assert_eq!(swatches.len(), 4);
         }
+
+        // Verify next() cycles cleanly through all 5 presets and wraps around
+        let mut cur = ThemePreset::OpenGripDark;
+        for &expected in &[
+            ThemePreset::Darcula,
+            ThemePreset::TokyoNight,
+            ThemePreset::CatppuccinMocha,
+            ThemePreset::OpenGripLight,
+            ThemePreset::OpenGripDark,
+        ] {
+            cur = cur.next();
+            assert_eq!(cur, expected);
+        }
+    }
+
+    #[test]
+    fn parse_hex_rgb_valid_and_invalid_inputs() {
         assert_eq!(parse_hex_rgb("#3b82f6"), Some(0x3b82f6));
-        let def = CustomThemeDef::from_preset(ThemePreset::TokyoNight);
-        let raw = serde_json::to_string(&def).unwrap();
-        let parsed: CustomThemeDef = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed.id, def.id);
+        assert_eq!(parse_hex_rgb("  #ABCDEF "), Some(0xabcdef));
+        assert_eq!(parse_hex_rgb("000000"), Some(0x000000));
+        assert_eq!(parse_hex_rgb("#fff"), None);
+        assert_eq!(parse_hex_rgb("#1234567"), None);
+        assert_eq!(parse_hex_rgb("#zzzzzz"), None);
+        assert_eq!(parse_hex_rgb(""), None);
+    }
+
+    #[test]
+    fn custom_theme_def_from_preset_and_disk_roundtrip() {
+        let dark_def = CustomThemeDef::from_preset(ThemePreset::TokyoNight);
+        assert!(!dark_def.light);
+        assert_eq!(dark_def.id, "custom-tokyo-night");
+        assert_eq!(dark_def.border, "#313646");
+
+        let light_def = CustomThemeDef::from_preset(ThemePreset::OpenGripLight);
+        assert!(light_def.light);
+        assert_eq!(light_def.border, "#d1d5db");
+
+        // Missing directory returns empty vec
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("nonexistent");
+        assert!(load_custom_themes_from(&missing).is_empty());
+
+        // Export two presets and add a malformed JSON + non-json file
+        let p1 = export_preset_theme_json_to(ThemePreset::TokyoNight, tmp.path()).unwrap();
+        let p2 = export_preset_theme_json_to(ThemePreset::Darcula, tmp.path()).unwrap();
+        assert!(p1.exists());
+        assert!(p2.exists());
+        std::fs::write(tmp.path().join("broken.json"), "{ invalid json").unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), "not a theme").unwrap();
+
+        let loaded = load_custom_themes_from(tmp.path());
+        assert_eq!(loaded.len(), 2);
+        // Sorted alphabetically by name ("Darcula Classic (Custom)" before "Tokyo Night (Custom)")
+        assert_eq!(loaded[0].id, "custom-darcula");
+        assert_eq!(loaded[1].id, "custom-tokyo-night");
+
+        assert!(!custom_themes_dir().as_os_str().is_empty());
+    }
+
+    #[gpui::test]
+    fn applies_all_presets_custom_themes_and_datagrip_tokens(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+
+            for &preset in ThemePreset::ALL {
+                preset.apply(None, cx);
+                let theme = Theme::global(cx);
+                let expected_mode = if preset == ThemePreset::OpenGripLight {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                assert_eq!(theme.mode, expected_mode);
+
+                let tokens = DataGripTokens::for_theme(cx);
+                assert_eq!(tokens.rail_bg, theme.colors.title_bar);
+                assert_eq!(tokens.tab_underline, theme.colors.primary);
+                assert_eq!(tokens.run_green, theme.colors.success);
+                assert_eq!(tokens.stop_red, theme.colors.danger);
+            }
+
+            // Apply custom dark theme
+            let custom_dark = CustomThemeDef::from_preset(ThemePreset::CatppuccinMocha);
+            custom_dark.apply(None, cx);
+            assert_eq!(Theme::global(cx).mode, ThemeMode::Dark);
+            assert_eq!(Theme::global(cx).colors.primary, Hsla::from(rgb(0x89b4fa)));
+
+            // Apply custom light theme with some invalid hex strings skipped gracefully
+            let mut custom_light = CustomThemeDef::from_preset(ThemePreset::OpenGripLight);
+            custom_light.primary = "#112233".to_string();
+            custom_light.warning = "not-a-hex".to_string();
+            custom_light.apply(None, cx);
+            assert_eq!(Theme::global(cx).mode, ThemeMode::Light);
+            assert_eq!(Theme::global(cx).colors.primary, Hsla::from(rgb(0x112233)));
+
+            let light_tokens = DataGripTokens::for_theme(cx);
+            assert_eq!(light_tokens.rail_active_bg, Hsla::from(rgb(0xd4e2ff)));
+        });
     }
 }

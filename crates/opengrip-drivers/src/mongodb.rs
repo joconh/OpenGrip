@@ -469,3 +469,73 @@ impl DatabaseDriver for MongoDbDriver {
         Ok(total)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opengrip_core::{EnterpriseAuthConfig, EnvironmentTag, SshTunnelConfig};
+    use uuid::Uuid;
+
+    #[test]
+    fn encode_check_write_errors_and_affected_helpers() {
+        assert_eq!(encode("user_1-a.b~"), "user_1-a.b~");
+        assert_eq!(encode("p@ss:w/ord%# "), "p%40ss%3Aw%2Ford%25%23%20");
+
+        // check_write_errors: clean reply
+        assert!(check_write_errors(&doc! { "ok": 1, "n": 2 }).is_ok());
+
+        // writeErrors with errmsg
+        let err1 = check_write_errors(&doc! {
+            "ok": 1,
+            "writeErrors": [{ "code": 11000, "errmsg": "duplicate key" }]
+        })
+        .unwrap_err();
+        assert!(err1.to_string().contains("duplicate key"));
+
+        // writeConcernError with fallback message
+        let err2 = check_write_errors(&doc! {
+            "ok": 1,
+            "writeConcernError": { "code": 64 }
+        })
+        .unwrap_err();
+        assert!(err2.to_string().contains("write failed"));
+
+        // affected
+        assert_eq!(affected(&doc! { "n": 5_i32 }), Some(5));
+        assert_eq!(affected(&doc! { "n": 12_i64 }), Some(12));
+        assert_eq!(affected(&doc! { "n": -1_i32 }), None);
+        assert_eq!(affected(&doc! { "n": "3" }), None);
+        assert_eq!(affected(&doc! {}), None);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_wrong_target_and_srv_with_ssh_tunnel() {
+        let wrong = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            MongoDbDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+
+        let srv_with_ssh = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "Atlas SSH".into(),
+            folder: None,
+            target: ConnectionTarget::MongoDb {
+                host: "cluster0.example.mongodb.net".into(),
+                port: 27017,
+                database: "app".into(),
+                user: "u".into(),
+                password: "p".into(),
+                srv: true,
+                options: String::new(),
+            },
+            ssh_tunnel: Some(SshTunnelConfig::password("bastion", 22, "ops", "pw")),
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Production,
+        };
+        let err = MongoDbDriver::connect(&srv_with_ssh).await.err().unwrap();
+        assert!(matches!(err, DbError::InvalidConfig(_)));
+        assert!(err.to_string().contains("mongodb+srv://"));
+    }
+}

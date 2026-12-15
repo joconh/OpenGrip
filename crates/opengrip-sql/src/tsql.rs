@@ -254,4 +254,107 @@ mod tests {
         assert!(!dml("SELECT 1"));
         assert!(!dml("CREATE TABLE t (a int)"));
     }
+
+    #[test]
+    fn is_go_line_handles_crlf_counts_comments_and_rejects_invalid() {
+        assert!(is_go_line("GO"));
+        assert!(is_go_line("go\r\n"));
+        assert!(is_go_line("   Go   0  \r\n"));
+        assert!(is_go_line("GO 5 -- repeat"));
+        assert!(is_go_line("GO--comment"));
+        assert!(is_go_line("\tGO\t2\r\n"));
+
+        assert!(!is_go_line(""));
+        assert!(!is_go_line("GO abc"));
+        assert!(!is_go_line("GO 2 extra"));
+        assert!(!is_go_line("GOTO label"));
+        assert!(!is_go_line("-- GO"));
+        assert!(!is_go_line("SELECT 1; GO"));
+    }
+
+    #[test]
+    fn scanner_handles_nested_comments_and_escaped_delimiters() {
+        let sql = "SELECT 'a''b;\nGO\nc', \"d\"\"e;\", `f``g;`, [x]]y;\nGO\nz] /* outer /* GO ; */ still comment\nGO\n*/ FROM t";
+        assert_eq!(split(sql), [sql]);
+    }
+
+    #[test]
+    fn classifies_procedural_vs_splittable_batches() {
+        // Procedural batches stay intact
+        for batch in [
+            "CREATE PROC p AS SELECT 1; SELECT 2;",
+            "CREATE FUNCTION f() RETURNS int AS BEGIN RETURN 1; END;",
+            "CREATE TRIGGER tr ON t AFTER INSERT AS SELECT 1; SELECT 2;",
+            "WHILE 1 = 1 SELECT 1; SELECT 2;",
+            "BEGIN TRY SELECT 1; SELECT 2; END TRY BEGIN CATCH END CATCH;",
+            "SET @x = 1; SELECT @x;",
+        ] {
+            assert_eq!(split(batch), [batch], "should stay whole: {batch}");
+        }
+
+        // Plain transaction / system variable batches split on semicolons
+        assert_eq!(split("BEGIN TRANSACTION; SELECT 1; COMMIT;").len(), 3);
+        assert_eq!(
+            split("BEGIN DISTRIBUTED TRANSACTION; SELECT 1; COMMIT;").len(),
+            3
+        );
+        assert_eq!(split("SELECT @@ROWCOUNT; SELECT @@VERSION;").len(), 2);
+    }
+
+    #[test]
+    fn detects_single_dml_across_engines_including_returning_and_merge() {
+        // Postgres
+        assert!(is_single_dml_without_output(
+            "INSERT INTO t (a) VALUES (1)",
+            EngineKind::Postgres
+        ));
+        assert!(is_single_dml_without_output(
+            "UPDATE t SET a = 2 WHERE id = 1",
+            EngineKind::Postgres
+        ));
+        assert!(is_single_dml_without_output(
+            "DELETE FROM t WHERE id = 1",
+            EngineKind::Postgres
+        ));
+        assert!(!is_single_dml_without_output(
+            "INSERT INTO t (a) VALUES (1) RETURNING id",
+            EngineKind::Postgres
+        ));
+        assert!(!is_single_dml_without_output(
+            "UPDATE t SET a = 2 RETURNING *",
+            EngineKind::Postgres
+        ));
+        assert!(!is_single_dml_without_output(
+            "DELETE FROM t WHERE id = 1 RETURNING id",
+            EngineKind::Postgres
+        ));
+
+        // SQLite
+        assert!(is_single_dml_without_output(
+            "INSERT INTO t (a) VALUES (1)",
+            EngineKind::Sqlite
+        ));
+        assert!(!is_single_dml_without_output(
+            "INSERT INTO t (a) VALUES (1) RETURNING a",
+            EngineKind::Sqlite
+        ));
+
+        // MsSql OUTPUT and MERGE and unparseable SQL
+        assert!(!is_single_dml_without_output(
+            "INSERT INTO t (a) OUTPUT inserted.a VALUES (1)",
+            EngineKind::MsSql
+        ));
+        assert!(!is_single_dml_without_output(
+            "UPDATE t SET a = 1 OUTPUT deleted.a",
+            EngineKind::MsSql
+        ));
+        assert!(!is_single_dml_without_output(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;",
+            EngineKind::MsSql
+        ));
+        assert!(!is_single_dml_without_output(
+            "NOT VALID SQL ???",
+            EngineKind::MsSql
+        ));
+    }
 }

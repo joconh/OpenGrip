@@ -273,4 +273,183 @@ mod tests {
         assert!(diff.sync_sql.contains("UPDATE"));
         assert!(diff.sync_sql.contains("DELETE FROM"));
     }
+
+    fn mk_res_with_cols(cols: &[&str], rows: Vec<Vec<CellValue>>) -> QueryResult {
+        QueryResult {
+            columns: cols
+                .iter()
+                .map(|n| ColumnMeta {
+                    name: (*n).into(),
+                    type_name: "TEXT".into(),
+                    nullable: Some(true),
+                })
+                .collect(),
+            rows,
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn handles_empty_columns_and_identical_datasets() {
+        let empty = mk_res_with_cols(&[], vec![]);
+        let diff_empty =
+            compare_query_results(&empty, &empty, None, "public", "t", EngineKind::Postgres);
+        assert!(diff_empty.columns.is_empty());
+        assert!(diff_empty.key_column.is_empty());
+        assert!(diff_empty.entries.is_empty());
+        assert_eq!(diff_empty.sync_sql, "-- No columns to compare.");
+
+        let same = mk_res(vec![
+            vec![CellValue::Int(1), CellValue::Text("Alice".into())],
+            vec![CellValue::Int(2), CellValue::Text("Bob".into())],
+        ]);
+        let diff_same =
+            compare_query_results(&same, &same, None, "public", "users", EngineKind::Postgres);
+        assert_eq!(diff_same.key_column, "id");
+        assert_eq!(diff_same.unchanged_count, 2);
+        assert_eq!(diff_same.added_count(), 0);
+        assert_eq!(diff_same.removed_count(), 0);
+        assert_eq!(diff_same.modified_count(), 0);
+        assert!(diff_same.sync_sql.contains("identical"));
+    }
+
+    #[test]
+    fn handles_missing_key_case_insensitive_reordered_and_missing_right_columns() {
+        let left = mk_res_with_cols(
+            &["id", "name", "bio"],
+            vec![
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Text("O'Brien".into()),
+                    CellValue::Null,
+                ],
+                vec![
+                    CellValue::Int(2),
+                    CellValue::Text("Ada".into()),
+                    CellValue::Text("dev".into()),
+                ],
+            ],
+        );
+        // Right has reordered columns, an extra column, and is missing "bio"
+        let right = mk_res_with_cols(
+            &["NAME", "ID", "extra"],
+            vec![
+                vec![
+                    CellValue::Text("O'Brien".into()),
+                    CellValue::Int(1),
+                    CellValue::Text("ignored".into()),
+                ],
+                vec![
+                    CellValue::Text("Ada".into()),
+                    CellValue::Int(2),
+                    CellValue::Text("ignored".into()),
+                ],
+            ],
+        );
+
+        // Case-insensitive key lookup
+        let diff = compare_query_results(
+            &left,
+            &right,
+            Some("ID"),
+            "public",
+            "users",
+            EngineKind::Postgres,
+        );
+        assert_eq!(diff.key_column, "id");
+        // Row 1: left bio is Null, projected right bio is Null -> unchanged!
+        assert_eq!(diff.unchanged_count, 1);
+        // Row 2: left bio is "dev", projected right bio is Null -> modified col 2
+        assert_eq!(diff.modified_count(), 1);
+        assert_eq!(
+            diff.entries[0].kind,
+            RowDiffKind::Modified {
+                changed_cols: vec![2]
+            }
+        );
+
+        // Missing key name falls back to column 0
+        let fallback = compare_query_results(
+            &left,
+            &right,
+            Some("does_not_exist"),
+            "public",
+            "users",
+            EngineKind::Postgres,
+        );
+        assert_eq!(fallback.key_column, "id");
+    }
+
+    #[test]
+    fn escapes_nulls_quotes_and_uses_engine_specific_quoting() {
+        let left = mk_res(vec![
+            vec![CellValue::Int(1), CellValue::Text("O'Brien".into())],
+            vec![CellValue::Int(2), CellValue::Null],
+        ]);
+        let right = mk_res(vec![
+            vec![CellValue::Int(2), CellValue::Text("Old".into())],
+            vec![CellValue::Int(3), CellValue::Text("DropMe".into())],
+        ]);
+
+        let mysql =
+            compare_query_results(&left, &right, Some("id"), "app", "users", EngineKind::MySql);
+        assert!(
+            mysql
+                .sync_sql
+                .contains("INSERT INTO `app`.`users` (`id`, `name`) VALUES (1, 'O''Brien');")
+        );
+        assert!(
+            mysql
+                .sync_sql
+                .contains("UPDATE `app`.`users` SET `name` = NULL WHERE `id` = 2;")
+        );
+        assert!(
+            mysql
+                .sync_sql
+                .contains("DELETE FROM `app`.`users` WHERE `id` = 3;")
+        );
+
+        let mssql =
+            compare_query_results(&left, &right, Some("id"), "dbo", "users", EngineKind::MsSql);
+        assert!(
+            mssql
+                .sync_sql
+                .contains("INSERT INTO [dbo].[users] ([id], [name])")
+        );
+        assert!(
+            mssql
+                .sync_sql
+                .contains("UPDATE [dbo].[users] SET [name] = NULL WHERE [id] = 2;")
+        );
+        assert!(
+            mssql
+                .sync_sql
+                .contains("DELETE FROM [dbo].[users] WHERE [id] = 3;")
+        );
+
+        let oracle =
+            compare_query_results(&left, &right, Some("id"), "HR", "USERS", EngineKind::Oracle);
+        assert!(
+            oracle
+                .sync_sql
+                .contains("INSERT INTO \"HR\".\"USERS\" (\"id\", \"name\")")
+        );
+
+        let sqlite = compare_query_results(
+            &left,
+            &right,
+            Some("id"),
+            "main",
+            "users",
+            EngineKind::Sqlite,
+        );
+        assert!(
+            sqlite
+                .sync_sql
+                .contains("INSERT INTO \"users\" (\"id\", \"name\")")
+        );
+    }
 }

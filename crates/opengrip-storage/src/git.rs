@@ -85,24 +85,110 @@ pub fn git_stage_and_commit(dir: &Path, message: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@opengrip.dev"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "OpenGrip Test"]).unwrap();
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+        dir
+    }
+
     #[test]
     fn inspects_and_commits_in_temp_git_repo() {
-        let dir = std::env::temp_dir().join(format!("opengrip_git_test_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        run_git(&dir, &["init"]).unwrap();
-        run_git(&dir, &["config", "user.email", "test@opengrip.dev"]).unwrap();
-        run_git(&dir, &["config", "user.name", "OpenGrip Test"]).unwrap();
-        std::fs::write(dir.join("query.sql"), "SELECT 1;\n").unwrap();
+        let dir = init_temp_repo();
+        std::fs::write(dir.path().join("query.sql"), "SELECT 1;\n").unwrap();
 
-        let st = git_status(&dir);
+        let st = git_status(dir.path());
         assert!(st.is_repo);
+        assert!(!st.branch.is_empty());
         assert_eq!(st.files.len(), 1);
         assert_eq!(st.files[0].path, "query.sql");
+        assert_eq!(st.files[0].status, "??");
 
-        git_stage_and_commit(&dir, "Add initial SQL query").unwrap();
-        let st_after = git_status(&dir);
+        git_stage_and_commit(dir.path(), "Add initial SQL query").unwrap();
+        let st_after = git_status(dir.path());
+        assert!(st_after.is_repo);
         assert!(st_after.files.is_empty());
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn git_status_returns_default_for_non_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = git_status(dir.path());
+        assert!(!st.is_repo);
+        assert!(st.branch.is_empty());
+        assert!(st.files.is_empty());
+    }
+
+    #[test]
+    fn git_status_detached_head_modified_deleted_and_diffs() {
+        let dir = init_temp_repo();
+        let file_a = dir.path().join("a.sql");
+        let file_b = dir.path().join("b.sql");
+        std::fs::write(&file_a, "SELECT 1;\n").unwrap();
+        std::fs::write(&file_b, "SELECT 2;\n").unwrap();
+        git_stage_and_commit(dir.path(), "Initial commit").unwrap();
+
+        // Clean file has empty diff
+        assert!(
+            git_diff_file(dir.path(), "a.sql")
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+
+        // Unstaged modification -> git_diff_file returns working tree diff
+        std::fs::write(&file_a, "SELECT 100;\n").unwrap();
+        let unstaged = git_diff_file(dir.path(), "a.sql").unwrap();
+        assert!(unstaged.contains("-SELECT 1;"));
+        assert!(unstaged.contains("+SELECT 100;"));
+
+        // Stage modification -> working tree diff empty, falls back to --cached
+        run_git(dir.path(), &["add", "a.sql"]).unwrap();
+        let staged = git_diff_file(dir.path(), "a.sql").unwrap();
+        assert!(staged.contains("-SELECT 1;"));
+        assert!(staged.contains("+SELECT 100;"));
+
+        // Delete b.sql and inspect modified + deleted status
+        std::fs::remove_file(&file_b).unwrap();
+        let st = git_status(dir.path());
+        assert!(st.is_repo);
+        let a_st = st.files.iter().find(|f| f.path == "a.sql").unwrap();
+        assert_eq!(a_st.status, "M");
+        let b_st = st.files.iter().find(|f| f.path == "b.sql").unwrap();
+        assert_eq!(b_st.status, "D");
+
+        // Commit changes and detach HEAD
+        git_stage_and_commit(dir.path(), "Update a and remove b").unwrap();
+        run_git(dir.path(), &["checkout", "--detach", "HEAD"]).unwrap();
+        let detached = git_status(dir.path());
+        assert!(detached.is_repo);
+        assert_eq!(detached.branch, "HEAD");
+    }
+
+    #[test]
+    fn git_stage_and_commit_rejects_empty_message_and_nothing_to_commit() {
+        let dir = init_temp_repo();
+        std::fs::write(dir.path().join("q.sql"), "SELECT 1;\n").unwrap();
+
+        let err_empty = git_stage_and_commit(dir.path(), "").unwrap_err();
+        assert!(
+            err_empty
+                .to_string()
+                .contains("Commit message cannot be empty")
+        );
+
+        let err_ws = git_stage_and_commit(dir.path(), "   \t\n  ").unwrap_err();
+        assert!(
+            err_ws
+                .to_string()
+                .contains("Commit message cannot be empty")
+        );
+
+        git_stage_and_commit(dir.path(), "First commit").unwrap();
+
+        // Committing again with clean working tree should fail
+        assert!(git_stage_and_commit(dir.path(), "Nothing changed").is_err());
     }
 }
