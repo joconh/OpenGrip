@@ -1,17 +1,38 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="OpenGrip" Manufacturer="OpenGrip Contributors" Version="0.16.0.0" UpgradeCode="8D4E2F1A-6C3B-4A9E-B12F-9A7C5E3D1B04">
+  <?ifndef Version ?>
+    <?define Version = "0.16.0.0" ?>
+  <?endif?>
+  <?ifndef ExePath ?>
+    <?define ExePath = "..\..\target\release\opengrip.exe" ?>
+  <?endif?>
+
+  <Package Name="OpenGrip" Manufacturer="OpenGrip Contributors" Version="$(var.Version)" UpgradeCode="8D4E2F1A-6C3B-4A9E-B12F-9A7C5E3D1B04">
     <MajorUpgrade DowngradeErrorMessage="A newer version of OpenGrip is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="OpenGrip">
         <Component Id="MainExecutable" Guid="3F2A1C4D-7B8E-4910-A52C-1D3E4F5A6B7C">
-          <File Id="OpenGripExe" Source="..\..\target\release\opengrip.exe" KeyPath="yes" />
+          <File Id="OpenGripExe" Source="$(var.ExePath)" KeyPath="yes" />
+          <Environment Id="OpenGripPath" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="OpenGrip">
+        <Component Id="StartMenuShortcut" Guid="9B7E41C2-5D3A-4F88-9021-E6A1C8D47B53">
+          <Shortcut Id="OpenGripStartMenuShortcut" Name="OpenGrip" Description="100% Rust Native SQL IDE &amp; Database Workbench" Target="[INSTALLFOLDER]opengrip.exe" WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanUpShortcutFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\OpenGrip" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
     <Feature Id="ProductFeature" Title="OpenGrip SQL IDE" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>
 </Wix>

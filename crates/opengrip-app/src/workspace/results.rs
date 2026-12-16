@@ -387,7 +387,8 @@ impl OpenGripWorkspace {
         self.inline_edit_active = false;
         self.results_focus_handle.focus(window, cx);
         self.status_notice = Some(format!(
-            "Staged edit on {col_name} — click ↑ Apply or press ⌘S to commit"
+            "Staged edit on {col_name} — click ↑ Apply or press {} to commit",
+            self.shortcut(ShortcutId::SaveScript)
         ));
         cx.notify();
     }
@@ -485,7 +486,8 @@ impl OpenGripWorkspace {
         self.inline_edit_active = false;
         self.results_focus_handle.focus(window, cx);
         self.status_notice = Some(format!(
-            "Staged inline edit on {col_name} — click ↑ Apply or press ⌘S to commit"
+            "Staged inline edit on {col_name} — click ↑ Apply or press {} to commit",
+            self.shortcut(ShortcutId::SaveScript)
         ));
         cx.notify();
     }
@@ -3355,13 +3357,35 @@ impl OpenGripWorkspace {
                                                 .child("SQL / Connection Error"),
                                         )
                                         .child(
-                                            Button::new("err-reconnect")
-                                                .secondary()
-                                                .xsmall()
-                                                .label("↻ Reconnect")
-                                                .on_click(cx.listener(|ws, _, window, cx| {
-                                                    ws.reconnect_active_connection(window, cx);
-                                                })),
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when(self.ai_enabled, |row| {
+                                                    row.child(
+                                                        Button::new("err-fix-with-ai")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("✦ Fix SQL Error with AI")
+                                                            .on_click(cx.listener(
+                                                                |ws, _, _, cx| {
+                                                                    ws.ai_fix_last_error(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("err-reconnect")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .label("↻ Reconnect")
+                                                        .on_click(cx.listener(
+                                                            |ws, _, window, cx| {
+                                                                ws.reconnect_active_connection(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -3374,7 +3398,42 @@ impl OpenGripWorkspace {
                         )
                         .into_any_element()
                 } else if let Some(plan) = tab.active_explain() {
-                    render_explain_plan(plan, cx)
+                    let plan_view = render_explain_plan(plan, cx);
+                    if self.ai_enabled {
+                        v_flex()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_3()
+                                    .py_1p5()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(cx.theme().sidebar)
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("EXPLAIN ANALYZE Plan"),
+                                    )
+                                    .child(
+                                        Button::new("explain-ai-optimize-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .label("✦ Explain & Optimize Plan with AI")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.ai_explain_active_plan_or_query(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().w_full().child(plan_view))
+                            .into_any_element()
+                    } else {
+                        plan_view
+                    }
                 } else {
                     let main_grid: AnyElement = if let Some(res) = tab.active_result() {
                         if res.columns.is_empty() {
@@ -3656,7 +3715,12 @@ impl OpenGripWorkspace {
                             .justify_center()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Press ⌘↵ to run statement · ⌘⇧↵ to run script · ⌘E to EXPLAIN")
+                            .child(format!(
+                                "Press {} to run statement · {} to run script · {} to EXPLAIN",
+                                self.shortcut(ShortcutId::RunQuery),
+                                self.shortcut(ShortcutId::RunScript),
+                                self.shortcut(ShortcutId::ExplainQuery)
+                            ))
                             .into_any_element()
                     };
 
@@ -3885,7 +3949,7 @@ impl OpenGripWorkspace {
                                         false,
                                         None,
                                         "Copy Selection",
-                                        Some("⌘C"),
+                                        Some(self.shortcut(ShortcutId::Copy)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -3973,7 +4037,7 @@ impl OpenGripWorkspace {
                                         false,
                                         Some(tokens.stop_red),
                                         "Stop Running Query",
-                                        Some("⌘."),
+                                        Some(self.shortcut(ShortcutId::CancelQuery)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -4159,7 +4223,10 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Press Enter to inline-edit · ⌘C to copy"),
+                                    .child(format!(
+                                        "Press Enter to inline-edit · {} to copy",
+                                        self.shortcut(ShortcutId::Copy)
+                                    )),
                             ),
                     )
                 },
@@ -4738,7 +4805,7 @@ impl OpenGripWorkspace {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("⌘A"),
+                            .child(self.shortcut(ShortcutId::SelectAll)),
                     ),
             );
 

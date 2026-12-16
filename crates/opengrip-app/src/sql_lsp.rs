@@ -1,8 +1,8 @@
 use anyhow::Result;
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
-    CompletionProvider, DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, Rope,
-    RopeExt as _,
+    CompletionProvider, DocumentRangeSemanticTokensProvider, EditorState, FoldRange, HoverProvider,
+    Rope, RopeExt as _,
 };
 use gpui_kit::*;
 use lsp_types::{
@@ -11,22 +11,114 @@ use lsp_types::{
     SemanticTokenType, SemanticTokens, SemanticTokensLegend, TextEdit,
 };
 use opengrip_core::{EngineKind, SchemaInfo};
-use opengrip_sql::{CompletionKind, DiagSeverity, complete_sql, diagnose_sql, hover_sql};
+use opengrip_sql::{
+    CompletionKind, DiagSeverity, ExtraDialectSymbols, LiveTemplate, complete_sql_with_extensions,
+    detect_sql_fold_regions, diagnose_sql, hover_sql_with_extensions, statement_ranges_for,
+};
+use opengrip_storage::OpenGripPlugin;
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 pub type SharedSchemas = Arc<RwLock<Vec<SchemaInfo>>>;
 pub type SharedEngine = Arc<RwLock<EngineKind>>;
+pub type SharedPlugins = Arc<RwLock<Vec<OpenGripPlugin>>>;
+pub type SharedLiveTemplates = Arc<RwLock<Vec<LiveTemplate>>>;
 
 #[derive(Clone)]
 pub struct SqlLspProvider {
     schemas: SharedSchemas,
     engine: SharedEngine,
+    plugins: SharedPlugins,
+    live_templates: SharedLiveTemplates,
 }
 
 impl SqlLspProvider {
+    #[allow(dead_code)]
     pub fn new(schemas: SharedSchemas, engine: SharedEngine) -> Self {
-        Self { schemas, engine }
+        Self::with_plugins_and_templates(
+            schemas,
+            engine,
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(RwLock::new(Vec::new())),
+        )
     }
+
+    #[allow(dead_code)]
+    pub fn with_plugins(
+        schemas: SharedSchemas,
+        engine: SharedEngine,
+        plugins: SharedPlugins,
+    ) -> Self {
+        Self::with_plugins_and_templates(
+            schemas,
+            engine,
+            plugins,
+            Arc::new(RwLock::new(Vec::new())),
+        )
+    }
+
+    pub fn with_plugins_and_templates(
+        schemas: SharedSchemas,
+        engine: SharedEngine,
+        plugins: SharedPlugins,
+        live_templates: SharedLiveTemplates,
+    ) -> Self {
+        Self {
+            schemas,
+            engine,
+            plugins,
+            live_templates,
+        }
+    }
+}
+
+/// Returns true if a plugin's `DialectExtension.engine` string applies to `engine`.
+pub fn plugin_engine_matches(ext_engine: &str, engine: EngineKind) -> bool {
+    let raw = ext_engine.trim().to_ascii_lowercase();
+    if raw.is_empty() || raw == "*" || raw == "all" {
+        return true;
+    }
+    if raw == engine.display_name().to_ascii_lowercase()
+        || raw == engine.short_tag().to_ascii_lowercase()
+    {
+        return true;
+    }
+    match engine {
+        EngineKind::Postgres => matches!(raw.as_str(), "postgres" | "postgresql" | "pg" | "psql"),
+        EngineKind::MySql => matches!(raw.as_str(), "mysql" | "mariadb" | "mysql/mariadb"),
+        EngineKind::Sqlite => matches!(raw.as_str(), "sqlite" | "sqlite3"),
+        EngineKind::DuckDb => matches!(raw.as_str(), "duckdb" | "duck"),
+        EngineKind::ClickHouse => matches!(raw.as_str(), "clickhouse" | "ch"),
+        EngineKind::Oracle => matches!(raw.as_str(), "oracle" | "oracledb"),
+        EngineKind::LibSql => matches!(raw.as_str(), "libsql" | "turso" | "libsql/turso"),
+        EngineKind::MsSql => matches!(
+            raw.as_str(),
+            "mssql" | "sqlserver" | "sql server" | "tsql" | "t-sql"
+        ),
+        EngineKind::Snowflake => matches!(raw.as_str(), "snowflake"),
+        EngineKind::BigQuery => matches!(raw.as_str(), "bigquery" | "google bigquery" | "bq"),
+        EngineKind::Redis => matches!(raw.as_str(), "redis"),
+        EngineKind::MongoDb => matches!(raw.as_str(), "mongodb" | "mongo" | "mongo_db"),
+    }
+}
+
+/// Collect all plugin keywords and functions matching the active database engine.
+pub fn collect_plugin_symbols_for_engine(
+    plugins: &[OpenGripPlugin],
+    engine: EngineKind,
+) -> ExtraDialectSymbols {
+    let mut symbols = ExtraDialectSymbols::default();
+    for plugin in plugins {
+        for ext in &plugin.dialect_extensions {
+            if plugin_engine_matches(&ext.engine, engine) {
+                symbols.keywords.extend(ext.extra_keywords.iter().cloned());
+                symbols
+                    .functions
+                    .extend(ext.extra_functions.iter().cloned());
+            }
+        }
+    }
+    symbols
 }
 
 fn build_completion_items(
@@ -90,8 +182,16 @@ impl CompletionProvider for SqlLspProvider {
             .read()
             .map(|guard| *guard)
             .unwrap_or(EngineKind::Postgres);
+        let mut extra = self
+            .plugins
+            .read()
+            .map(|guard| collect_plugin_symbols_for_engine(&guard, engine))
+            .unwrap_or_default();
+        if let Ok(tpls) = self.live_templates.read() {
+            extra.live_templates = tpls.clone();
+        }
         let sql = text.to_string();
-        let result = complete_sql(&sql, offset, &schemas, engine);
+        let result = complete_sql_with_extensions(&sql, offset, &schemas, engine, &extra);
 
         let start_pos = text.offset_to_position(result.replace_start);
         let end_pos = text.offset_to_position(offset.min(sql.len()));
@@ -126,8 +226,21 @@ impl HoverProvider for SqlLspProvider {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let engine = self
+            .engine
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(EngineKind::Postgres);
+        let mut extra = self
+            .plugins
+            .read()
+            .map(|guard| collect_plugin_symbols_for_engine(&guard, engine))
+            .unwrap_or_default();
+        if let Ok(tpls) = self.live_templates.read() {
+            extra.live_templates = tpls.clone();
+        }
         let sql = text.to_string();
-        let hover = hover_sql(&sql, offset, &schemas).map(|h| Hover {
+        let hover = hover_sql_with_extensions(&sql, offset, &schemas, &extra).map(|h| Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
                 value: h.markdown,
@@ -367,6 +480,67 @@ pub fn sync_editor_diagnostics(
             );
         }
     }
+}
+
+fn byte_offset_to_zero_based_line(sql: &str, offset: usize) -> usize {
+    let clamped = offset.min(sql.len());
+    sql.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+/// Convert detected SQL fold regions (CTEs, parenthesized subqueries, `CASE ... END`,
+/// and multi-line SQL statements) into sorted, unique-start 0-based `FoldRange`s
+/// for `gpui-kit`'s native editor gutter folding controls.
+pub fn compute_sql_fold_ranges(sql: &str, engine: EngineKind) -> Vec<FoldRange> {
+    let mut by_start: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for region in detect_sql_fold_regions(sql) {
+        let start = region.start_line.saturating_sub(1);
+        let end = region.end_line.saturating_sub(1);
+        if end > start {
+            by_start
+                .entry(start)
+                .and_modify(|cur| *cur = (*cur).max(end))
+                .or_insert(end);
+        }
+    }
+
+    for range in statement_ranges_for(sql, engine) {
+        let stmt = &sql[range.clone()];
+        let trimmed_start_delta = stmt.len() - stmt.trim_start().len();
+        let trimmed_end_delta = stmt.len() - stmt.trim_end().len();
+        let start_byte = range.start + trimmed_start_delta;
+        let end_byte = range.end.saturating_sub(trimmed_end_delta);
+        if end_byte <= start_byte {
+            continue;
+        }
+        let start = byte_offset_to_zero_based_line(sql, start_byte);
+        let end = byte_offset_to_zero_based_line(sql, end_byte.saturating_sub(1));
+        if end > start {
+            by_start
+                .entry(start)
+                .and_modify(|cur| *cur = (*cur).max(end))
+                .or_insert(end);
+        }
+    }
+
+    by_start
+        .into_iter()
+        .map(|(start, end)| FoldRange::new(start, end))
+        .collect()
+}
+
+/// Sync detected SQL fold regions into a GPUI `EditorState`'s native fold gutter.
+pub fn sync_editor_fold_regions(
+    editor: &mut EditorState,
+    engine: EngineKind,
+    cx: &mut Context<EditorState>,
+) {
+    let sql = editor.value().to_string();
+    let ranges = compute_sql_fold_ranges(&sql, engine);
+    editor.apply_highlighter_fold_candidates(ranges, cx);
 }
 
 #[cfg(test)]
@@ -703,6 +877,93 @@ mod tests {
             sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas());
             let clean_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert_eq!(clean_count, 0, "valid SQL should clear diagnostics");
+        });
+    }
+
+    #[gpui::test]
+    fn lsp_provider_surfaces_matching_plugin_dialect_extensions(cx: &mut gpui::TestAppContext) {
+        use opengrip_storage::{DialectExtension, OpenGripPlugin};
+
+        let plugin = OpenGripPlugin {
+            id: "analytics".into(),
+            name: "Analytics".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            export_templates: vec![],
+            dialect_extensions: vec![
+                DialectExtension {
+                    engine: "postgresql".into(),
+                    extra_keywords: vec!["TABLESAMPLE_CUSTOM".into()],
+                    extra_functions: vec![(
+                        "APPROX_QUANTILE()".into(),
+                        "Approximate percentile estimator".into(),
+                    )],
+                },
+                DialectExtension {
+                    engine: "mysql".into(),
+                    extra_keywords: vec!["MYSQL_ONLY_KW".into()],
+                    extra_functions: vec![],
+                },
+            ],
+        };
+
+        assert!(super::plugin_engine_matches("*", EngineKind::Sqlite));
+        assert!(super::plugin_engine_matches(
+            "postgresql",
+            EngineKind::Postgres
+        ));
+        assert!(super::plugin_engine_matches("sqlserver", EngineKind::MsSql));
+        assert!(!super::plugin_engine_matches("mysql", EngineKind::Postgres));
+
+        cx.update(gpui_kit::init);
+        let schemas = Arc::new(RwLock::new(Vec::new()));
+        let engine = Arc::new(RwLock::new(EngineKind::Postgres));
+        let plugins = Arc::new(RwLock::new(vec![plugin]));
+        let provider = SqlLspProvider::with_plugins(schemas, engine.clone(), plugins);
+
+        let _ = cx.add_window(|window, cx| {
+            let rope = Rope::from("SELECT APPROX_");
+            let resp = futures_poll_ready(provider.completions(
+                &rope,
+                rope.len(),
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::INVOKED,
+                    trigger_character: None,
+                },
+                window,
+                cx,
+            ))
+            .expect("plugin completions");
+            let CompletionResponse::Array(items) = resp else {
+                panic!("expected array");
+            };
+            assert!(items.iter().any(|i| i.label == "APPROX_QUANTILE()"));
+            assert!(!items.iter().any(|i| i.label == "MYSQL_ONLY_KW"));
+
+            let hover_rope = Rope::from("SELECT APPROX_QUANTILE(x) FROM t");
+            let hover = futures_poll_ready(provider.hover(&hover_rope, 10, window, cx))
+                .expect("plugin hover")
+                .expect("should resolve plugin function hover");
+            let lsp_types::HoverContents::Markup(m) = hover.contents else {
+                panic!("expected markdown hover");
+            };
+            assert!(m.value.contains("Approximate percentile estimator"));
+
+            let mut ed = EditorState::new(window, cx).language("sql").folding(true);
+            ed.set_value(
+                "WITH cte AS (\n  SELECT id,\n    CASE\n      WHEN id > 0 THEN 1\n      ELSE 0\n    END AS flag\n  FROM users\n)\nSELECT * FROM cte;",
+                window,
+                cx,
+            );
+            super::sync_editor_fold_regions(&mut ed, EngineKind::Postgres, cx);
+            let folds = ed.fold_candidates();
+            assert!(
+                folds.len() >= 2,
+                "expected CTE + CASE fold ranges, got {folds:?}"
+            );
+            assert!(ed.set_folded(folds[0].start_line, true, cx));
+            ed.unfold_all(cx);
+            ed
         });
     }
 

@@ -1,17 +1,25 @@
 use crate::ai::{
-    AiProvider, AiRequestConfig, extract_sql_from_reply, fetch_ollama_models, generate_sql_with_ai,
+    AiChatMessage, AiProvider, AiRequestConfig, AiRole, SqlDiffLineKind, build_explain_plan_prompt,
+    build_fix_error_prompt, compute_sql_line_diff, extract_sql_from_reply, fetch_ollama_models,
+    stream_sql_with_ai,
 };
 use crate::assets::{
     SchemaObjectIcon, UiIcon, render_engine_icon, render_object_icon, render_tree_chevron,
     render_ui_icon,
 };
 use crate::charts::{ChartKind, build_chart_svg, extract_chart_series, render_chart_canvas};
+use crate::keymap::{
+    KeymapPreset, Platform, ShortcutId, settings_shortcut_rows, shortcut_label_current,
+};
 use crate::m1_helpers::{
     format_hex_dump, format_json_preview, format_xml_preview, minify_json_value,
 };
-use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items};
+use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items_for_keymap};
 use crate::runtime;
-use crate::sql_lsp::{SharedEngine, SharedSchemas, SqlLspProvider, sync_editor_diagnostics};
+use crate::sql_lsp::{
+    SharedEngine, SharedLiveTemplates, SharedPlugins, SharedSchemas, SqlLspProvider,
+    sync_editor_diagnostics, sync_editor_fold_regions,
+};
 use crate::tabs::{
     OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
 };
@@ -42,11 +50,12 @@ use opengrip_core::{
     qualified_table, quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
-    AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, RowDiffKind, SafetyWarning, SchemaDiff,
-    ScriptUsage, analyze_sql, bind_query_params, build_explain_sql, compare_explain_plans,
-    compare_query_results, diff_schemas, expand_select_star, extract_single_select_table,
-    extract_subquery_to_cte, find_usages_in_sources, format_sql, generate_add_column_sql,
-    generate_alter_table_sql, generate_table_ddl, parse_explain_result, qualify_columns,
+    AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, LiveTemplate, RowDiffKind, SafetyWarning,
+    SchemaDiff, ScriptUsage, analyze_sql, bind_query_params, build_explain_sql,
+    builtin_sql_live_templates, compare_explain_plans, compare_query_results, diff_schemas,
+    expand_select_star, extract_single_select_table, extract_subquery_to_cte,
+    find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
+    generate_table_ddl, parse_explain_result, qualify_columns, rename_sql_identifier,
     resolve_definition_at_offset, split_statements_for, statement_at_offset_for,
     statement_range_at_offset, unique_param_names, wrap_paginated_select,
 };
@@ -98,6 +107,7 @@ const AI_MODEL_KEY: &str = "ai_model";
 const CUSTOM_TPL_HEADER_KEY: &str = "custom_tpl_header";
 const CUSTOM_TPL_ROW_KEY: &str = "custom_tpl_row";
 const CUSTOM_TPL_FOOTER_KEY: &str = "custom_tpl_footer";
+const CUSTOM_LIVE_TEMPLATES_KEY: &str = "custom_live_templates";
 pub(crate) const WINDOW_WIDTH_KEY: &str = "window_width";
 pub(crate) const WINDOW_HEIGHT_KEY: &str = "window_height";
 
@@ -132,6 +142,12 @@ actions!(
         RunScript,
         ExplainQuery,
         FormatSql,
+        RenameSymbol,
+        SelectNextOccurrence,
+        JumpToMatchingBracket,
+        FoldAll,
+        UnfoldAll,
+        ToggleFold,
         ExpandSelectStar,
         QualifyColumns,
         ExtractCte,
@@ -689,6 +705,10 @@ pub struct OpenGripWorkspace {
     show_usages_modal: bool,
     usages_symbol: String,
     usages_results: Vec<ScriptUsage>,
+    show_rename_symbol_modal: bool,
+    rename_symbol_original: String,
+    rename_symbol_scope_all: bool,
+    rename_symbol_input: Entity<InputState>,
     designer_alter_target: Option<TableInfo>,
     designer_alter_ops: Vec<AlterTableOp>,
     monitor_tab: ServerMonitorTab,
@@ -703,6 +723,17 @@ pub struct OpenGripWorkspace {
     git_repo_status: GitRepoStatus,
     git_commit_input: Entity<InputState>,
     loaded_plugins: Vec<OpenGripPlugin>,
+    shared_plugins: SharedPlugins,
+    custom_live_templates: Vec<LiveTemplate>,
+    shared_live_templates: SharedLiveTemplates,
+    live_tpl_trigger_input: Entity<InputState>,
+    live_tpl_desc_input: Entity<InputState>,
+    live_tpl_body_input: Entity<InputState>,
+    live_tpl_error: Option<String>,
+    multi_cursor_tab_id: Option<Uuid>,
+    multi_cursor_needle: String,
+    multi_cursor_ranges: Vec<std::ops::Range<usize>>,
+    folded_lines_by_tab: HashMap<Uuid, HashSet<usize>>,
     update_check_status: Option<String>,
     inline_edit_active: bool,
     inline_edit_input: Entity<InputState>,
@@ -732,6 +763,7 @@ pub struct OpenGripWorkspace {
     show_er_modal: bool,
     er_zoom: f32,
     er_pan: (f32, f32),
+    er_page: usize,
     show_ddl_modal: bool,
     ddl_table: Option<TableInfo>,
     ddl_object_title: Option<String>,
@@ -896,6 +928,8 @@ pub struct OpenGripWorkspace {
     ai_show_history: bool,
     ai_history: Vec<AiHistoryEntry>,
     ai_active_prompt: Option<String>,
+    ai_messages: Vec<AiChatMessage>,
+    ai_show_diff_preview: bool,
     ai_prompt_input: Entity<EditorState>,
     ai_response: String,
     ai_loading: bool,
@@ -1187,11 +1221,27 @@ impl OpenGripWorkspace {
             .list_history(Some(demo_id), None, 100)
             .unwrap_or_default();
 
+        let loaded_plugins = if load_disk_extras {
+            load_plugins(&default_plugins_dir())
+        } else {
+            Vec::new()
+        };
+        let custom_live_templates: Vec<LiveTemplate> = store
+            .get_setting(CUSTOM_LIVE_TEMPLATES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<LiveTemplate>>(&raw).ok())
+            .unwrap_or_default();
         let shared_schemas: SharedSchemas = Arc::new(RwLock::new(Vec::new()));
         let shared_engine: SharedEngine = Arc::new(RwLock::new(EngineKind::Sqlite));
-        let sql_lsp = Rc::new(SqlLspProvider::new(
+        let shared_plugins: SharedPlugins = Arc::new(RwLock::new(loaded_plugins.clone()));
+        let shared_live_templates: SharedLiveTemplates =
+            Arc::new(RwLock::new(custom_live_templates.clone()));
+        let sql_lsp = Rc::new(SqlLspProvider::with_plugins_and_templates(
             Arc::clone(&shared_schemas),
             Arc::clone(&shared_engine),
+            Arc::clone(&shared_plugins),
+            Arc::clone(&shared_live_templates),
         ));
 
         let valid_conn_ids: HashSet<Uuid> = connections.iter().map(|c| c.config.id).collect();
@@ -1279,6 +1329,14 @@ impl OpenGripWorkspace {
         let ddl_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let history_detail_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
         let tab_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("console.sql"));
+        let rename_symbol_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New identifier name..."));
+        let live_tpl_trigger_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Trigger (e.g. top10)"));
+        let live_tpl_desc_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Description (optional)"));
+        let live_tpl_body_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("SELECT * FROM  LIMIT 10;"));
         let result_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Result name"));
         let git_commit_input =
@@ -1287,11 +1345,6 @@ impl OpenGripWorkspace {
             git_status(&scripts_dir)
         } else {
             GitRepoStatus::default()
-        };
-        let loaded_plugins = if load_disk_extras {
-            load_plugins(&default_plugins_dir())
-        } else {
-            Vec::new()
         };
         let ddl_add_col_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
@@ -1557,6 +1610,20 @@ impl OpenGripWorkspace {
                 ws.commit_rename_tab(cx);
             }
         });
+        let rename_symbol_sub = cx.subscribe_in(
+            &rename_symbol_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if !ws.show_rename_symbol_modal {
+                    return;
+                }
+                match ev {
+                    InputEvent::PressEnter { .. } => ws.confirm_rename_symbol(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                }
+            },
+        );
         let result_rename_sub = cx.subscribe(&result_rename_input, |ws, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur)
                 && ws.renaming_result_id.is_some()
@@ -1584,8 +1651,14 @@ impl OpenGripWorkspace {
             });
 
         let saved_count = connections.len().saturating_sub(1);
+        let init_palette_sc = shortcut_label_current(
+            ShortcutId::TogglePalette,
+            KeymapPreset::from_id(&keymap_preset),
+        );
         let init_notice = if saved_count > 0 {
-            format!("Ready — Demo SQLite · {saved_count} saved connection(s) · ⌘K Palette")
+            format!(
+                "Ready — Demo SQLite · {saved_count} saved connection(s) · {init_palette_sc} Palette"
+            )
         } else {
             "Ready — Demo SQLite active · Click ▶ on a table to filter & edit rows".to_string()
         };
@@ -1652,6 +1725,10 @@ impl OpenGripWorkspace {
             show_usages_modal: false,
             usages_symbol: String::new(),
             usages_results: Vec::new(),
+            show_rename_symbol_modal: false,
+            rename_symbol_original: String::new(),
+            rename_symbol_scope_all: false,
+            rename_symbol_input,
             designer_alter_target: None,
             designer_alter_ops: Vec::new(),
             monitor_tab: ServerMonitorTab::Sessions,
@@ -1665,6 +1742,17 @@ impl OpenGripWorkspace {
             git_repo_status,
             git_commit_input,
             loaded_plugins,
+            shared_plugins,
+            custom_live_templates,
+            shared_live_templates,
+            live_tpl_trigger_input,
+            live_tpl_desc_input,
+            live_tpl_body_input,
+            live_tpl_error: None,
+            multi_cursor_tab_id: None,
+            multi_cursor_needle: String::new(),
+            multi_cursor_ranges: Vec::new(),
+            folded_lines_by_tab: HashMap::new(),
             update_check_status: None,
             inline_edit_active: false,
             inline_edit_input,
@@ -1686,6 +1774,7 @@ impl OpenGripWorkspace {
             show_er_modal: false,
             er_zoom: 1.0,
             er_pan: (0.0, 0.0),
+            er_page: 0,
             show_ddl_modal: false,
             ddl_table: None,
             ddl_object_title: None,
@@ -1858,6 +1947,8 @@ impl OpenGripWorkspace {
             ai_show_history: false,
             ai_history,
             ai_active_prompt: None,
+            ai_messages: Vec::new(),
+            ai_show_diff_preview: false,
             ai_prompt_input,
             ai_response: String::new(),
             ai_loading: false,
@@ -1884,6 +1975,7 @@ impl OpenGripWorkspace {
                 insp_sub,
                 ai_prompt_sub,
                 tab_rename_sub,
+                rename_symbol_sub,
                 result_rename_sub,
                 host_sub,
                 port_sub,
@@ -2017,7 +2109,7 @@ impl Render for OpenGripWorkspace {
         v_flex()
             .relative()
             .size_full()
-            .key_context("OpenGrip")
+            .key_context(self.keymap_preset_enum().workspace_key_context())
             .track_focus(&self.focus_handle)
             .on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| {
                 if ws.has_open_modal() {
@@ -2048,6 +2140,43 @@ impl Render for OpenGripWorkspace {
                     return;
                 }
                 ws.format_active_sql(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &RenameSymbol, window, cx| {
+                if ws.show_rename_symbol_modal {
+                    ws.close_rename_symbol_modal(window, cx);
+                } else if !ws.has_open_modal() {
+                    ws.open_rename_symbol_modal(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &SelectNextOccurrence, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.select_next_occurrence_in_editor(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &JumpToMatchingBracket, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.jump_to_matching_bracket_in_editor(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &FoldAll, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.fold_all_sql(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &UnfoldAll, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.unfold_all_sql(cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleFold, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.toggle_fold_at_cursor(cx);
             }))
             .on_action(cx.listener(|ws, _: &ExpandSelectStar, window, cx| {
                 if ws.has_open_modal() {
@@ -2388,6 +2517,8 @@ impl Render for OpenGripWorkspace {
                 } else if ws.show_schema_diff_modal {
                     ws.show_schema_diff_modal = false;
                     cx.notify();
+                } else if ws.show_rename_symbol_modal {
+                    ws.close_rename_symbol_modal(window, cx);
                 } else if ws.show_palette {
                     ws.close_palette(window, cx);
                 }
@@ -2616,6 +2747,9 @@ impl Render for OpenGripWorkspace {
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .when(self.show_palette, |d| {
                                 d.child(self.render_palette_overlay(cx))
+                            })
+                            .when(self.show_rename_symbol_modal, |d| {
+                                d.child(self.render_rename_symbol_overlay(cx))
                             }),
                     )
                     .with_priority(50),
@@ -2821,11 +2955,12 @@ mod headless_workspace_tests {
         GRID_FONT_SIZE_KEY, NativeDialogKind, OpenGripWorkspace, THEME_SETTING_KEY,
         WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY,
     };
+    use crate::keymap::{KeymapPreset, ShortcutId, shortcut_label_current};
     use crate::themes::ThemePreset;
     use gpui_kit::component::Theme;
     use gpui_kit::{Entity, px, size};
     use opengrip_core::{CellValue, ConnectionConfig, EnvironmentTag};
-    use opengrip_storage::WorkspaceStore;
+    use opengrip_storage::{WorkspaceStore, install_sample_plugin};
     use std::cell::OnceCell;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -3375,6 +3510,221 @@ mod headless_workspace_tests {
             assert_eq!(
                 ws.active_tab().active_result().unwrap().rows.len(),
                 original_row_count
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn rename_symbol_keymap_preset_and_plugin_reload_work_end_to_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+
+        // 1. Keymap preset switching updates workspace key context and active shortcut labels
+        view.update_in(cx, |ws, _window, cx| {
+            assert_eq!(
+                ws.keymap_preset_enum().workspace_key_context(),
+                "OpenGrip KeymapNative"
+            );
+            ws.set_keymap_preset("datagrip", cx);
+            assert_eq!(
+                ws.keymap_preset_enum().workspace_key_context(),
+                "OpenGrip KeymapDataGrip"
+            );
+            assert_eq!(
+                ws.shortcut(ShortcutId::RenameSymbol),
+                shortcut_label_current(ShortcutId::RenameSymbol, KeymapPreset::DataGrip)
+            );
+        });
+
+        // 2. Interactive Rename Symbol opens on caret identifier, rewrites active statement, and closes
+        view.update_in(cx, |ws, window, cx| {
+            ws.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(
+                    "SELECT u.id, 'u' FROM users u;\nSELECT u.email FROM users u;",
+                    window,
+                    cx,
+                );
+                ed.set_cursor_position(gpui_kit::component::input::Position::new(0, 7), window, cx);
+            });
+            ws.open_rename_symbol_modal(window, cx);
+            assert!(ws.show_rename_symbol_modal);
+            assert_eq!(ws.rename_symbol_original, "u");
+
+            ws.rename_symbol_input.update(cx, |inp, cx| {
+                inp.set_value("usr", window, cx);
+            });
+            ws.confirm_rename_symbol(window, cx);
+            assert!(!ws.show_rename_symbol_modal);
+            let sql = ws.active_tab().editor_state.read(cx).value().to_string();
+            assert_eq!(
+                sql,
+                "SELECT usr.id, 'u' FROM users usr;\nSELECT u.email FROM users u;"
+            );
+        });
+
+        // 3. Reloading plugins syncs shared_plugins used by SqlLspProvider
+        let plugin_dir = tempfile::tempdir().expect("plugin tempdir");
+        install_sample_plugin(plugin_dir.path()).expect("install sample plugin");
+        view.update_in(cx, |ws, _window, _cx| {
+            ws.reload_plugins_from(plugin_dir.path());
+            assert_eq!(ws.loaded_plugins.len(), 1);
+            assert_eq!(ws.shared_plugins.read().unwrap().len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn code_folding_multi_cursor_bracket_jump_and_live_templates_work_end_to_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, store, _tmp) = setup_workspace(cx, false);
+
+        // 1. Folding: fold_all, toggle_fold_at_cursor, unfold_all
+        view.update_in(cx, |ws, window, cx| {
+            ws.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(
+                    "WITH cte AS (\n  SELECT id, id\n  FROM users\n)\nSELECT (id) FROM cte;",
+                    window,
+                    cx,
+                );
+            });
+            ws.fold_all_sql(cx);
+            let tab_id = ws.active_tab().id;
+            assert!(
+                ws.folded_lines_by_tab
+                    .get(&tab_id)
+                    .is_some_and(|s| !s.is_empty()),
+                "fold_all_sql should fold detected CTE/statement blocks"
+            );
+
+            ws.unfold_all_sql(cx);
+            assert!(!ws.folded_lines_by_tab.contains_key(&tab_id));
+
+            // Toggle fold on line 0 (WITH cte AS ()
+            ws.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), window, cx);
+            });
+            ws.toggle_fold_at_cursor(cx);
+            assert!(
+                ws.folded_lines_by_tab
+                    .get(&tab_id)
+                    .is_some_and(|s| s.contains(&0))
+            );
+            ws.toggle_fold_at_cursor(cx);
+            assert!(
+                !ws.folded_lines_by_tab
+                    .get(&tab_id)
+                    .is_some_and(|s| s.contains(&0))
+            );
+        });
+
+        // 2. Multi-cursor next occurrence selection
+        view.update_in(cx, |ws, window, cx| {
+            ws.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(
+                    gpui_kit::component::input::Position::new(1, 10),
+                    window,
+                    cx,
+                );
+            });
+            ws.select_next_occurrence_in_editor(window, cx);
+            assert_eq!(ws.multi_cursor_needle, "id");
+            assert_eq!(ws.multi_cursor_ranges.len(), 1);
+
+            ws.select_next_occurrence_in_editor(window, cx);
+            assert_eq!(ws.multi_cursor_ranges.len(), 2);
+
+            ws.select_next_occurrence_in_editor(window, cx);
+            assert_eq!(ws.multi_cursor_ranges.len(), 3);
+        });
+
+        // 3. Matching bracket jump (line 4: `SELECT (id) FROM cte;`)
+        view.update_in(cx, |ws, window, cx| {
+            ws.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(gpui_kit::component::input::Position::new(4, 7), window, cx);
+            });
+            ws.jump_to_matching_bracket_in_editor(window, cx);
+            let jumped = ws.active_tab().editor_state.read(cx).cursor_position();
+            assert_eq!(jumped.line, 4);
+            assert_eq!(jumped.character, 10);
+        });
+
+        // 4. Custom Live Templates persist to store and sync into shared_live_templates
+        view.update_in(cx, |ws, window, cx| {
+            ws.live_tpl_trigger_input
+                .update(cx, |i, cx| i.set_value("top5", window, cx));
+            ws.live_tpl_desc_input
+                .update(cx, |i, cx| i.set_value("Top 5 rows", window, cx));
+            ws.live_tpl_body_input.update(cx, |i, cx| {
+                i.set_value("SELECT * FROM  LIMIT 5;", window, cx)
+            });
+            ws.add_custom_live_template(window, cx);
+
+            assert_eq!(ws.custom_live_templates.len(), 1);
+            assert_eq!(ws.shared_live_templates.read().unwrap().len(), 1);
+            let persisted = store
+                .get_setting(super::CUSTOM_LIVE_TEMPLATES_KEY)
+                .unwrap()
+                .unwrap();
+            assert!(persisted.contains("top5"));
+
+            ws.remove_custom_live_template("top5", cx);
+            assert!(ws.custom_live_templates.is_empty());
+            assert!(ws.shared_live_templates.read().unwrap().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn ai_claude_provider_inline_apply_and_contextual_actions_work(cx: &mut gpui::TestAppContext) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+
+        // 1. Switch provider to Anthropic Claude and verify default endpoint & model
+        view.update_in(cx, |ws, window, cx| {
+            ws.set_ai_provider(super::AiProvider::Anthropic, window, cx);
+            assert_eq!(ws.ai_provider, super::AiProvider::Anthropic);
+            assert_eq!(
+                ws.ai_endpoint_input.read(cx).value().as_ref(),
+                super::AiProvider::Anthropic.default_endpoint()
+            );
+            assert_eq!(
+                ws.ai_model_input.read(cx).value().as_ref(),
+                super::AiProvider::Anthropic.default_model()
+            );
+        });
+
+        // 2. Apply AI SQL directly to active console (preserving undo & clearing diff preview)
+        view.update_in(cx, |ws, window, cx| {
+            ws.ai_show_diff_preview = true;
+            ws.apply_ai_sql_to_active_console(
+                "SELECT id, email FROM users WHERE active = 1;".into(),
+                window,
+                cx,
+            );
+            assert!(!ws.ai_show_diff_preview);
+            assert_eq!(
+                ws.active_tab().editor_state.read(cx).value().as_ref(),
+                "SELECT id, email FROM users WHERE active = 1;"
+            );
+        });
+
+        // 3. Contextual Fix SQL Error & Explain Plan respect opt-in disabled guard
+        view.update_in(cx, |ws, _window, cx| {
+            ws.ai_enabled = false;
+            ws.active_tab_mut().last_error = Some("syntax error near SELCT".into());
+            ws.ai_fix_last_error(cx);
+            assert!(ws.show_ai_sidebar);
+            assert!(
+                ws.ai_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Enable AI Assistant"))
+            );
+
+            ws.ai_error = None;
+            ws.ai_explain_active_plan_or_query(cx);
+            assert!(
+                ws.ai_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Enable AI Assistant"))
             );
         });
     }

@@ -611,10 +611,16 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn render_er_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const ER_PAGE_SIZE: usize = 60;
+        const ER_MAX_RENDERED_EDGES: usize = 250;
+
         let diagram = ErDiagram::from_schemas(&self.schemas);
-        let mermaid_src = diagram.to_mermaid();
         let node_count = diagram.nodes.len();
         let edge_count = diagram.edges.len();
+        let total_pages = node_count.div_ceil(ER_PAGE_SIZE).max(1);
+        let current_page = self.er_page.min(total_pages - 1);
+        let page_start = current_page * ER_PAGE_SIZE;
+        let page_end = (page_start + ER_PAGE_SIZE).min(node_count);
 
         let zoom = self.er_zoom.clamp(0.5, 1.6);
         let (pan_x, pan_y) = self.er_pan;
@@ -627,7 +633,7 @@ impl OpenGripWorkspace {
             .pl(px((12.0 + pan_x).max(0.0)))
             .pt(px((12.0 + pan_y).max(0.0)))
             .items_start();
-        for node in &diagram.nodes {
+        for node in &diagram.nodes[page_start..page_end] {
             let tbl = node.table.clone();
             let mut cols = v_flex().w_full().gap_0p5().p_2();
             for col in node.table.columns.iter().take(12) {
@@ -730,7 +736,7 @@ impl OpenGripWorkspace {
                     .child("No foreign-key relationships detected."),
             );
         } else {
-            for (idx, edge) in diagram.edges.iter().enumerate() {
+            for (idx, edge) in diagram.edges.iter().take(ER_MAX_RENDERED_EDGES).enumerate() {
                 rel_list = rel_list.child(
                     div()
                         .id(SharedString::from(format!("er-edge-{idx}")))
@@ -745,6 +751,19 @@ impl OpenGripWorkspace {
                         .child(format!(
                             "{}.{}  ──▶  {}.{}",
                             edge.from_table, edge.from_column, edge.to_table, edge.to_column
+                        )),
+                );
+            }
+            if edge_count > ER_MAX_RENDERED_EDGES {
+                rel_list = rel_list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "+ {} more relationships (included in SVG / Mermaid exports)",
+                            edge_count - ER_MAX_RENDERED_EDGES
                         )),
                 );
             }
@@ -766,13 +785,58 @@ impl OpenGripWorkspace {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{node_count} table(s) · {edge_count} foreign key(s)"
-                            )),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if total_pages > 1 {
+                                        format!(
+                                            "{node_count} table(s) (showing {}–{}) · {edge_count} foreign key(s)",
+                                            page_start + 1,
+                                            page_end
+                                        )
+                                    } else {
+                                        format!(
+                                            "{node_count} table(s) · {edge_count} foreign key(s)"
+                                        )
+                                    }),
+                            )
+                            .when(total_pages > 1, |row| {
+                                row.child(
+                                    Button::new("er-page-prev")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("◀")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.er_page = ws.er_page.saturating_sub(1);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "Page {}/{total_pages}",
+                                            current_page + 1
+                                        )),
+                                )
+                                .child(
+                                    Button::new("er-page-next")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("▶")
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            ws.er_page =
+                                                (ws.er_page + 1).min(total_pages.saturating_sub(1));
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -819,9 +883,11 @@ impl OpenGripWorkspace {
                                     .secondary()
                                     .small()
                                     .label("Copy Mermaid")
-                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        let mermaid_src =
+                                            ErDiagram::from_schemas(&ws.schemas).to_mermaid();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
-                                            mermaid_src.clone(),
+                                            mermaid_src,
                                         ));
                                         ws.status_notice =
                                             Some("Copied Mermaid erDiagram".to_string());

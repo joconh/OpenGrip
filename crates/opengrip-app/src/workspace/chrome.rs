@@ -19,7 +19,7 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn has_open_modal(&self) -> bool {
-        self.show_palette || self.active_dialog_kind().is_some()
+        self.show_palette || self.show_rename_symbol_modal || self.active_dialog_kind().is_some()
     }
 
     pub(super) fn active_dialog_kind(&self) -> Option<NativeDialogKind> {
@@ -553,6 +553,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn close_all_modals(&mut self) {
         self.show_palette = false;
+        self.show_rename_symbol_modal = false;
         self.show_diff_modal = false;
         self.show_insert_modal = false;
         self.show_er_modal = false;
@@ -702,12 +703,26 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    pub(super) fn keymap_preset_enum(&self) -> KeymapPreset {
+        KeymapPreset::from_id(&self.keymap_preset)
+    }
+
+    pub(super) fn shortcut(&self, id: ShortcutId) -> &'static str {
+        shortcut_label_current(id, self.keymap_preset_enum())
+    }
+
     pub(super) fn refresh_palette_items(&mut self, cx: &mut Context<Self>) {
         let query = self.palette_input.read(cx).value().to_string();
         let configs: Vec<ConnectionConfig> =
             self.connections.iter().map(|c| c.config.clone()).collect();
-        self.palette_items =
-            build_palette_items(&query, &configs, &self.schemas, &self.saved_scripts);
+        self.palette_items = build_palette_items_for_keymap(
+            &query,
+            &configs,
+            &self.schemas,
+            &self.saved_scripts,
+            self.keymap_preset_enum(),
+            Platform::current(),
+        );
         self.palette_selected = 0;
         cx.notify();
     }
@@ -724,6 +739,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_palette = false;
+        self.show_rename_symbol_modal = false;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -754,6 +770,16 @@ impl OpenGripWorkspace {
             PaletteAction::RunScript => self.run_active_tab_full_script(cx),
             PaletteAction::ExplainQuery => self.explain_active_query(cx),
             PaletteAction::FormatSql => self.format_active_sql(window, cx),
+            PaletteAction::RenameSymbol => self.open_rename_symbol_modal(window, cx),
+            PaletteAction::SelectNextOccurrence => {
+                self.select_next_occurrence_in_editor(window, cx)
+            }
+            PaletteAction::JumpToMatchingBracket => {
+                self.jump_to_matching_bracket_in_editor(window, cx)
+            }
+            PaletteAction::FoldAll => self.fold_all_sql(cx),
+            PaletteAction::UnfoldAll => self.unfold_all_sql(cx),
+            PaletteAction::ToggleFold => self.toggle_fold_at_cursor(cx),
             PaletteAction::ExpandSelectStar => self.refactor_expand_select_star(window, cx),
             PaletteAction::QualifyColumns => self.refactor_qualify_columns(window, cx),
             PaletteAction::ExtractCte => self.refactor_extract_cte(window, cx),
@@ -1127,7 +1153,10 @@ impl OpenGripWorkspace {
                             .border_1()
                             .border_color(cx.theme().border)
                             .hover(|s| s.bg(cx.theme().list_hover))
-                            .tooltip(|_, cx| JbTooltip::build("Search Everywhere", Some("⌘K"), cx))
+                            .tooltip({
+                                let sc = self.shortcut(ShortcutId::TogglePalette);
+                                move |_, cx| JbTooltip::build("Search Everywhere", Some(sc), cx)
+                            })
                             .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
                             .child(render_ui_icon(
                                 UiIcon::Search,
@@ -1138,7 +1167,10 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Search ⌘K"),
+                                    .child(format!(
+                                        "Search {}",
+                                        self.shortcut(ShortcutId::TogglePalette)
+                                    )),
                             ),
                     ),
             )
@@ -1171,7 +1203,7 @@ impl OpenGripWorkspace {
                             UiIcon::DatabaseExplorer,
                             db_active,
                             "Database Explorer",
-                            Some("⌘B"),
+                            Some(self.shortcut(ShortcutId::ToggleSidebar)),
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| {
@@ -1389,9 +1421,10 @@ impl OpenGripWorkspace {
                                     .pt_1()
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        "Double-click the title bar to fill screen (Zoom) · ⌃⌘F for Full Screen",
-                                    ),
+                                    .child(format!(
+                                        "Double-click the title bar to fill screen (Zoom) · {} for Full Screen",
+                                        self.shortcut(ShortcutId::ToggleFullScreen)
+                                    )),
                             ),
                     )
                     .child(
@@ -1889,15 +1922,8 @@ impl OpenGripWorkspace {
                     );
                 }
 
-                let shortcuts = [
-                    ("⌘↵", "Run statement at caret / selection"),
-                    ("⌘⇧↵", "Run full SQL script"),
-                    ("⌘E", "Explain active query plan"),
-                    ("⌘K", "Open Command Palette"),
-                    ("⌘⇧F", "Find in Database objects"),
-                    ("⌘B", "Toggle Database Explorer sidebar"),
-                    ("⌘,", "Open Settings"),
-                ];
+                let shortcuts =
+                    settings_shortcut_rows(self.keymap_preset_enum(), Platform::current());
 
                 detail_body = detail_body
                     .child(
@@ -1958,9 +1984,10 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        "Format used by ⌘C when copying cells or rows from Results",
-                                    ),
+                                    .child(format!(
+                                        "Format used by {} when copying cells or rows from Results",
+                                        self.shortcut(ShortcutId::Copy)
+                                    )),
                             )
                             .child(copy_fmt_pills),
                     )
@@ -2000,7 +2027,10 @@ impl OpenGripWorkspace {
                                                             ButtonVariant::Secondary
                                                         },
                                                     )
-                                                    .label("macOS Native")
+                                                    .label(
+                                                        KeymapPreset::Native
+                                                            .label(Platform::current()),
+                                                    )
                                                     .on_click(cx.listener(|ws, _, _, cx| {
                                                         ws.set_keymap_preset("macos", cx);
                                                     })),
@@ -2074,7 +2104,152 @@ impl OpenGripWorkspace {
                                             )
                                     })),
                             ),
-                    );
+                    )
+                    .child(div().w_full().h(px(1.)).bg(cx.theme().border))
+                    .child({
+                        let builtins: Vec<String> = builtin_sql_live_templates()
+                            .into_iter()
+                            .map(|t| t.trigger)
+                            .collect();
+                        let mut custom_list = v_flex().w_full().gap_1p5();
+                        if self.custom_live_templates.is_empty() {
+                            custom_list = custom_list.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("No custom live templates yet. Add one below to expand in SQL autocomplete."),
+                            );
+                        } else {
+                            for (idx, tpl) in self.custom_live_templates.iter().enumerate() {
+                                let trig = tpl.trigger.clone();
+                                let preview = tpl.body.lines().next().unwrap_or(&tpl.body).to_string();
+                                let desc = tpl.description.clone();
+                                custom_list = custom_list.child(
+                                    h_flex()
+                                        .w_full()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(cx.theme().sidebar)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.))
+                                                                .rounded_sm()
+                                                                .bg(cx.theme().background)
+                                                                .border_1()
+                                                                .border_color(cx.theme().border)
+                                                                .text_size(px(10.))
+                                                                .font_family("Menlo")
+                                                                .text_color(cx.theme().primary)
+                                                                .child(tpl.trigger.clone()),
+                                                        )
+                                                        .when(!desc.is_empty(), |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .truncate()
+                                                                    .child(desc),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_family("Menlo")
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(preview),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "live-tpl-del-{idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Delete")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                ws.remove_custom_live_template(&trig, cx);
+                                            })),
+                                        ),
+                                );
+                            }
+                        }
+
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("SQL Live Templates"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Built-in triggers: {} · Custom triggers override built-ins",
+                                        builtins.join(", ")
+                                    )),
+                            )
+                            .child(custom_list)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(130.))
+                                            .child(Input::new(&self.live_tpl_trigger_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.live_tpl_desc_input).small()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.live_tpl_body_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("live-tpl-add-btn")
+                                            .primary()
+                                            .small()
+                                            .label("Save Template")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.add_custom_live_template(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .when_some(self.live_tpl_error.clone(), |v, err| {
+                                v.child(div().text_xs().text_color(cx.theme().danger).child(err))
+                            })
+                    });
             }
             SettingsCategory::Security => {
                 detail_body = detail_body
@@ -2129,15 +2304,18 @@ impl OpenGripWorkspace {
                                                     ButtonVariant::Secondary
                                                 },
                                             )
-                                            .label("macOS Keychain (Lazy)")
+                                            .label(format!(
+                                                "{} (Lazy)",
+                                                PasswordStorageBackend::MacOsKeychain.label()
+                                            ))
                                             .on_click(cx.listener(|ws, _, _, cx| {
                                                 let _ = ws.store.set_password_storage_backend(
                                                     PasswordStorageBackend::MacOsKeychain,
                                                 );
-                                                ws.status_notice = Some(
-                                                    "Password storage: macOS Keychain (loaded lazily on connect)"
-                                                        .into(),
-                                                );
+                                                ws.status_notice = Some(format!(
+                                                    "Password storage: {} (loaded lazily on connect)",
+                                                    PasswordStorageBackend::MacOsKeychain.label()
+                                                ));
                                                 cx.notify();
                                             })),
                                     ),
@@ -2159,8 +2337,7 @@ impl OpenGripWorkspace {
                                             self.store.vault_path().display()
                                         )
                                     } else {
-                                        "Credentials are loaded lazily from macOS Keychain only when connecting or editing."
-                                            .to_string()
+                                        PasswordStorageBackend::os_backend_description().to_string()
                                     }),
                             ),
                     )
@@ -2379,6 +2556,25 @@ impl OpenGripWorkspace {
                                                         cx,
                                                     );
                                                 })),
+                                        )
+                                        .child(
+                                            Button::new("ai-settings-prov-anthropic")
+                                                .small()
+                                                .with_variant(
+                                                    if self.ai_provider == AiProvider::Anthropic {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    },
+                                                )
+                                                .label(AiProvider::Anthropic.label())
+                                                .on_click(cx.listener(|ws, _, window, cx| {
+                                                    ws.set_ai_provider(
+                                                        AiProvider::Anthropic,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
                                         ),
                                 ),
                         )
@@ -2419,7 +2615,7 @@ impl OpenGripWorkspace {
                                         .into_any_element()
                                 }),
                         )
-                        .when(self.ai_provider == AiProvider::OpenAiCompatible, |col| {
+                        .when(self.ai_provider.needs_api_key(), |col| {
                             col.child(
                                 v_flex()
                                     .w_full()
@@ -2519,7 +2715,7 @@ impl OpenGripWorkspace {
                                                 let dir = default_plugins_dir();
                                                 match install_sample_plugin(&dir) {
                                                     Ok(path) => {
-                                                        ws.loaded_plugins = load_plugins(&dir);
+                                                        ws.reload_plugins_from(&dir);
                                                         ws.status_notice = Some(format!(
                                                             "Installed sample plugin: {}",
                                                             path.display()
@@ -2539,8 +2735,12 @@ impl OpenGripWorkspace {
                                             .small()
                                             .label("Reload Plugins")
                                             .on_click(cx.listener(|ws, _, _, cx| {
-                                                ws.loaded_plugins =
-                                                    load_plugins(&default_plugins_dir());
+                                                let dir = default_plugins_dir();
+                                                ws.reload_plugins_from(&dir);
+                                                ws.status_notice = Some(format!(
+                                                    "Reloaded {} plugin(s) into SQL LSP & exporters",
+                                                    ws.loaded_plugins.len()
+                                                ));
                                                 cx.notify();
                                             })),
                                     ),
@@ -2982,7 +3182,80 @@ impl OpenGripWorkspace {
     pub(super) fn set_keymap_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         self.keymap_preset = preset.to_string();
         let _ = self.store.set_setting(KEYMAP_PRESET_KEY, preset);
-        self.status_notice = Some(format!("Keymap preset set to {preset}"));
+        let label = KeymapPreset::from_id(preset).label(Platform::current());
+        self.status_notice = Some(format!("Keymap preset set to {label}"));
+        cx.notify();
+    }
+
+    pub(super) fn reload_plugins_from(&mut self, dir: &std::path::Path) {
+        self.loaded_plugins = load_plugins(dir);
+        if let Ok(mut guard) = self.shared_plugins.write() {
+            *guard = self.loaded_plugins.clone();
+        }
+    }
+
+    pub(super) fn sync_live_templates_to_store_and_lsp(&mut self) {
+        if let Ok(json) = serde_json::to_string(&self.custom_live_templates) {
+            let _ = self.store.set_setting(CUSTOM_LIVE_TEMPLATES_KEY, &json);
+        }
+        if let Ok(mut guard) = self.shared_live_templates.write() {
+            *guard = self.custom_live_templates.clone();
+        }
+    }
+
+    pub(super) fn add_custom_live_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let trigger = self
+            .live_tpl_trigger_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let description = self.live_tpl_desc_input.read(cx).value().trim().to_string();
+        let body = self.live_tpl_body_input.read(cx).value().trim().to_string();
+
+        if trigger.is_empty()
+            || !trigger
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            self.live_tpl_error =
+                Some("Trigger must be non-empty alphanumeric / underscore (e.g. top10)".into());
+            cx.notify();
+            return;
+        }
+        if body.is_empty() {
+            self.live_tpl_error = Some("Enter SQL template body text".into());
+            cx.notify();
+            return;
+        }
+
+        self.custom_live_templates
+            .retain(|t| !t.trigger.eq_ignore_ascii_case(&trigger));
+        self.custom_live_templates.push(LiveTemplate {
+            trigger: trigger.clone(),
+            body,
+            description,
+        });
+        self.custom_live_templates
+            .sort_by(|a, b| a.trigger.to_lowercase().cmp(&b.trigger.to_lowercase()));
+        self.live_tpl_error = None;
+        self.sync_live_templates_to_store_and_lsp();
+
+        self.live_tpl_trigger_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.live_tpl_desc_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.live_tpl_body_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.status_notice = Some(format!("Saved SQL live template '{trigger}'"));
+        cx.notify();
+    }
+
+    pub(super) fn remove_custom_live_template(&mut self, trigger: &str, cx: &mut Context<Self>) {
+        self.custom_live_templates
+            .retain(|t| !t.trigger.eq_ignore_ascii_case(trigger));
+        self.sync_live_templates_to_store_and_lsp();
+        self.status_notice = Some(format!("Removed SQL live template '{trigger}'"));
         cx.notify();
     }
 

@@ -760,7 +760,7 @@ fn collect_cursor(
         .collect();
     let col_count = columns.len();
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(max_rows.min(1024));
     let mut truncated = false;
 
     for row_res in cursor {

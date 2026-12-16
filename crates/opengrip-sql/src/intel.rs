@@ -37,6 +37,42 @@ pub struct SqlHover {
     pub markdown: String,
 }
 
+/// A user- or built-in SQL Live Template expanded during autocomplete.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveTemplate {
+    pub trigger: String,
+    pub body: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Return the built-in SQL Live Templates shipped with OpenGrip.
+pub fn builtin_sql_live_templates() -> Vec<LiveTemplate> {
+    SQL_LIVE_TEMPLATES
+        .iter()
+        .map(|&(trigger, body, desc)| LiveTemplate {
+            trigger: trigger.to_string(),
+            body: body.to_string(),
+            description: desc.to_string(),
+        })
+        .collect()
+}
+
+/// Additional engine-specific keywords, functions, and live templates supplied by user plugins/settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtraDialectSymbols {
+    pub keywords: Vec<String>,
+    /// `(function_name_or_signature, documentation_summary)`
+    pub functions: Vec<(String, String)>,
+    pub live_templates: Vec<LiveTemplate>,
+}
+
+impl ExtraDialectSymbols {
+    pub fn is_empty(&self) -> bool {
+        self.keywords.is_empty() && self.functions.is_empty() && self.live_templates.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagSeverity {
     Error,
@@ -409,12 +445,34 @@ pub fn complete_sql(
     schemas: &[SchemaInfo],
     engine: EngineKind,
 ) -> CompletionResult {
+    complete_sql_with_extensions(
+        sql,
+        cursor_byte,
+        schemas,
+        engine,
+        &ExtraDialectSymbols::default(),
+    )
+}
+
+/// Generate context-aware SQL completions at `cursor_byte`, merging optional
+/// user-plugin keywords and functions.
+pub fn complete_sql_with_extensions(
+    sql: &str,
+    cursor_byte: usize,
+    schemas: &[SchemaInfo],
+    engine: EngineKind,
+    extra: &ExtraDialectSymbols,
+) -> CompletionResult {
     let clamped = floor_char_boundary(sql, cursor_byte);
     if engine == EngineKind::Redis {
-        return complete_redis(sql, clamped, schemas);
+        let mut res = complete_redis(sql, clamped, schemas);
+        append_extra_symbols_to_result(&mut res, sql, clamped, extra);
+        return res;
     }
     if engine == EngineKind::MongoDb {
-        return complete_mongodb(sql, clamped, schemas);
+        let mut res = complete_mongodb(sql, clamped, schemas);
+        append_extra_symbols_to_result(&mut res, sql, clamped, extra);
+        return res;
     }
     let before = &sql[..clamped];
 
@@ -624,6 +682,30 @@ pub fn complete_sql(
                 2,
             );
             if !pl.is_empty() {
+                // User-defined custom Live Templates take priority and can override built-ins.
+                for tpl in &extra.live_templates {
+                    let abbrev = tpl.trigger.trim();
+                    let abbrev_lower = abbrev.to_ascii_lowercase();
+                    if abbrev.is_empty() || tpl.body.trim().is_empty() {
+                        continue;
+                    }
+                    if abbrev_lower.starts_with(pl) && seen.insert(format!("tpl:{abbrev_lower}")) {
+                        let first_line = tpl.body.lines().next().unwrap_or(&tpl.body);
+                        let desc = if tpl.description.trim().is_empty() {
+                            format!("Custom live template: {abbrev}")
+                        } else {
+                            tpl.description.trim().to_string()
+                        };
+                        items.push(SqlCompletion {
+                            label: format!("{abbrev}  →  {first_line}"),
+                            insert_text: tpl.body.clone(),
+                            kind: CompletionKind::InsertSnippet,
+                            detail: desc,
+                            documentation: Some(format!("```sql\n{}\n```", tpl.body)),
+                            sort_priority: 0,
+                        });
+                    }
+                }
                 for &(abbrev, body, desc) in SQL_LIVE_TEMPLATES {
                     if abbrev.starts_with(pl) && seen.insert(format!("tpl:{abbrev}")) {
                         items.push(SqlCompletion {
@@ -850,6 +932,10 @@ pub fn complete_sql(
         }
     }
 
+    if !extra.is_empty() {
+        push_extra_dialect_symbols(&mut items, &mut seen, pl, extra);
+    }
+
     items.sort_by(|a, b| {
         a.sort_priority
             .cmp(&b.sort_priority)
@@ -866,6 +952,85 @@ pub fn complete_sql(
         replace_start: word_start,
         items,
     }
+}
+
+fn push_extra_dialect_symbols(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    prefix_lower: &str,
+    extra: &ExtraDialectSymbols,
+) {
+    let func_priority = if prefix_lower.is_empty() { 4 } else { 2 };
+    let kw_priority = if prefix_lower.is_empty() { 5 } else { 2 };
+
+    for (func, doc) in &extra.functions {
+        let trimmed = func.trim();
+        if trimmed.is_empty() || !matches_prefix(trimmed, prefix_lower) {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            let detail = if doc.trim().is_empty() {
+                "Plugin function".to_string()
+            } else {
+                doc.trim().to_string()
+            };
+            let documentation = if doc.trim().is_empty() {
+                Some(format!("`{trimmed}` — User dialect plugin function"))
+            } else {
+                Some(format!("`{trimmed}`\n\n{}", doc.trim()))
+            };
+            items.push(SqlCompletion {
+                label: trimmed.to_string(),
+                insert_text: trimmed.to_string(),
+                kind: CompletionKind::Function,
+                detail,
+                documentation,
+                sort_priority: func_priority,
+            });
+        }
+    }
+
+    for kw in &extra.keywords {
+        let trimmed = kw.trim();
+        if trimmed.is_empty() || !matches_prefix(trimmed, prefix_lower) {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            items.push(SqlCompletion {
+                label: trimmed.to_string(),
+                insert_text: trimmed.to_string(),
+                kind: CompletionKind::Keyword,
+                detail: "Plugin keyword".to_string(),
+                documentation: Some(format!("`{trimmed}` — User dialect plugin keyword")),
+                sort_priority: kw_priority,
+            });
+        }
+    }
+}
+
+fn append_extra_symbols_to_result(
+    res: &mut CompletionResult,
+    sql: &str,
+    clamped_cursor: usize,
+    extra: &ExtraDialectSymbols,
+) {
+    if extra.is_empty() {
+        return;
+    }
+    let start = res.replace_start.min(clamped_cursor);
+    let prefix_lower = sql[start..clamped_cursor].to_ascii_lowercase();
+    let mut seen: HashSet<String> = res
+        .items
+        .iter()
+        .map(|i| i.label.to_ascii_lowercase())
+        .collect();
+    push_extra_dialect_symbols(&mut res.items, &mut seen, &prefix_lower, extra);
+    res.items.sort_by(|a, b| {
+        a.sort_priority
+            .cmp(&b.sort_priority)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    res.items.truncate(40);
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,7 +1783,18 @@ fn matches_prefix(candidate: &str, prefix_lower: &str) -> bool {
 
 /// Produce rich Markdown hover documentation for a table, alias, or column under `cursor_byte`.
 pub fn hover_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Option<SqlHover> {
-    if schemas.is_empty() || sql.is_empty() {
+    hover_sql_with_extensions(sql, cursor_byte, schemas, &ExtraDialectSymbols::default())
+}
+
+/// Produce rich Markdown hover documentation for a table, alias, column, or
+/// user-plugin dialect symbol under `cursor_byte`.
+pub fn hover_sql_with_extensions(
+    sql: &str,
+    cursor_byte: usize,
+    schemas: &[SchemaInfo],
+    extra: &ExtraDialectSymbols,
+) -> Option<SqlHover> {
+    if sql.is_empty() || (schemas.is_empty() && extra.is_empty()) {
         return None;
     }
     let clamped = floor_char_boundary(sql, cursor_byte);
@@ -1702,6 +1878,30 @@ pub fn hover_sql(sql: &str, cursor_byte: usize, schemas: &[SchemaInfo]) -> Optio
             return Some(SqlHover {
                 markdown: column_hover_markdown(bound.table, col),
             });
+        }
+    }
+
+    // Plugin function / keyword hover fallback
+    if !extra.is_empty() {
+        for (func, doc) in &extra.functions {
+            let trimmed = func.trim();
+            let base_name = trimmed.split('(').next().unwrap_or(trimmed).trim();
+            if !base_name.is_empty() && base_name.eq_ignore_ascii_case(word) {
+                let markdown = if doc.trim().is_empty() {
+                    format!("**Plugin Function** `{trimmed}`")
+                } else {
+                    format!("**Plugin Function** `{trimmed}`\n\n{}", doc.trim())
+                };
+                return Some(SqlHover { markdown });
+            }
+        }
+        for kw in &extra.keywords {
+            let trimmed = kw.trim();
+            if !trimmed.is_empty() && trimmed.eq_ignore_ascii_case(word) {
+                return Some(SqlHover {
+                    markdown: format!("**Plugin Keyword** `{trimmed}`"),
+                });
+            }
         }
     }
 
@@ -4307,5 +4507,76 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                 .iter()
                 .any(|i| i.label == "db.logs.find({})")
         );
+    }
+
+    #[test]
+    fn extra_dialect_symbols_merge_into_completions_and_hover() {
+        let extra = ExtraDialectSymbols {
+            keywords: vec!["QUALIFY_CUSTOM".to_string(), "SELECT".to_string()],
+            functions: vec![(
+                "HLL_COUNT_DISTINCT()".to_string(),
+                "HyperLogLog distinct estimate".to_string(),
+            )],
+            live_templates: vec![
+                LiveTemplate {
+                    trigger: "top10".to_string(),
+                    body: "SELECT * FROM  LIMIT 10;".to_string(),
+                    description: "Quick top-10 preview".to_string(),
+                },
+                LiveTemplate {
+                    trigger: "sel".to_string(),
+                    body: "SELECT id FROM ".to_string(),
+                    description: "Custom override of sel".to_string(),
+                },
+            ],
+        };
+
+        let tpl_res = complete_sql_with_extensions("top", 3, &[], EngineKind::Postgres, &extra);
+        let top10 = tpl_res
+            .items
+            .iter()
+            .find(|i| i.label.starts_with("top10"))
+            .expect("custom live template should be suggested");
+        assert_eq!(top10.insert_text, "SELECT * FROM  LIMIT 10;");
+        assert_eq!(top10.kind, CompletionKind::InsertSnippet);
+
+        let override_res =
+            complete_sql_with_extensions("sel", 3, &[], EngineKind::Postgres, &extra);
+        let sel = override_res
+            .items
+            .iter()
+            .find(|i| i.label.starts_with("sel  →"))
+            .expect("overridden live template should be suggested");
+        assert_eq!(sel.insert_text, "SELECT id FROM ");
+        assert!(!builtin_sql_live_templates().is_empty());
+
+        let sql = "SELECT hll_";
+        let res = complete_sql_with_extensions(sql, sql.len(), &[], EngineKind::Postgres, &extra);
+        let hll = res
+            .items
+            .iter()
+            .find(|i| i.label == "HLL_COUNT_DISTINCT()")
+            .expect("plugin function should be suggested");
+        assert_eq!(hll.kind, CompletionKind::Function);
+        assert_eq!(hll.detail, "HyperLogLog distinct estimate");
+
+        let kw_sql = "SELECT * FROM t QUALIFY_";
+        let kw_res =
+            complete_sql_with_extensions(kw_sql, kw_sql.len(), &[], EngineKind::Postgres, &extra);
+        assert!(
+            kw_res
+                .items
+                .iter()
+                .any(|i| i.label == "QUALIFY_CUSTOM" && i.kind == CompletionKind::Keyword)
+        );
+
+        let hover_fn =
+            hover_sql_with_extensions("SELECT HLL_COUNT_DISTINCT(id) FROM t", 12, &[], &extra)
+                .expect("hover for plugin function");
+        assert!(hover_fn.markdown.contains("HyperLogLog distinct estimate"));
+
+        let hover_kw = hover_sql_with_extensions("SELECT 1 QUALIFY_CUSTOM", 14, &[], &extra)
+            .expect("hover for plugin keyword");
+        assert!(hover_kw.markdown.contains("QUALIFY_CUSTOM"));
     }
 }

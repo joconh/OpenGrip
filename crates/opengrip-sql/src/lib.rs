@@ -21,9 +21,11 @@ pub use explain::{
 };
 pub use formatter::format_sql;
 pub use intel::{
-    CompletionKind, CompletionResult, DefinitionTarget, DiagSeverity, FoldRegion, ScriptUsage,
-    SqlCompletion, SqlDiagnostic, SqlHover, complete_sql, detect_sql_fold_regions, diagnose_sql,
-    extract_cte_columns, find_usages_in_sources, hover_sql, resolve_definition_at_offset,
+    CompletionKind, CompletionResult, DefinitionTarget, DiagSeverity, ExtraDialectSymbols,
+    FoldRegion, LiveTemplate, ScriptUsage, SqlCompletion, SqlDiagnostic, SqlHover,
+    builtin_sql_live_templates, complete_sql, complete_sql_with_extensions,
+    detect_sql_fold_regions, diagnose_sql, extract_cte_columns, find_usages_in_sources, hover_sql,
+    hover_sql_with_extensions, resolve_definition_at_offset,
 };
 pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
 pub use readonly::is_read_only_sql;
@@ -478,7 +480,7 @@ fn paginate_tsql(
 }
 
 /// Statement ranges as `engine` executes them (SQL Server has `GO` batches and `[identifiers]`).
-pub(crate) fn statement_ranges_for(sql: &str, engine: EngineKind) -> Vec<Range<usize>> {
+pub fn statement_ranges_for(sql: &str, engine: EngineKind) -> Vec<Range<usize>> {
     match engine {
         EngineKind::MsSql => tsql::statement_ranges(sql),
         _ => statement_ranges(sql),

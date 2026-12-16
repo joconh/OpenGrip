@@ -401,7 +401,7 @@ impl DatabaseDriver for SqliteDriver {
                 .collect();
 
             let mut rows_cursor = stmt.query([]).map_err(map_sqlite_err)?;
-            let mut rows = Vec::new();
+            let mut rows = Vec::with_capacity(max_rows.min(1024));
             let mut truncated = false;
 
             while let Some(row) = rows_cursor.next().map_err(map_sqlite_err)? {

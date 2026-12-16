@@ -104,6 +104,223 @@ pub(super) fn apply_statement_replacement(
     )
 }
 
+pub(super) fn offset_to_editor_position(
+    sql: &str,
+    offset: usize,
+) -> gpui_kit::component::input::Position {
+    let mut clamped = offset.min(sql.len());
+    while clamped > 0 && !sql.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let mut line = 0u32;
+    let mut line_start = 0usize;
+    for (idx, ch) in sql[..clamped].char_indices() {
+        if ch == '\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let character = sql[line_start..clamped].encode_utf16().count() as u32;
+    gpui_kit::component::input::Position::new(line, character)
+}
+
+pub(super) fn word_range_at_offset(sql: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let bytes = sql.as_bytes();
+    let mut c = cursor.min(sql.len());
+    while c > 0 && !sql.is_char_boundary(c) {
+        c -= 1;
+    }
+    let mut s = c;
+    while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') {
+        s -= 1;
+    }
+    let mut e = c;
+    while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_') {
+        e += 1;
+    }
+    if s < e { Some(s..e) } else { None }
+}
+
+/// Find the next occurrence of `needle` after the last range in `existing`,
+/// wrapping around to offset 0 and skipping any range already present in `existing`.
+pub(super) fn find_next_occurrence(
+    text: &str,
+    needle: &str,
+    existing: &[std::ops::Range<usize>],
+) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() || text.is_empty() {
+        return None;
+    }
+    let mut search_from = existing.last().map(|r| r.end).unwrap_or(0).min(text.len());
+    while search_from < text.len() && !text.is_char_boundary(search_from) {
+        search_from += 1;
+    }
+
+    let is_taken = |cand: &std::ops::Range<usize>| {
+        existing
+            .iter()
+            .any(|r| r.start < cand.end && cand.start < r.end)
+    };
+
+    // Pass 1: search forward from `search_from` to end
+    let mut pos = search_from;
+    while pos <= text.len() {
+        let Some(rel) = text[pos..].find(needle) else {
+            break;
+        };
+        let start = pos + rel;
+        let end = start + needle.len();
+        let cand = start..end;
+        if !is_taken(&cand) {
+            return Some(cand);
+        }
+        pos = end;
+    }
+
+    // Pass 2: wrap around from start of buffer up to `search_from`
+    pos = 0;
+    while pos < search_from {
+        let Some(rel) = text[pos..search_from].find(needle) else {
+            break;
+        };
+        let start = pos + rel;
+        let end = start + needle.len();
+        let cand = start..end;
+        if !is_taken(&cand) {
+            return Some(cand);
+        }
+        pos = end;
+    }
+
+    None
+}
+
+/// Find the byte offset of the matching bracket (`()`, `[]`, `{}`) or SQL quote
+/// (`'...'`, `"..."`) for the delimiter at or immediately before `cursor`.
+/// Ignores brackets inside SQL string literals and `--` / `/* ... */` comments.
+pub(super) fn find_matching_delimiter(sql: &str, cursor: usize) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let clamped = cursor.min(bytes.len());
+    let is_delim = |b: u8| matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'\'' | b'"');
+    let target_idx = if clamped < bytes.len() && is_delim(bytes[clamped]) {
+        clamped
+    } else if clamped > 0 && is_delim(bytes[clamped - 1]) {
+        clamped - 1
+    } else {
+        return None;
+    };
+
+    // Scan SQL once to pair all quotes and non-comment/non-string brackets accurately.
+    let mut bracket_stack: Vec<(u8, usize)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment `-- ...`
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Single or double quoted SQL literal/identifier (with doubled-quote escape)
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let open_idx = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    pairs.push((open_idx, i));
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => bracket_stack.push((b, i)),
+            b')' | b']' | b'}' => {
+                let expected = match b {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if let Some(pos) = bracket_stack.iter().rposition(|&(op, _)| op == expected) {
+                    let (_, open_idx) = bracket_stack.remove(pos);
+                    pairs.push((open_idx, i));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    for (open, close) in pairs {
+        if target_idx == open {
+            return Some(close);
+        }
+        if target_idx == close {
+            return Some(open);
+        }
+    }
+    None
+}
+
+pub(super) fn is_valid_sql_identifier(s: &str) -> bool {
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Apply `rename_sql_identifier` to either the statement containing `cursor` or
+/// the entire console buffer, returning `(updated_full_sql, preview_sql, new_cursor_pos)`.
+pub(super) fn apply_rename_symbol_to_sql(
+    full_sql: &str,
+    cursor: usize,
+    old_ident: &str,
+    new_ident: &str,
+    scope_all: bool,
+) -> Option<(String, String, gpui_kit::component::input::Position)> {
+    let new_trimmed = new_ident.trim();
+    if old_ident.is_empty() || !is_valid_sql_identifier(new_trimmed) || old_ident == new_trimmed {
+        return None;
+    }
+    let range = if scope_all {
+        0..full_sql.len()
+    } else {
+        statement_range_at_offset(full_sql, cursor)?
+    };
+    let slice = &full_sql[range.clone()];
+    let renamed = rename_sql_identifier(slice, old_ident, new_trimmed);
+    if renamed == slice {
+        return None;
+    }
+    let (updated, target_pos) = apply_statement_replacement(full_sql, range, &renamed, cursor);
+    Some((updated, renamed, target_pos))
+}
+
 impl OpenGripWorkspace {
     pub(super) fn subscribe_tab_events(
         &mut self,
@@ -120,6 +337,10 @@ impl OpenGripWorkspace {
 
         let editor_sub = cx.subscribe(&editor_state, move |ws, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
+                if ws.multi_cursor_tab_id == Some(tab_id) {
+                    ws.multi_cursor_ranges.clear();
+                    ws.multi_cursor_needle.clear();
+                }
                 ws.refresh_tab_diagnostics(tab_id, cx);
                 ws.persist_single_console(tab_id, cx);
             }
@@ -171,8 +392,9 @@ impl OpenGripWorkspace {
             .map(|c| c.config.engine())
             .unwrap_or(EngineKind::Sqlite);
         let schemas = self.schemas.clone();
-        self.tabs[idx].editor_state.update(cx, |ed, _| {
+        self.tabs[idx].editor_state.update(cx, |ed, cx| {
             sync_editor_diagnostics(ed, engine, &schemas);
+            sync_editor_fold_regions(ed, engine, cx);
         });
     }
 
@@ -185,6 +407,7 @@ impl OpenGripWorkspace {
         let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.replace_all(formatted, window, cx);
+            ed.unfold_at(prev_pos, cx);
             ed.set_cursor_position(prev_pos, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
@@ -1920,7 +2143,7 @@ impl OpenGripWorkspace {
                     false,
                     None,
                     "New SQL Console",
-                    Some("⌘T"),
+                    Some(self.shortcut(ShortcutId::NewTab)),
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
@@ -2016,7 +2239,7 @@ impl OpenGripWorkspace {
                                     false,
                                     Some(tokens.run_green),
                                     "Run Statement",
-                                    Some("⌘↵"),
+                                    Some(self.shortcut(ShortcutId::RunQuery)),
                                     cx,
                                 )
                                 .on_click(cx.listener(|ws, _, _, cx| ws.run_active_tab_smart(cx))),
@@ -2029,7 +2252,7 @@ impl OpenGripWorkspace {
                                     false,
                                     Some(tokens.run_green),
                                     "Run Full Script",
-                                    Some("⌘⇧↵"),
+                                    Some(self.shortcut(ShortcutId::RunScript)),
                                     cx,
                                 )
                                 .on_click(
@@ -2045,7 +2268,7 @@ impl OpenGripWorkspace {
                                         false,
                                         Some(tokens.stop_red),
                                         "Stop Running Query",
-                                        Some("⌘."),
+                                        Some(self.shortcut(ShortcutId::CancelQuery)),
                                         cx,
                                     )
                                     .on_click(
@@ -2061,7 +2284,7 @@ impl OpenGripWorkspace {
                                     false,
                                     None,
                                     "Explain Query Plan",
-                                    Some("⌘E"),
+                                    Some(self.shortcut(ShortcutId::ExplainQuery)),
                                     cx,
                                 )
                                 .on_click(cx.listener(|ws, _, _, cx| ws.explain_active_query(cx))),
@@ -2250,6 +2473,28 @@ impl OpenGripWorkspace {
                             .child(stmt_run_strip)
                             .child(
                                 h_flex()
+                                    .id("refactor-rename")
+                                    .h(px(22.))
+                                    .px_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.open_rename_symbol_modal(window, cx);
+                                    }))
+                                    .tooltip({
+                                        let sc = self.shortcut(ShortcutId::RenameSymbol);
+                                        move |_, cx| {
+                                            JbTooltip::build("Rename SQL Symbol", Some(sc), cx)
+                                        }
+                                    })
+                                    .child("Rename"),
+                            )
+                            .child(
+                                h_flex()
                                     .id("refactor-expand-star")
                                     .h(px(22.))
                                     .px_1p5()
@@ -2262,8 +2507,11 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_expand_select_star(window, cx);
                                     }))
-                                    .tooltip(|_, cx| {
-                                        JbTooltip::build("Expand SELECT *", Some("⌥⌘E"), cx)
+                                    .tooltip({
+                                        let sc = self.shortcut(ShortcutId::ExpandSelectStar);
+                                        move |_, cx| {
+                                            JbTooltip::build("Expand SELECT *", Some(sc), cx)
+                                        }
                                     })
                                     .child("Expand *"),
                             )
@@ -2281,8 +2529,11 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_qualify_columns(window, cx);
                                     }))
-                                    .tooltip(|_, cx| {
-                                        JbTooltip::build("Qualify Columns", Some("⌥⌘Q"), cx)
+                                    .tooltip({
+                                        let sc = self.shortcut(ShortcutId::QualifyColumns);
+                                        move |_, cx| {
+                                            JbTooltip::build("Qualify Columns", Some(sc), cx)
+                                        }
                                     })
                                     .child("Qualify"),
                             )
@@ -2300,8 +2551,15 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.refactor_extract_cte(window, cx);
                                     }))
-                                    .tooltip(|_, cx| {
-                                        JbTooltip::build("Extract Subquery to CTE", Some("⌥⌘C"), cx)
+                                    .tooltip({
+                                        let sc = self.shortcut(ShortcutId::ExtractCte);
+                                        move |_, cx| {
+                                            JbTooltip::build(
+                                                "Extract Subquery to CTE",
+                                                Some(sc),
+                                                cx,
+                                            )
+                                        }
                                     })
                                     .child("→ CTE"),
                             )
@@ -2331,7 +2589,7 @@ impl OpenGripWorkspace {
                                     false,
                                     None,
                                     "Format SQL",
-                                    Some("⌘⌥L"),
+                                    Some(self.shortcut(ShortcutId::FormatSql)),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -2348,7 +2606,7 @@ impl OpenGripWorkspace {
                                     false,
                                     None,
                                     "Save SQL Script",
-                                    Some("⌘S"),
+                                    Some(self.shortcut(ShortcutId::SaveScript)),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -2485,9 +2743,13 @@ impl OpenGripWorkspace {
                             .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
                             .child(if stmt_count == 1 {
-                                "1 statement · ⌘↵ Run".to_string()
+                                format!("1 statement · {} Run", self.shortcut(ShortcutId::RunQuery))
                             } else {
-                                format!("{stmt_count} statements · ⌘↵ Run · ⌘⇧↵ Script")
+                                format!(
+                                    "{stmt_count} statements · {} Run · {} Script",
+                                    self.shortcut(ShortcutId::RunQuery),
+                                    self.shortcut(ShortcutId::RunScript)
+                                )
                             }),
                     ),
             )
@@ -3068,45 +3330,67 @@ impl OpenGripWorkspace {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
-                item_row("ed-ctx-run", "▶ Run Statement", "⌘↵", cx).on_click(cx.listener(
-                    |ws, _, _, cx| {
-                        ws.editor_context_menu = None;
-                        ws.run_active_tab_smart(cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-run",
+                    "▶ Run Statement",
+                    self.shortcut(ShortcutId::RunQuery),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    ws.run_active_tab_smart(cx);
+                })),
             )
             .child(
-                item_row("ed-ctx-run-all", "▶▶ Run Full Script", "⌘⇧↵", cx).on_click(cx.listener(
-                    |ws, _, _, cx| {
-                        ws.editor_context_menu = None;
-                        ws.run_active_tab_full_script(cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-run-all",
+                    "▶▶ Run Full Script",
+                    self.shortcut(ShortcutId::RunScript),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    ws.run_active_tab_full_script(cx);
+                })),
             )
             .child(
-                item_row("ed-ctx-explain", "Explain Query Plan", "⌘E", cx).on_click(cx.listener(
-                    |ws, _, _, cx| {
-                        ws.editor_context_menu = None;
-                        ws.explain_active_query(cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-explain",
+                    "Explain Query Plan",
+                    self.shortcut(ShortcutId::ExplainQuery),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    ws.explain_active_query(cx);
+                })),
             )
+            .when(self.ai_enabled, |menu| {
+                menu.child(
+                    item_row("ed-ctx-ai-explain", "✦ Explain / Optimize with AI", "", cx).on_click(
+                        cx.listener(|ws, _, _, cx| {
+                            ws.editor_context_menu = None;
+                            ws.ai_explain_active_plan_or_query(cx);
+                        }),
+                    ),
+                )
+            })
             .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
             .child(
-                item_row("ed-ctx-cut", "Cut", "⌘X", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
+                item_row("ed-ctx-cut", "Cut", self.shortcut(ShortcutId::Cut), cx).on_click(
+                    cx.listener(|ws, _, window, cx| {
                         ws.editor_context_menu = None;
                         ws.active_tab()
                             .editor_state
                             .update(cx, |ed, cx| ed.focus(window, cx));
                         window.dispatch_action(Box::new(gpui_kit::component::input::Cut), cx);
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                item_row("ed-ctx-copy", "Copy", "⌘C", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
+                item_row("ed-ctx-copy", "Copy", self.shortcut(ShortcutId::Copy), cx).on_click(
+                    cx.listener(|ws, _, window, cx| {
                         ws.editor_context_menu = None;
                         let sel = ws
                             .active_tab()
@@ -3125,49 +3409,65 @@ impl OpenGripWorkspace {
                             .update(cx, |ed, cx| ed.focus(window, cx));
                         ws.status_notice = Some("Copied SQL to clipboard".to_string());
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                item_row("ed-ctx-paste", "Paste", "⌘V", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.active_tab()
-                            .editor_state
-                            .update(cx, |ed, cx| ed.focus(window, cx));
-                        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
-                        cx.notify();
-                    },
-                )),
+                item_row(
+                    "ed-ctx-paste",
+                    "Paste",
+                    self.shortcut(ShortcutId::Paste),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.active_tab()
+                        .editor_state
+                        .update(cx, |ed, cx| ed.focus(window, cx));
+                    window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+                    cx.notify();
+                })),
             )
             .child(
-                item_row("ed-ctx-select-all", "Select All", "⌘A", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.active_tab()
-                            .editor_state
-                            .update(cx, |ed, cx| ed.focus(window, cx));
-                        window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
-                        cx.notify();
-                    },
-                )),
+                item_row(
+                    "ed-ctx-select-all",
+                    "Select All",
+                    self.shortcut(ShortcutId::SelectAll),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.active_tab()
+                        .editor_state
+                        .update(cx, |ed, cx| ed.focus(window, cx));
+                    window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+                    cx.notify();
+                })),
             )
             .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
             .child(
-                item_row("ed-ctx-format", "Format SQL", "⌘⌥L", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.format_active_sql(window, cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-format",
+                    "Format SQL",
+                    self.shortcut(ShortcutId::FormatSql),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.format_active_sql(window, cx);
+                })),
             )
             .child(
-                item_row("ed-ctx-goto-def", "Go to Definition", "F12", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.go_to_definition_at_cursor(window, cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-goto-def",
+                    "Go to Definition",
+                    self.shortcut(ShortcutId::GoToDefinition),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.go_to_definition_at_cursor(window, cx);
+                })),
             )
             .child(
                 item_row("ed-ctx-find-usages", "Find Usages", "", cx).on_click(cx.listener(
@@ -3178,37 +3478,113 @@ impl OpenGripWorkspace {
                 )),
             )
             .child(
-                item_row("ed-ctx-expand", "Expand SELECT *", "⌥⌘E", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.refactor_expand_select_star(window, cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-rename",
+                    "Rename Symbol...",
+                    self.shortcut(ShortcutId::RenameSymbol),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.open_rename_symbol_modal(window, cx);
+                })),
             )
             .child(
-                item_row("ed-ctx-qualify", "Qualify Columns", "⌥⌘Q", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.refactor_qualify_columns(window, cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-next-occurrence",
+                    "Add Next Occurrence",
+                    self.shortcut(ShortcutId::SelectNextOccurrence),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.select_next_occurrence_in_editor(window, cx);
+                })),
             )
             .child(
-                item_row("ed-ctx-cte", "Extract Subquery to CTE", "⌥⌘C", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.refactor_extract_cte(window, cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-match-bracket",
+                    "Jump to Matching Bracket",
+                    self.shortcut(ShortcutId::JumpToMatchingBracket),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.jump_to_matching_bracket_in_editor(window, cx);
+                })),
+            )
+            .child(
+                item_row(
+                    "ed-ctx-fold-all",
+                    "Fold All Regions",
+                    self.shortcut(ShortcutId::FoldAll),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    ws.fold_all_sql(cx);
+                })),
+            )
+            .child(
+                item_row(
+                    "ed-ctx-unfold-all",
+                    "Unfold All Regions",
+                    self.shortcut(ShortcutId::UnfoldAll),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.editor_context_menu = None;
+                    ws.unfold_all_sql(cx);
+                })),
+            )
+            .child(
+                item_row(
+                    "ed-ctx-expand",
+                    "Expand SELECT *",
+                    self.shortcut(ShortcutId::ExpandSelectStar),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.refactor_expand_select_star(window, cx);
+                })),
+            )
+            .child(
+                item_row(
+                    "ed-ctx-qualify",
+                    "Qualify Columns",
+                    self.shortcut(ShortcutId::QualifyColumns),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.refactor_qualify_columns(window, cx);
+                })),
+            )
+            .child(
+                item_row(
+                    "ed-ctx-cte",
+                    "Extract Subquery to CTE",
+                    self.shortcut(ShortcutId::ExtractCte),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.refactor_extract_cte(window, cx);
+                })),
             )
             .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
             .child(
-                item_row("ed-ctx-save", "Save SQL Script", "⌘S", cx).on_click(cx.listener(
-                    |ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.save_active_tab_script(window, cx);
-                    },
-                )),
+                item_row(
+                    "ed-ctx-save",
+                    "Save SQL Script",
+                    self.shortcut(ShortcutId::SaveScript),
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.editor_context_menu = None;
+                    ws.save_active_tab_script(window, cx);
+                })),
             );
 
         div()
@@ -3344,7 +3720,7 @@ impl OpenGripWorkspace {
                         div()
                             .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("⌘T"),
+                            .child(self.shortcut(ShortcutId::NewTab)),
                     ),
             );
 
@@ -3375,7 +3751,7 @@ impl OpenGripWorkspace {
                             div()
                                 .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("⌘W"),
+                                .child(self.shortcut(ShortcutId::CloseTab)),
                         ),
                 )
                 .child(
@@ -3908,6 +4284,7 @@ impl OpenGripWorkspace {
         let tab_id = self.active_tab().id;
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.replace_all(updated, window, cx);
+            ed.unfold_at(target_pos, cx);
             ed.set_cursor_position(target_pos, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
@@ -3941,6 +4318,178 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    pub(super) fn fold_all_sql(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        let engine = self.active_engine();
+        let folded_lines: Vec<usize> = self.active_tab().editor_state.update(cx, |ed, cx| {
+            sync_editor_fold_regions(ed, engine, cx);
+            let lines: Vec<usize> = ed.fold_candidates().iter().map(|r| r.start_line).collect();
+            ed.fold_all(cx);
+            lines
+        });
+        let count = folded_lines.len();
+        self.folded_lines_by_tab
+            .insert(tab_id, folded_lines.into_iter().collect());
+        self.status_notice = Some(if count == 0 {
+            "No foldable SQL blocks in active console".to_string()
+        } else {
+            format!("Folded {count} SQL block(s)")
+        });
+        cx.notify();
+    }
+
+    pub(super) fn unfold_all_sql(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.unfold_all(cx);
+        });
+        self.folded_lines_by_tab.remove(&tab_id);
+        self.status_notice = Some("Unfolded all SQL blocks".to_string());
+        cx.notify();
+    }
+
+    pub(super) fn toggle_fold_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab().id;
+        let engine = self.active_engine();
+        let currently_folded = self
+            .folded_lines_by_tab
+            .get(&tab_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let toggled = self.active_tab().editor_state.update(cx, |ed, cx| {
+            sync_editor_fold_regions(ed, engine, cx);
+            let line = ed.cursor_position().line as usize;
+            // Choose innermost fold candidate containing `line` (preferring start_line == line).
+            let target = ed
+                .fold_candidates()
+                .iter()
+                .filter(|r| line >= r.start_line && line <= r.end_line)
+                .max_by_key(|r| r.start_line)
+                .copied();
+            let Some(range) = target else {
+                return None;
+            };
+            let next_folded = !currently_folded.contains(&range.start_line);
+            if ed.set_folded(range.start_line, next_folded, cx) {
+                Some((range.start_line, next_folded))
+            } else {
+                None
+            }
+        });
+
+        match toggled {
+            Some((start_line, true)) => {
+                self.folded_lines_by_tab
+                    .entry(tab_id)
+                    .or_default()
+                    .insert(start_line);
+                self.status_notice = Some(format!("Folded SQL block at line {}", start_line + 1));
+            }
+            Some((start_line, false)) => {
+                if let Some(set) = self.folded_lines_by_tab.get_mut(&tab_id) {
+                    set.remove(&start_line);
+                }
+                self.status_notice = Some(format!("Unfolded SQL block at line {}", start_line + 1));
+            }
+            None => {
+                self.status_notice = Some("No foldable SQL block at caret".to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_next_occurrence_in_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.active_tab().id;
+        let (full_sql, primary_range, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.selected_range(), ed.cursor())
+        };
+
+        // Case 1: Empty selection -> select word/identifier under caret
+        if primary_range.start == primary_range.end {
+            let Some(word_range) = word_range_at_offset(&full_sql, cursor) else {
+                self.status_notice = Some("Place the caret on a word to select occurrences".into());
+                cx.notify();
+                return;
+            };
+            let needle = full_sql[word_range.clone()].to_string();
+            self.multi_cursor_tab_id = Some(tab_id);
+            self.multi_cursor_needle = needle.clone();
+            self.multi_cursor_ranges = vec![word_range.clone()];
+            self.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(word_range, cx);
+                ed.focus(window, cx);
+            });
+            self.status_notice = Some(format!("Selected '{needle}' (1 cursor)"));
+            cx.notify();
+            return;
+        }
+
+        // Case 2: Non-empty selection -> add next matching occurrence as an additional cursor
+        let needle = full_sql[primary_range.clone()].to_string();
+        if self.multi_cursor_tab_id != Some(tab_id)
+            || self.multi_cursor_needle != needle
+            || !self.multi_cursor_ranges.contains(&primary_range)
+        {
+            self.multi_cursor_tab_id = Some(tab_id);
+            self.multi_cursor_needle = needle.clone();
+            self.multi_cursor_ranges = vec![primary_range.clone()];
+        }
+
+        if let Some(next_range) =
+            find_next_occurrence(&full_sql, &needle, &self.multi_cursor_ranges)
+        {
+            self.multi_cursor_ranges.push(next_range.clone());
+            let total = self.multi_cursor_ranges.len();
+            let pos = offset_to_editor_position(&full_sql, next_range.start);
+            self.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.unfold_at(pos, cx);
+                ed.add_selection(next_range, cx);
+                ed.focus(window, cx);
+            });
+            self.status_notice = Some(format!("Multi-cursor: {total} occurrences of '{needle}'"));
+        } else {
+            self.status_notice = Some(format!(
+                "All {} occurrence(s) of '{needle}' selected",
+                self.multi_cursor_ranges.len()
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn jump_to_matching_bracket_in_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let Some(target_offset) = find_matching_delimiter(&full_sql, cursor) else {
+            self.status_notice = Some("No matching bracket or quote at caret".into());
+            cx.notify();
+            return;
+        };
+        let target_pos = offset_to_editor_position(&full_sql, target_offset);
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.unfold_at(target_pos, cx);
+            ed.set_cursor_position(target_pos, window, cx);
+            ed.focus(window, cx);
+        });
+        self.status_notice = Some(format!(
+            "Jumped to matching delimiter at line {}, col {}",
+            target_pos.line + 1,
+            target_pos.character + 1
+        ));
+        cx.notify();
+    }
+
     pub(super) fn refactor_extract_cte(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refactor_statement_at_cursor(window, cx, |stmt| {
             extract_subquery_to_cte(stmt, "extracted_cte")
@@ -3951,6 +4500,305 @@ impl OpenGripWorkspace {
                 Some("No FROM (SELECT ...) subquery found to extract into a CTE".into());
         }
         cx.notify();
+    }
+
+    pub(super) fn open_rename_symbol_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let ident = identifier_at_offset(&sql, cursor);
+        if ident.is_empty() {
+            self.status_notice =
+                Some("Place the caret on a SQL identifier or alias to rename".into());
+            cx.notify();
+            return;
+        }
+        self.close_all_modals();
+        self.rename_symbol_original = ident.clone();
+        self.rename_symbol_scope_all = false;
+        self.show_rename_symbol_modal = true;
+        self.rename_symbol_input.update(cx, |inp, cx| {
+            inp.set_value(ident, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_rename_symbol_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_rename_symbol_modal = false;
+        self.active_tab()
+            .editor_state
+            .update(cx, |ed, cx| ed.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn confirm_rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.rename_symbol_input.read(cx).value().trim().to_string();
+        if !is_valid_sql_identifier(&new_name) {
+            self.status_notice = Some(
+                "Enter a valid SQL identifier (letters, digits, underscores; cannot start with a digit)"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if new_name == self.rename_symbol_original {
+            self.close_rename_symbol_modal(window, cx);
+            return;
+        }
+        let (full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let old_name = self.rename_symbol_original.clone();
+        let scope_all = self.rename_symbol_scope_all;
+        let Some((updated, _preview, target_pos)) =
+            apply_rename_symbol_to_sql(&full_sql, cursor, &old_name, &new_name, scope_all)
+        else {
+            self.status_notice = Some(format!("No occurrences of '{old_name}' were changed"));
+            self.close_rename_symbol_modal(window, cx);
+            return;
+        };
+
+        let tab_id = self.active_tab().id;
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.replace_all(updated, window, cx);
+            ed.unfold_at(target_pos, cx);
+            ed.set_cursor_position(target_pos, window, cx);
+            ed.focus(window, cx);
+        });
+        self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
+        self.show_rename_symbol_modal = false;
+        let scope_label = if scope_all { "console" } else { "statement" };
+        self.status_notice = Some(format!(
+            "Renamed '{old_name}' → '{new_name}' ({scope_label})"
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn render_rename_symbol_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let new_name = self.rename_symbol_input.read(cx).value().trim().to_string();
+        let (full_sql, cursor) = {
+            let ed = self.active_tab().editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let valid_ident = is_valid_sql_identifier(&new_name);
+        let preview_result = apply_rename_symbol_to_sql(
+            &full_sql,
+            cursor,
+            &self.rename_symbol_original,
+            &new_name,
+            self.rename_symbol_scope_all,
+        );
+        let can_apply = preview_result.is_some();
+        let preview_snippet = preview_result
+            .as_ref()
+            .map(|(_, snippet, _)| {
+                let trimmed = snippet.trim();
+                if trimmed.len() > 420 {
+                    let mut end = 420;
+                    while !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}…", &trimmed[..end])
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .unwrap_or_else(|| {
+                if new_name.is_empty() || !valid_ident {
+                    "Enter a valid SQL identifier (e.g. usr, customer_orders).".to_string()
+                } else if new_name == self.rename_symbol_original {
+                    "Type a new name to preview the renamed SQL.".to_string()
+                } else {
+                    "No matching identifier occurrences in selected scope.".to_string()
+                }
+            });
+
+        let scope_all = self.rename_symbol_scope_all;
+        let orig = self.rename_symbol_original.clone();
+        let shortcut = self.shortcut(ShortcutId::RenameSymbol);
+
+        div()
+            .id("rename-symbol-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.45))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(108.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, window, cx| ws.close_rename_symbol_modal(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .id("rename-symbol-card")
+                    .w(px(500.))
+                    .p_4()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("Rename SQL Symbol"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(cx.theme().secondary)
+                                            .text_size(px(11.))
+                                            .font_family("Menlo")
+                                            .text_color(cx.theme().primary)
+                                            .child(orig),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(shortcut),
+                            ),
+                    )
+                    .child(Input::new(&self.rename_symbol_input).small())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Scope"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("rename-scope-stmt")
+                                            .xsmall()
+                                            .with_variant(if !scope_all {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label("Active Statement")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.rename_symbol_scope_all = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rename-scope-all")
+                                            .xsmall()
+                                            .with_variant(if scope_all {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label("Entire Console")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.rename_symbol_scope_all = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("LIVE PREVIEW"),
+                            )
+                            .child(
+                                div()
+                                    .max_h(px(130.))
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .font_family("Menlo")
+                                    .text_color(if can_apply {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(preview_snippet),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Strings & comments are preserved · Undoable"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("rename-symbol-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.close_rename_symbol_modal(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("rename-symbol-apply")
+                                            .with_variant(if can_apply {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .small()
+                                            .label("Rename")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.confirm_rename_symbol(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     pub(super) fn toggle_split_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4274,15 +5122,29 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn run_ai_sql_request(&mut self, cx: &mut Context<Self>) {
-        if !self.ai_enabled {
-            self.ai_error = Some(
-                "AI Assistant is disabled by default. Enable it first in Settings (⌘,) or below."
-                    .to_string(),
-            );
+        let prompt = self.ai_prompt_input.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            self.ai_error = Some("Enter a question or SQL task first.".to_string());
             cx.notify();
             return;
         }
-        let prompt = self.ai_prompt_input.read(cx).value().trim().to_string();
+        self.run_ai_sql_request_with_prompt(prompt, cx);
+    }
+
+    pub(super) fn run_ai_sql_request_with_prompt(
+        &mut self,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_enabled {
+            self.ai_error = Some(format!(
+                "AI Assistant is disabled by default. Enable it first in Settings ({}) or below.",
+                self.shortcut(ShortcutId::OpenSettings)
+            ));
+            cx.notify();
+            return;
+        }
+        let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
             self.ai_error = Some("Enter a question or SQL task first.".to_string());
             cx.notify();
@@ -4312,6 +5174,10 @@ impl OpenGripWorkspace {
         let model_for_hist = model.clone();
         let prompt_for_hist = prompt.clone();
 
+        // Keep up to the last 10 chat turns for multi-turn refinement.
+        let history_start = self.ai_messages.len().saturating_sub(10);
+        let history = self.ai_messages[history_start..].to_vec();
+
         let cfg = AiRequestConfig {
             provider: self.ai_provider,
             endpoint,
@@ -4322,17 +5188,45 @@ impl OpenGripWorkspace {
         let schemas = self.schemas.clone();
         let current_sql = self.active_tab().editor_state.read(cx).value().to_string();
 
+        self.ai_messages.push(AiChatMessage {
+            role: AiRole::User,
+            content: prompt.clone(),
+        });
+        self.ai_response.clear();
+        self.ai_show_diff_preview = false;
         self.ai_loading = true;
         self.ai_show_history = false;
         self.ai_active_prompt = Some(prompt.clone());
         self.ai_error = None;
         cx.notify();
 
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let task = runtime::runtime().spawn(async move {
-            generate_sql_with_ai(&cfg, engine, &schemas, &current_sql, &prompt).await
+            stream_sql_with_ai(
+                &cfg,
+                engine,
+                &schemas,
+                &current_sql,
+                &history,
+                &prompt,
+                move |delta| {
+                    let _ = delta_tx.send(delta.to_string());
+                },
+            )
+            .await
         });
 
         cx.spawn(async move |this, cx| {
+            while let Some(delta) = delta_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    ws.ai_response.push_str(&delta);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+
             let res = task.await;
             let _ = this.update(cx, |ws, cx| {
                 ws.ai_loading = false;
@@ -4349,6 +5243,10 @@ impl OpenGripWorkspace {
                             extracted_sql,
                         });
                         ws.ai_history = ws.store.list_ai_history(100).unwrap_or_default();
+                        ws.ai_messages.push(AiChatMessage {
+                            role: AiRole::Assistant,
+                            content: reply.clone(),
+                        });
                         ws.ai_response = reply;
                         ws.ai_error = None;
                     }
@@ -4363,6 +5261,68 @@ impl OpenGripWorkspace {
             });
         })
         .detach();
+    }
+
+    pub(super) fn apply_ai_sql_to_active_console(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.active_tab().id;
+        self.active_tab().editor_state.update(cx, |ed, cx| {
+            ed.replace_all(sql, window, cx);
+            ed.focus(window, cx);
+        });
+        self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
+        self.ai_show_diff_preview = false;
+        self.status_notice = Some("Applied AI SQL to active console (undoable)".into());
+        cx.notify();
+    }
+
+    pub(super) fn ai_fix_last_error(&mut self, cx: &mut Context<Self>) {
+        let Some(err) = self.active_tab().last_error.clone() else {
+            return;
+        };
+        let current_sql = self.active_tab().editor_state.read(cx).value().to_string();
+        self.show_ai_sidebar = true;
+        self.ai_show_history = false;
+        if !self.ai_enabled {
+            self.ai_error = Some(format!(
+                "Enable AI Assistant in Settings ({}) to fix SQL errors with AI.",
+                self.shortcut(ShortcutId::OpenSettings)
+            ));
+            cx.notify();
+            return;
+        }
+        let prompt = build_fix_error_prompt(&current_sql, &err);
+        self.run_ai_sql_request_with_prompt(prompt, cx);
+    }
+
+    pub(super) fn ai_explain_active_plan_or_query(&mut self, cx: &mut Context<Self>) {
+        let current_sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let active_plan = self.active_tab().active_explain().cloned();
+        self.show_ai_sidebar = true;
+        self.ai_show_history = false;
+        if !self.ai_enabled {
+            self.ai_error = Some(format!(
+                "Enable AI Assistant in Settings ({}) to explain queries or plans with AI.",
+                self.shortcut(ShortcutId::OpenSettings)
+            ));
+            cx.notify();
+            return;
+        }
+        let prompt = if let Some(plan) = active_plan {
+            build_explain_plan_prompt(&current_sql, &plan)
+        } else {
+            format!(
+                "Explain what this {} query does, highlight potential performance issues, and suggest an optimized rewrite if applicable.\n\n```sql\n{}\n```",
+                self.active_engine().display_name(),
+                current_sql.trim()
+            )
+        };
+        self.run_ai_sql_request_with_prompt(prompt, cx);
     }
 
     pub(super) fn render_ai_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4571,6 +5531,19 @@ impl OpenGripWorkspace {
                                             window,
                                             cx,
                                         );
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-modal-prov-anthropic")
+                                    .xsmall()
+                                    .with_variant(if self.ai_provider == AiProvider::Anthropic {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Claude")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        ws.set_ai_provider(AiProvider::Anthropic, window, cx);
                                     })),
                             ),
                     ),
@@ -4806,30 +5779,53 @@ impl OpenGripWorkspace {
                             .child(err),
                     )
                 })
-                .when_some(self.ai_active_prompt.clone(), |col, prompt_txt| {
-                    col.child(
-                        v_flex()
-                            .w_full()
-                            .p_2p5()
-                            .gap_0p5()
-                            .rounded_md()
-                            .bg(cx.theme().sidebar_accent)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("YOU"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().foreground)
-                                    .child(prompt_txt),
-                            ),
-                    )
+                .when(!self.ai_messages.is_empty(), |col| {
+                    let mut thread = v_flex().w_full().gap_2();
+                    let msg_count = self.ai_messages.len();
+                    for (idx, msg) in self.ai_messages.iter().enumerate() {
+                        // Hide the final assistant turn here since it renders below with action buttons & diff preview.
+                        if !self.ai_loading
+                            && !self.ai_response.is_empty()
+                            && idx + 1 == msg_count
+                            && msg.role == AiRole::Assistant
+                        {
+                            continue;
+                        }
+                        let is_user = msg.role == AiRole::User;
+                        thread = thread.child(
+                            v_flex()
+                                .id(SharedString::from(format!("ai-turn-{idx}")))
+                                .w_full()
+                                .p_2p5()
+                                .gap_0p5()
+                                .rounded_md()
+                                .bg(if is_user {
+                                    cx.theme().sidebar_accent
+                                } else {
+                                    cx.theme().background
+                                })
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_user {
+                                            cx.theme().muted_foreground
+                                        } else {
+                                            cx.theme().primary
+                                        })
+                                        .child(if is_user { "YOU" } else { "ASSISTANT" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .child(msg.content.clone()),
+                                ),
+                        );
+                    }
+                    col.child(thread)
                 })
                 .when(self.ai_loading, |col| {
                     col.child(
@@ -4846,11 +5842,17 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Generating SQL from schema context..."),
+                                    .child(if self.ai_response.is_empty() {
+                                        "Streaming response from schema context..."
+                                    } else {
+                                        "Streaming tokens..."
+                                    }),
                             ),
                     )
                 })
-                .when(self.ai_response.is_empty() && !self.ai_loading, |col| {
+                .when(
+                    self.ai_messages.is_empty() && self.ai_response.is_empty() && !self.ai_loading,
+                    |col| {
                     col.child(
                         v_flex()
                             .p_3()
@@ -4870,7 +5872,7 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Sends table & column metadata only — never table rows. Zero telemetry."),
+                                    .child("Multi-turn streaming chat · Sends schema metadata only — never table rows."),
                             )
                             .child(
                                 div()
@@ -4886,6 +5888,14 @@ impl OpenGripWorkspace {
                     )
                 })
                 .when(!self.ai_response.is_empty(), |col| {
+                    let sql_for_apply = extracted_sql.clone();
+                    let current_editor_sql = self.active_tab().editor_state.read(cx).value().to_string();
+                    let diff_lines = if self.ai_show_diff_preview && !extracted_sql.is_empty() {
+                        compute_sql_line_diff(&current_editor_sql, &extracted_sql)
+                    } else {
+                        Vec::new()
+                    };
+                    let tokens = DataGripTokens::for_theme(cx);
                     col.child(
                         v_flex()
                             .w_full()
@@ -4903,13 +5913,62 @@ impl OpenGripWorkspace {
                                     .text_color(cx.theme().foreground)
                                     .child(self.ai_response.clone()),
                             )
-                            .when(!extracted_sql.is_empty(), |card| {
+                            .when(self.ai_show_diff_preview && !diff_lines.is_empty(), |card| {
+                                let mut diff_box = v_flex()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1p5()
+                                    .gap_0p5()
+                                    .bg(cx.theme().sidebar)
+                                    .border_t_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("INLINE DIFF VS. ACTIVE CONSOLE"),
+                                    );
+                                for line in diff_lines.into_iter().take(60) {
+                                    let (prefix, bg, fg) = match line.kind {
+                                        SqlDiffLineKind::Added => (
+                                            "+ ",
+                                            tokens.run_green.opacity(0.14),
+                                            tokens.run_green,
+                                        ),
+                                        SqlDiffLineKind::Removed => (
+                                            "- ",
+                                            tokens.error_bg,
+                                            tokens.error_fg,
+                                        ),
+                                        SqlDiffLineKind::Same => (
+                                            "  ",
+                                            cx.theme().transparent,
+                                            cx.theme().muted_foreground,
+                                        ),
+                                    };
+                                    diff_box = diff_box.child(
+                                        div()
+                                            .w_full()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(bg)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(11.))
+                                            .text_color(fg)
+                                            .child(format!("{prefix}{}", line.text)),
+                                    );
+                                }
+                                card.child(diff_box)
+                            })
+                            .when(!extracted_sql.is_empty() && !self.ai_loading, |card| {
                                 card.child(
                                     h_flex()
                                         .w_full()
+                                        .flex_wrap()
                                         .px_2()
                                         .py_1p5()
-                                        .gap_1p5()
+                                        .gap_1()
                                         .items_center()
                                         .justify_between()
                                         .bg(cx.theme().sidebar)
@@ -4917,12 +5976,43 @@ impl OpenGripWorkspace {
                                         .border_color(cx.theme().border)
                                         .child(
                                             h_flex()
+                                                .flex_wrap()
                                                 .gap_1()
                                                 .child(
-                                                    Button::new("ai-insert-sql-btn")
+                                                    Button::new("ai-apply-console-btn")
                                                         .primary()
                                                         .xsmall()
-                                                        .label("Insert into Console")
+                                                        .label("Apply")
+                                                        .on_click(cx.listener(
+                                                            move |ws, _, window, cx| {
+                                                                ws.apply_ai_sql_to_active_console(
+                                                                    sql_for_apply.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("ai-diff-preview-btn")
+                                                        .xsmall()
+                                                        .with_variant(if self.ai_show_diff_preview {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        })
+                                                        .label("Diff")
+                                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                                            ws.ai_show_diff_preview =
+                                                                !ws.ai_show_diff_preview;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("ai-insert-sql-btn")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .label("New Tab")
                                                         .on_click(cx.listener(
                                                             move |ws, _, window, cx| {
                                                                 ws.open_sql_in_new_tab(
@@ -4938,7 +6028,7 @@ impl OpenGripWorkspace {
                                                     Button::new("ai-copy-sql-btn")
                                                         .secondary()
                                                         .xsmall()
-                                                        .label("Copy SQL")
+                                                        .label("Copy")
                                                         .on_click(cx.listener(
                                                             move |ws, _, _, cx| {
                                                                 cx.write_to_clipboard(
@@ -4959,10 +6049,12 @@ impl OpenGripWorkspace {
                                             Button::new("ai-clear-resp-btn")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("Clear")
+                                                .label("New Chat")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.ai_messages.clear();
                                                     ws.ai_response.clear();
                                                     ws.ai_active_prompt = None;
+                                                    ws.ai_show_diff_preview = false;
                                                     ws.ai_error = None;
                                                     cx.notify();
                                                 })),
@@ -5055,8 +6147,10 @@ impl OpenGripWorkspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_AUDIT_LOG_ENTRIES, apply_statement_replacement, duplicate_tab_title,
-        format_audit_transcript, identifier_at_offset, parse_terminal_log_tag, push_audit_entry,
+        MAX_AUDIT_LOG_ENTRIES, apply_rename_symbol_to_sql, apply_statement_replacement,
+        duplicate_tab_title, find_matching_delimiter, find_next_occurrence,
+        format_audit_transcript, identifier_at_offset, is_valid_sql_identifier,
+        offset_to_editor_position, parse_terminal_log_tag, push_audit_entry, word_range_at_offset,
     };
     use opengrip_core::{SqlAuditCategory, SqlAuditEntry};
     use std::prelude::v1::test;
@@ -5225,5 +6319,82 @@ mod tests {
         assert_eq!(log.len(), MAX_AUDIT_LOG_ENTRIES);
         assert_eq!(log.first().unwrap().id, 519);
         assert_eq!(log.last().unwrap().id, 20);
+    }
+
+    #[test]
+    fn rename_symbol_validates_identifiers_and_respects_statement_vs_console_scope() {
+        assert!(is_valid_sql_identifier("usr"));
+        assert!(is_valid_sql_identifier("_tmp_1"));
+        assert!(!is_valid_sql_identifier(""));
+        assert!(!is_valid_sql_identifier("1abc"));
+        assert!(!is_valid_sql_identifier("a b"));
+
+        let sql = "SELECT u.id, 'u' FROM users u;\nSELECT u.email FROM users u;";
+        // Statement-scoped rename only rewrites the first statement
+        let (stmt_updated, stmt_preview, _pos) =
+            apply_rename_symbol_to_sql(sql, 7, "u", "usr", false)
+                .expect("statement rename should succeed");
+        assert!(stmt_preview.contains("SELECT usr.id, 'u' FROM users usr"));
+        assert!(stmt_updated.contains("SELECT u.email FROM users u;"));
+
+        // Console-scoped rename rewrites both statements while preserving the string literal 'u'
+        let (all_updated, _, _) = apply_rename_symbol_to_sql(sql, 7, "u", "usr", true)
+            .expect("console rename should succeed");
+        assert_eq!(
+            all_updated,
+            "SELECT usr.id, 'u' FROM users usr;\nSELECT usr.email FROM users usr;"
+        );
+
+        // No-op or invalid inputs return None
+        assert!(apply_rename_symbol_to_sql(sql, 7, "u", "u", false).is_none());
+        assert!(apply_rename_symbol_to_sql(sql, 7, "u", "bad name", false).is_none());
+    }
+
+    #[test]
+    fn multi_cursor_occurrence_search_and_matching_delimiter_jump() {
+        let sql = "SELECT id, id FROM users WHERE id > 0;";
+        let w = word_range_at_offset(sql, 8).expect("word under caret");
+        assert_eq!(&sql[w.clone()], "id");
+
+        let mut selected = vec![w];
+        let second = find_next_occurrence(sql, "id", &selected).expect("second id");
+        assert_eq!(&sql[second.clone()], "id");
+        assert!(second.start > selected[0].start);
+        selected.push(second);
+
+        let third = find_next_occurrence(sql, "id", &selected).expect("third id");
+        assert_eq!(&sql[third.clone()], "id");
+        selected.push(third);
+
+        // No 4th occurrence exists
+        assert!(find_next_occurrence(sql, "id", &selected).is_none());
+
+        // Matching brackets skip strings and comments
+        let complex = "SELECT (a + /* ) */ ')' + (b)) FROM \"tbl\" WHERE s = 'it''s';";
+        let open_outer = complex.find('(').unwrap();
+        let close_outer = complex.find("))").unwrap() + 1;
+        assert_eq!(
+            find_matching_delimiter(complex, open_outer),
+            Some(close_outer)
+        );
+        assert_eq!(
+            find_matching_delimiter(complex, close_outer),
+            Some(open_outer)
+        );
+        // Cursor right after closing paren also resolves
+        assert_eq!(
+            find_matching_delimiter(complex, close_outer + 1),
+            Some(open_outer)
+        );
+
+        // Matching quotes with doubled-quote escape 'it''s'
+        let q_open = complex.find("'it''s'").unwrap();
+        let q_close = q_open + "'it''s'".len() - 1;
+        assert_eq!(find_matching_delimiter(complex, q_open), Some(q_close));
+        assert_eq!(find_matching_delimiter(complex, q_close), Some(q_open));
+
+        let pos = offset_to_editor_position("SELECT 1;\nSELECT (2);", 17);
+        assert_eq!(pos.line, 1);
+        assert_eq!(pos.character, 7);
     }
 }

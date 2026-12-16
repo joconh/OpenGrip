@@ -39,8 +39,17 @@ jobs:
       - name: Build release app binary
         run: cargo build --release -p opengrip-app
 
-      - name: Validate macOS bundle script syntax
-        run: bash -n scripts/bundle-macos.sh
+      - name: Record binary footprint & check size budget
+        run: |
+          ./scripts/bench-startup.sh --size-only --max-binary-mb 250 --json target/footprint-macos.json
+          cat target/footprint-macos.json
+
+      - name: Validate helper script syntax
+        run: |
+          bash -n scripts/bundle-macos.sh
+          bash -n scripts/bench-startup.sh
+          bash -n scripts/package-linux.sh
+          bash -n scripts/update-homebrew-cask.sh
 
   linux-core:
     name: Linux Core, Storage, SQL & Drivers Coverage
@@ -78,7 +87,7 @@ jobs:
           path: target/llvm-cov/lcov.info
 
   linux-app:
-    name: Linux App Check
+    name: Linux App Build & Test
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -94,11 +103,17 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Check the desktop app compiles
-        run: cargo check -p opengrip-app
+      - name: Run desktop app tests (including headless GPUI tests)
+        run: cargo test -p opengrip-app
+
+      - name: Validate benchmark & packaging script syntax
+        run: |
+          bash -n scripts/bench-startup.sh
+          bash -n scripts/package-linux.sh
+          bash -n scripts/update-homebrew-cask.sh
 
   windows-app:
-    name: Windows App Check
+    name: Windows Build & Test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -109,5 +124,5 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Check the desktop app compiles
-        run: cargo check -p opengrip-app
+      - name: Run core, SQL, storage, and desktop app tests
+        run: cargo test -p opengrip-core -p opengrip-sql -p opengrip-storage -p opengrip-app

@@ -98,14 +98,33 @@ impl ClickHouseDriver {
             .unwrap_or_else(|_| "default".to_string())
     }
 
-    async fn send_sql(&self, sql: &str) -> Result<String, DbError> {
+    fn build_query_uri(&self, max_result_rows: Option<usize>) -> String {
         // `readonly=1` makes the server refuse writes too.
         let read_only = if self.read_only { "&readonly=1" } else { "" };
-        let uri = format!(
-            "{}/?database={}{read_only}",
+        let limit_params = match max_result_rows {
+            Some(limit) => format!(
+                "&max_result_rows={}&result_overflow_mode=break",
+                limit.max(1)
+            ),
+            None => String::new(),
+        };
+        format!(
+            "{}/?database={}{read_only}{limit_params}",
             self.endpoint,
             self.current_database()
-        );
+        )
+    }
+
+    async fn send_sql(&self, sql: &str) -> Result<String, DbError> {
+        self.send_sql_with_row_limit(sql, None).await
+    }
+
+    async fn send_sql_with_row_limit(
+        &self,
+        sql: &str,
+        max_result_rows: Option<usize>,
+    ) -> Result<String, DbError> {
+        let uri = self.build_query_uri(max_result_rows);
         let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(&uri)
@@ -168,6 +187,14 @@ impl ClickHouseDriver {
     }
 
     async fn query_json_compact(&self, sql: &str) -> Result<ChJsonCompact, DbError> {
+        self.query_json_compact_limited(sql, None).await
+    }
+
+    async fn query_json_compact_limited(
+        &self,
+        sql: &str,
+        max_result_rows: Option<usize>,
+    ) -> Result<ChJsonCompact, DbError> {
         let clean = sql.trim().trim_end_matches(';');
         // On its own line, so a trailing `--` comment cannot swallow it.
         let with_format = if clean.to_uppercase().contains(" FORMAT ") {
@@ -175,7 +202,9 @@ impl ClickHouseDriver {
         } else {
             format!("{clean}\nFORMAT JSONCompact")
         };
-        let body = self.send_sql(&with_format).await?;
+        let body = self
+            .send_sql_with_row_limit(&with_format, max_result_rows)
+            .await?;
         serde_json::from_str(&body)
             .map_err(|e| DbError::QueryFailed(format!("Failed to parse ClickHouse JSON: {e}")))
     }
@@ -325,7 +354,11 @@ impl DatabaseDriver for ClickHouseDriver {
             ));
         }
 
-        let parsed = self.query_json_compact(trimmed).await?;
+        // Request one extra row server-side so ClickHouse bounds response memory while
+        // still letting us detect whether more rows existed beyond `max_rows`.
+        let parsed = self
+            .query_json_compact_limited(trimmed, Some(max_rows.saturating_add(1)))
+            .await?;
         let columns: Vec<ColumnMeta> = parsed
             .meta
             .into_iter()
@@ -608,6 +641,10 @@ mod tests {
         assert_eq!(
             reqs[0].headers.get("authorization").map(String::as_str),
             Some(expected_auth.as_str())
+        );
+        assert_eq!(
+            reqs[2].path,
+            "/?database=mydb&readonly=1&max_result_rows=11&result_overflow_mode=break"
         );
         assert!(reqs[2].body.ends_with("\nFORMAT JSONCompact"));
     }

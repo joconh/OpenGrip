@@ -43,6 +43,73 @@ impl CellValue {
         }
     }
 
+    /// Approximate display width clamped to `cap` without allocating large strings.
+    pub fn display_len_capped(&self, cap: usize) -> usize {
+        match self {
+            Self::Null => 4.min(cap),
+            Self::Bool(true) => 4.min(cap),
+            Self::Bool(false) => 5.min(cap),
+            Self::Int(i) => {
+                let mut n = i.unsigned_abs();
+                let mut digits = if *i < 0 { 1 } else { 0 };
+                loop {
+                    digits += 1;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                digits.min(cap)
+            }
+            Self::Float(f) => format!("{f}").len().min(cap),
+            Self::Decimal(s)
+            | Self::Text(s)
+            | Self::Json(s)
+            | Self::Timestamp(s)
+            | Self::Uuid(s) => s.len().min(cap),
+            Self::Bytes(b) => {
+                if b.len() <= 24 {
+                    (2 + b.len() * 2).min(cap)
+                } else {
+                    18.min(cap)
+                }
+            }
+        }
+    }
+
+    /// Bounded single-line preview suitable for virtualized grid cells so multi-megabyte
+    /// `Text` / `Json` values do not allocate or shape megabytes on every paint frame.
+    pub fn grid_preview(&self, max_chars: usize) -> String {
+        match self {
+            Self::Decimal(s)
+            | Self::Text(s)
+            | Self::Json(s)
+            | Self::Timestamp(s)
+            | Self::Uuid(s) => {
+                let cap = max_chars.max(1);
+                let mut out = String::with_capacity(s.len().min(cap + 4));
+                let mut count = 0usize;
+                let mut truncated = false;
+                for ch in s.chars() {
+                    if count >= cap {
+                        truncated = true;
+                        break;
+                    }
+                    match ch {
+                        '\n' | '\r' | '\t' => out.push(' '),
+                        c => out.push(c),
+                    }
+                    count += 1;
+                }
+                if truncated {
+                    out.push('…');
+                }
+                out
+            }
+            _ => self.display_text(),
+        }
+    }
+
     pub fn to_json_value(&self) -> serde_json::Value {
         match self {
             Self::Null => serde_json::Value::Null,
@@ -404,5 +471,23 @@ mod tests {
         assert_eq!(round_trip.messages, vec!["ok".to_string()]);
         assert_eq!(round_trip.columns, res.columns);
         assert_eq!(round_trip.rows, res.rows);
+    }
+
+    #[test]
+    fn grid_preview_and_display_len_capped_handle_large_cells_without_full_copy() {
+        let huge = CellValue::Text(Arc::from(format!("line1\nline2\t{}", "x".repeat(100_000))));
+        assert_eq!(huge.display_len_capped(36), 36);
+        let preview = huge.grid_preview(32);
+        assert!(preview.starts_with("line1 line2 "));
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), 33);
+
+        assert_eq!(CellValue::Null.display_len_capped(36), 4);
+        assert_eq!(CellValue::Int(-12345).display_len_capped(36), 6);
+        assert_eq!(CellValue::Bool(false).display_len_capped(36), 5);
+        assert_eq!(
+            CellValue::Bytes(Arc::from(vec![0u8; 4])).display_len_capped(36),
+            10
+        );
     }
 }
