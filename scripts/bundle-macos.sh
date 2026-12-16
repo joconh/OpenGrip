@@ -4,22 +4,26 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="OpenGrip"
 BIN_NAME="opengrip"
-VERSION="${OPENGRIP_VERSION:-0.12.0}"
+VERSION="${OPENGRIP_VERSION:-0.16.0}"
 ARCH="$(uname -m)"
-if [[ "$ARCH" == "arm64" ]]; then
-  ARCH_LABEL="arm64"
-else
-  ARCH_LABEL="x86_64"
+if [[ -z "${ARCH_LABEL:-}" ]]; then
+  if [[ "$ARCH" == "arm64" ]]; then
+    ARCH_LABEL="arm64"
+  else
+    ARCH_LABEL="x86_64"
+  fi
 fi
 
 CREATE_DMG=1
+ZIP_APP=0
 SKIP_BUILD=0
 for arg in "$@"; do
   case "$arg" in
     --no-dmg) CREATE_DMG=0 ;;
+    --zip-app) ZIP_APP=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     *)
-      echo "Usage: $0 [--no-dmg] [--skip-build]" >&2
+      echo "Usage: $0 [--no-dmg] [--zip-app] [--skip-build]" >&2
       exit 1
       ;;
   esac
@@ -30,6 +34,7 @@ APP_BUNDLE="$RELEASE_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+APP_ZIP_PATH="$RELEASE_DIR/${APP_NAME}-${VERSION}-macos-${ARCH_LABEL}.app.zip"
 DMG_PATH="$RELEASE_DIR/${APP_NAME}-${VERSION}-macos-${ARCH_LABEL}.dmg"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
@@ -37,7 +42,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p opengrip-app
 fi
 
-BIN_PATH="$RELEASE_DIR/$BIN_NAME"
+BIN_PATH="${BIN_PATH:-$RELEASE_DIR/$BIN_NAME}"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "error: release binary not found at $BIN_PATH" >&2
   exit 1
@@ -207,6 +212,19 @@ fi
 if [[ -n "${SIGNING_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then
   echo "==> Signing ${APP_BUNDLE} with identity '${SIGNING_IDENTITY}'..."
   codesign --force --deep --options runtime --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
+fi
+
+if [[ "$ZIP_APP" -eq 1 ]]; then
+  echo "==> Archiving ${APP_BUNDLE} to ${APP_ZIP_PATH}..."
+  rm -f "$APP_ZIP_PATH" "${APP_ZIP_PATH}.sha256"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$APP_ZIP_PATH"
+  else
+    (cd "$RELEASE_DIR" && zip -qry "$(basename "$APP_ZIP_PATH")" "$(basename "$APP_BUNDLE")")
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    (cd "$RELEASE_DIR" && shasum -a 256 "$(basename "$APP_ZIP_PATH")" > "$(basename "$APP_ZIP_PATH").sha256")
+  fi
 fi
 
 if [[ "$CREATE_DMG" -eq 1 ]] && command -v hdiutil >/dev/null 2>&1; then
