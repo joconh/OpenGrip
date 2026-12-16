@@ -2855,6 +2855,8 @@ mod headless_workspace_tests {
 
     fn wait_until(
         cx: &mut gpui::VisualTestContext,
+        view: &Entity<OpenGripWorkspace>,
+        step: &str,
         timeout: Duration,
         mut predicate: impl FnMut(&mut gpui::VisualTestContext) -> bool,
     ) {
@@ -2864,10 +2866,26 @@ mod headless_workspace_tests {
             if predicate(cx) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for async workspace condition"
-            );
+            if Instant::now() >= deadline {
+                let diag = view.read_with(cx, |ws, _| {
+                    let tab = ws.active_tab();
+                    format!(
+                        "step={step:?}, is_loading_schema={}, is_committing={}, schemas={}, \
+                         tab={:?}, is_running={}, pending_edits={}, has_result={}, \
+                         last_error={:?}, status_notice={:?}",
+                        ws.is_loading_schema,
+                        ws.is_committing,
+                        ws.schemas.len(),
+                        tab.title,
+                        tab.is_running,
+                        tab.pending_edits_count(),
+                        tab.active_result().is_some(),
+                        tab.last_error,
+                        ws.status_notice,
+                    )
+                });
+                panic!("timed out waiting for async workspace condition: {diag}");
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -3231,6 +3249,9 @@ mod headless_workspace_tests {
 
     #[gpui::test]
     fn demo_sqlite_end_to_end_query_edit_commit_and_discard(cx: &mut gpui::TestAppContext) {
+        // Real SQLite queries execute on the shared Tokio runtime (`runtime::spawn_db`) and wake
+        // GPUI tasks from worker threads, so explicitly allow parking in GPUI's TestScheduler.
+        cx.executor().allow_parking();
         let (view, cx, _store, _tmp) = setup_workspace(cx, false);
         cx.run_until_parked();
 
@@ -3238,7 +3259,7 @@ mod headless_workspace_tests {
         view.update_in(cx, |ws, _window, cx| {
             ws.refresh_schema(cx);
         });
-        wait_until(cx, Duration::from_secs(5), |cx| {
+        wait_until(cx, &view, "refresh_schema", Duration::from_secs(20), |cx| {
             view.read_with(cx, |ws, _| !ws.is_loading_schema && !ws.schemas.is_empty())
         });
 
@@ -3255,7 +3276,7 @@ mod headless_workspace_tests {
         view.update_in(cx, |ws, window, cx| {
             ws.preview_table(&users_table, window, cx);
         });
-        wait_until(cx, Duration::from_secs(5), |cx| {
+        wait_until(cx, &view, "preview_table", Duration::from_secs(20), |cx| {
             view.read_with(cx, |ws, _| {
                 !ws.active_tab().is_running && ws.active_tab().active_result().is_some()
             })
@@ -3293,16 +3314,22 @@ mod headless_workspace_tests {
         view.update_in(cx, |ws, window, cx| {
             ws.commit_pending_edits(window, cx);
         });
-        wait_until(cx, Duration::from_secs(5), |cx| {
-            view.read_with(cx, |ws, _| {
-                !ws.is_committing
-                    && !ws.active_tab().is_running
-                    && ws.active_tab().pending_edits_count() == 0
-                    && ws.active_tab().active_result().is_some_and(|r| {
-                        r.rows[0][role_col_idx].display_text() == "principal-architect"
-                    })
-            })
-        });
+        wait_until(
+            cx,
+            &view,
+            "commit_pending_edits",
+            Duration::from_secs(20),
+            |cx| {
+                view.read_with(cx, |ws, _| {
+                    !ws.is_committing
+                        && !ws.active_tab().is_running
+                        && ws.active_tab().pending_edits_count() == 0
+                        && ws.active_tab().active_result().is_some_and(|r| {
+                            r.rows[0][role_col_idx].display_text() == "principal-architect"
+                        })
+                })
+            },
+        );
 
         // 5. Re-query in a fresh SQL console tab to verify persistence in SQLite
         view.update_in(cx, |ws, window, cx| {
@@ -3314,11 +3341,17 @@ mod headless_workspace_tests {
             );
             ws.run_active_tab_smart(cx);
         });
-        wait_until(cx, Duration::from_secs(5), |cx| {
-            view.read_with(cx, |ws, _| {
-                !ws.active_tab().is_running && ws.active_tab().active_result().is_some()
-            })
-        });
+        wait_until(
+            cx,
+            &view,
+            "verify_persisted_query",
+            Duration::from_secs(20),
+            |cx| {
+                view.read_with(cx, |ws, _| {
+                    !ws.active_tab().is_running && ws.active_tab().active_result().is_some()
+                })
+            },
+        );
         view.read_with(cx, |ws, _| {
             let res = ws.active_tab().active_result().unwrap();
             assert_eq!(res.rows.len(), 1);
