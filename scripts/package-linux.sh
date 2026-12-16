@@ -74,8 +74,8 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libfontconfig1, libvulkan1, libxcb1, libxkbcommon0, libxkbcommon-x11-0
 Recommends: libsecret-tools
-Maintainer: OpenGrip Contributors <https://github.com/joaquinocon/OpenGrip>
-Homepage: https://github.com/joaquinocon/OpenGrip
+Maintainer: OpenGrip Contributors <https://github.com/joconh/OpenGrip>
+Homepage: https://github.com/joconh/OpenGrip
 Description: Fast 100% Rust native SQL IDE and database workbench
  OpenGrip is an open-source DataGrip alternative built with GPUI supporting
  PostgreSQL, MySQL/MariaDB, Oracle, SQL Server, Redis, MongoDB, ClickHouse,

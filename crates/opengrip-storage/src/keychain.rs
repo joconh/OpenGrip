@@ -389,7 +389,32 @@ pub(crate) fn parse_linux_lookup_output(success: bool, stdout: &[u8]) -> Option<
 
 /// Native Linux Secret Service (`libsecret`) credential store via `secret-tool`.
 #[cfg(target_os = "linux")]
-pub struct LinuxSecretService;
+pub struct LinuxSecretService {
+    program: String,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSecretService {
+    pub fn new() -> Self {
+        Self {
+            program: "secret-tool".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_program(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxSecretService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl SecretStore for LinuxSecretService {
@@ -397,7 +422,7 @@ impl SecretStore for LinuxSecretService {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("secret-tool")
+        let mut child = Command::new(&self.program)
             .args(linux_store_args(account))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -427,7 +452,7 @@ impl SecretStore for LinuxSecretService {
     fn get_secret(&self, account: &str) -> Result<Option<String>> {
         use std::process::Command;
 
-        let output = match Command::new("secret-tool")
+        let output = match Command::new(&self.program)
             .args(linux_lookup_args(account))
             .output()
         {
@@ -446,7 +471,7 @@ impl SecretStore for LinuxSecretService {
     fn delete_secret(&self, account: &str) -> Result<()> {
         use std::process::Command;
 
-        let output = Command::new("secret-tool")
+        let output = Command::new(&self.program)
             .args(linux_clear_args(account))
             .output()
             .with_context(|| {
@@ -642,7 +667,7 @@ impl SwitchableSecretStore {
         #[cfg(target_os = "macos")]
         let keychain: Arc<dyn SecretStore> = Arc::new(MacOsKeychain);
         #[cfg(target_os = "linux")]
-        let keychain: Arc<dyn SecretStore> = Arc::new(LinuxSecretService);
+        let keychain: Arc<dyn SecretStore> = Arc::new(LinuxSecretService::new());
         #[cfg(target_os = "windows")]
         let keychain: Arc<dyn SecretStore> = Arc::new(WindowsCredentialManager);
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -751,11 +776,15 @@ mod tests {
                 .label()
                 .contains("AES-256-GCM")
         );
-        assert!(
-            PasswordStorageBackend::MacOsKeychain
-                .label()
-                .contains("Keychain")
-        );
+        let os_label = PasswordStorageBackend::MacOsKeychain.label();
+        #[cfg(target_os = "macos")]
+        assert!(os_label.contains("Keychain"));
+        #[cfg(target_os = "linux")]
+        assert!(os_label.contains("Secret Service"));
+        #[cfg(target_os = "windows")]
+        assert!(os_label.contains("Credential Manager"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        assert!(!os_label.is_empty());
     }
 
     #[test]
@@ -1118,5 +1147,51 @@ mod tests {
         );
         let wide = encode_utf16_nul("abc");
         assert_eq!(wide, vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_secret_service_crud_and_error_paths_with_mock_secret_tool() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_file = tmp.path().join("mock_secret.txt");
+        let script_path = tmp.path().join("mock-secret-tool.sh");
+        let script = format!(
+            "#!/usr/bin/env sh\n\
+             set -eu\n\
+             FILE=\"{}\"\n\
+             case \"$1\" in\n\
+               store)\n\
+                 cat > \"$FILE\"\n\
+                 ;;\n\
+               lookup)\n\
+                 if [ -f \"$FILE\" ]; then cat \"$FILE\"; printf '\\n'; else exit 1; fi\n\
+                 ;;\n\
+               clear)\n\
+                 rm -f \"$FILE\"\n\
+                 ;;\n\
+             esac\n",
+            store_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let svc = LinuxSecretService::with_program(script_path.to_string_lossy().into_owned());
+        assert_eq!(svc.backend(), PasswordStorageBackend::MacOsKeychain);
+        assert_eq!(svc.get_secret("acct1").unwrap(), None);
+        svc.set_secret("acct1", "linux_pw_123").unwrap();
+        assert_eq!(
+            svc.get_secret("acct1").unwrap().as_deref(),
+            Some("linux_pw_123")
+        );
+        svc.delete_secret("acct1").unwrap();
+        assert_eq!(svc.get_secret("acct1").unwrap(), None);
+
+        // Missing binary returns Ok(None) on lookup and Err on store/delete
+        let missing = LinuxSecretService::with_program("/nonexistent-secret-tool-binary");
+        assert_eq!(missing.get_secret("acct1").unwrap(), None);
+        assert!(missing.set_secret("acct1", "pw").is_err());
+        assert!(missing.delete_secret("acct1").is_err());
     }
 }
