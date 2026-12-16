@@ -6723,6 +6723,7 @@ name = "opengrip-sql"
 version = "0.16.0"
 dependencies = [
  "opengrip-core",
+ "serde",
  "serde_json",
  "sqlparser",
 ]

@@ -1302,7 +1302,7 @@ impl OpenGripWorkspace {
                             div()
                                 .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("⌘R"),
+                                .child(self.shortcut(ShortcutId::RefreshSchema)),
                         ),
                 )
                 .child(
@@ -1395,7 +1395,7 @@ impl OpenGripWorkspace {
                             div()
                                 .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("⌘R"),
+                                .child(self.shortcut(ShortcutId::RefreshSchema)),
                         ),
                 );
         }
@@ -1499,7 +1499,7 @@ impl OpenGripWorkspace {
                             div()
                                 .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("⌘D"),
+                                .child(self.shortcut(ShortcutId::Duplicate)),
                         ),
                 )
                 .child(
@@ -1526,7 +1526,7 @@ impl OpenGripWorkspace {
                             div()
                                 .text_size(px(10.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("⌘C"),
+                                .child(self.shortcut(ShortcutId::Copy)),
                         ),
                 );
         }
@@ -1556,7 +1556,7 @@ impl OpenGripWorkspace {
                         div()
                             .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("⌘V"),
+                            .child(self.shortcut(ShortcutId::Paste)),
                     ),
             );
         }
@@ -1621,7 +1621,10 @@ impl OpenGripWorkspace {
                         .py_3()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("No .sql files in folder. Press ⌘S to save a script."),
+                        .child(format!(
+                            "No .sql files in folder. Press {} to save a script.",
+                            self.shortcut(ShortcutId::SaveScript)
+                        )),
                 );
             } else {
                 for script in &self.saved_scripts {
@@ -1688,7 +1691,7 @@ impl OpenGripWorkspace {
                                         false,
                                         None,
                                         "New SQL Console",
-                                        Some("⌘T"),
+                                        Some(self.shortcut(ShortcutId::NewTab)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -1843,9 +1846,12 @@ impl OpenGripWorkspace {
         let mut schema_tree = v_flex().w_full().gap_0p5();
         if self.schemas.is_empty() {
             let empty_msg = if self.active_driver().is_none() {
-                "Offline — right-click → Connect or press ⌘R to refresh."
+                format!(
+                    "Offline — right-click → Connect or press {} to refresh.",
+                    self.shortcut(ShortcutId::RefreshSchema)
+                )
             } else {
-                "No database objects found."
+                "No database objects found.".to_string()
             };
             schema_tree = schema_tree.child(
                 div()
@@ -2718,7 +2724,7 @@ impl OpenGripWorkspace {
                                     self.new_explorer_menu_pos.is_some(),
                                     None,
                                     "New Connection or Folder",
-                                    Some("⌘⇧N"),
+                                    Some(self.shortcut(ShortcutId::ToggleConnect)),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -2743,7 +2749,7 @@ impl OpenGripWorkspace {
                                     false,
                                     None,
                                     "Refresh Schema",
-                                    Some("⌘R"),
+                                    Some(self.shortcut(ShortcutId::RefreshSchema)),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -3308,9 +3314,10 @@ impl OpenGripWorkspace {
                     .py_4()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "No databases loaded yet. Connect or Refresh (⌘R) this connection first.",
-                    ),
+                    .child(format!(
+                        "No databases loaded yet. Connect or Refresh ({}) this connection first.",
+                        self.shortcut(ShortcutId::RefreshSchema)
+                    )),
             );
         } else if filtered.is_empty() {
             list = list.child(
@@ -3487,7 +3494,10 @@ impl OpenGripWorkspace {
                     .py_4()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No schemas loaded yet. Connect or Refresh (⌘R) this connection first."),
+                    .child(format!(
+                        "No schemas loaded yet. Connect or Refresh ({}) this connection first.",
+                        self.shortcut(ShortcutId::RefreshSchema)
+                    )),
             );
         } else if filtered.is_empty() {
             list = list.child(
@@ -3930,7 +3940,7 @@ impl OpenGripWorkspace {
                         div()
                             .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("⌘⇧N"),
+                            .child(self.shortcut(ShortcutId::ToggleConnect)),
                     ),
             )
             .child(
@@ -4063,7 +4073,7 @@ impl OpenGripWorkspace {
                         div()
                             .text_size(px(10.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("⌘⇧N"),
+                            .child(self.shortcut(ShortcutId::ToggleConnect)),
                     ),
             )
             .child(

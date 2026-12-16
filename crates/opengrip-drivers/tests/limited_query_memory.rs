@@ -4,12 +4,13 @@
 //! `OPENGRIP_TEST_PG=postgres://user:pass@127.0.0.1:5432/postgres OPENGRIP_TEST_MYSQL=mysql://root:pw@127.0.0.1:3390/mysql OPENGRIP_TEST_MSSQL=mssql://sa:pw@127.0.0.1:1433/master cargo test -p opengrip-drivers --test limited_query_memory -- --ignored --test-threads=1`
 
 use opengrip_core::{ConnectionConfig, DatabaseDriver};
-use opengrip_drivers::PostgresDriver;
+use opengrip_drivers::{PostgresDriver, SqliteDriver};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Tracking;
 
@@ -36,10 +37,11 @@ const LIMIT: usize = 500;
 const PEAK_BUDGET: usize = 8 * 1024 * 1024;
 
 async fn assert_bounded(driver: &dyn DatabaseDriver, sql: &str) {
+    let _guard = TEST_GUARD.lock().await;
     let before = LIVE.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
     let result = driver.execute_query(sql, LIMIT).await.unwrap();
-    let peak = PEAK.load(Ordering::SeqCst) - before;
+    let peak = PEAK.load(Ordering::SeqCst).saturating_sub(before);
     println!("peak {} KB for {LIMIT} of {ROWS} rows", peak / 1024);
 
     assert_eq!(result.rows.len(), LIMIT);
@@ -50,6 +52,28 @@ async fn assert_bounded(driver: &dyn DatabaseDriver, sql: &str) {
     let small = driver.execute_query("SELECT 1", LIMIT).await.unwrap();
     assert_eq!(small.rows.len(), 1);
     assert!(!small.truncated);
+}
+
+#[tokio::test]
+async fn sqlite_limited_query_has_bounded_memory() {
+    let driver = SqliteDriver::demo().unwrap();
+    let sql = format!(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {ROWS}) \
+         SELECT x, printf('%0200d', x) FROM cnt"
+    );
+    assert_bounded(&driver, &sql).await;
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test]
+async fn duckdb_limited_query_has_bounded_memory() {
+    let driver =
+        opengrip_drivers::DuckDbDriver::connect(&ConnectionConfig::duckdb_memory("mem")).unwrap();
+    let sql = format!(
+        "SELECT i, repeat('x', 200) FROM range(1, {}) t(i)",
+        ROWS + 1
+    );
+    assert_bounded(&driver, &sql).await;
 }
 
 #[tokio::test]

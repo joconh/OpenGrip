@@ -1,5 +1,5 @@
 use crate::results_table::QueryTableDelegate;
-use crate::sql_lsp::SqlLspProvider;
+use crate::sql_lsp::{SqlLspProvider, sync_editor_fold_regions};
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
@@ -235,10 +235,12 @@ impl QueryTab {
         let editor_state = cx.new(|cx| {
             let mut ed = EditorState::new(window, cx)
                 .language("sql")
+                .folding(true)
                 .default_value(sql_str);
             ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
             ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
             ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
+            sync_editor_fold_regions(&mut ed, EngineKind::Postgres, cx);
             ed
         });
         let table_state = cx.new(|cx| {

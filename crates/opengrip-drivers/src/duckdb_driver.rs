@@ -342,7 +342,7 @@ impl DatabaseDriver for DuckDbDriver {
                 })
                 .unwrap_or_default();
 
-            let mut rows = Vec::new();
+            let mut rows = Vec::with_capacity(max_rows.min(1024));
             let mut truncated = false;
 
             while let Some(row) = rows_cursor

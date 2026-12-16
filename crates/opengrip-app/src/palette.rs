@@ -1,4 +1,5 @@
 use crate::fuzzy::fuzzy_score;
+use crate::keymap::{KeymapPreset, Platform, ShortcutId, shortcut_label};
 use crate::themes::ThemePreset;
 use opengrip_core::{ConnectionConfig, SchemaInfo, TableInfo};
 use opengrip_storage::SavedScript;
@@ -42,6 +43,12 @@ pub enum PaletteAction {
     RunScript,
     ExplainQuery,
     FormatSql,
+    RenameSymbol,
+    SelectNextOccurrence,
+    JumpToMatchingBracket,
+    FoldAll,
+    UnfoldAll,
+    ToggleFold,
     ExpandSelectStar,
     QualifyColumns,
     ExtractCte,
@@ -93,6 +100,25 @@ pub fn build_palette_items(
     schemas: &[SchemaInfo],
     scripts: &[SavedScript],
 ) -> Vec<PaletteItem> {
+    build_palette_items_for_keymap(
+        query,
+        connections,
+        schemas,
+        scripts,
+        KeymapPreset::Native,
+        Platform::current(),
+    )
+}
+
+pub fn build_palette_items_for_keymap(
+    query: &str,
+    connections: &[ConnectionConfig],
+    schemas: &[SchemaInfo],
+    scripts: &[SavedScript],
+    preset: KeymapPreset,
+    platform: Platform,
+) -> Vec<PaletteItem> {
+    let sc = |id: ShortcutId| Some(shortcut_label(id, preset, platform));
     let mut candidates = Vec::new();
 
     // Built-in commands
@@ -100,21 +126,21 @@ pub fn build_palette_items(
         category: "ACTION",
         title: "New SQL Console Tab".to_string(),
         subtitle: "Open a new query editor tab".to_string(),
-        shortcut: Some("⌘T"),
+        shortcut: sc(ShortcutId::NewTab),
         action: PaletteAction::NewTab,
     });
     candidates.push(PaletteItem {
         category: "ACTION",
         title: "Run Full SQL Script".to_string(),
         subtitle: "Execute every statement in the active tab".to_string(),
-        shortcut: Some("⌘⇧↵"),
+        shortcut: sc(ShortcutId::RunScript),
         action: PaletteAction::RunScript,
     });
     candidates.push(PaletteItem {
         category: "VISUAL",
         title: "Explain Query Plan (EXPLAIN ANALYZE)".to_string(),
         subtitle: "Profile query plan with flamebars & bottleneck detection".to_string(),
-        shortcut: Some("⌘E"),
+        shortcut: sc(ShortcutId::ExplainQuery),
         action: PaletteAction::ExplainQuery,
     });
     candidates.push(PaletteItem {
@@ -162,23 +188,67 @@ pub fn build_palette_items(
     });
     candidates.push(PaletteItem {
         category: "REFACTOR",
+        title: "Rename SQL Symbol / Alias".to_string(),
+        subtitle: "Rename identifier at caret across the active statement or console".to_string(),
+        shortcut: sc(ShortcutId::RenameSymbol),
+        action: PaletteAction::RenameSymbol,
+    });
+    candidates.push(PaletteItem {
+        category: "EDITOR",
+        title: "Add Next Occurrence (Multi-Cursor)".to_string(),
+        subtitle: "Select word at caret or add the next matching occurrence as a cursor"
+            .to_string(),
+        shortcut: sc(ShortcutId::SelectNextOccurrence),
+        action: PaletteAction::SelectNextOccurrence,
+    });
+    candidates.push(PaletteItem {
+        category: "EDITOR",
+        title: "Jump to Matching Bracket / Quote".to_string(),
+        subtitle: "Move caret to matching (), [], {}, '', or \"\" delimiter".to_string(),
+        shortcut: sc(ShortcutId::JumpToMatchingBracket),
+        action: PaletteAction::JumpToMatchingBracket,
+    });
+    candidates.push(PaletteItem {
+        category: "EDITOR",
+        title: "Fold All SQL Regions".to_string(),
+        subtitle: "Collapse all multi-line CTEs, subqueries, CASE blocks, and statements"
+            .to_string(),
+        shortcut: sc(ShortcutId::FoldAll),
+        action: PaletteAction::FoldAll,
+    });
+    candidates.push(PaletteItem {
+        category: "EDITOR",
+        title: "Unfold All SQL Regions".to_string(),
+        subtitle: "Expand every folded SQL block in the active console".to_string(),
+        shortcut: sc(ShortcutId::UnfoldAll),
+        action: PaletteAction::UnfoldAll,
+    });
+    candidates.push(PaletteItem {
+        category: "EDITOR",
+        title: "Toggle Fold at Caret".to_string(),
+        subtitle: "Fold or unfold the SQL block enclosing the current line".to_string(),
+        shortcut: sc(ShortcutId::ToggleFold),
+        action: PaletteAction::ToggleFold,
+    });
+    candidates.push(PaletteItem {
+        category: "REFACTOR",
         title: "Expand SELECT * to Explicit Columns".to_string(),
         subtitle: "Replace SELECT * with schema-resolved column names".to_string(),
-        shortcut: None,
+        shortcut: sc(ShortcutId::ExpandSelectStar),
         action: PaletteAction::ExpandSelectStar,
     });
     candidates.push(PaletteItem {
         category: "REFACTOR",
         title: "Qualify Column Names with Table Alias".to_string(),
         subtitle: "Prefix unqualified SELECT columns with table/alias names".to_string(),
-        shortcut: None,
+        shortcut: sc(ShortcutId::QualifyColumns),
         action: PaletteAction::QualifyColumns,
     });
     candidates.push(PaletteItem {
         category: "REFACTOR",
         title: "Extract Subquery into CTE (WITH ...)".to_string(),
         subtitle: "Refactor FROM (SELECT ...) into a clean CTE".to_string(),
-        shortcut: None,
+        shortcut: sc(ShortcutId::ExtractCte),
         action: PaletteAction::ExtractCte,
     });
     candidates.push(PaletteItem {
@@ -192,14 +262,14 @@ pub fn build_palette_items(
         category: "SEARCH",
         title: "Find in Database (Tables, Columns, Routines)".to_string(),
         subtitle: "Search across all database objects in active connection".to_string(),
-        shortcut: Some("⌘⇧F"),
+        shortcut: sc(ShortcutId::OpenDbSearch),
         action: PaletteAction::OpenDbSearch,
     });
     candidates.push(PaletteItem {
         category: "VIEW",
         title: "Toggle Sidebar Visibility".to_string(),
         subtitle: "Show or hide the left Connections & Schema Explorer".to_string(),
-        shortcut: Some("⌘B"),
+        shortcut: sc(ShortcutId::ToggleSidebar),
         action: PaletteAction::ToggleSidebar,
     });
     candidates.push(PaletteItem {
@@ -250,7 +320,7 @@ pub fn build_palette_items(
         category: "ACTION",
         title: "Format SQL Query".to_string(),
         subtitle: "Uppercase keywords and align SQL clauses".to_string(),
-        shortcut: Some("⌘⌥L"),
+        shortcut: sc(ShortcutId::FormatSql),
         action: PaletteAction::FormatSql,
     });
     candidates.push(PaletteItem {
@@ -285,7 +355,7 @@ pub fn build_palette_items(
         category: "EXPORT",
         title: "Copy Selected Results (Active Format)".to_string(),
         subtitle: "Copy selected rows/columns using the chosen copy extractor format".to_string(),
-        shortcut: Some("⌘C"),
+        shortcut: sc(ShortcutId::Copy),
         action: PaletteAction::CopySelection,
     });
     candidates.push(PaletteItem {
@@ -327,7 +397,7 @@ pub fn build_palette_items(
         category: "ACTION",
         title: "Save SQL Script".to_string(),
         subtitle: "Save current tab to a .sql file".to_string(),
-        shortcut: Some("⌘S"),
+        shortcut: sc(ShortcutId::SaveScript),
         action: PaletteAction::SaveScript,
     });
     candidates.push(PaletteItem {
@@ -342,14 +412,14 @@ pub fn build_palette_items(
         category: "ACTION",
         title: "New Database Connection".to_string(),
         subtitle: "Connect to PostgreSQL (TLS/SSH) or SQLite".to_string(),
-        shortcut: Some("⌘⇧N"),
+        shortcut: sc(ShortcutId::ToggleConnect),
         action: PaletteAction::ToggleConnect,
     });
     candidates.push(PaletteItem {
         category: "ACTION",
         title: "Refresh Database Schema".to_string(),
         subtitle: "Reload schemas, tables, views, and columns".to_string(),
-        shortcut: Some("⌘R"),
+        shortcut: sc(ShortcutId::RefreshSchema),
         action: PaletteAction::RefreshSchema,
     });
     candidates.push(PaletteItem {
@@ -370,7 +440,7 @@ pub fn build_palette_items(
         category: "SETTINGS",
         title: "Open Settings".to_string(),
         subtitle: "Configure UI theme, SQL scripts folder, and row limits".to_string(),
-        shortcut: Some("⌘,"),
+        shortcut: sc(ShortcutId::OpenSettings),
         action: PaletteAction::OpenSettings,
     });
     candidates.push(PaletteItem {
@@ -509,7 +579,28 @@ mod tests {
         let items = build_palette_items("", &[], &[], &[]);
         assert_eq!(items.len(), 24);
         assert!(matches!(items[0].action, PaletteAction::NewTab));
-        assert_eq!(items[0].shortcut, Some("⌘T"));
+        assert_eq!(
+            items[0].shortcut,
+            Some(crate::keymap::shortcut_label_current(
+                crate::keymap::ShortcutId::NewTab,
+                crate::keymap::KeymapPreset::Native
+            ))
+        );
+
+        let win_dg = super::build_palette_items_for_keymap(
+            "Rename SQL Symbol",
+            &[],
+            &[],
+            &[],
+            crate::keymap::KeymapPreset::DataGrip,
+            crate::keymap::Platform::Other,
+        );
+        assert!(
+            win_dg
+                .iter()
+                .any(|i| matches!(i.action, PaletteAction::RenameSymbol)
+                    && i.shortcut == Some("Shift+F6"))
+        );
 
         let ws_items = build_palette_items("   \t  ", &[], &[], &[]);
         assert_eq!(ws_items.len(), 24);

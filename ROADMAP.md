@@ -1,34 +1,62 @@
-# OpenGrip Roadmap — DataGrip Parity & Beyond (`v0.16.0`)
+# OpenGrip Roadmap
 
-> **Goal:** Build a fast, open-source, 100% Rust alternative to JetBrains DataGrip—matching its deep SQL intelligence, schema tooling, and safe production workflows while starting in <150 ms and staying under ~90 MB RAM on native Metal/GPUI.
+> **Goal:** Build a fast, open-source, 100% Rust native database IDE on GPUI—combining DataGrip-grade SQL intelligence, schema tooling, and safe production workflows with sub-150 ms startup and a low memory footprint across macOS, Linux, and Windows.
+
+> Looking for shipped milestones (`v0.1.0` – `v0.16.0`)? See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Completed Milestones (`v0.8.0` → `v0.16.0`)
+## Now — Cross-Platform Parity & Editor Foundations
 
-- **v0.8.0 – v0.12.0 (Core IDE, P0–P3 & Native macOS Polish)**:
-  - [x] Native macOS floating `NSPanel` dialog windows with OS-rendered native close buttons across all dialogs.
-  - [x] Drag-and-drop column reordering, column freeze/hide, Transpose mode, GPU Charts, Cell Inspector with typed editors & date picker, and unlimited export.
-  - [x] Engine- & clause-aware autocomplete, live diagnostics, AST refactorings, ER Diagram, Schema Diff, Data Compare, Dump/Restore, Import Wizard, and opt-in AI SQL Assistant with local SQLite history.
-- **Milestone 1 — `v0.13.0` (Everyday Navigation & Data Power)**:
-  - [x] Foreign Key cell navigation (`⌘↓`) & reverse FK referencing rows lookup
-  - [x] Full `ALTER TABLE` Visual Designer (*Modify Table (ALTER)...*)
-  - [x] Go to Definition (`F12`) & Find Usages across consoles and saved scripts
-  - [x] Structured Cell Viewers (`Raw | JSON | XML | Hex`)
-  - [x] Pure-Rust native Excel (`.xlsx`) export & import
-  - [x] Wire-level SQL Audit / Execution Log drawer (`SQL Log`)
-- **Milestone 2 — `v0.14.0` (Enterprise Engines & Cloud Auth)**:
-  - [x] 5 new pure-Rust drivers: Microsoft SQL Server (MSSQL TDS 7.4), Snowflake (REST v2), Google BigQuery (REST v2), Redis (RESP), and MongoDB (OP_MSG + BSON) — **12 engines total**
-  - [x] Pure-Rust AWS SigV4 RDS IAM auth token generator, `~/.ssh/config` parser, mTLS client cert config, and server-side cursor streaming helpers
-- **Milestone 3 — `v0.15.0` (Interactive Graph, DB-to-DB Copy & Server Monitor)**:
-  - [x] Layered Sugiyama ER auto-layout & orthogonal Manhattan routed SVG export
-  - [x] Direct Database-to-Database Table Copy (*Copy Table to Connection...*)
-  - [x] Selective Schema Diff cherry-pick checkboxes
-  - [x] Deep CTE projected column extraction & SQL fold region detection
-  - [x] Explain Plan Compare (Before vs. After cost/time deltas)
-  - [x] Blocking Locks & Role Manager tabs inside Live Server Monitor
-- **Milestone 4 — `v0.16.0` (Cross-Platform GA, Git Panel, Plugin API & Auto-Updater)**:
-  - [x] In-App Git Panel for SQL scripts (`status`, branch, stage & commit)
-  - [x] Custom Export Templates & Dialect Plugin API (`~/.config/opengrip/plugins/*.json`)
-  - [x] Opt-in GitHub Releases SemVer update checker in Settings
-  - [x] Multi-platform GitHub Actions release workflow (macOS Universal signed/notarized `.dmg`, Linux `.tar.gz`/`.desktop`, Windows `.zip`/WiX `.wxs`, and Homebrew Cask formula)
+High-priority fixes and wiring up capabilities that are already partially implemented in the codebase.
+
+### Cross-Platform Polish & QA
+- [x] **Platform-aware keybindings & shortcut labels** — Replace hardcoded `cmd-*` bindings in `opengrip-app` and `⌘` labels across tooltips, context menus, and the Command Palette with platform-native modifiers (`Cmd` on macOS, `Ctrl` on Linux & Windows), and wire the `keymap_preset` setting (`macOS` / `DataGrip`) to actually rebind active shortcuts.
+- [x] **Linux & Windows CI test execution** — Upgrade the `linux-app` and `windows-app` CI jobs from `cargo check` to running full workspace tests and headless smoke checks, and make helper scripts (such as `scripts/bench-startup.sh`) work across macOS, Linux, and Windows.
+- [x] **Native OS credential stores on Linux & Windows** — Add Linux Secret Service (`libsecret`) and Windows Credential Manager backends alongside the AES-256-GCM local vault and macOS Keychain.
+
+### IDE & SQL Editor Fixes
+- [x] **Wire plugin dialect extensions into SQL LSP** — Feed `dialect_extensions` (`extra_keywords`, `extra_functions`) from loaded `~/.config/opengrip/plugins/*.json` manifests into `SqlLspProvider` autocomplete, hover, and diagnostics.
+- [x] **Interactive Rename Symbol (`⇧F6` / `F2`)** — Expose `rename_sql_identifier` in the SQL editor with live preview and undo-stack preservation for aliases, CTEs, and identifiers.
+- [x] **Interactive SQL code folding** — Wire `detect_sql_fold_regions` into editor gutter fold controls for multi-line CTEs, subqueries, `CASE` blocks, and statements.
+- [x] **SQL editor ergonomics** — Multi-cursor editing, matching bracket/quote navigation, and user-editable SQL Live Templates persisted in workspace settings.
+
+---
+
+## Next — Deep IDE Workflows, Packaging & Performance
+
+New daily-driver workflows, native installers, and performance hardening at scale.
+
+### Real Vim Modal Editing
+- [ ] **Full Vim mode in the SQL editor** — Upgrade the current `VIM INSERT` / `VIM NORMAL` status indicator into genuine modal editing: `Normal`, `Insert`, and `Visual` modes, core motions (`hjkl`, `w`/`b`/`e`, `0`/`$`, `gg`/`G`, `f`/`t`), operators (`d`, `c`, `y`, `p`, `.`), text objects (`iw`, `i"`, `i(`), and `/` in-buffer search.
+
+### ER Diagram, Schema & Workspace Tooling
+- [ ] **Interactive ER canvas** — Drag-and-pin table nodes with persisted layout coordinates, schema/table subset filtering and search for large databases, minimap navigation, and column-level FK hover highlighting.
+- [ ] **Visual constraint & index editing** — Add foreign key, composite index, and `CHECK` constraint builders inside the Visual Table Designer and `ALTER TABLE` dialog, plus reversible migration previews in Schema Diff.
+- [ ] **Saved query snippets & session restore** — Reusable snippet library with parameter placeholders, per-connection workspace session restore (open console tabs, table filters, docked panel layout), and tab pinning.
+
+### AI SQL Assistant Upgrades
+- [x] **Streaming & multi-turn SQL chat** — Stream responses from local Ollama and OpenAI-compatible endpoints (plus native Anthropic Claude support) with multi-turn refinement while preserving opt-in, schema-only privacy by default.
+- [x] **Contextual AI actions** — One-click *Fix SQL Error* from query error banners, *Explain Query / Plan* fed with `EXPLAIN ANALYZE` output, and an inline diff preview before applying suggested SQL to the active console.
+
+### Cross-Platform Packaging & Performance
+- [x] **Automated releases & native installers** — Automatically publish GitHub Releases with `.sha256` checksums in `release.yml`, build Windows `.msi` installers from `packaging/windows/opengrip.wxs`, add Linux `.deb` and `AppImage` packages, and automate Homebrew Cask updates.
+- [x] **Large-dataset memory & rendering performance** — Extend streaming row-limit enforcement beyond PostgreSQL/MySQL to remaining drivers, profile and optimize wide/deep result grids and 1,000+ table ER diagrams, and track startup time & RSS regressions across platforms.
+
+---
+
+## Later — Ecosystem, Extensibility & Power Workflows
+
+Longer-term investments to make OpenGrip extensible and first-class across every desktop OS.
+
+### Plugin & Extensibility Ecosystem
+- [ ] **Plugin manifest v2 & diagnostics** — Support custom themes, SQL live templates, keymap overrides, formatter presets, and custom toolbar/context-menu actions in user plugins, surfacing manifest validation errors in Settings instead of silently skipping invalid files.
+- [ ] **Sandboxed WASM extensions** — Explore WebAssembly plugins for custom cell renderers (GeoJSON/WKT maps, image previews, Protobuf/MessagePack decoders) and custom data importers/exporters.
+
+### Advanced SQL & Script Workflows
+- [ ] **SQL Notebooks** — Multi-cell SQL + Markdown documents with shared parameters, inline GPU charts, and single-file export (`.md` / `.html`).
+- [ ] **In-app Git diff & history** — Side-by-side diff viewer, hunk staging, branch switching, and commit history for `.sql` scripts inside the Files sidebar.
+- [ ] **Optional in-app updater** — Extend the opt-in GitHub Releases checker with one-click download, SHA-256 verification, and platform-appropriate installation.
+
+### Linux & Windows Ecosystem Distribution
+- [ ] **Desktop integration & package managers** — Wayland/X11 HiDPI & fractional scaling QA, native file associations (`.sql`, `.sqlite`, `.duckdb`, `.parquet`, `.csv`) on Linux and Windows, and distribution via Winget, Flathub, and AUR.

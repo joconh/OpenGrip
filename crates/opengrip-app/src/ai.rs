@@ -6,6 +6,7 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use opengrip_core::{EngineKind, SchemaInfo};
+use opengrip_sql::{PlanNode, QueryPlan};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -13,6 +14,7 @@ pub enum AiProvider {
     #[default]
     Ollama,
     OpenAiCompatible,
+    Anthropic,
 }
 
 impl AiProvider {
@@ -20,12 +22,14 @@ impl AiProvider {
         match self {
             Self::Ollama => "ollama",
             Self::OpenAiCompatible => "openai",
+            Self::Anthropic => "anthropic",
         }
     }
 
     pub fn from_id(s: &str) -> Self {
         match s {
             "openai" => Self::OpenAiCompatible,
+            "anthropic" | "claude" => Self::Anthropic,
             _ => Self::Ollama,
         }
     }
@@ -34,6 +38,7 @@ impl AiProvider {
         match self {
             Self::Ollama => "Local Ollama",
             Self::OpenAiCompatible => "OpenAI-Compatible (BYO Key)",
+            Self::Anthropic => "Anthropic Claude (BYO Key)",
         }
     }
 
@@ -41,6 +46,7 @@ impl AiProvider {
         match self {
             Self::Ollama => "http://localhost:11434/api/generate",
             Self::OpenAiCompatible => "https://api.openai.com/v1/chat/completions",
+            Self::Anthropic => "https://api.anthropic.com/v1/messages",
         }
     }
 
@@ -48,8 +54,214 @@ impl AiProvider {
         match self {
             Self::Ollama => "qwen2.5-coder:7b",
             Self::OpenAiCompatible => "gpt-4o-mini",
+            Self::Anthropic => "claude-sonnet-4-20250514",
         }
     }
+
+    pub fn needs_api_key(self) -> bool {
+        matches!(self, Self::OpenAiCompatible | Self::Anthropic)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiRole {
+    User,
+    Assistant,
+}
+
+impl AiRole {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiChatMessage {
+    pub role: AiRole,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDiffLineKind {
+    Same,
+    Removed,
+    Added,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlDiffLine {
+    pub kind: SqlDiffLineKind,
+    pub text: String,
+}
+
+/// Compute a minimal line-by-line LCS diff between `before` and `after` for inline AI preview.
+pub fn compute_sql_line_diff(before: &str, after: &str) -> Vec<SqlDiffLine> {
+    let a: Vec<&str> = if before.trim().is_empty() {
+        Vec::new()
+    } else {
+        before.lines().collect()
+    };
+    let b: Vec<&str> = if after.trim().is_empty() {
+        Vec::new()
+    } else {
+        after.lines().collect()
+    };
+
+    let n = a.len();
+    let m = b.len();
+    // Guard against pathological huge diffs (> 400 lines each) with a fast fallback.
+    if n * m > 160_000 {
+        let mut out = Vec::with_capacity(n + m);
+        for line in a {
+            out.push(SqlDiffLine {
+                kind: SqlDiffLineKind::Removed,
+                text: line.to_string(),
+            });
+        }
+        for line in b {
+            out.push(SqlDiffLine {
+                kind: SqlDiffLineKind::Added,
+                text: line.to_string(),
+            });
+        }
+        return out;
+    }
+
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut out = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(SqlDiffLine {
+                kind: SqlDiffLineKind::Same,
+                text: a[i].to_string(),
+            });
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(SqlDiffLine {
+                kind: SqlDiffLineKind::Removed,
+                text: a[i].to_string(),
+            });
+            i += 1;
+        } else {
+            out.push(SqlDiffLine {
+                kind: SqlDiffLineKind::Added,
+                text: b[j].to_string(),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(SqlDiffLine {
+            kind: SqlDiffLineKind::Removed,
+            text: a[i].to_string(),
+        });
+        i += 1;
+    }
+    while j < m {
+        out.push(SqlDiffLine {
+            kind: SqlDiffLineKind::Added,
+            text: b[j].to_string(),
+        });
+        j += 1;
+    }
+    out
+}
+
+/// Build a schema-only contextual prompt asking the AI to fix a failing SQL query.
+pub fn build_fix_error_prompt(sql: &str, error_message: &str) -> String {
+    let mut prompt = String::from(
+        "Fix the SQL error below. Explain the root cause briefly in one line and return the corrected SQL inside a single ```sql code block.",
+    );
+    prompt.push_str(&format!("\n\nError message:\n{}", error_message.trim()));
+    if !sql.trim().is_empty() {
+        prompt.push_str(&format!("\n\nFailing SQL:\n```sql\n{}\n```", sql.trim()));
+    }
+    prompt
+}
+
+fn format_plan_node_lines(node: &PlanNode, depth: usize, out: &mut String, count: &mut usize) {
+    if *count >= 40 {
+        return;
+    }
+    *count += 1;
+    let indent = "  ".repeat(depth);
+    let rel = node
+        .relation
+        .as_deref()
+        .map(|r| format!(" on {r}"))
+        .unwrap_or_default();
+    let time = node
+        .actual_time_ms
+        .map(|t| format!(" · time={t:.2}ms"))
+        .unwrap_or_default();
+    let cost = node
+        .total_cost
+        .map(|c| format!(" · cost={c:.1}"))
+        .unwrap_or_default();
+    let rows = match (node.plan_rows, node.actual_rows) {
+        (Some(p), Some(a)) => format!(" · rows={a:.0} (est {p:.0})"),
+        (Some(p), None) => format!(" · est_rows={p:.0}"),
+        (None, Some(a)) => format!(" · rows={a:.0}"),
+        (None, None) => String::new(),
+    };
+    let flag = if node.is_bottleneck {
+        " [BOTTLENECK]"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "{indent}- {}{rel}{time}{cost}{rows}{flag}\n",
+        node.node_type
+    ));
+    for child in &node.children {
+        format_plan_node_lines(child, depth + 1, out, count);
+    }
+}
+
+/// Build a schema-only contextual prompt asking the AI to explain & optimize an `EXPLAIN ANALYZE` plan.
+pub fn build_explain_plan_prompt(sql: &str, plan: &QueryPlan) -> String {
+    let mut plan_summary = String::new();
+    if let Some(ms) = plan.total_time_ms {
+        plan_summary.push_str(&format!("Total execution time: {ms:.2} ms\n"));
+    }
+    let bottlenecks = plan.bottleneck_count();
+    if bottlenecks > 0 {
+        plan_summary.push_str(&format!("Detected bottlenecks: {bottlenecks}\n"));
+    }
+    let mut node_count = 0usize;
+    for root in &plan.roots {
+        format_plan_node_lines(root, 0, &mut plan_summary, &mut node_count);
+    }
+    if plan_summary.trim().is_empty() && !plan.raw_text.trim().is_empty() {
+        let truncated: String = plan.raw_text.chars().take(1800).collect();
+        plan_summary.push_str(&truncated);
+    }
+
+    let query_text = if sql.trim().is_empty() {
+        plan.sql.trim()
+    } else {
+        sql.trim()
+    };
+
+    format!(
+        "Analyze this {} execution plan, identify the primary bottlenecks, and suggest concrete query rewrites or indexes. If you rewrite the query, include the optimized SQL inside a single ```sql code block.\n\nQuery:\n```sql\n{query_text}\n```\n\nExecution plan:\n{plan_summary}",
+        plan.engine.display_name()
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -114,21 +326,102 @@ fn build_ai_request_body(
     system_prompt: &str,
     full_user: &str,
 ) -> serde_json::Value {
+    build_ai_request_body_for_chat(cfg, system_prompt, &[], full_user, false)
+}
+
+fn build_ai_request_body_for_chat(
+    cfg: &AiRequestConfig,
+    system_prompt: &str,
+    history: &[AiChatMessage],
+    full_user: &str,
+    stream: bool,
+) -> serde_json::Value {
     match cfg.provider {
-        AiProvider::Ollama => serde_json::json!({
-            "model": cfg.model,
-            "system": system_prompt,
-            "prompt": full_user,
-            "stream": false
-        }),
-        AiProvider::OpenAiCompatible => serde_json::json!({
-            "model": cfg.model,
-            "temperature": 0.1,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": full_user }
-            ]
-        }),
+        AiProvider::Ollama => {
+            if cfg.endpoint.trim_end_matches('/').ends_with("/api/chat") {
+                let mut messages = vec![serde_json::json!({
+                    "role": "system",
+                    "content": system_prompt
+                })];
+                for msg in history {
+                    messages.push(serde_json::json!({
+                        "role": msg.role.as_api_str(),
+                        "content": msg.content
+                    }));
+                }
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": full_user
+                }));
+                serde_json::json!({
+                    "model": cfg.model,
+                    "messages": messages,
+                    "stream": stream
+                })
+            } else {
+                let mut prompt = String::new();
+                if !history.is_empty() {
+                    prompt.push_str("Previous conversation:\n");
+                    for msg in history {
+                        let speaker = match msg.role {
+                            AiRole::User => "User",
+                            AiRole::Assistant => "Assistant",
+                        };
+                        prompt.push_str(&format!("{speaker}: {}\n\n", msg.content.trim()));
+                    }
+                }
+                prompt.push_str(full_user);
+                serde_json::json!({
+                    "model": cfg.model,
+                    "system": system_prompt,
+                    "prompt": prompt,
+                    "stream": stream
+                })
+            }
+        }
+        AiProvider::OpenAiCompatible => {
+            let mut messages = vec![serde_json::json!({
+                "role": "system",
+                "content": system_prompt
+            })];
+            for msg in history {
+                messages.push(serde_json::json!({
+                    "role": msg.role.as_api_str(),
+                    "content": msg.content
+                }));
+            }
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": full_user
+            }));
+            serde_json::json!({
+                "model": cfg.model,
+                "temperature": 0.1,
+                "stream": stream,
+                "messages": messages
+            })
+        }
+        AiProvider::Anthropic => {
+            let mut messages = Vec::with_capacity(history.len() + 1);
+            for msg in history {
+                messages.push(serde_json::json!({
+                    "role": msg.role.as_api_str(),
+                    "content": msg.content
+                }));
+            }
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": full_user
+            }));
+            serde_json::json!({
+                "model": cfg.model,
+                "max_tokens": 2048,
+                "temperature": 0.1,
+                "system": system_prompt,
+                "stream": stream,
+                "messages": messages
+            })
+        }
     }
 }
 
@@ -139,6 +432,7 @@ fn parse_ai_reply_json(provider: AiProvider, text: &str) -> Result<String> {
     match provider {
         AiProvider::Ollama => val
             .get("response")
+            .or_else(|| val.pointer("/message/content"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Ollama response missing 'response' field"))
             .map(ToString::to_string),
@@ -147,17 +441,114 @@ fn parse_ai_reply_json(provider: AiProvider, text: &str) -> Result<String> {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("OpenAI-compatible response missing choices[0].message.content"))
             .map(ToString::to_string),
+        AiProvider::Anthropic => {
+            let parts: Vec<&str> = val
+                .get("content")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|block| {
+                    if block.get("type").and_then(|t| t.as_str()) == Some("text")
+                        || block.get("text").is_some()
+                    {
+                        block.get("text").and_then(|t| t.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if parts.is_empty() {
+                Err(anyhow!("Anthropic response missing content[].text"))
+            } else {
+                Ok(parts.join(""))
+            }
+        }
     }
 }
 
-async fn send_http_request(req: Request<Full<Bytes>>) -> Result<(hyper::StatusCode, String)> {
+/// Extract an incremental text delta from a single NDJSON (Ollama) or SSE `data:` (OpenAI/Anthropic) line.
+pub fn parse_stream_line(provider: AiProvider, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+        return None;
+    }
+
+    match provider {
+        AiProvider::Ollama => {
+            let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+            val.get("response")
+                .or_else(|| val.pointer("/message/content"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        }
+        AiProvider::OpenAiCompatible => {
+            let payload = trimmed.strip_prefix("data:")?.trim();
+            if payload == "[DONE]" || payload.is_empty() {
+                return None;
+            }
+            let val: serde_json::Value = serde_json::from_str(payload).ok()?;
+            val.pointer("/choices/0/delta/content")
+                .or_else(|| val.pointer("/choices/0/message/content"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        }
+        AiProvider::Anthropic => {
+            let payload = trimmed.strip_prefix("data:")?.trim();
+            if payload == "[DONE]" || payload.is_empty() {
+                return None;
+            }
+            let val: serde_json::Value = serde_json::from_str(payload).ok()?;
+            if val.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
+                val.pointer("/delta/text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn build_ai_http_request(
+    cfg: &AiRequestConfig,
+    body_json: &serde_json::Value,
+) -> Result<Request<Full<Bytes>>> {
+    let endpoint = cfg.endpoint.trim();
+    let mut req_builder = Request::builder()
+        .method(Method::POST)
+        .uri(endpoint)
+        .header("content-type", "application/json");
+    match cfg.provider {
+        AiProvider::Anthropic => {
+            req_builder = req_builder.header("anthropic-version", "2023-06-01");
+            if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                req_builder = req_builder.header("x-api-key", key.trim());
+            }
+        }
+        AiProvider::Ollama | AiProvider::OpenAiCompatible => {
+            if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                req_builder = req_builder.header("authorization", format!("Bearer {}", key.trim()));
+            }
+        }
+    }
+    req_builder
+        .body(Full::new(Bytes::from(body_json.to_string())))
+        .map_err(|e| anyhow!("Failed to build AI HTTP request: {e}"))
+}
+
+async fn open_http_response(
+    req: Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>> {
     let is_plain_http = req.uri().scheme_str() == Some("http");
-    let resp = if is_plain_http {
+    if is_plain_http {
         let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
         client
             .request(req)
             .await
-            .map_err(|e| anyhow!("HTTP request failed: {e}"))?
+            .map_err(|e| anyhow!("HTTP request failed: {e}"))
     } else {
         let https = HttpsConnectorBuilder::new()
             .with_native_roots()
@@ -169,8 +560,12 @@ async fn send_http_request(req: Request<Full<Bytes>>) -> Result<(hyper::StatusCo
         client
             .request(req)
             .await
-            .map_err(|e| anyhow!("HTTPS request failed: {e}"))?
-    };
+            .map_err(|e| anyhow!("HTTPS request failed: {e}"))
+    }
+}
+
+async fn send_http_request(req: Request<Full<Bytes>>) -> Result<(hyper::StatusCode, String)> {
+    let resp = open_http_response(req).await?;
     let status = resp.status();
     let raw = resp
         .into_body()
@@ -209,17 +604,7 @@ where
     }
 
     let body_json = build_ai_request_body(cfg, system_prompt, &full_user);
-
-    let mut req_builder = Request::builder()
-        .method(Method::POST)
-        .uri(endpoint)
-        .header("content-type", "application/json");
-    if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
-        req_builder = req_builder.header("authorization", format!("Bearer {}", key.trim()));
-    }
-    let req = req_builder
-        .body(Full::new(Bytes::from(body_json.to_string())))
-        .map_err(|e| anyhow!("Failed to build AI HTTP request: {e}"))?;
+    let req = build_ai_http_request(cfg, &body_json)?;
 
     let (status, text) = transport(req)
         .await
@@ -235,7 +620,8 @@ where
     parse_ai_reply_json(cfg.provider, &text)
 }
 
-/// Send an opt-in schema-only SQL generation request to a local Ollama or OpenAI-compatible API.
+/// Send an opt-in schema-only SQL generation request (single-shot).
+#[allow(dead_code)]
 pub async fn generate_sql_with_ai(
     cfg: &AiRequestConfig,
     engine: EngineKind,
@@ -252,6 +638,102 @@ pub async fn generate_sql_with_ai(
         send_http_request,
     )
     .await
+}
+
+/// Stream an opt-in schema-only multi-turn SQL chat request from Ollama, OpenAI-compatible,
+/// or Anthropic Claude endpoints, invoking `on_delta` as tokens arrive and returning the full reply.
+pub async fn stream_sql_with_ai<F>(
+    cfg: &AiRequestConfig,
+    engine: EngineKind,
+    schemas: &[SchemaInfo],
+    current_sql: &str,
+    history: &[AiChatMessage],
+    user_prompt: &str,
+    mut on_delta: F,
+) -> Result<String>
+where
+    F: FnMut(&str) + Send,
+{
+    let endpoint = cfg.endpoint.trim();
+    if endpoint.is_empty() {
+        return Err(anyhow!("AI endpoint URL is empty"));
+    }
+
+    let schema_ctx = build_schema_only_context(engine, schemas);
+    let system_prompt = "You are a concise SQL assistant inside OpenGrip. \
+        Return valid, read-safe SQL matching the target database dialect. \
+        Output SQL inside a single ```sql code block with a brief explanation if helpful.";
+
+    let mut full_user = format!("{schema_ctx}\nTask: {user_prompt}");
+    if !current_sql.trim().is_empty() {
+        full_user.push_str(&format!("\n\nCurrent editor SQL:\n{}", current_sql.trim()));
+    }
+
+    let body_json = build_ai_request_body_for_chat(cfg, system_prompt, history, &full_user, true);
+    let req = build_ai_http_request(cfg, &body_json)?;
+    let resp = open_http_response(req)
+        .await
+        .map_err(|e| anyhow!("AI endpoint request failed ({endpoint}): {e}"))?;
+    let status = resp.status();
+
+    if !status.is_success() {
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| anyhow!("Failed reading AI error body: {e}"))?
+            .to_bytes();
+        let text = String::from_utf8_lossy(&raw);
+        return Err(anyhow!(
+            "AI API HTTP {}: {}",
+            status.as_u16(),
+            text.chars().take(300).collect::<String>()
+        ));
+    }
+
+    let mut body = resp.into_body();
+    let mut pending = String::new();
+    let mut raw_all = String::new();
+    let mut accumulated = String::new();
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| anyhow!("Failed reading AI stream frame: {e}"))?;
+        if let Some(chunk) = frame.data_ref() {
+            let text = String::from_utf8_lossy(chunk);
+            raw_all.push_str(&text);
+            pending.push_str(&text);
+
+            while let Some(nl) = pending.find('\n') {
+                let line = pending[..nl].to_string();
+                pending.drain(..=nl);
+                if let Some(delta) = parse_stream_line(cfg.provider, &line) {
+                    accumulated.push_str(&delta);
+                    on_delta(&delta);
+                }
+            }
+        }
+    }
+
+    if !pending.trim().is_empty() {
+        if let Some(delta) = parse_stream_line(cfg.provider, &pending) {
+            accumulated.push_str(&delta);
+            on_delta(&delta);
+        }
+    }
+
+    // Graceful fallback if the server returned a single non-streaming JSON payload.
+    if accumulated.is_empty() && !raw_all.trim().is_empty() {
+        if let Ok(full) = parse_ai_reply_json(cfg.provider, &raw_all) {
+            on_delta(&full);
+            return Ok(full);
+        }
+    }
+
+    if accumulated.is_empty() {
+        return Err(anyhow!("AI stream finished without returning any text"));
+    }
+
+    Ok(accumulated)
 }
 
 /// Derive Ollama's model listing endpoint (`<base>/api/tags`) from any Ollama URL.
@@ -793,5 +1275,134 @@ mod tests {
             let req = tags_rx.await.unwrap();
             assert!(req.starts_with("GET /api/tags "));
         });
+    }
+
+    #[test]
+    fn anthropic_provider_multi_turn_streaming_and_contextual_prompts() {
+        use super::{
+            AiChatMessage, AiRole, SqlDiffLineKind, build_ai_http_request,
+            build_ai_request_body_for_chat, build_explain_plan_prompt, build_fix_error_prompt,
+            compute_sql_line_diff, parse_stream_line,
+        };
+        use opengrip_sql::{PlanNode, QueryPlan};
+
+        assert_eq!(AiProvider::Anthropic.id(), "anthropic");
+        assert_eq!(AiProvider::from_id("anthropic"), AiProvider::Anthropic);
+        assert_eq!(AiProvider::from_id("claude"), AiProvider::Anthropic);
+        assert!(AiProvider::Anthropic.needs_api_key());
+        assert!(!AiProvider::Ollama.needs_api_key());
+
+        let cfg = AiRequestConfig {
+            provider: AiProvider::Anthropic,
+            endpoint: AiProvider::Anthropic.default_endpoint().into(),
+            model: AiProvider::Anthropic.default_model().into(),
+            api_key: Some("sk-ant-test".into()),
+        };
+        let history = vec![
+            AiChatMessage {
+                role: AiRole::User,
+                content: "List users".into(),
+            },
+            AiChatMessage {
+                role: AiRole::Assistant,
+                content: "```sql\nSELECT * FROM users;\n```".into(),
+            },
+        ];
+        let body = build_ai_request_body_for_chat(&cfg, "sys", &history, "Only active ones", true);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+
+        let req = build_ai_http_request(&cfg, &body).expect("anthropic req");
+        assert_eq!(
+            req.headers().get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("sk-ant-test")
+        );
+        assert_eq!(
+            req.headers()
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2023-06-01")
+        );
+
+        // Non-streaming Anthropic JSON parsing
+        let parsed = parse_ai_reply_json(
+            AiProvider::Anthropic,
+            r#"{"content":[{"type":"text","text":"SELECT 1;"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, "SELECT 1;");
+
+        // Streaming parsers across all 3 providers
+        assert_eq!(
+            parse_stream_line(AiProvider::Ollama, r#"{"response":"SELECT ","done":false}"#),
+            Some("SELECT ".to_string())
+        );
+        assert_eq!(
+            parse_stream_line(
+                AiProvider::OpenAiCompatible,
+                r#"data: {"choices":[{"delta":{"content":"FROM users"}}]}"#
+            ),
+            Some("FROM users".to_string())
+        );
+        assert_eq!(
+            parse_stream_line(AiProvider::OpenAiCompatible, "data: [DONE]"),
+            None
+        );
+        assert_eq!(
+            parse_stream_line(
+                AiProvider::Anthropic,
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"WHERE active"}}"#
+            ),
+            Some("WHERE active".to_string())
+        );
+
+        // Contextual prompts
+        let fix_prompt = build_fix_error_prompt("SELCT * FROM users", "syntax error near SELCT");
+        assert!(fix_prompt.contains("syntax error near SELCT"));
+        assert!(fix_prompt.contains("SELCT * FROM users"));
+
+        let plan = QueryPlan {
+            engine: EngineKind::Postgres,
+            sql: "SELECT * FROM orders WHERE status = 'open'".into(),
+            total_time_ms: Some(42.5),
+            roots: vec![PlanNode {
+                node_type: "Seq Scan".into(),
+                relation: Some("orders".into()),
+                actual_time_ms: Some(41.2),
+                startup_cost: Some(0.0),
+                total_cost: Some(1250.0),
+                plan_rows: Some(100.0),
+                actual_rows: Some(50000.0),
+                shared_hit_blocks: None,
+                shared_read_blocks: None,
+                detail: None,
+                is_bottleneck: true,
+                children: vec![],
+            }],
+            raw_text: String::new(),
+        };
+        let explain_prompt = build_explain_plan_prompt("", &plan);
+        assert!(explain_prompt.contains("Seq Scan on orders"));
+        assert!(explain_prompt.contains("[BOTTLENECK]"));
+        assert!(explain_prompt.contains("42.50 ms"));
+
+        // Line diff preview
+        let diff = compute_sql_line_diff(
+            "SELECT *\nFROM users\nLIMIT 10;",
+            "SELECT id, email\nFROM users\nWHERE active = true\nLIMIT 10;",
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == SqlDiffLineKind::Removed && l.text == "SELECT *")
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == SqlDiffLineKind::Added && l.text == "SELECT id, email")
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == SqlDiffLineKind::Same && l.text == "FROM users")
+        );
     }
 }

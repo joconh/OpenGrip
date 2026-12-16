@@ -1,4 +1,4 @@
-name: Release OpenGrip (macOS arm64/x86_64/Universal, Linux, Windows)
+name: Release OpenGrip (macOS arm64/x86_64/Universal, Linux .tar.gz/.deb/.AppImage, Windows .zip/.msi)
 
 on:
   push:
@@ -71,6 +71,7 @@ jobs:
               xcrun notarytool submit "$dmg" \
                 --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
               xcrun stapler staple "$dmg"
+              (cd target/release && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
             done
           fi
 
@@ -96,32 +97,44 @@ jobs:
             target/release/OpenGrip-*-macos-universal.dmg*
 
   linux-x86_64:
-    name: Linux x86_64 Native Build
+    name: Linux x86_64 Packages (.tar.gz, .deb, .AppImage)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
-      - name: Install Linux GUI & Vulkan deps
+      - name: Install Linux GUI, Vulkan & packaging deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig1-dev pkg-config
+          sudo apt-get install -y \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan-dev libfontconfig1-dev pkg-config dpkg-dev fuse3
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
       - name: Build release binary
         run: cargo build --release -p opengrip-app
-      - name: Package tar.gz
+      - name: Package .tar.gz, .deb, and .AppImage with SHA-256 checksums
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          mkdir -p dist/opengrip-linux-x86_64
-          cp target/release/opengrip dist/opengrip-linux-x86_64/
-          cp packaging/linux/opengrip.desktop dist/opengrip-linux-x86_64/
-          tar -czf dist/OpenGrip-linux-x86_64.tar.gz -C dist opengrip-linux-x86_64
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+          fi
+          OPENGRIP_VERSION="$VERSION" ARCH_LABEL="x86_64" DEB_ARCH="amd64" \
+            ./scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: opengrip-linux
-          path: dist/OpenGrip-linux-x86_64.tar.gz
+          path: dist/OpenGrip-*-linux-x86_64.*
 
   windows-x86_64:
-    name: Windows x86_64 Native Build
+    name: Windows x86_64 Packages (.zip & .msi)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -130,12 +143,95 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release -p opengrip-app
-      - name: Package zip
+      - name: Install WiX Toolset v4
         shell: pwsh
+        run: dotnet tool install --global wix --version 4.*
+      - name: Package .zip and .msi with SHA-256 checksums
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          if ($env:REF_TYPE -eq "tag") {
+            $version = $env:REF_NAME -replace '^v', ''
+          } else {
+            $line = (Get-Content Cargo.toml | Select-String '^version = ' | Select-Object -First 1).Line
+            $version = ($line -replace '^version = "(.*)"$', '$1')
+          }
+          $msiVersion = "$($version.Split('-')[0]).0"
+
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path target/release/opengrip.exe -DestinationPath dist/OpenGrip-windows-x86_64.zip
+          $zipPath = "dist/OpenGrip-$version-windows-x86_64.zip"
+          Compress-Archive -Path target/release/opengrip.exe -DestinationPath $zipPath -Force
+
+          $msiPath = "dist/OpenGrip-$version-windows-x86_64.msi"
+          wix build packaging/windows/opengrip.wxs `
+            -d "Version=$msiVersion" `
+            -d "ExePath=$((Resolve-Path target/release/opengrip.exe).Path)" `
+            -o $msiPath
+
+          foreach ($artifact in @($zipPath, $msiPath)) {
+            $hash = (Get-FileHash -Algorithm SHA256 $artifact).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $artifact
+            Set-Content -Path "$artifact.sha256" -Value "$hash  $name" -NoNewline
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: opengrip-windows
-          path: dist/OpenGrip-windows-x86_64.zip
+          path: dist/OpenGrip-*-windows-x86_64.*
+
+  publish-release:
+    name: Publish GitHub Release & Update Homebrew Cask
+    needs: [macos, linux-x86_64, windows-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate consolidated SHA256SUMS.txt & updated Homebrew Cask
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+          (cd release-assets && sha256sum OpenGrip-* | grep -v '\.sha256$' > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          UNIVERSAL_SHA_FILE="release-assets/OpenGrip-${VERSION}-macos-universal.dmg.sha256"
+          if [ -f "$UNIVERSAL_SHA_FILE" ]; then
+            ./scripts/update-homebrew-cask.sh "$VERSION" "$UNIVERSAL_SHA_FILE" packaging/homebrew/opengrip.rb
+            cp packaging/homebrew/opengrip.rb release-assets/opengrip.rb
+          fi
+
+      - name: Upload consolidated checksums & updated Homebrew Cask
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengrip-release-metadata
+          path: |
+            release-assets/SHA256SUMS.txt
+            release-assets/opengrip.rb
+
+      - name: Publish GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "OpenGrip ${TAG}" \
+              --generate-notes
+          fi

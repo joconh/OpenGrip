@@ -2,6 +2,7 @@ mod ai;
 mod assets;
 mod charts;
 mod fuzzy;
+mod keymap;
 mod m1_helpers;
 mod palette;
 mod results_table;
@@ -21,16 +22,14 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
-    CancelQuery, CloseTab, CopyConnection, CopyGridSelection, DismissOverlay, DuplicateConnection,
-    EditSelectedCell, ExpandSelectStar, ExplainQuery, ExplorerDown, ExplorerEnter, ExplorerLeft,
-    ExplorerRight, ExplorerUp, ExtractCte, FormatSql, GoToDefinition, HideApp, HideOtherApps,
-    JumpToForeignKey, MinimizeWindow, NewTab, OpenAbout, OpenAiAssistant, OpenDataCompare,
-    OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace, OpenImportWizard,
-    OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner, OpenTransfer,
-    PaletteConfirm, PaletteDown, PaletteUp, PasteConnection, QualifyColumns, Quit, RefreshSchema,
-    RunQuery, RunScript, SaveScript, SelectAllGrid, ShowAllApps, ToggleChartView, ToggleConnect,
+    CancelQuery, CloseTab, ExpandSelectStar, ExplainQuery, ExtractCte, FoldAll, FormatSql, HideApp,
+    HideOtherApps, JumpToMatchingBracket, MinimizeWindow, NewTab, OpenAbout, OpenAiAssistant,
+    OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace,
+    OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner,
+    OpenTransfer, QualifyColumns, Quit, RefreshSchema, RenameSymbol, RunQuery, RunScript,
+    SaveScript, SelectNextOccurrence, ShowAllApps, ToggleChartView, ToggleConnect, ToggleFold,
     ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTranspose,
-    WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
+    UnfoldAll, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
 };
 
 fn build_app_menus() -> Vec<Menu> {
@@ -81,6 +80,14 @@ fn build_app_menus() -> Vec<Menu> {
                 ),
                 MenuItem::separator(),
                 MenuItem::action("Format SQL", FormatSql),
+                MenuItem::action("Rename Symbol...", RenameSymbol),
+                MenuItem::action("Add Next Occurrence (Multi-Cursor)", SelectNextOccurrence),
+                MenuItem::action("Jump to Matching Bracket / Quote", JumpToMatchingBracket),
+                MenuItem::separator(),
+                MenuItem::action("Fold All SQL Regions", FoldAll),
+                MenuItem::action("Unfold All SQL Regions", UnfoldAll),
+                MenuItem::action("Toggle Fold at Caret", ToggleFold),
+                MenuItem::separator(),
                 MenuItem::action("Expand SELECT *", ExpandSelectStar),
                 MenuItem::action("Qualify Columns", QualifyColumns),
                 MenuItem::action("Extract Subquery to CTE", ExtractCte),
@@ -211,47 +218,7 @@ fn main() {
             configure_sql_editor(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            cx.bind_keys([
-                KeyBinding::new("cmd-enter", RunQuery, None),
-                KeyBinding::new("cmd-shift-enter", RunScript, None),
-                KeyBinding::new("cmd-e", ExplainQuery, None),
-                KeyBinding::new("cmd-.", CancelQuery, None),
-                KeyBinding::new("cmd-k", TogglePalette, None),
-                KeyBinding::new("cmd-b", ToggleSidebar, None),
-                KeyBinding::new("cmd-shift-f", OpenDbSearch, None),
-                KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("cmd-shift-n", ToggleConnect, None),
-                KeyBinding::new("cmd-t", NewTab, None),
-                KeyBinding::new("cmd-w", CloseTab, None),
-                KeyBinding::new("cmd-s", SaveScript, None),
-                KeyBinding::new("cmd-alt-l", FormatSql, None),
-                KeyBinding::new("cmd-alt-e", ExpandSelectStar, None),
-                KeyBinding::new("cmd-alt-q", QualifyColumns, None),
-                KeyBinding::new("cmd-alt-c", ExtractCte, None),
-                KeyBinding::new("cmd-r", RefreshSchema, None),
-                KeyBinding::new("escape", DismissOverlay, None),
-                KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
-                KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
-                KeyBinding::new("enter", PaletteConfirm, Some("CommandPalette")),
-                KeyBinding::new("cmd-c", CopyGridSelection, Some("ResultsGrid")),
-                KeyBinding::new("cmd-a", SelectAllGrid, Some("ResultsGrid")),
-                KeyBinding::new("enter", EditSelectedCell, Some("ResultsGrid")),
-                KeyBinding::new("cmd-down", JumpToForeignKey, Some("ResultsGrid")),
-                KeyBinding::new("f12", GoToDefinition, None),
-                KeyBinding::new("cmd-c", CopyConnection, Some("DatabaseExplorer")),
-                KeyBinding::new("cmd-v", PasteConnection, Some("DatabaseExplorer")),
-                KeyBinding::new("cmd-d", DuplicateConnection, Some("DatabaseExplorer")),
-                KeyBinding::new("up", ExplorerUp, Some("DatabaseExplorer")),
-                KeyBinding::new("down", ExplorerDown, Some("DatabaseExplorer")),
-                KeyBinding::new("right", ExplorerRight, Some("DatabaseExplorer")),
-                KeyBinding::new("left", ExplorerLeft, Some("DatabaseExplorer")),
-                KeyBinding::new("enter", ExplorerEnter, Some("DatabaseExplorer")),
-                KeyBinding::new("cmd-h", HideApp, None),
-                KeyBinding::new("cmd-alt-h", HideOtherApps, None),
-                KeyBinding::new("cmd-m", MinimizeWindow, None),
-                KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
-                KeyBinding::new("cmd-q", Quit, None),
-            ]);
+            cx.bind_keys(keymap::build_keybindings(keymap::Platform::current()));
 
             cx.set_menus(build_app_menus());
             cx.on_action(|_: &HideApp, cx: &mut App| cx.hide());

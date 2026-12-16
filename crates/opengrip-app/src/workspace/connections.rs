@@ -1499,7 +1499,8 @@ impl OpenGripWorkspace {
             cx.write_to_clipboard(ClipboardItem::new_string(json));
         }
         self.status_notice = Some(format!(
-            "Copied '{name}' (password excluded) — press ⌘V in Database Explorer to paste"
+            "Copied '{name}' (password excluded) — press {} in Database Explorer to paste",
+            self.shortcut(ShortcutId::Paste)
         ));
         cx.notify();
     }
@@ -1515,8 +1516,10 @@ impl OpenGripWorkspace {
                 .and_then(|txt| serde_json::from_str::<ConnectionConfig>(&txt).ok())
         });
         let Some(cfg) = template else {
-            self.status_notice =
-                Some("No copied connection in clipboard (select a connection and press ⌘C)".into());
+            self.status_notice = Some(format!(
+                "No copied connection in clipboard (select a connection and press {})",
+                self.shortcut(ShortcutId::Copy)
+            ));
             cx.notify();
             return;
         };

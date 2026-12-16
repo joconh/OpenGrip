@@ -339,48 +339,62 @@ pub struct ErLayeredLayout {
 
 impl ErDiagram {
     /// Compute a Sugiyama-style topological layered layout with orthogonal Manhattan FK routing.
+    /// Pre-computes node IDs once and indexes by `&str` so 1,000+ table schemas lay out rapidly.
     pub fn compute_layered_layout(&self) -> ErLayeredLayout {
-        let mut in_degree: std::collections::HashMap<String, usize> = self
+        let node_ids: Vec<String> = self
             .nodes
             .iter()
-            .map(|n| (n.table.qualified_name(), 0))
+            .map(|n| n.table.qualified_name())
             .collect();
+
+        let mut in_degree: HashMap<&str, usize> = HashMap::with_capacity(node_ids.len());
+        for nid in &node_ids {
+            in_degree.insert(nid.as_str(), 0);
+        }
         for edge in &self.edges {
             if edge.from_table != edge.to_table {
-                *in_degree.entry(edge.from_table.clone()).or_insert(0) += 1;
+                if let Some(deg) = in_degree.get_mut(edge.from_table.as_str()) {
+                    *deg += 1;
+                }
             }
         }
 
         // Assign layers: root parent tables (in-degree 0) on left, referencing child tables to the right
-        let mut layers: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for node in &self.nodes {
-            let nid = node.table.qualified_name();
-            let depth = if *in_degree.get(&nid).unwrap_or(&0) == 0 {
+        let mut layers: HashMap<&str, usize> = HashMap::with_capacity(node_ids.len());
+        for nid in &node_ids {
+            let depth = if *in_degree.get(nid.as_str()).unwrap_or(&0) == 0 {
                 0
             } else {
                 1
             };
-            layers.insert(nid, depth);
+            layers.insert(nid.as_str(), depth);
         }
         // Relax edges up to 4 passes for deeper FK chains
         for _ in 0..4 {
+            let mut changed = false;
             for edge in &self.edges {
                 if edge.from_table == edge.to_table {
                     continue;
                 }
-                let parent_layer = *layers.get(&edge.to_table).unwrap_or(&0);
-                let child_layer = layers.entry(edge.from_table.clone()).or_insert(0);
-                if *child_layer <= parent_layer {
-                    *child_layer = (parent_layer + 1).min(5);
+                let parent_layer = *layers.get(edge.to_table.as_str()).unwrap_or(&0);
+                if let Some(child_layer) = layers.get_mut(edge.from_table.as_str()) {
+                    let target = (parent_layer + 1).min(5);
+                    if *child_layer < target {
+                        *child_layer = target;
+                        changed = true;
+                    }
                 }
+            }
+            if !changed {
+                break;
             }
         }
 
-        let mut by_layer: std::collections::BTreeMap<usize, Vec<&ErNode>> =
+        let mut by_layer: std::collections::BTreeMap<usize, Vec<usize>> =
             std::collections::BTreeMap::new();
-        for node in &self.nodes {
-            let l = *layers.get(&node.table.qualified_name()).unwrap_or(&0);
-            by_layer.entry(l).or_default().push(node);
+        for (idx, nid) in node_ids.iter().enumerate() {
+            let l = *layers.get(nid.as_str()).unwrap_or(&0);
+            by_layer.entry(l).or_default().push(idx);
         }
 
         let col_w = 240.0f32;
@@ -388,20 +402,21 @@ impl ErDiagram {
         let row_gap = 36.0f32;
         let pad = 32.0f32;
 
-        let mut layout_nodes = Vec::new();
-        let mut pos_map: std::collections::HashMap<String, (f32, f32, f32, f32)> =
-            std::collections::HashMap::new();
+        let mut layout_nodes = Vec::with_capacity(self.nodes.len());
+        let mut pos_map: HashMap<&str, (f32, f32, f32, f32)> =
+            HashMap::with_capacity(self.nodes.len());
         let mut max_x = 600.0f32;
         let mut max_y = 400.0f32;
 
         for (layer_idx, group) in &by_layer {
             let x = pad + (*layer_idx as f32) * (col_w + col_gap);
             let mut y = pad;
-            for node in group {
+            for &node_idx in group {
+                let node = &self.nodes[node_idx];
                 let h = 44.0 + (node.table.columns.len().min(12) as f32) * 20.0;
-                let nid = node.table.qualified_name();
+                let nid = node_ids[node_idx].as_str();
                 layout_nodes.push(ErLayoutNode {
-                    table_id: nid.clone(),
+                    table_id: node_ids[node_idx].clone(),
                     layer: *layer_idx,
                     x,
                     y,
@@ -416,12 +431,12 @@ impl ErDiagram {
         }
 
         // Route orthogonal Manhattan polylines between child and parent boxes
-        let mut routed_edges = Vec::new();
+        let mut routed_edges = Vec::with_capacity(self.edges.len());
         for (idx, edge) in self.edges.iter().enumerate() {
-            let Some(&(fx, fy, fw, fh)) = pos_map.get(&edge.from_table) else {
+            let Some(&(fx, fy, fw, fh)) = pos_map.get(edge.from_table.as_str()) else {
                 continue;
             };
-            let Some(&(tx, ty, tw, th)) = pos_map.get(&edge.to_table) else {
+            let Some(&(tx, ty, tw, th)) = pos_map.get(edge.to_table.as_str()) else {
                 continue;
             };
             let start_y = fy + fh * 0.5;
@@ -835,5 +850,38 @@ mod tests {
         let routed_svg = diagram.to_routed_svg();
         assert!(routed_svg.starts_with("<svg"));
         assert!(routed_svg.contains("<polyline"));
+    }
+
+    #[test]
+    fn large_1500_table_schema_lays_out_and_routes_cleanly() {
+        let mut tables = Vec::with_capacity(1500);
+        for i in 0..1500usize {
+            let fks = if i > 0 {
+                vec![ForeignKeyInfo {
+                    column: "parent_id".into(),
+                    target_schema: "public".into(),
+                    target_table: format!("tbl_{}", i / 3),
+                    target_column: "id".into(),
+                }]
+            } else {
+                vec![]
+            };
+            tables.push(mk_table("public", &format!("tbl_{i}"), 6, fks));
+        }
+        let schemas = vec![SchemaInfo {
+            name: "public".into(),
+            tables: tables.into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+
+        let diagram = ErDiagram::from_schemas(&schemas);
+        assert_eq!(diagram.nodes.len(), 1500);
+        assert_eq!(diagram.edges.len(), 1499);
+
+        let layout = diagram.compute_layered_layout();
+        assert_eq!(layout.nodes.len(), 1500);
+        assert_eq!(layout.edges.len(), 1499);
+        assert!(layout.canvas_width > 600.0 && layout.canvas_height > 400.0);
     }
 }

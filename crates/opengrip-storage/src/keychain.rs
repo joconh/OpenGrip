@@ -8,16 +8,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "dev.opengrip.credentials";
 
 /// User-selectable credential storage backend (mirrors DataGrip's Password Settings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PasswordStorageBackend {
-    /// AES-256-GCM encrypted local vault (`chmod 600`), zero macOS Keychain prompts across rebuilds.
+    /// AES-256-GCM encrypted local vault (`chmod 600`), zero OS Keychain prompts across rebuilds.
     #[default]
     LocalVault,
-    /// Native macOS Keychain (per-item ACL).
+    /// Native OS credential store (macOS Keychain, Linux Secret Service / libsecret, or Windows Credential Manager).
     MacOsKeychain,
 }
 
@@ -31,7 +30,10 @@ impl PasswordStorageBackend {
 
     pub fn from_id(id: &str) -> Self {
         match id {
-            "macos_keychain" => Self::MacOsKeychain,
+            "macos_keychain"
+            | "os_keychain"
+            | "linux_secret_service"
+            | "windows_credential_manager" => Self::MacOsKeychain,
             _ => Self::LocalVault,
         }
     }
@@ -39,7 +41,43 @@ impl PasswordStorageBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::LocalVault => "Local Encrypted Vault (AES-256-GCM)",
-            Self::MacOsKeychain => "macOS Keychain",
+            Self::MacOsKeychain => {
+                #[cfg(target_os = "macos")]
+                {
+                    "macOS Keychain"
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    "Linux Secret Service (libsecret)"
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    "Windows Credential Manager"
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+                {
+                    "System Keychain"
+                }
+            }
+        }
+    }
+
+    pub fn os_backend_description() -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "Credentials are loaded lazily from macOS Keychain only when connecting or editing."
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "Credentials are stored in your desktop keyring via Linux Secret Service (libsecret / secret-tool)."
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "Credentials are stored natively in Windows Credential Manager (CredWriteW / CredReadW)."
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            "Credentials are loaded lazily from the system credential store."
         }
     }
 }
@@ -299,8 +337,324 @@ impl SecretStore for MacOsKeychain {
     }
 }
 
-/// Runtime-switchable secret store supporting Local AES-256-GCM Vault (default, zero Keychain
-/// popups) and optional macOS Keychain mode.
+/// Build `secret-tool` arguments for Linux Secret Service (`libsecret`) operations.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_store_args(account: &str) -> Vec<String> {
+    vec![
+        "store".to_string(),
+        format!("--label=OpenGrip ({account})"),
+        "service".to_string(),
+        KEYCHAIN_SERVICE.to_string(),
+        "account".to_string(),
+        account.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_lookup_args(account: &str) -> Vec<String> {
+    vec![
+        "lookup".to_string(),
+        "service".to_string(),
+        KEYCHAIN_SERVICE.to_string(),
+        "account".to_string(),
+        account.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_clear_args(account: &str) -> Vec<String> {
+    vec![
+        "clear".to_string(),
+        "service".to_string(),
+        KEYCHAIN_SERVICE.to_string(),
+        "account".to_string(),
+        account.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_lookup_output(success: bool, stdout: &[u8]) -> Option<String> {
+    if !success {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Native Linux Secret Service (`libsecret`) credential store via `secret-tool`.
+#[cfg(target_os = "linux")]
+pub struct LinuxSecretService {
+    program: String,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSecretService {
+    pub fn new() -> Self {
+        Self {
+            program: "secret-tool".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_program(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxSecretService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SecretStore for LinuxSecretService {
+    fn set_secret(&self, account: &str, secret: &str) -> Result<()> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(&self.program)
+            .args(linux_store_args(account))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| {
+                "Failed to launch `secret-tool` (install libsecret-tools or switch to Local Encrypted Vault)"
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(secret.as_bytes())
+                .context("Failed to write secret to secret-tool stdin")?;
+        }
+        let output = child
+            .wait_with_output()
+            .context("Failed waiting for secret-tool store")?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(anyhow!(
+                "Linux Secret Service store failed for {account}: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_secret(&self, account: &str) -> Result<Option<String>> {
+        use std::process::Command;
+
+        let output = match Command::new(&self.program)
+            .args(linux_lookup_args(account))
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                tracing::warn!("Linux Secret Service lookup failed for {account}: {err}");
+                return Ok(None);
+            }
+        };
+        Ok(parse_linux_lookup_output(
+            output.status.success(),
+            &output.stdout,
+        ))
+    }
+
+    fn delete_secret(&self, account: &str) -> Result<()> {
+        use std::process::Command;
+
+        let output = Command::new(&self.program)
+            .args(linux_clear_args(account))
+            .output()
+            .with_context(|| {
+                "Failed to launch `secret-tool` (install libsecret-tools or switch to Local Encrypted Vault)"
+            })?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !err.is_empty() {
+                return Err(anyhow!(
+                    "Linux Secret Service delete failed for {account}: {err}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn backend(&self) -> PasswordStorageBackend {
+        PasswordStorageBackend::MacOsKeychain
+    }
+}
+
+/// Format the generic target name stored in Windows Credential Manager.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_target_name(account: &str) -> String {
+    format!("{KEYCHAIN_SERVICE}/{account}")
+}
+
+/// Encode a UTF-8 string as a NUL-terminated UTF-16 buffer for Win32 wide APIs.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_utf16_nul(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Native Windows Credential Manager store using Win32 `advapi32` APIs.
+#[cfg(target_os = "windows")]
+pub struct WindowsCredentialManager;
+
+#[cfg(target_os = "windows")]
+mod win_cred_ffi {
+    use std::ffi::c_void;
+
+    pub const CRED_TYPE_GENERIC: u32 = 1;
+    pub const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
+    pub const ERROR_NOT_FOUND: i32 = 1168;
+
+    #[repr(C)]
+    pub struct FILETIME {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    pub struct CREDENTIALW {
+        pub flags: u32,
+        pub cred_type: u32,
+        pub target_name: *mut u16,
+        pub comment: *mut u16,
+        pub last_written: FILETIME,
+        pub credential_blob_size: u32,
+        pub credential_blob: *mut u8,
+        pub persist: u32,
+        pub attribute_count: u32,
+        pub attributes: *mut c_void,
+        pub target_alias: *mut u16,
+        pub user_name: *mut u16,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn CredWriteW(credential: *const CREDENTIALW, flags: u32) -> i32;
+        pub fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CREDENTIALW,
+        ) -> i32;
+        pub fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        pub fn CredFree(buffer: *const c_void);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl SecretStore for WindowsCredentialManager {
+    fn set_secret(&self, account: &str, secret: &str) -> Result<()> {
+        let mut target = encode_utf16_nul(&windows_target_name(account));
+        let mut user = encode_utf16_nul(account);
+        let mut blob = secret.as_bytes().to_vec();
+        let blob_size = u32::try_from(blob.len())
+            .context("Secret exceeds Windows Credential Manager maximum size")?;
+
+        let cred = win_cred_ffi::CREDENTIALW {
+            flags: 0,
+            cred_type: win_cred_ffi::CRED_TYPE_GENERIC,
+            target_name: target.as_mut_ptr(),
+            comment: std::ptr::null_mut(),
+            last_written: win_cred_ffi::FILETIME {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            credential_blob_size: blob_size,
+            credential_blob: if blob.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                blob.as_mut_ptr()
+            },
+            persist: win_cred_ffi::CRED_PERSIST_LOCAL_MACHINE,
+            attribute_count: 0,
+            attributes: std::ptr::null_mut(),
+            target_alias: std::ptr::null_mut(),
+            user_name: user.as_mut_ptr(),
+        };
+
+        let ok = unsafe { win_cred_ffi::CredWriteW(&cred, 0) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(anyhow!(
+                "Windows Credential Manager write failed for {account}: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_secret(&self, account: &str) -> Result<Option<String>> {
+        let target = encode_utf16_nul(&windows_target_name(account));
+        let mut cred_ptr: *mut win_cred_ffi::CREDENTIALW = std::ptr::null_mut();
+
+        let ok = unsafe {
+            win_cred_ffi::CredReadW(
+                target.as_ptr(),
+                win_cred_ffi::CRED_TYPE_GENERIC,
+                0,
+                &mut cred_ptr,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(win_cred_ffi::ERROR_NOT_FOUND) {
+                return Ok(None);
+            }
+            tracing::warn!("Windows Credential Manager read failed for {account}: {err}");
+            return Ok(None);
+        }
+
+        let result = unsafe {
+            let cred = &*cred_ptr;
+            if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+                Ok(Some(String::new()))
+            } else {
+                let bytes = std::slice::from_raw_parts(
+                    cred.credential_blob,
+                    cred.credential_blob_size as usize,
+                );
+                Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+            }
+        };
+        unsafe { win_cred_ffi::CredFree(cred_ptr.cast()) };
+        result
+    }
+
+    fn delete_secret(&self, account: &str) -> Result<()> {
+        let target = encode_utf16_nul(&windows_target_name(account));
+        let ok = unsafe {
+            win_cred_ffi::CredDeleteW(target.as_ptr(), win_cred_ffi::CRED_TYPE_GENERIC, 0)
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(win_cred_ffi::ERROR_NOT_FOUND) {
+                return Ok(());
+            }
+            return Err(anyhow!(
+                "Windows Credential Manager delete failed for {account}: {err}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn backend(&self) -> PasswordStorageBackend {
+        PasswordStorageBackend::MacOsKeychain
+    }
+}
+
+/// Runtime-switchable secret store supporting Local AES-256-GCM Vault (default, zero OS prompts)
+/// and the native OS credential store (macOS Keychain, Linux Secret Service, or Windows Credential Manager).
 pub struct SwitchableSecretStore {
     mode: RwLock<PasswordStorageBackend>,
     local_vault: Arc<dyn SecretStore>,
@@ -312,7 +666,11 @@ impl SwitchableSecretStore {
         let local_vault: Arc<dyn SecretStore> = Arc::new(LocalEncryptedVault::open_in_dir(dir));
         #[cfg(target_os = "macos")]
         let keychain: Arc<dyn SecretStore> = Arc::new(MacOsKeychain);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let keychain: Arc<dyn SecretStore> = Arc::new(LinuxSecretService::new());
+        #[cfg(target_os = "windows")]
+        let keychain: Arc<dyn SecretStore> = Arc::new(WindowsCredentialManager);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let keychain: Arc<dyn SecretStore> = Arc::clone(&local_vault);
 
         Self {
@@ -418,11 +776,15 @@ mod tests {
                 .label()
                 .contains("AES-256-GCM")
         );
-        assert!(
-            PasswordStorageBackend::MacOsKeychain
-                .label()
-                .contains("Keychain")
-        );
+        let os_label = PasswordStorageBackend::MacOsKeychain.label();
+        #[cfg(target_os = "macos")]
+        assert!(os_label.contains("Keychain"));
+        #[cfg(target_os = "linux")]
+        assert!(os_label.contains("Secret Service"));
+        #[cfg(target_os = "windows")]
+        assert!(os_label.contains("Credential Manager"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        assert!(!os_label.is_empty());
     }
 
     #[test]
@@ -721,5 +1083,115 @@ mod tests {
         );
         store.delete_secret("k").unwrap();
         assert_eq!(store.get_secret("k").unwrap(), None);
+    }
+
+    #[test]
+    fn linux_and_windows_credential_helpers_format_and_parse_correctly() {
+        assert_eq!(
+            PasswordStorageBackend::from_id("os_keychain"),
+            PasswordStorageBackend::MacOsKeychain
+        );
+        assert_eq!(
+            PasswordStorageBackend::from_id("linux_secret_service"),
+            PasswordStorageBackend::MacOsKeychain
+        );
+        assert_eq!(
+            PasswordStorageBackend::from_id("windows_credential_manager"),
+            PasswordStorageBackend::MacOsKeychain
+        );
+        assert!(!PasswordStorageBackend::os_backend_description().is_empty());
+
+        let store_args = linux_store_args("conn:42:password");
+        assert_eq!(store_args[0], "store");
+        assert!(store_args[1].contains("conn:42:password"));
+        assert_eq!(
+            store_args[2..],
+            ["service", KEYCHAIN_SERVICE, "account", "conn:42:password"]
+        );
+
+        assert_eq!(
+            linux_lookup_args("conn:42:password"),
+            vec![
+                "lookup",
+                "service",
+                KEYCHAIN_SERVICE,
+                "account",
+                "conn:42:password"
+            ]
+        );
+        assert_eq!(
+            linux_clear_args("conn:42:password"),
+            vec![
+                "clear",
+                "service",
+                KEYCHAIN_SERVICE,
+                "account",
+                "conn:42:password"
+            ]
+        );
+
+        assert_eq!(
+            parse_linux_lookup_output(true, b"s3cr3t\n"),
+            Some("s3cr3t".to_string())
+        );
+        assert_eq!(
+            parse_linux_lookup_output(true, b"s3cr3t\r\n"),
+            Some("s3cr3t".to_string())
+        );
+        assert_eq!(parse_linux_lookup_output(true, b""), None);
+        assert_eq!(parse_linux_lookup_output(false, b"s3cr3t\n"), None);
+
+        assert_eq!(
+            windows_target_name("conn:42:password"),
+            "dev.opengrip.credentials/conn:42:password"
+        );
+        let wide = encode_utf16_nul("abc");
+        assert_eq!(wide, vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_secret_service_crud_and_error_paths_with_mock_secret_tool() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_file = tmp.path().join("mock_secret.txt");
+        let script_path = tmp.path().join("mock-secret-tool.sh");
+        let script = format!(
+            "#!/usr/bin/env sh\n\
+             set -eu\n\
+             FILE=\"{}\"\n\
+             case \"$1\" in\n\
+               store)\n\
+                 cat > \"$FILE\"\n\
+                 ;;\n\
+               lookup)\n\
+                 if [ -f \"$FILE\" ]; then cat \"$FILE\"; printf '\\n'; else exit 1; fi\n\
+                 ;;\n\
+               clear)\n\
+                 rm -f \"$FILE\"\n\
+                 ;;\n\
+             esac\n",
+            store_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let svc = LinuxSecretService::with_program(script_path.to_string_lossy().into_owned());
+        assert_eq!(svc.backend(), PasswordStorageBackend::MacOsKeychain);
+        assert_eq!(svc.get_secret("acct1").unwrap(), None);
+        svc.set_secret("acct1", "linux_pw_123").unwrap();
+        assert_eq!(
+            svc.get_secret("acct1").unwrap().as_deref(),
+            Some("linux_pw_123")
+        );
+        svc.delete_secret("acct1").unwrap();
+        assert_eq!(svc.get_secret("acct1").unwrap(), None);
+
+        // Missing binary returns Ok(None) on lookup and Err on store/delete
+        let missing = LinuxSecretService::with_program("/nonexistent-secret-tool-binary");
+        assert_eq!(missing.get_secret("acct1").unwrap(), None);
+        assert!(missing.set_secret("acct1", "pw").is_err());
+        assert!(missing.delete_secret("acct1").is_err());
     }
 }

@@ -552,7 +552,7 @@ fn build_columns(
             .iter()
             .take(40)
             .filter_map(|r| r.get(ix))
-            .map(|cell| cell.display_text().len())
+            .map(|cell| cell.display_len_capped(36))
             .max()
             .unwrap_or(0);
         let chars = col.name.len().max(max_sample_len).clamp(8, 36);
@@ -893,7 +893,7 @@ impl TableDelegate for QueryTableDelegate {
                     cx.theme().foreground
                 })
                 .truncate()
-                .child(cell.display_text())
+                .child(cell.grid_preview(256))
                 .into_any_element();
         }
 
@@ -984,10 +984,11 @@ impl TableDelegate for QueryTableDelegate {
             })
             .unwrap_or(&CellValue::Null);
 
+        let preview = cell.grid_preview(256);
         let text = if is_dirty {
-            format!("● {}", cell.display_text())
+            format!("● {preview}")
         } else {
-            cell.display_text()
+            preview
         };
 
         let inner = if is_deleted {
@@ -1000,7 +1001,7 @@ impl TableDelegate for QueryTableDelegate {
                 .line_through()
                 .text_color(cx.theme().danger)
                 .truncate()
-                .child(cell.display_text())
+                .child(text)
         } else if is_dirty {
             div()
                 .w_full()
@@ -1597,5 +1598,49 @@ mod tests {
             table.refresh(cx);
         });
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn wide_and_deep_result_grid_builds_columns_and_previews_efficiently() {
+        let cols: Vec<ColumnMeta> = (0..200)
+            .map(|i| ColumnMeta {
+                name: format!("col_{i}"),
+                type_name: "TEXT".into(),
+                nullable: Some(true),
+            })
+            .collect();
+        let big_blob: Arc<str> = Arc::from("x".repeat(64 * 1024));
+        let rows: Vec<Vec<CellValue>> = (0..1_000)
+            .map(|r| {
+                (0..200)
+                    .map(|c| {
+                        if c == 0 {
+                            CellValue::Int(r as i64)
+                        } else if c % 50 == 0 {
+                            CellValue::Text(Arc::clone(&big_blob))
+                        } else {
+                            CellValue::Text(Arc::from("val"))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let res = QueryResult {
+            columns: cols,
+            rows,
+            rows_affected: None,
+            elapsed_ms: 5,
+            truncated: false,
+            messages: Vec::new(),
+        };
+
+        let mut del = QueryTableDelegate::empty();
+        del.set_result_with_offset(res, 0);
+        assert_eq!(del.columns.len(), 201);
+        assert_eq!(del.result.rows.len(), 1_000);
+        // Huge blob cells produce short bounded previews
+        let preview = del.display_value(0, 50).unwrap().grid_preview(256);
+        assert_eq!(preview.chars().count(), 257);
     }
 }
