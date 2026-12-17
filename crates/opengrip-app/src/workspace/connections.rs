@@ -97,6 +97,7 @@ pub(super) struct ConnectionFormValues {
     pub(super) target_str: String,
     pub(super) engine: ConnectFormEngine,
     pub(super) ssl: SslMode,
+    pub(super) ssl_root_cert: String,
     pub(super) password: String,
     pub(super) editing_id: Option<Uuid>,
     pub(super) read_only: bool,
@@ -131,10 +132,16 @@ pub(super) fn build_connection_config_from_values(
         ConnectFormEngine::Postgres => {
             let mut c = ConnectionConfig::from_postgres_uri(display_name, &target_str)?;
             if let ConnectionTarget::Postgres {
-                ref mut ssl_mode, ..
+                ref mut ssl_mode,
+                ref mut ssl_root_cert,
+                ..
             } = c.target
             {
                 *ssl_mode = values.ssl;
+                let trimmed_ca = values.ssl_root_cert.trim();
+                if !trimmed_ca.is_empty() {
+                    *ssl_root_cert = Some(std::path::PathBuf::from(trimmed_ca));
+                }
             }
             c
         }
@@ -1139,7 +1146,23 @@ impl OpenGripWorkspace {
                 // Keep the password from the masked Password input when editing a redacted URL.
                 fields.password = self.connect_password_input.read(cx).value().to_string();
             }
+            let (uri_ssl_mode, uri_ssl_root_cert) = if matches!(
+                self.connect_engine,
+                ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+            ) {
+                ConnectionConfig::extract_uri_ssl_params(&url)
+            } else {
+                (None, None)
+            };
             self.connect_syncing_fields = true;
+            if let Some(mode) = uri_ssl_mode {
+                self.connect_ssl = mode;
+            }
+            if let Some(ca_path) = uri_ssl_root_cert {
+                self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
+                    inp.set_value(ca_path.display().to_string(), window, cx);
+                });
+            }
             self.apply_structured_fields_to_inputs(&fields, window, cx);
             if extracted_secret && !self.connect_url_show_secret {
                 let redacted = fields.to_redacted_url(eng);
@@ -1281,6 +1304,37 @@ impl OpenGripWorkspace {
                     inp.set_value(file_stem, window, cx);
                 });
                 ws.connect_uri_input.update(cx, |inp, cx| {
+                    inp.set_value(path_str, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn browse_ssl_root_cert_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select CA Certificate Bundle (.pem)".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = path.display().to_string();
+
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.connect_ssl_root_cert_input.update(cx, |inp, cx| {
                     inp.set_value(path_str, window, cx);
                 });
                 cx.notify();
@@ -1453,6 +1507,9 @@ impl OpenGripWorkspace {
         self.connect_save = true;
         self.connect_env = EnvironmentTag::Development;
         self.connect_ssl = SslMode::Prefer;
+        self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
         self.connect_use_ssh = false;
         self.connect_ssh_use_agent = false;
         self.connect_use_aws_iam = false;
@@ -1541,10 +1598,14 @@ impl OpenGripWorkspace {
         }
 
         let engine = ConnectFormEngine::from_engine_kind(cfg.engine());
-        let ssl_mode = match &cfg.target {
-            ConnectionTarget::Postgres { ssl_mode, .. }
-            | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
-            _ => SslMode::Prefer,
+        let (ssl_mode, ssl_root_cert) = match &cfg.target {
+            ConnectionTarget::Postgres {
+                ssl_mode,
+                ssl_root_cert,
+                ..
+            } => (*ssl_mode, ssl_root_cert.clone()),
+            ConnectionTarget::MySql { ssl_mode, .. } => (*ssl_mode, None),
+            _ => (SslMode::Prefer, None),
         };
         let uri_str = cfg.redacted_connection_string();
         let folder_str = cfg.folder.clone().unwrap_or_default();
@@ -1557,6 +1618,16 @@ impl OpenGripWorkspace {
         self.connect_save = true;
         self.connect_env = cfg.environment;
         self.connect_ssl = ssl_mode;
+        self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
+            inp.set_value(
+                ssl_root_cert
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         self.connect_error = None;
         self.connect_test_result = None;
         self.is_testing_connection = false;
@@ -1638,10 +1709,14 @@ impl OpenGripWorkspace {
 
         let cfg = entry.config;
         let engine = ConnectFormEngine::from_engine_kind(cfg.engine());
-        let ssl_mode = match &cfg.target {
-            ConnectionTarget::Postgres { ssl_mode, .. }
-            | ConnectionTarget::MySql { ssl_mode, .. } => *ssl_mode,
-            _ => SslMode::Prefer,
+        let (ssl_mode, ssl_root_cert) = match &cfg.target {
+            ConnectionTarget::Postgres {
+                ssl_mode,
+                ssl_root_cert,
+                ..
+            } => (*ssl_mode, ssl_root_cert.clone()),
+            ConnectionTarget::MySql { ssl_mode, .. } => (*ssl_mode, None),
+            _ => (SslMode::Prefer, None),
         };
         let uri_str = cfg.redacted_connection_string();
         let folder_str = cfg.folder.clone().unwrap_or_default();
@@ -1653,6 +1728,16 @@ impl OpenGripWorkspace {
         self.connect_save = true;
         self.connect_env = cfg.environment;
         self.connect_ssl = ssl_mode;
+        self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
+            inp.set_value(
+                ssl_root_cert
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
         self.connect_error = None;
         self.connect_test_result = None;
         self.is_testing_connection = false;
@@ -1814,6 +1899,11 @@ impl OpenGripWorkspace {
             target_str: self.connect_uri_input.read(cx).value().to_string(),
             engine: self.connect_engine,
             ssl: self.connect_ssl,
+            ssl_root_cert: self
+                .connect_ssl_root_cert_input
+                .read(cx)
+                .value()
+                .to_string(),
             password: self.connect_password_input.read(cx).value().to_string(),
             editing_id: self.editing_connection_id,
             read_only: self.connect_read_only,
@@ -2036,7 +2126,9 @@ impl OpenGripWorkspace {
         );
         let db_field_label = self.connect_engine.to_engine_kind().database_field_label();
         let uri_label = match self.connect_engine {
-            ConnectFormEngine::Postgres => "URL (live-synced — supports ?sslmode=...)",
+            ConnectFormEngine::Postgres => {
+                "URL (live-synced — supports ?sslmode=...&sslrootcert=...)"
+            }
             ConnectFormEngine::MySql => "URL (live-synced — mysql://user:pass@host:3306/db)",
             ConnectFormEngine::Oracle => "URL (live-synced — oracle://user:pass@host:1521/service)",
             ConnectFormEngine::ClickHouse => "URL (live-synced — http(s)://user:pass@host:8123/db)",
@@ -2637,6 +2729,57 @@ impl OpenGripWorkspace {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .when(
+                        self.connect_engine == ConnectFormEngine::Postgres
+                            && self.connect_ssl.verifies_cert(),
+                        |this| {
+                            this.child(
+                                v_flex()
+                                    .w_full()
+                                    .p_2p5()
+                                    .gap_1p5()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child("CA Certificate (.pem, optional)"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div().flex_1().child(
+                                                    Input::new(&self.connect_ssl_root_cert_input)
+                                                        .small(),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("browse-ssl-root-cert")
+                                                    .small()
+                                                    .label("Browse...")
+                                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                                        ws.browse_ssl_root_cert_file(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Leave blank to use OS trust store. For AWS RDS with Verify CA / Verify Full, select global-bundle.pem (or switch to SSL: Require).",
+                                            ),
+                                    ),
+                            )
+                        },
                     )
                     .when(
                         matches!(
@@ -3887,6 +4030,7 @@ mod tests {
             target_str: target_str.to_string(),
             engine,
             ssl: SslMode::Prefer,
+            ssl_root_cert: String::new(),
             password: String::new(),
             editing_id: None,
             read_only: false,
@@ -4008,7 +4152,8 @@ mod tests {
         );
         values.name = "  Prod Primary  ".to_string();
         values.folder = Some("Cloud/AWS".to_string());
-        values.ssl = SslMode::Require;
+        values.ssl = SslMode::VerifyFull;
+        values.ssl_root_cert = " /certs/global-bundle.pem ".to_string();
         values.editing_id = Some(existing_id);
         values.read_only = true;
         values.environment = EnvironmentTag::Production;
@@ -4033,9 +4178,10 @@ mod tests {
         assert!(matches!(
             cfg.target,
             ConnectionTarget::Postgres {
-                ssl_mode: SslMode::Require,
+                ssl_mode: SslMode::VerifyFull,
+                ssl_root_cert: Some(ref p),
                 ..
-            }
+            } if p == Path::new("/certs/global-bundle.pem")
         ));
         let ssh = cfg.ssh_tunnel.expect("ssh tunnel configured");
         assert_eq!(ssh.host, "bastion.example.com");

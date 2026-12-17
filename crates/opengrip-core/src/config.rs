@@ -516,6 +516,8 @@ pub enum SslMode {
     #[default]
     Prefer,
     Require,
+    VerifyCa,
+    VerifyFull,
 }
 
 impl SslMode {
@@ -524,14 +526,32 @@ impl SslMode {
             Self::Disable => "Disable",
             Self::Prefer => "Prefer",
             Self::Require => "Require",
+            Self::VerifyCa => "Verify CA",
+            Self::VerifyFull => "Verify Full",
         }
+    }
+
+    pub fn as_uri_value(&self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+
+    pub fn verifies_cert(&self) -> bool {
+        matches!(self, Self::VerifyCa | Self::VerifyFull)
     }
 
     pub fn next(self) -> Self {
         match self {
             Self::Disable => Self::Prefer,
             Self::Prefer => Self::Require,
-            Self::Require => Self::Disable,
+            Self::Require => Self::VerifyCa,
+            Self::VerifyCa => Self::VerifyFull,
+            Self::VerifyFull => Self::Disable,
         }
     }
 }
@@ -608,6 +628,8 @@ pub enum ConnectionTarget {
         password: String,
         #[serde(default)]
         ssl_mode: SslMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssl_root_cert: Option<PathBuf>,
     },
     MySql {
         host: String,
@@ -913,6 +935,7 @@ impl ConnectionConfig {
                 user: user.into(),
                 password: password.into(),
                 ssl_mode: SslMode::Prefer,
+                ssl_root_cert: None,
             },
             ssh_tunnel: None,
             enterprise_auth: EnterpriseAuthConfig::default(),
@@ -948,7 +971,7 @@ impl ConnectionConfig {
         }
     }
 
-    /// Parse a PostgreSQL URI such as `postgres://user:pass@localhost:5432/mydb?sslmode=require`.
+    /// Parse a PostgreSQL URI such as `postgres://user:pass@localhost:5432/mydb?sslmode=require&sslrootcert=/path/to/ca.pem`.
     pub fn from_postgres_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
         let trimmed = uri.trim();
         let rest = trimmed
@@ -956,18 +979,50 @@ impl ConnectionConfig {
             .or_else(|| trimmed.strip_prefix("postgresql://"))
             .ok_or_else(|| "URI must start with postgres:// or postgresql://".to_string())?;
 
-        let (user, password, host, port, database, ssl_mode) =
-            parse_sql_uri_parts(rest, 5432, "", whoami_default())?;
+        let parts = parse_sql_uri_parts(rest, 5432, "", whoami_default())?;
 
-        let mut cfg = Self::postgres(name, host, port, database, user, password);
+        let mut cfg = Self::postgres(
+            name,
+            parts.host,
+            parts.port,
+            parts.database,
+            parts.user,
+            parts.password,
+        );
         if let ConnectionTarget::Postgres {
             ssl_mode: ref mut mode,
+            ssl_root_cert: ref mut root_cert,
             ..
         } = cfg.target
         {
-            *mode = ssl_mode;
+            *mode = parts.ssl_mode;
+            *root_cert = parts.ssl_root_cert;
         }
         Ok(cfg)
+    }
+
+    /// Extract explicit `sslmode` and `sslrootcert` query parameters from a Postgres/MySQL URI.
+    pub fn extract_uri_ssl_params(uri: &str) -> (Option<SslMode>, Option<PathBuf>) {
+        let trimmed = uri.trim();
+        let authority_end = trimmed.rfind('@').unwrap_or(0);
+        let Some(q_idx) = trimmed[authority_end..].find('?') else {
+            return (None, None);
+        };
+        let query = &trimmed[authority_end + q_idx + 1..];
+        let mut ssl_mode = None;
+        let mut ssl_root_cert = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("sslmode") || k.eq_ignore_ascii_case("ssl-mode") {
+                    ssl_mode = parse_ssl_mode_str(v).ok();
+                } else if k.eq_ignore_ascii_case("sslrootcert")
+                    || k.eq_ignore_ascii_case("ssl-root-cert")
+                {
+                    ssl_root_cert = parse_ssl_root_cert_value(v);
+                }
+            }
+        }
+        (ssl_mode, ssl_root_cert)
     }
 
     /// Parse a MySQL / MariaDB URI such as `mysql://root:pass@localhost:3306/mydb?sslmode=prefer`.
@@ -978,16 +1033,22 @@ impl ConnectionConfig {
             .or_else(|| trimmed.strip_prefix("mariadb://"))
             .ok_or_else(|| "URI must start with mysql:// or mariadb://".to_string())?;
 
-        let (user, password, host, port, database, ssl_mode) =
-            parse_sql_uri_parts(rest, 3306, "mysql", "root".to_string())?;
+        let parts = parse_sql_uri_parts(rest, 3306, "mysql", "root".to_string())?;
 
-        let mut cfg = Self::mysql(name, host, port, database, user, password);
+        let mut cfg = Self::mysql(
+            name,
+            parts.host,
+            parts.port,
+            parts.database,
+            parts.user,
+            parts.password,
+        );
         if let ConnectionTarget::MySql {
             ssl_mode: ref mut mode,
             ..
         } = cfg.target
         {
-            *mode = ssl_mode;
+            *mode = parts.ssl_mode;
         }
         Ok(cfg)
     }
@@ -1066,19 +1127,18 @@ impl ConnectionConfig {
             ),
         };
 
-        let (user, password, host, port, service, _) =
-            parse_sql_uri_parts(rest, 1521, "FREEPDB1", "system".to_string())?;
+        let parts = parse_sql_uri_parts(rest, 1521, "FREEPDB1", "system".to_string())?;
 
         Ok(Self {
             id: Uuid::new_v4(),
             name: name.into(),
             folder: None,
             target: ConnectionTarget::Oracle {
-                host,
-                port,
-                service,
-                user,
-                password,
+                host: parts.host,
+                port: parts.port,
+                service: parts.database,
+                user: parts.user,
+                password: parts.password,
                 tls,
             },
             ssh_tunnel: None,
@@ -1132,19 +1192,18 @@ impl ConnectionConfig {
             .strip_prefix("mssql://")
             .or_else(|| trimmed.strip_prefix("sqlserver://"))
             .unwrap_or(trimmed);
-        let (user, password, host, port, database, ssl_mode) =
-            parse_sql_uri_parts(rest, 1433, "master", "sa".to_string())?;
+        let parts = parse_sql_uri_parts(rest, 1433, "master", "sa".to_string())?;
         Ok(Self {
             id: Uuid::new_v4(),
             name: name.into(),
             folder: None,
             target: ConnectionTarget::MsSql {
-                host,
-                port,
-                database,
-                user,
-                password,
-                ssl_mode,
+                host: parts.host,
+                port: parts.port,
+                database: parts.database,
+                user: parts.user,
+                password: parts.password,
+                ssl_mode: parts.ssl_mode,
             },
             ssh_tunnel: None,
             enterprise_auth: EnterpriseAuthConfig::default(),
@@ -1224,19 +1283,18 @@ impl ConnectionConfig {
             Some(rest) => (true, rest),
             None => (false, trimmed.strip_prefix("redis://").unwrap_or(trimmed)),
         };
-        let (username, password, host, port, db_str, _) =
-            parse_sql_uri_parts(rest, 6379, "0", String::new())?;
-        let db_index = db_str.parse::<u8>().unwrap_or(0);
+        let parts = parse_sql_uri_parts(rest, 6379, "0", String::new())?;
+        let db_index = parts.database.parse::<u8>().unwrap_or(0);
         Ok(Self {
             id: Uuid::new_v4(),
             name: name.into(),
             folder: None,
             target: ConnectionTarget::Redis {
-                host,
-                port,
+                host: parts.host,
+                port: parts.port,
                 db_index,
-                username,
-                password,
+                username: parts.user,
+                password: parts.password,
                 tls,
             },
             ssh_tunnel: None,
@@ -1259,18 +1317,17 @@ impl ConnectionConfig {
             Some(at) => (&rest[..authority_end + at], &rest[authority_end + at + 1..]),
             None => (rest, ""),
         };
-        let (user, password, host, port, database, _) =
-            parse_sql_uri_parts(rest, 27017, "admin", String::new())?;
+        let parts = parse_sql_uri_parts(rest, 27017, "admin", String::new())?;
         Ok(Self {
             id: Uuid::new_v4(),
             name: name.into(),
             folder: None,
             target: ConnectionTarget::MongoDb {
-                host,
-                port,
-                database,
-                user,
-                password,
+                host: parts.host,
+                port: parts.port,
+                database: parts.database,
+                user: parts.user,
+                password: parts.password,
                 srv,
                 options: options.to_string(),
             },
@@ -1571,7 +1628,7 @@ impl ConnectionConfig {
                 };
                 format!(
                     "postgres://{user}@{host}:{port}{db_part} (ssl={})",
-                    ssl_mode.label().to_lowercase()
+                    ssl_mode.as_uri_value()
                 )
             }
             ConnectionTarget::MySql {
@@ -1583,7 +1640,7 @@ impl ConnectionConfig {
                 ..
             } => format!(
                 "mysql://{user}@{host}:{port}/{database} (ssl={})",
-                ssl_mode.label().to_lowercase()
+                ssl_mode.as_uri_value()
             ),
             ConnectionTarget::ClickHouse {
                 url,
@@ -1652,12 +1709,70 @@ impl ConnectionConfig {
     }
 }
 
+struct SqlUriParts {
+    user: String,
+    password: String,
+    host: String,
+    port: u16,
+    database: String,
+    ssl_mode: SslMode,
+    ssl_root_cert: Option<PathBuf>,
+}
+
+fn parse_ssl_mode_str(v: &str) -> Result<SslMode, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "disable" | "disabled" => Ok(SslMode::Disable),
+        "prefer" | "preferred" | "allow" => Ok(SslMode::Prefer),
+        "require" | "required" => Ok(SslMode::Require),
+        "verify-ca" | "verify_ca" => Ok(SslMode::VerifyCa),
+        "verify-full" | "verify_full" => Ok(SslMode::VerifyFull),
+        other => Err(format!("Unsupported sslmode: {other}")),
+    }
+}
+
+fn parse_ssl_root_cert_value(v: &str) -> Option<PathBuf> {
+    let trimmed = v.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        None
+    } else {
+        Some(PathBuf::from(percent_decode_simple(trimmed)))
+    }
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_sql_uri_parts(
     rest: &str,
     default_port: u16,
     default_db: &str,
     default_user: String,
-) -> Result<(String, String, String, u16, String, SslMode), String> {
+) -> Result<SqlUriParts, String> {
     let (auth_part, host_db_part) = match rest.rsplit_once('@') {
         Some((auth, host_db)) => (Some(auth), host_db),
         None => (None, rest),
@@ -1677,16 +1792,16 @@ fn parse_sql_uri_parts(
     };
 
     let mut ssl_mode = SslMode::Prefer;
+    let mut ssl_root_cert = None;
     if let Some(query) = query_str {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k.eq_ignore_ascii_case("sslmode") || k.eq_ignore_ascii_case("ssl-mode") {
-                    ssl_mode = match v.to_ascii_lowercase().as_str() {
-                        "disable" | "disabled" => SslMode::Disable,
-                        "prefer" | "preferred" | "allow" => SslMode::Prefer,
-                        "require" | "required" | "verify-ca" | "verify-full" => SslMode::Require,
-                        other => return Err(format!("Unsupported sslmode: {other}")),
-                    };
+                    ssl_mode = parse_ssl_mode_str(v)?;
+                } else if k.eq_ignore_ascii_case("sslrootcert")
+                    || k.eq_ignore_ascii_case("ssl-root-cert")
+                {
+                    ssl_root_cert = parse_ssl_root_cert_value(v);
                 }
             }
         }
@@ -1711,14 +1826,15 @@ fn parse_sql_uri_parts(
         return Err("Host cannot be empty".to_string());
     }
 
-    Ok((
+    Ok(SqlUriParts {
         user,
         password,
-        host.to_string(),
+        host: host.to_string(),
         port,
-        database.to_string(),
+        database: database.to_string(),
         ssl_mode,
-    ))
+        ssl_root_cert,
+    })
 }
 
 fn whoami_default() -> String {
@@ -1966,12 +2082,40 @@ mod tests {
 
         // SslMode full cycle
         let modes = [
-            (SslMode::Disable, "Disable", SslMode::Prefer),
-            (SslMode::Prefer, "Prefer", SslMode::Require),
-            (SslMode::Require, "Require", SslMode::Disable),
+            (
+                SslMode::Disable,
+                "Disable",
+                "disable",
+                false,
+                SslMode::Prefer,
+            ),
+            (SslMode::Prefer, "Prefer", "prefer", false, SslMode::Require),
+            (
+                SslMode::Require,
+                "Require",
+                "require",
+                false,
+                SslMode::VerifyCa,
+            ),
+            (
+                SslMode::VerifyCa,
+                "Verify CA",
+                "verify-ca",
+                true,
+                SslMode::VerifyFull,
+            ),
+            (
+                SslMode::VerifyFull,
+                "Verify Full",
+                "verify-full",
+                true,
+                SslMode::Disable,
+            ),
         ];
-        for (mode, label, next) in modes {
+        for (mode, label, uri_val, verifies, next) in modes {
             assert_eq!(mode.label(), label);
+            assert_eq!(mode.as_uri_value(), uri_val);
+            assert_eq!(mode.verifies_cert(), verifies);
             assert_eq!(mode.next(), next);
         }
 
@@ -2165,8 +2309,10 @@ Host *.internal
             ("allow", SslMode::Prefer),
             ("require", SslMode::Require),
             ("required", SslMode::Require),
-            ("verify-ca", SslMode::Require),
-            ("verify-full", SslMode::Require),
+            ("verify-ca", SslMode::VerifyCa),
+            ("verify_ca", SslMode::VerifyCa),
+            ("verify-full", SslMode::VerifyFull),
+            ("verify_full", SslMode::VerifyFull),
         ] {
             let cfg = ConnectionConfig::from_postgres_uri(
                 "PG",
@@ -2178,10 +2324,34 @@ Host *.internal
                 ConnectionTarget::Postgres {
                     ssl_mode,
                     ref password,
+                    ssl_root_cert: None,
                     ..
                 } if ssl_mode == expected && password == "a:b@c"
             ));
         }
+        // sslrootcert parsing & percent-decoding + `system` sentinel
+        let pg_with_ca = ConnectionConfig::from_postgres_uri(
+            "RDS",
+            "postgres://u:pw@myrds.rds.amazonaws.com:5432/app?sslmode=verify-full&sslrootcert=/opt/certs/aws%20rds/global-bundle.pem",
+        )
+        .unwrap();
+        assert!(matches!(
+            pg_with_ca.target,
+            ConnectionTarget::Postgres {
+                ssl_mode: SslMode::VerifyFull,
+                ssl_root_cert: Some(ref p),
+                ..
+            } if p == std::path::Path::new("/opt/certs/aws rds/global-bundle.pem")
+        ));
+        let (extracted_mode, extracted_ca) = ConnectionConfig::extract_uri_ssl_params(
+            "postgres://u:pw@host:5432/app?sslmode=verify-ca&sslrootcert=/tmp/ca.pem",
+        );
+        assert_eq!(extracted_mode, Some(SslMode::VerifyCa));
+        assert_eq!(extracted_ca, Some(PathBuf::from("/tmp/ca.pem")));
+        let (_, system_ca) = ConnectionConfig::extract_uri_ssl_params(
+            "postgres://u@host/app?sslmode=verify-full&sslrootcert=system",
+        );
+        assert_eq!(system_ca, None);
         assert!(
             ConnectionConfig::from_postgres_uri("PG", "postgres://host/db?sslmode=bogus").is_err()
         );

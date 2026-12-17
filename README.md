@@ -2,7 +2,7 @@
 
 A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **GPUI** (`gpui-kit`), supporting 12 engines: **PostgreSQL**, **MySQL / MariaDB**, **Oracle**, **Microsoft SQL Server**, **Redis**, **MongoDB**, **ClickHouse**, **DuckDB**, **SQLite**, **LibSQL / Turso**, **Snowflake**, and **BigQuery**.
 
-> **Current Version:** `v0.16.0` — see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Current Version:** `v0.16.1` — see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Workspace Architecture
 
@@ -12,7 +12,7 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections, theme/app settings & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.16.0`)
+## Features (`v0.16.1`)
 
 Added since `v0.8.0` (details in [CHANGELOG.md](CHANGELOG.md)):
 

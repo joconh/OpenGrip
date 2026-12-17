@@ -395,7 +395,7 @@ async fn mssql_explain_read_only_and_tls_modes() {
         Err(DbError::ReadOnlyViolation(_))
     ));
 
-    for mode in [SslMode::Disable, SslMode::Prefer] {
+    for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
         let mut cfg = config();
         if let opengrip_core::ConnectionTarget::MsSql { ssl_mode, .. } = &mut cfg.target {
             *ssl_mode = mode;
@@ -405,7 +405,7 @@ async fn mssql_explain_read_only_and_tls_modes() {
     // The container's certificate is self-signed, so verification must refuse it.
     let mut verify = config();
     if let opengrip_core::ConnectionTarget::MsSql { ssl_mode, .. } = &mut verify.target {
-        *ssl_mode = SslMode::Require;
+        *ssl_mode = SslMode::VerifyFull;
     }
     assert!(MsSqlDriver::connect(&verify).await.is_err());
 

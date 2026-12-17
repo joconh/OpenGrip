@@ -59,8 +59,23 @@ impl MySqlDriver {
             .pass((!password.is_empty()).then(|| password.clone()))
             .db_name((!database.is_empty()).then(|| database.clone()));
 
-        if ssl_mode == SslMode::Require {
-            opts = opts.ssl_opts(Some(SslOpts::default()));
+        match ssl_mode {
+            SslMode::Disable | SslMode::Prefer => {}
+            SslMode::Require => {
+                opts = opts.ssl_opts(Some(
+                    SslOpts::default()
+                        .with_danger_accept_invalid_certs(true)
+                        .with_danger_skip_domain_validation(true),
+                ));
+            }
+            SslMode::VerifyCa => {
+                opts = opts.ssl_opts(Some(
+                    SslOpts::default().with_danger_skip_domain_validation(true),
+                ));
+            }
+            SslMode::VerifyFull => {
+                opts = opts.ssl_opts(Some(SslOpts::default()));
+            }
         }
 
         if config.read_only {
