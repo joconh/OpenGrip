@@ -3,6 +3,10 @@
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 
+pub const GITHUB_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/joconh/OpenGrip/releases/latest";
+pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/joconh/OpenGrip/releases";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
     pub major: u64,
@@ -49,14 +53,19 @@ pub fn parse_github_release_json(
 ) -> Result<UpdateCheckResult> {
     let val: Value = serde_json::from_str(json_str)
         .map_err(|e| anyhow!("Invalid release metadata JSON: {e}"))?;
-    let tag = val
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("Missing tag_name in release metadata"))?;
+    let tag = match val.get("tag_name").and_then(Value::as_str) {
+        Some(tag) => tag,
+        None => {
+            if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                return Err(anyhow!("GitHub Releases API error: {msg}"));
+            }
+            return Err(anyhow!("Missing tag_name in release metadata"));
+        }
+    };
     let url = val
         .get("html_url")
         .and_then(Value::as_str)
-        .unwrap_or("https://github.com/joaquinocon/OpenGrip/releases")
+        .unwrap_or(GITHUB_RELEASES_PAGE_URL)
         .to_string();
     let update_available = is_newer_version(current_version, tag);
     let summary = if update_available {
@@ -127,31 +136,37 @@ mod tests {
         assert!(!is_newer_version("0.16.0", "invalid"));
 
         // Update available
-        let payload = r#"{"tag_name":"v0.17.0","html_url":"https://github.com/joaquinocon/OpenGrip/releases/tag/v0.17.0"}"#;
+        let payload = r#"{"tag_name":"v0.17.0","html_url":"https://github.com/joconh/OpenGrip/releases/tag/v0.17.0"}"#;
         let res = parse_github_release_json("0.16.0", payload).unwrap();
         assert!(res.update_available);
         assert_eq!(res.current_version, "0.16.0");
         assert_eq!(res.latest_version, "v0.17.0");
         assert_eq!(
             res.release_url,
-            "https://github.com/joaquinocon/OpenGrip/releases/tag/v0.17.0"
+            "https://github.com/joconh/OpenGrip/releases/tag/v0.17.0"
         );
         assert!(res.summary.contains("Update available"));
 
         // Up-to-date branch + missing html_url falls back to default releases URL
-        let up_to_date = r#"{"tag_name":"v0.16.0"}"#;
-        let res2 = parse_github_release_json("0.16.0", up_to_date).unwrap();
+        let up_to_date = r#"{"tag_name":"v0.17.0"}"#;
+        let res2 = parse_github_release_json("0.17.0", up_to_date).unwrap();
         assert!(!res2.update_available);
+        assert_eq!(res2.release_url, GITHUB_RELEASES_PAGE_URL);
         assert_eq!(
-            res2.release_url,
-            "https://github.com/joaquinocon/OpenGrip/releases"
+            GITHUB_LATEST_RELEASE_API_URL,
+            "https://api.github.com/repos/joconh/OpenGrip/releases/latest"
         );
         assert!(res2.summary.contains("up to date"));
 
-        // Error branches: invalid JSON and missing tag_name
-        assert!(parse_github_release_json("0.16.0", "{not json").is_err());
+        // Error branches: invalid JSON, GitHub API error payload, and missing tag_name
+        assert!(parse_github_release_json("0.17.0", "{not json").is_err());
+        let api_err =
+            parse_github_release_json("0.17.0", r#"{"message":"API rate limit exceeded"}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(api_err.contains("API rate limit exceeded"));
         assert!(
-            parse_github_release_json("0.16.0", r#"{"html_url":"https://example.com"}"#).is_err()
+            parse_github_release_json("0.17.0", r#"{"html_url":"https://example.com"}"#).is_err()
         );
     }
 }
