@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 400" width="660" height="400">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="55%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#E8EEF7"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="27%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#21D789" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#21D789" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="73%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#3574F0" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#3574F0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#21D789"/>
+      <stop offset="45%" stop-color="#22D3EE"/>
+      <stop offset="80%" stop-color="#3574F0"/>
+      <stop offset="100%" stop-color="#9775FA"/>
+    </linearGradient>
+    <linearGradient id="arrowGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#21D789"/>
+      <stop offset="52%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#3574F0"/>
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <!-- Base clean macOS canvas -->
+  <rect width="660" height="400" fill="url(#bgGrad)"/>
+  <rect width="660" height="400" fill="url(#glowLeft)"/>
+  <rect width="660" height="400" fill="url(#glowRight)"/>
+
+  <!-- Subtle top brand prism accent bar -->
+  <rect x="0" y="0" width="660" height="4" fill="url(#accentBar)"/>
+
+  <!-- Subtle icon cards behind OpenGrip.app (left) and Applications (right) -->
+  <rect x="92" y="96" width="176" height="196" rx="22" fill="#FFFFFF" fill-opacity="0.72" stroke="#CBD5E1" stroke-opacity="0.75" stroke-width="1.2" filter="url(#softShadow)"/>
+  <rect x="392" y="96" width="176" height="196" rx="22" fill="#FFFFFF" fill-opacity="0.58" stroke="#94A3B8" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="6 5"/>
+
+  <!-- Centered drag arrow from OpenGrip.app to Applications -->
+  <g transform="translate(284, 166)">
+    <rect x="0" y="0" width="92" height="52" rx="26" fill="#FFFFFF" fill-opacity="0.88" stroke="#E2E8F0" stroke-width="1.2" filter="url(#softShadow)"/>
+    <path d="M24 26 H64 M53 15 L65 26 L53 37" fill="none" stroke="url(#arrowGrad)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Subtle brand title & drag hint -->
+  <text x="330" y="54" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif" font-size="20" font-weight="600" fill="#0F172A" letter-spacing="-0.3">Install OpenGrip</text>
+  <text x="330" y="340" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="13" font-weight="500" fill="#475569">Drag OpenGrip into Applications to install</text>
+  <text x="330" y="362" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif" font-size="11" fill="#64748B">Native Rust SQL IDE · 12 Database Engines</text>
+</svg>

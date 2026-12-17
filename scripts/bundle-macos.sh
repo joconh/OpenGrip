@@ -229,20 +229,106 @@ fi
 
 if [[ "$CREATE_DMG" -eq 1 ]] && command -v hdiutil >/dev/null 2>&1; then
   echo "==> Creating DMG at ${DMG_PATH}..."
-  STAGE_DIR="$(mktemp -d)"
-  cp -R "$APP_BUNDLE" "$STAGE_DIR/"
-  ln -s /Applications "$STAGE_DIR/Applications"
   rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
-  STAGE_MB="$(du -sm "$STAGE_DIR" | awk '{print $1}')"
-  DMG_SIZE_MB=$((STAGE_MB + 32))
-  hdiutil create \
-    -volname "${APP_NAME} ${VERSION}" \
-    -srcfolder "$STAGE_DIR" \
-    -size "${DMG_SIZE_MB}m" \
-    -ov \
-    -format UDZO \
-    "$DMG_PATH" >/dev/null
-  rm -rf "$STAGE_DIR"
+  DMG_BG="$ROOT_DIR/packaging/macos/dmg-background.png"
+  VOL_ICON="$RESOURCES_DIR/${APP_NAME}.icns"
+  DMG_CREATED=0
+
+  if command -v create-dmg >/dev/null 2>&1; then
+    STAGE_DIR="$(mktemp -d)"
+    cp -R "$APP_BUNDLE" "$STAGE_DIR/"
+    CREATE_DMG_ARGS=(
+      --volname "${APP_NAME} ${VERSION}"
+      --window-pos 200 120
+      --window-size 660 400
+      --icon-size 116
+      --text-size 13
+      --icon "${APP_NAME}.app" 180 184
+      --hide-extension "${APP_NAME}.app"
+      --app-drop-link 480 184
+      --no-internet-enable
+      --format UDZO
+    )
+    if [[ -f "$DMG_BG" ]]; then
+      CREATE_DMG_ARGS+=(--background "$DMG_BG")
+    fi
+    if [[ -f "$VOL_ICON" ]]; then
+      CREATE_DMG_ARGS+=(--volicon "$VOL_ICON")
+    fi
+    if create-dmg "${CREATE_DMG_ARGS[@]}" "$DMG_PATH" "$STAGE_DIR"; then
+      DMG_CREATED=1
+      echo "==> Styled DMG created via create-dmg"
+    else
+      echo "==> Warning: create-dmg failed (e.g. headless Finder); falling back to hdiutil"
+      rm -f "$DMG_PATH"
+    fi
+    rm -rf "$STAGE_DIR"
+  fi
+
+  if [[ "$DMG_CREATED" -eq 0 ]]; then
+    STAGE_DIR="$(mktemp -d)"
+    cp -R "$APP_BUNDLE" "$STAGE_DIR/"
+    ln -s /Applications "$STAGE_DIR/Applications"
+    if [[ -f "$DMG_BG" ]]; then
+      mkdir -p "$STAGE_DIR/.background"
+      cp "$DMG_BG" "$STAGE_DIR/.background/background.png"
+    fi
+    if [[ -f "$VOL_ICON" ]]; then
+      cp "$VOL_ICON" "$STAGE_DIR/.VolumeIcon.icns"
+    fi
+    STAGE_MB="$(du -sm "$STAGE_DIR" | awk '{print $1}')"
+    DMG_SIZE_MB=$((STAGE_MB + 32))
+    RW_DMG="${DMG_PATH%.dmg}-rw.dmg"
+    rm -f "$RW_DMG"
+    hdiutil create \
+      -volname "${APP_NAME} ${VERSION}" \
+      -srcfolder "$STAGE_DIR" \
+      -size "${DMG_SIZE_MB}m" \
+      -ov \
+      -format UDRW \
+      "$RW_DMG" >/dev/null
+    ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" 2>/dev/null || true)"
+    MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '/^\/dev\// {print $1; exit}')"
+    MOUNT_DIR="$(echo "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
+    if [[ -n "$MOUNT_DIR" && -d "$MOUNT_DIR" ]]; then
+      if command -v SetFile >/dev/null 2>&1 && [[ -f "$MOUNT_DIR/.VolumeIcon.icns" ]]; then
+        SetFile -a C "$MOUNT_DIR" || true
+      fi
+      if command -v osascript >/dev/null 2>&1; then
+        osascript <<OSA >/dev/null 2>&1 || true
+tell application "Finder"
+  tell disk "${APP_NAME} ${VERSION}"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 120, 860, 520}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 116
+    set text size of viewOptions to 13
+    if exists file ".background:background.png" then
+      set background picture of viewOptions to file ".background:background.png"
+    end if
+    set position of item "${APP_NAME}.app" of container window to {180, 184}
+    set position of item "Applications" of container window to {480, 184}
+    close
+    open
+    update without registering applications
+    delay 2
+    close
+  end tell
+end tell
+OSA
+      fi
+      sync
+      hdiutil detach "${MOUNT_DEV:-$MOUNT_DIR}" >/dev/null 2>&1 || hdiutil detach -force "${MOUNT_DEV:-$MOUNT_DIR}" >/dev/null 2>&1 || true
+    fi
+    hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" >/dev/null
+    rm -f "$RW_DMG"
+    rm -rf "$STAGE_DIR"
+  fi
+
   if command -v shasum >/dev/null 2>&1; then
     (cd "$RELEASE_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
   fi
