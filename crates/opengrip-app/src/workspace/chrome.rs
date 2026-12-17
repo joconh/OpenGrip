@@ -526,6 +526,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
         self.update_check_status = Some("Checking GitHub Releases...".to_string());
+        self.update_release_url = None;
         cx.notify();
         let current = env!("CARGO_PKG_VERSION").to_string();
         let task = runtime::runtime().spawn(async move {
@@ -535,6 +536,7 @@ impl OpenGripWorkspace {
             use hyper_rustls::HttpsConnectorBuilder;
             use hyper_util::client::legacy::Client;
             use hyper_util::rt::TokioExecutor;
+            use std::time::Duration;
 
             let https = HttpsConnectorBuilder::new()
                 .with_native_roots()
@@ -546,15 +548,16 @@ impl OpenGripWorkspace {
                 Client::builder(TokioExecutor::new()).build(https);
             let req = Request::builder()
                 .method(Method::GET)
-                .uri("https://api.github.com/repos/joaquinocon/OpenGrip/releases/latest")
+                .uri(opengrip_storage::GITHUB_LATEST_RELEASE_API_URL)
                 .header("User-Agent", format!("OpenGrip/{current}"))
                 .header("Accept", "application/vnd.github+json")
                 .body(Empty::new())
                 .map_err(|e| format!("Request error: {e}"))?;
-            let resp = client
-                .request(req)
+            let resp = tokio::time::timeout(Duration::from_secs(15), client.request(req))
                 .await
+                .map_err(|_| "Timed out contacting GitHub Releases".to_string())?
                 .map_err(|e| format!("Network unavailable: {e}"))?;
+            let status = resp.status();
             let bytes = resp
                 .into_body()
                 .collect()
@@ -562,18 +565,33 @@ impl OpenGripWorkspace {
                 .map_err(|e| format!("Read error: {e}"))?
                 .to_bytes();
             let body = String::from_utf8_lossy(&bytes);
-            parse_github_release_json(&current, &body)
-                .map(|r| r.summary)
-                .map_err(|e| e.to_string())
+            if !status.is_success() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+                    && let Some(msg) = val.get("message").and_then(|m| m.as_str())
+                {
+                    return Err(format!("GitHub HTTP {}: {msg}", status.as_u16()));
+                }
+                return Err(format!("GitHub returned HTTP {}", status.as_u16()));
+            }
+            parse_github_release_json(&current, &body).map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |ws, cx| {
-                ws.update_check_status = Some(match res {
-                    Ok(Ok(summary)) => summary,
-                    Ok(Err(e)) => format!("Update check: {e}"),
-                    Err(e) => format!("Update check failed: {e}"),
-                });
+                match res {
+                    Ok(Ok(check)) => {
+                        ws.update_release_url = check.update_available.then_some(check.release_url);
+                        ws.update_check_status = Some(check.summary);
+                    }
+                    Ok(Err(e)) => {
+                        ws.update_release_url = None;
+                        ws.update_check_status = Some(format!("Update check: {e}"));
+                    }
+                    Err(e) => {
+                        ws.update_release_url = None;
+                        ws.update_check_status = Some(format!("Update check failed: {e}"));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -2832,6 +2850,17 @@ impl OpenGripWorkspace {
                                                 .text_xs()
                                                 .text_color(cx.theme().foreground)
                                                 .child(msg),
+                                        )
+                                    })
+                                    .when_some(self.update_release_url.clone(), |row, url| {
+                                        row.child(
+                                            Button::new("open-release-url-btn")
+                                                .secondary()
+                                                .xsmall()
+                                                .label("Open Download Page ↗")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.open_url(&url);
+                                                }),
                                         )
                                     }),
                             ),

@@ -18,7 +18,10 @@ pub use plugins::{
     CustomExportTemplate, DialectExtension, OpenGripPlugin, default_plugins_dir,
     install_sample_plugin, load_plugins, render_plugin_template,
 };
-pub use updater::{SemVer, UpdateCheckResult, is_newer_version, parse_github_release_json};
+pub use updater::{
+    GITHUB_LATEST_RELEASE_API_URL, GITHUB_RELEASES_PAGE_URL, SemVer, UpdateCheckResult,
+    is_newer_version, parse_github_release_json,
+};
 pub use xlsx::{parse_xlsx_bytes, parse_xlsx_file, write_xlsx_bytes, write_xlsx_file};
 
 pub use history::{AiHistoryEntry, NewAiHistoryEntry, NewHistoryEntry, QueryHistoryEntry};
