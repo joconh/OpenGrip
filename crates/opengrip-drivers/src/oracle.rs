@@ -2,13 +2,15 @@ use crate::ssh::SshTunnel;
 use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, RoutineInfo, SchemaInfo, SequenceInfo,
-    SessionInfo, TableInfo, TableKind, TriggerInfo, quote_ident,
+    AuthType, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, OracleConnectionType,
+    QueryResult, RoutineInfo, SchemaInfo, SequenceInfo, SessionInfo, TableInfo, TableKind,
+    TriggerInfo, quote_ident, resolve_tns_alias,
 };
 use opengrip_sql::is_read_only_sql;
 use oracledb::{Config as OracleConfig, Connection as OracleConnection, Row as OracleRow};
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -17,6 +19,45 @@ use std::time::Instant;
 fn oracle_connect_string(host: &str, port: u16, service: &str, tls: bool) -> String {
     let prefix = if tls { "tcps://" } else { "" };
     format!("{prefix}{host}:{port}/{service}")
+}
+
+/// Build an Oracle connect string for any DataGrip-style Oracle connection type:
+/// Service Name (Easy Connect), SID (TNS descriptor), TNS alias (`tnsnames.ora`), or raw URL Only.
+fn oracle_connect_string_for(
+    connection_type: OracleConnectionType,
+    host: &str,
+    port: u16,
+    service: &str,
+    tls: bool,
+    tns_admin: Option<&Path>,
+) -> Result<String, DbError> {
+    match connection_type {
+        OracleConnectionType::ServiceName => Ok(oracle_connect_string(host, port, service, tls)),
+        OracleConnectionType::Sid => {
+            let protocol = if tls { "TCPS" } else { "TCP" };
+            Ok(format!(
+                "(DESCRIPTION=(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={port}))(CONNECT_DATA=(SID={service})))"
+            ))
+        }
+        OracleConnectionType::Tns => {
+            resolve_tns_alias(service, tns_admin).map_err(DbError::ConnectionFailed)
+        }
+        OracleConnectionType::UrlOnly => {
+            let trimmed = service.trim();
+            if trimmed.is_empty() {
+                return Err(DbError::InvalidConfig(
+                    "Oracle URL Only connect string cannot be empty".to_string(),
+                ));
+            }
+            if let Some(rest) = trimmed.strip_prefix("oracles://") {
+                Ok(format!("tcps://{rest}"))
+            } else if let Some(rest) = trimmed.strip_prefix("oracle://") {
+                Ok(rest.to_string())
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+    }
 }
 
 pub struct OracleDriver {
@@ -31,46 +72,68 @@ pub struct OracleDriver {
 
 impl OracleDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
-        let (host, port, service, user, password, tls) = match &config.target {
-            ConnectionTarget::Oracle {
-                host,
-                port,
-                service,
-                user,
-                password,
-                tls,
-            } => (
-                host.clone(),
-                *port,
-                service.clone(),
-                user.clone(),
-                password.clone(),
-                *tls,
-            ),
-            _ => {
-                return Err(DbError::InvalidConfig(
-                    "Expected Oracle connection config".to_string(),
-                ));
-            }
-        };
+        let (host, port, service, user, password, tls, connection_type, tns_admin) =
+            match &config.target {
+                ConnectionTarget::Oracle {
+                    host,
+                    port,
+                    service,
+                    user,
+                    password,
+                    tls,
+                    connection_type,
+                    tns_admin,
+                } => (
+                    host.clone(),
+                    *port,
+                    service.clone(),
+                    user.clone(),
+                    password.clone(),
+                    *tls,
+                    *connection_type,
+                    tns_admin.clone(),
+                ),
+                _ => {
+                    return Err(DbError::InvalidConfig(
+                        "Expected Oracle connection config".to_string(),
+                    ));
+                }
+            };
 
         let (connect_host, connect_port, ssh_tunnel) = match &config.ssh_tunnel {
-            Some(ssh) => {
+            Some(ssh)
+                if matches!(
+                    connection_type,
+                    OracleConnectionType::ServiceName | OracleConnectionType::Sid
+                ) =>
+            {
                 let tunnel = SshTunnel::start(ssh, &host, port).await?;
                 let local_port = tunnel.local_port();
                 ("127.0.0.1".to_string(), local_port, Some(tunnel))
             }
-            None => (host, port, None),
+            _ => (host, port, None),
         };
 
-        let connect_str = oracle_connect_string(&connect_host, connect_port, &service, tls);
+        let connect_str = oracle_connect_string_for(
+            connection_type,
+            &connect_host,
+            connect_port,
+            &service,
+            tls,
+            tns_admin.as_deref(),
+        )?;
+        let no_auth = config.effective_auth_type() == AuthType::NoAuth;
         let schema_owner = user.to_ascii_uppercase();
         let user_clone = user.clone();
         let pass_clone = password.clone();
 
         let conn = tokio::task::spawn_blocking(move || {
-            let cfg = OracleConfig::default()
-                .set_credentials(&user_clone, &pass_clone)
+            let base = if no_auth {
+                OracleConfig::default()
+            } else {
+                OracleConfig::default().set_credentials(&user_clone, &pass_clone)
+            };
+            let cfg = base
                 .set_connect_string(&connect_str)
                 .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
             let c = oracledb::connect(cfg).map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
@@ -882,11 +945,75 @@ mod tests {
     }
 
     #[test]
-    fn oracledb_accepts_the_tcps_connect_string() {
+    fn oracledb_accepts_service_sid_tns_and_url_only_connect_strings() {
+        let svc = oracle_connect_string_for(
+            OracleConnectionType::ServiceName,
+            "db.example.com",
+            2484,
+            "ORCL",
+            true,
+            None,
+        )
+        .unwrap();
         OracleConfig::default()
             .set_credentials("u", "p")
-            .set_connect_string(&oracle_connect_string("db.example.com", 2484, "ORCL", true))
+            .set_connect_string(&svc)
             .expect("tcps easy connect string must parse");
+
+        let sid = oracle_connect_string_for(
+            OracleConnectionType::Sid,
+            "db.example.com",
+            1521,
+            "XE",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(sid.contains("(SID=XE)"));
+        OracleConfig::default()
+            .set_credentials("u", "p")
+            .set_connect_string(&sid)
+            .expect("SID connect descriptor must parse");
+
+        let tns_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tns_dir.path().join("tnsnames.ora"),
+            "ERP_PROD = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=erp.internal)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ERPDB)))\n",
+        )
+        .unwrap();
+        let tns = oracle_connect_string_for(
+            OracleConnectionType::Tns,
+            "",
+            1521,
+            "ERP_PROD",
+            false,
+            Some(tns_dir.path()),
+        )
+        .unwrap();
+        OracleConfig::default()
+            .set_credentials("u", "p")
+            .set_connect_string(&tns)
+            .expect("TNS descriptor must parse");
+
+        let raw = oracle_connect_string_for(
+            OracleConnectionType::UrlOnly,
+            "",
+            1521,
+            "oracles://db.example.com:2484/FREEPDB1",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(raw, "tcps://db.example.com:2484/FREEPDB1");
+        OracleConfig::default()
+            .set_credentials("u", "p")
+            .set_connect_string(&raw)
+            .expect("URL Only string must parse");
+
+        assert!(
+            oracle_connect_string_for(OracleConnectionType::UrlOnly, "", 1521, "  ", false, None)
+                .is_err()
+        );
     }
 
     #[test]

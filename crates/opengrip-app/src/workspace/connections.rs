@@ -98,6 +98,12 @@ pub(super) struct ConnectionFormValues {
     pub(super) engine: ConnectFormEngine,
     pub(super) ssl: SslMode,
     pub(super) ssl_root_cert: String,
+    pub(super) auth_type: AuthType,
+    pub(super) url_only: bool,
+    pub(super) oracle_conn_type: OracleConnectionType,
+    pub(super) oracle_tns_admin: String,
+    pub(super) oracle_service: String,
+    pub(super) oracle_user: String,
     pub(super) password: String,
     pub(super) editing_id: Option<Uuid>,
     pub(super) read_only: bool,
@@ -118,7 +124,11 @@ pub(super) fn build_connection_config_from_values(
     let folder = values.folder.unwrap_or_default();
     let target_str = values.target_str.trim().to_string();
 
-    if target_str.is_empty() && values.engine != ConnectFormEngine::DuckDb {
+    if target_str.is_empty()
+        && values.engine != ConnectFormEngine::DuckDb
+        && !(values.engine == ConnectFormEngine::Oracle
+            && values.oracle_conn_type == OracleConnectionType::Tns)
+    {
         return Err("Please enter a connection URI or database file path.".into());
     }
 
@@ -155,7 +165,75 @@ pub(super) fn build_connection_config_from_values(
             }
             c
         }
-        ConnectFormEngine::Oracle => ConnectionConfig::from_oracle_uri(display_name, &target_str)?,
+        ConnectFormEngine::Oracle => match values.oracle_conn_type {
+            OracleConnectionType::Tns => {
+                let alias = values.oracle_service.trim().to_string();
+                if alias.is_empty() {
+                    return Err("Please enter an Oracle TNS alias.".into());
+                }
+                let tns_admin = {
+                    let t = values.oracle_tns_admin.trim();
+                    (!t.is_empty()).then(|| PathBuf::from(t))
+                };
+                ConnectionConfig {
+                    id: Uuid::new_v4(),
+                    name: display_name,
+                    folder: None,
+                    target: ConnectionTarget::Oracle {
+                        host: String::new(),
+                        port: 1521,
+                        service: alias,
+                        user: values.oracle_user.trim().to_string(),
+                        password: String::new(),
+                        tls: false,
+                        connection_type: OracleConnectionType::Tns,
+                        tns_admin,
+                    },
+                    ssh_tunnel: None,
+                    enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+                    read_only: false,
+                    environment: EnvironmentTag::Development,
+                }
+            }
+            OracleConnectionType::UrlOnly => {
+                let raw = target_str.trim().to_string();
+                if raw.is_empty() {
+                    return Err("Please enter an Oracle connect URL or descriptor.".into());
+                }
+                ConnectionConfig {
+                    id: Uuid::new_v4(),
+                    name: display_name,
+                    folder: None,
+                    target: ConnectionTarget::Oracle {
+                        host: String::new(),
+                        port: 1521,
+                        service: raw,
+                        user: values.oracle_user.trim().to_string(),
+                        password: String::new(),
+                        tls: false,
+                        connection_type: OracleConnectionType::UrlOnly,
+                        tns_admin: None,
+                    },
+                    ssh_tunnel: None,
+                    enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+                    read_only: false,
+                    environment: EnvironmentTag::Development,
+                }
+            }
+            OracleConnectionType::ServiceName | OracleConnectionType::Sid => {
+                let mut c = ConnectionConfig::from_oracle_uri(display_name, &target_str)?;
+                if let ConnectionTarget::Oracle {
+                    ref mut connection_type,
+                    ref mut tns_admin,
+                    ..
+                } = c.target
+                {
+                    *connection_type = values.oracle_conn_type;
+                    *tns_admin = None;
+                }
+                c
+            }
+        },
         ConnectFormEngine::ClickHouse => {
             ConnectionConfig::from_clickhouse_url(display_name, &target_str)?
         }
@@ -181,8 +259,39 @@ pub(super) fn build_connection_config_from_values(
         ConnectFormEngine::Sqlite => ConnectionConfig::sqlite_file(display_name, target_str),
     };
 
+    let effective_auth = if values.use_aws_iam
+        && matches!(
+            values.engine,
+            ConnectFormEngine::Postgres | ConnectFormEngine::MySql
+        ) {
+        AuthType::AwsRdsIam
+    } else {
+        values.auth_type
+    };
+    cfg.enterprise_auth.auth_type = effective_auth;
+    cfg.enterprise_auth.url_only = values.url_only
+        || (values.engine == ConnectFormEngine::Oracle
+            && values.oracle_conn_type == OracleConnectionType::UrlOnly);
+
     if !values.engine.to_engine_kind().is_file_based() {
-        cfg.set_db_password(values.password);
+        match effective_auth {
+            AuthType::UserAndPassword => cfg.set_db_password(values.password),
+            AuthType::NoAuth => {
+                cfg.set_db_password(String::new());
+                match &mut cfg.target {
+                    ConnectionTarget::Postgres { user, .. }
+                    | ConnectionTarget::MySql { user, .. }
+                    | ConnectionTarget::Oracle { user, .. }
+                    | ConnectionTarget::MsSql { user, .. }
+                    | ConnectionTarget::ClickHouse { user, .. }
+                    | ConnectionTarget::MongoDb { user, .. } => user.clear(),
+                    ConnectionTarget::Redis { username, .. } => username.clear(),
+                    _ => {}
+                }
+            }
+            AuthType::PgPass => cfg.set_db_password(String::new()),
+            AuthType::AwsRdsIam => cfg.set_db_password(values.password),
+        }
     }
 
     if let Some(existing_id) = values.editing_id {
@@ -195,7 +304,7 @@ pub(super) fn build_connection_config_from_values(
         values.engine,
         ConnectFormEngine::Postgres | ConnectFormEngine::MySql
     );
-    if supports_iam && values.use_aws_iam {
+    if supports_iam && effective_auth == AuthType::AwsRdsIam {
         let region = values.aws_region.trim().to_string();
         cfg.enterprise_auth.aws_iam_region = (!region.is_empty()).then_some(region);
     } else {
@@ -1182,8 +1291,18 @@ impl OpenGripWorkspace {
     ) {
         self.connect_engine = engine;
         self.connect_error = None;
-        self.connect_syncing_fields = true;
         let kind = engine.to_engine_kind();
+        if !AuthType::supported_for(kind).contains(&self.connect_auth_type) {
+            self.connect_auth_type = AuthType::UserAndPassword;
+        }
+        self.connect_use_aws_iam = self.connect_auth_type == AuthType::AwsRdsIam;
+        if engine != ConnectFormEngine::Oracle {
+            self.connect_oracle_conn_type = OracleConnectionType::ServiceName;
+        }
+        if kind.is_file_based() {
+            self.connect_url_only = false;
+        }
+        self.connect_syncing_fields = true;
         let defaults = StructuredConnectionFields::defaults_for(kind);
         self.apply_structured_fields_to_inputs(&defaults, window, cx);
         match engine {
@@ -1335,6 +1454,33 @@ impl OpenGripWorkspace {
 
             let _ = this.update_in(cx, |ws, window, cx| {
                 ws.connect_ssl_root_cert_input.update(cx, |inp, cx| {
+                    inp.set_value(path_str, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn browse_tns_admin_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select tnsnames.ora or TNS_ADMIN Directory".into()),
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = path.display().to_string();
+
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.connect_oracle_tns_admin_input.update(cx, |inp, cx| {
                     inp.set_value(path_str, window, cx);
                 });
                 cx.notify();
@@ -1510,6 +1656,12 @@ impl OpenGripWorkspace {
         self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
+        self.connect_auth_type = AuthType::UserAndPassword;
+        self.connect_url_only = false;
+        self.connect_oracle_conn_type = OracleConnectionType::ServiceName;
+        self.connect_oracle_tns_admin_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
         self.connect_use_ssh = false;
         self.connect_ssh_use_agent = false;
         self.connect_use_aws_iam = false;
@@ -1618,6 +1770,32 @@ impl OpenGripWorkspace {
         self.connect_save = true;
         self.connect_env = cfg.environment;
         self.connect_ssl = ssl_mode;
+        self.connect_auth_type = cfg.effective_auth_type();
+        self.connect_use_aws_iam = self.connect_auth_type == AuthType::AwsRdsIam;
+        self.connect_url_only = cfg.enterprise_auth.url_only;
+        if let ConnectionTarget::Oracle {
+            connection_type,
+            ref tns_admin,
+            ..
+        } = cfg.target
+        {
+            self.connect_oracle_conn_type = connection_type;
+            self.connect_oracle_tns_admin_input.update(cx, |inp, cx| {
+                inp.set_value(
+                    tns_admin
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                );
+            });
+        } else {
+            self.connect_oracle_conn_type = OracleConnectionType::ServiceName;
+            self.connect_oracle_tns_admin_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
         self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
             inp.set_value(
                 ssl_root_cert
@@ -1728,6 +1906,32 @@ impl OpenGripWorkspace {
         self.connect_save = true;
         self.connect_env = cfg.environment;
         self.connect_ssl = ssl_mode;
+        self.connect_auth_type = cfg.effective_auth_type();
+        self.connect_use_aws_iam = self.connect_auth_type == AuthType::AwsRdsIam;
+        self.connect_url_only = cfg.enterprise_auth.url_only;
+        if let ConnectionTarget::Oracle {
+            connection_type,
+            ref tns_admin,
+            ..
+        } = cfg.target
+        {
+            self.connect_oracle_conn_type = connection_type;
+            self.connect_oracle_tns_admin_input.update(cx, |inp, cx| {
+                inp.set_value(
+                    tns_admin
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    window,
+                    cx,
+                );
+            });
+        } else {
+            self.connect_oracle_conn_type = OracleConnectionType::ServiceName;
+            self.connect_oracle_tns_admin_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
         self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
             inp.set_value(
                 ssl_root_cert
@@ -1904,6 +2108,16 @@ impl OpenGripWorkspace {
                 .read(cx)
                 .value()
                 .to_string(),
+            auth_type: self.connect_auth_type,
+            url_only: self.connect_url_only,
+            oracle_conn_type: self.connect_oracle_conn_type,
+            oracle_tns_admin: self
+                .connect_oracle_tns_admin_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oracle_service: self.connect_db_input.read(cx).value().to_string(),
+            oracle_user: self.connect_user_input.read(cx).value().to_string(),
             password: self.connect_password_input.read(cx).value().to_string(),
             editing_id: self.editing_connection_id,
             read_only: self.connect_read_only,
@@ -2124,13 +2338,41 @@ impl OpenGripWorkspace {
             self.connect_engine,
             ConnectFormEngine::Sqlite | ConnectFormEngine::DuckDb
         );
-        let db_field_label = self.connect_engine.to_engine_kind().database_field_label();
+        let db_field_label = if self.connect_engine == ConnectFormEngine::Oracle {
+            self.connect_oracle_conn_type.service_field_label()
+        } else {
+            self.connect_engine.to_engine_kind().database_field_label()
+        };
+        let supports_url_only = matches!(
+            self.connect_engine,
+            ConnectFormEngine::Postgres
+                | ConnectFormEngine::MySql
+                | ConnectFormEngine::MsSql
+                | ConnectFormEngine::MongoDb
+                | ConnectFormEngine::Redis
+        );
+        let is_oracle = self.connect_engine == ConnectFormEngine::Oracle;
+        let is_oracle_tns = is_oracle && self.connect_oracle_conn_type == OracleConnectionType::Tns;
+        let is_oracle_url_only =
+            is_oracle && self.connect_oracle_conn_type == OracleConnectionType::UrlOnly;
+        let effective_url_only = is_oracle_url_only || (supports_url_only && self.connect_url_only);
+        let supported_auth_types = AuthType::supported_for(self.connect_engine.to_engine_kind());
+        let show_auth_selector = !is_file_engine && supported_auth_types.len() > 1;
         let uri_label = match self.connect_engine {
             ConnectFormEngine::Postgres => {
                 "URL (live-synced — supports ?sslmode=...&sslrootcert=...)"
             }
             ConnectFormEngine::MySql => "URL (live-synced — mysql://user:pass@host:3306/db)",
-            ConnectFormEngine::Oracle => "URL (live-synced — oracle://user:pass@host:1521/service)",
+            ConnectFormEngine::Oracle => match self.connect_oracle_conn_type {
+                OracleConnectionType::ServiceName => {
+                    "URL (live-synced — oracle://user:pass@host:1521/service)"
+                }
+                OracleConnectionType::Sid => "URL (live-synced — oracle://user:pass@host:1521/SID)",
+                OracleConnectionType::Tns => "TNS Summary URI (uses TNS Alias & tnsnames.ora)",
+                OracleConnectionType::UrlOnly => {
+                    "Connect URL or Full Oracle Descriptor (e.g. (DESCRIPTION=...) or tcps://host:2484/svc)"
+                }
+            },
             ConnectFormEngine::ClickHouse => "URL (live-synced — http(s)://user:pass@host:8123/db)",
             ConnectFormEngine::LibSql => {
                 "URL (live-synced — libsql://mydb-org.turso.io?authToken=...)"
@@ -2300,9 +2542,13 @@ impl OpenGripWorkspace {
             )
             .child(
                 v_flex()
+                    .id("connect-modal-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .p_4()
                     .gap_3()
+                    .overflow_y_scroll()
                     .child(
                         h_flex()
                             .w_full()
@@ -2509,7 +2755,156 @@ impl OpenGripWorkspace {
                                     })
                             }),
                     )
-                    .when(!is_file_engine, |this| {
+                    .when(!is_file_engine && (is_oracle || supports_url_only || show_auth_selector), |this| {
+                        let mut conn_type_pills = h_flex().gap_1().items_center().flex_wrap();
+                        if is_oracle {
+                            for &ct in OracleConnectionType::ALL {
+                                let active = self.connect_oracle_conn_type == ct;
+                                conn_type_pills = conn_type_pills.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ora-conn-type-{}",
+                                        ct.label()
+                                    )))
+                                    .xsmall()
+                                    .with_variant(if active {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(ct.label())
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.connect_oracle_conn_type = ct;
+                                        ws.connect_url_only = ct == OracleConnectionType::UrlOnly;
+                                        cx.notify();
+                                    })),
+                                );
+                            }
+                        } else if supports_url_only {
+                            for (is_url, lbl) in [(false, "Default"), (true, "URL Only")] {
+                                let active = self.connect_url_only == is_url;
+                                conn_type_pills = conn_type_pills.child(
+                                    Button::new(SharedString::from(format!("conn-type-{lbl}")))
+                                        .xsmall()
+                                        .with_variant(if active {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label(lbl)
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            ws.connect_url_only = is_url;
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                        }
+
+                        let mut auth_pills = h_flex().gap_1().items_center().flex_wrap();
+                        for &at in supported_auth_types {
+                            let active = self.connect_auth_type == at;
+                            auth_pills = auth_pills.child(
+                                Button::new(SharedString::from(format!("auth-type-{}", at.label())))
+                                    .xsmall()
+                                    .with_variant(if active {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(at.label())
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.connect_auth_type = at;
+                                        ws.connect_use_aws_iam = at == AuthType::AwsRdsIam;
+                                        if at == AuthType::AwsRdsIam
+                                            && ws.connect_ssl == SslMode::Disable
+                                        {
+                                            ws.connect_ssl = SslMode::Require;
+                                        }
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .when(is_oracle || supports_url_only, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Connection:"),
+                                            )
+                                            .child(conn_type_pills),
+                                    )
+                                })
+                                .when(show_auth_selector, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Auth:"),
+                                            )
+                                            .child(auth_pills),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!is_file_engine && is_oracle_tns, |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2p5()
+                                .items_end()
+                                .child(
+                                    v_flex()
+                                        .w(px(190.))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("TNS Alias"),
+                                        )
+                                        .child(Input::new(&self.connect_db_input).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("TNS Admin (tnsnames.ora, optional)"),
+                                        )
+                                        .child(
+                                            Input::new(&self.connect_oracle_tns_admin_input)
+                                                .small(),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("browse-tns-admin")
+                                        .small()
+                                        .label("Browse...")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.browse_tns_admin_file(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!is_file_engine && !is_oracle_tns && !effective_url_only, |this| {
                         this.child(
                             h_flex()
                                 .w_full()
@@ -2551,39 +2946,87 @@ impl OpenGripWorkspace {
                                         .child(Input::new(&self.connect_db_input).small()),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2p5()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("User"),
-                                        )
-                                        .child(Input::new(&self.connect_user_input).small()),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("Password"),
-                                        )
-                                        .child(
-                                            Input::new(&self.connect_password_input)
-                                                .small()
-                                                .mask_toggle(),
-                                        ),
-                                ),
-                        )
+                    })
+                    .when(!is_file_engine, |this| {
+                        match self.connect_auth_type {
+                            AuthType::NoAuth => this.child(
+                                div()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(cx.theme().sidebar)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "No Auth — connecting without username or password (trust / local peer / anonymous).",
+                                    ),
+                            ),
+                            AuthType::PgPass => this.child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .items_end()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("User"),
+                                            )
+                                            .child(Input::new(&self.connect_user_input).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(cx.theme().sidebar)
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Password read automatically from ~/.pgpass ($PGPASSFILE).",
+                                            ),
+                                    ),
+                            ),
+                            AuthType::UserAndPassword | AuthType::AwsRdsIam => this.child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("User"),
+                                            )
+                                            .child(Input::new(&self.connect_user_input).small()),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Password"),
+                                            )
+                                            .child(
+                                                Input::new(&self.connect_password_input)
+                                                    .small()
+                                                    .mask_toggle(),
+                                            ),
+                                    ),
+                            ),
+                        }
                     })
                     .child(
                         h_flex()
@@ -2691,6 +3134,11 @@ impl OpenGripWorkspace {
                                             })
                                             .on_click(cx.listener(|ws, _, _, cx| {
                                                 ws.connect_use_aws_iam = !ws.connect_use_aws_iam;
+                                                ws.connect_auth_type = if ws.connect_use_aws_iam {
+                                                    AuthType::AwsRdsIam
+                                                } else {
+                                                    AuthType::UserAndPassword
+                                                };
                                                 if ws.connect_use_aws_iam
                                                     && ws.connect_ssl == SslMode::Disable
                                                 {
@@ -4017,7 +4465,10 @@ mod tests {
         validate_new_folder_name,
     };
     use crate::workspace::{ConnectFormEngine, OpenGripWorkspace};
-    use opengrip_core::{ConnectionTarget, EngineKind, EnvironmentTag, SshAuth, SslMode};
+    use opengrip_core::{
+        AuthType, ConnectionTarget, EngineKind, EnvironmentTag, OracleConnectionType, SshAuth,
+        SslMode,
+    };
     use std::path::Path;
     use std::prelude::v1::test;
     use std::time::{Duration, Instant};
@@ -4031,6 +4482,12 @@ mod tests {
             engine,
             ssl: SslMode::Prefer,
             ssl_root_cert: String::new(),
+            auth_type: AuthType::UserAndPassword,
+            url_only: false,
+            oracle_conn_type: OracleConnectionType::ServiceName,
+            oracle_tns_admin: String::new(),
+            oracle_service: String::new(),
+            oracle_user: String::new(),
             password: String::new(),
             editing_id: None,
             read_only: false,
@@ -4207,6 +4664,64 @@ mod tests {
         let ssh2 = mysql_cfg.ssh_tunnel.expect("ssh tunnel");
         assert_eq!(ssh2.port, 22);
         assert!(matches!(ssh2.auth, SshAuth::Agent));
+
+        // Oracle SID, TNS, and URL Only connection types
+        let mut ora_sid = base_form(ConnectFormEngine::Oracle, "oracle://sys@db:1521/XE");
+        ora_sid.oracle_conn_type = OracleConnectionType::Sid;
+        let sid_cfg = build_connection_config_from_values(ora_sid).unwrap();
+        assert!(matches!(
+            sid_cfg.target,
+            ConnectionTarget::Oracle {
+                connection_type: OracleConnectionType::Sid,
+                ..
+            }
+        ));
+
+        let mut ora_tns = base_form(ConnectFormEngine::Oracle, "");
+        ora_tns.oracle_conn_type = OracleConnectionType::Tns;
+        ora_tns.oracle_service = "ERP_PROD".to_string();
+        ora_tns.oracle_tns_admin = "/etc/oracle/tnsnames.ora".to_string();
+        ora_tns.oracle_user = "scott".to_string();
+        let tns_cfg = build_connection_config_from_values(ora_tns).unwrap();
+        assert!(matches!(
+            tns_cfg.target,
+            ConnectionTarget::Oracle {
+                connection_type: OracleConnectionType::Tns,
+                ref service,
+                ref tns_admin,
+                ..
+            } if service == "ERP_PROD" && tns_admin.as_deref() == Some(Path::new("/etc/oracle/tnsnames.ora"))
+        ));
+
+        let mut ora_url = base_form(
+            ConnectFormEngine::Oracle,
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SID=ORCL)))",
+        );
+        ora_url.oracle_conn_type = OracleConnectionType::UrlOnly;
+        let url_cfg = build_connection_config_from_values(ora_url).unwrap();
+        assert!(url_cfg.enterprise_auth.url_only);
+        assert!(matches!(
+            url_cfg.target,
+            ConnectionTarget::Oracle {
+                connection_type: OracleConnectionType::UrlOnly,
+                ..
+            }
+        ));
+
+        // Postgres pgpass & NoAuth auth modes clear stored password cleanly
+        let mut pg_pass = base_form(ConnectFormEngine::Postgres, "postgres://alice@db:5432/app");
+        pg_pass.auth_type = AuthType::PgPass;
+        pg_pass.password = "ignored".to_string();
+        let pg_pass_cfg = build_connection_config_from_values(pg_pass).unwrap();
+        assert_eq!(pg_pass_cfg.effective_auth_type(), AuthType::PgPass);
+        assert_eq!(pg_pass_cfg.db_password(), None);
+
+        let mut pg_noauth = base_form(ConnectFormEngine::Postgres, "postgres://alice@db:5432/app");
+        pg_noauth.auth_type = AuthType::NoAuth;
+        pg_noauth.password = "ignored".to_string();
+        let pg_noauth_cfg = build_connection_config_from_values(pg_noauth).unwrap();
+        assert_eq!(pg_noauth_cfg.effective_auth_type(), AuthType::NoAuth);
+        assert_eq!(pg_noauth_cfg.db_password(), None);
     }
 
     #[test]

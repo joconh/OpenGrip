@@ -742,22 +742,38 @@ pub fn jdbc_url_to_connection(
         // Forms:
         // 1) host:port/service
         // 2) host:port:sid
-        // 3) host/service
-        let (host, port, service) = if let Some((hp, svc)) = clean.split_once('/') {
+        // 3) host/service (ServiceName) vs host:port:SID (Sid)
+        let (host, port, service, connection_type) = if let Some((hp, svc)) = clean.split_once('/')
+        {
             let (h, p) = split_host_port(hp, 1521)?;
-            (h, p, svc.split('?').next().unwrap_or(svc).to_string())
+            (
+                h,
+                p,
+                svc.split('?').next().unwrap_or(svc).to_string(),
+                opengrip_core::OracleConnectionType::ServiceName,
+            )
         } else {
             let parts: Vec<&str> = clean.split(':').collect();
             if parts.len() == 3 {
                 let port = parts[1]
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid Oracle port: {}", parts[1]))?;
-                (parts[0].to_string(), port, parts[2].to_string())
+                (
+                    parts[0].to_string(),
+                    port,
+                    parts[2].to_string(),
+                    opengrip_core::OracleConnectionType::Sid,
+                )
             } else if parts.len() == 2 {
                 let port = parts[1]
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid Oracle port: {}", parts[1]))?;
-                (parts[0].to_string(), port, "FREEPDB1".to_string())
+                (
+                    parts[0].to_string(),
+                    port,
+                    "FREEPDB1".to_string(),
+                    opengrip_core::OracleConnectionType::ServiceName,
+                )
             } else {
                 return Err(format!("Unsupported Oracle JDBC URL format: {trimmed}"));
             }
@@ -774,6 +790,8 @@ pub fn jdbc_url_to_connection(
                 user: resolved_oracle_user,
                 password: String::new(),
                 tls: false,
+                connection_type,
+                tns_admin: None,
             },
             ssh_tunnel: None,
             enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),

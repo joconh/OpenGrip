@@ -11,9 +11,11 @@ pub use changeset::{
     quote_ident, quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 pub use config::{
-    ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind, EnterpriseAuthConfig,
-    EnvironmentTag, SshAuth, SshConfigHost, SshTunnelConfig, SslMode, StructuredConnectionFields,
-    load_user_ssh_config_hosts, parse_ssh_config,
+    AuthType, ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind,
+    EnterpriseAuthConfig, EnvironmentTag, OracleConnectionType, SshAuth, SshConfigHost,
+    SshTunnelConfig, SslMode, StructuredConnectionFields, default_pgpass_path,
+    load_user_ssh_config_hosts, parse_pgpass_password, parse_ssh_config, parse_tnsnames_ora,
+    resolve_pgpass_password, resolve_tns_alias,
 };
 pub use driver::{CancelHandle, DatabaseDriver, DbError};
 pub use io::{
