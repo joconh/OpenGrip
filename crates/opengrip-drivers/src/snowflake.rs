@@ -111,6 +111,15 @@ impl SnowflakeDriver {
         let json_val: Value = serde_json::from_slice(&bytes).map_err(|e| {
             DbError::QueryFailed(format!("Invalid Snowflake JSON response ({status}): {e}"))
         })?;
+        if status == hyper::StatusCode::UNAUTHORIZED {
+            let msg = json_val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unauthorized");
+            return Err(DbError::AuthenticationFailed(format!(
+                "Snowflake ({status}): {msg}"
+            )));
+        }
         if !status.is_success() {
             let msg = json_val
                 .get("message")

@@ -57,6 +57,13 @@ impl EngineKind {
         matches!(self, Self::Sqlite | Self::DuckDb)
     }
 
+    pub fn supports_password_change(&self) -> bool {
+        matches!(
+            self,
+            Self::Postgres | Self::MySql | Self::Oracle | Self::MsSql
+        )
+    }
+
     pub fn default_port(&self) -> Option<u16> {
         match self {
             Self::Postgres => Some(5432),
@@ -1046,6 +1053,124 @@ impl ConnectionConfig {
             enterprise_auth: EnterpriseAuthConfig::default(),
             read_only: false,
             environment: EnvironmentTag::Development,
+        }
+    }
+
+    /// Return the configured login/username if this engine authenticates with one.
+    pub fn credential_username(&self) -> Option<&str> {
+        match &self.target {
+            ConnectionTarget::Postgres { user, .. }
+            | ConnectionTarget::MySql { user, .. }
+            | ConnectionTarget::Oracle { user, .. }
+            | ConnectionTarget::MsSql { user, .. }
+            | ConnectionTarget::ClickHouse { user, .. }
+            | ConnectionTarget::MongoDb { user, .. } => Some(user.as_str()),
+            ConnectionTarget::Redis { username, .. } => Some(username.as_str()),
+            ConnectionTarget::Sqlite { .. }
+            | ConnectionTarget::DuckDb { .. }
+            | ConnectionTarget::LibSql { .. }
+            | ConnectionTarget::Snowflake { .. }
+            | ConnectionTarget::BigQuery { .. } => None,
+        }
+    }
+
+    /// Return the configured password or access token, if this engine uses one.
+    pub fn credential_password(&self) -> Option<&str> {
+        match &self.target {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. }
+            | ConnectionTarget::Redis { password, .. }
+            | ConnectionTarget::MongoDb { password, .. } => Some(password.as_str()),
+            ConnectionTarget::LibSql { auth_token, .. } => Some(auth_token.as_str()),
+            ConnectionTarget::Snowflake { token, .. }
+            | ConnectionTarget::BigQuery { token, .. } => Some(token.as_str()),
+            ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => None,
+        }
+    }
+
+    /// Update the configured password or access token on this connection target.
+    /// Returns `true` if the target supports a password/token.
+    pub fn set_credential_password(&mut self, new_password: impl Into<String>) -> bool {
+        let new_password = new_password.into();
+        match &mut self.target {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. }
+            | ConnectionTarget::Redis { password, .. }
+            | ConnectionTarget::MongoDb { password, .. } => {
+                *password = new_password;
+                true
+            }
+            ConnectionTarget::LibSql { auth_token, .. } => {
+                *auth_token = new_password;
+                true
+            }
+            ConnectionTarget::Snowflake { token, .. }
+            | ConnectionTarget::BigQuery { token, .. } => {
+                *token = new_password;
+                true
+            }
+            ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => false,
+        }
+    }
+
+    /// Whether this connection's engine supports proactive in-band password changes.
+    pub fn supports_password_change(&self) -> bool {
+        self.engine().supports_password_change()
+            && self.effective_auth_type() == AuthType::UserAndPassword
+    }
+
+    /// Exact reset command/SQL hint shown when a server rejects an expired password
+    /// before an in-band password change can be negotiated.
+    pub fn expired_password_reset_hint(&self) -> Option<String> {
+        match &self.target {
+            ConnectionTarget::MySql {
+                host, port, user, ..
+            } => {
+                let u = if user.is_empty() {
+                    "root"
+                } else {
+                    user.as_str()
+                };
+                Some(format!(
+                    "mysql --connect-expired-password -h {host} -P {port} -u {u} -p -e \"ALTER USER USER() IDENTIFIED BY '<new_password>';\""
+                ))
+            }
+            ConnectionTarget::MsSql { user, .. } => {
+                let u = if user.is_empty() { "sa" } else { user.as_str() };
+                let escaped_user = u.replace(']', "]]");
+                Some(format!(
+                    "ALTER LOGIN [{escaped_user}] WITH PASSWORD = '<new_password>' OLD_PASSWORD = '<current_password>';"
+                ))
+            }
+            ConnectionTarget::Postgres { user, .. } => {
+                let u = if user.is_empty() {
+                    "CURRENT_USER"
+                } else {
+                    user.as_str()
+                };
+                Some(format!(
+                    "ALTER USER \"{}\" WITH PASSWORD '<new_password>' VALID UNTIL 'infinity';",
+                    u.replace('"', "\"\"")
+                ))
+            }
+            ConnectionTarget::Oracle { user, .. } => {
+                let u = if user.is_empty() {
+                    "USER"
+                } else {
+                    user.as_str()
+                };
+                Some(format!(
+                    "ALTER USER \"{}\" IDENTIFIED BY \"<new_password>\" REPLACE \"<current_password>\";",
+                    u.replace('"', "\"\"")
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -3173,5 +3298,76 @@ LEGACY_SID = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=old.internal)(PORT=1521))
         assert!(resolved.contains("(HOST=erp.internal)"));
         assert!(resolve_tns_alias("MISSING", Some(&tns_dir)).is_err());
         let _ = std::fs::remove_dir_all(&tns_dir);
+    }
+
+    #[test]
+    fn credential_helpers_password_change_support_and_reset_hints() {
+        let mut pg = ConnectionConfig::postgres("PG", "db.local", 5432, "app", "alice", "old_pw");
+        assert_eq!(pg.credential_username(), Some("alice"));
+        assert_eq!(pg.credential_password(), Some("old_pw"));
+        assert!(pg.supports_password_change());
+        assert!(pg.set_credential_password("new_pw"));
+        assert_eq!(pg.credential_password(), Some("new_pw"));
+        let pg_hint = pg.expired_password_reset_hint().unwrap();
+        assert!(pg_hint.contains("ALTER USER \"alice\""));
+        assert!(pg_hint.contains("VALID UNTIL 'infinity'"));
+
+        // Non-password auth modes disable proactive password change
+        pg.enterprise_auth.auth_type = AuthType::NoAuth;
+        assert!(!pg.supports_password_change());
+
+        // MySQL 1862 reset hint includes --connect-expired-password & ALTER USER
+        let mysql = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "MySQL".into(),
+            folder: None,
+            target: ConnectionTarget::MySql {
+                host: "mysql.internal".into(),
+                port: 3307,
+                database: "shop".into(),
+                user: "ops".into(),
+                password: "pw".into(),
+                ssl_mode: SslMode::Prefer,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Staging,
+        };
+        assert!(mysql.supports_password_change());
+        let mysql_hint = mysql.expired_password_reset_hint().unwrap();
+        assert!(mysql_hint.contains("mysql --connect-expired-password"));
+        assert!(mysql_hint.contains("-h mysql.internal -P 3307 -u ops"));
+        assert!(mysql_hint.contains("ALTER USER USER() IDENTIFIED BY"));
+
+        // MSSQL reset hint escapes brackets in login name
+        let mssql = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "MSSQL".into(),
+            folder: None,
+            target: ConnectionTarget::MsSql {
+                host: "sql.internal".into(),
+                port: 1433,
+                database: "master".into(),
+                user: "app]admin".into(),
+                password: "pw".into(),
+                ssl_mode: SslMode::Require,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Production,
+        };
+        assert!(mssql.supports_password_change());
+        let mssql_hint = mssql.expired_password_reset_hint().unwrap();
+        assert!(mssql_hint.contains("ALTER LOGIN [app]]admin]"));
+
+        // SQLite does not support credentials or password change
+        let mut sqlite = ConnectionConfig::demo_sqlite();
+        assert_eq!(sqlite.credential_username(), None);
+        assert_eq!(sqlite.credential_password(), None);
+        assert!(!sqlite.set_credential_password("x"));
+        assert!(!sqlite.supports_password_change());
+        assert!(sqlite.expired_password_reset_hint().is_none());
     }
 }

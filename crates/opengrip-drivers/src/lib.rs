@@ -239,6 +239,41 @@ pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver
     }
 }
 
+/// Connect to a database whose password has expired and atomically update the password in-band.
+///
+/// Supported on Oracle (`ORA-28001` via native `set_new_password`) and MySQL/MariaDB sandbox mode
+/// (`1820` via `ALTER USER USER() IDENTIFIED BY ...`). Returns an active driver authenticated with
+/// the new password.
+pub async fn connect_and_change_expired_password(
+    config: &ConnectionConfig,
+    new_password: &str,
+) -> Result<Arc<dyn DatabaseDriver>, DbError> {
+    match &config.target {
+        #[cfg(feature = "oracle")]
+        ConnectionTarget::Oracle { .. } => {
+            let driver = OracleDriver::connect_changing_password(config, new_password).await?;
+            Ok(Arc::new(driver))
+        }
+        #[cfg(not(feature = "oracle"))]
+        ConnectionTarget::Oracle { .. } => Err(DbError::InvalidConfig(
+            "Oracle driver feature is disabled in this build".to_string(),
+        )),
+        #[cfg(feature = "mysql")]
+        ConnectionTarget::MySql { .. } => {
+            let driver = MySqlDriver::connect_changing_password(config, new_password).await?;
+            Ok(Arc::new(driver))
+        }
+        #[cfg(not(feature = "mysql"))]
+        ConnectionTarget::MySql { .. } => Err(DbError::InvalidConfig(
+            "MySQL driver feature is disabled in this build".to_string(),
+        )),
+        _ => Err(DbError::QueryFailed(format!(
+            "In-band expired password change is not supported for {}",
+            config.engine().display_name()
+        ))),
+    }
+}
+
 /// Create the built-in seeded demo SQLite database.
 pub fn connect_demo() -> Result<Arc<dyn DatabaseDriver>, DbError> {
     Ok(Arc::new(SqliteDriver::demo()?))
@@ -485,6 +520,13 @@ mod tests {
         assert!(matches!(
             connect(&pg_iam).await,
             Err(DbError::ConnectionFailed(_))
+        ));
+
+        // connect_and_change_expired_password rejects engines without in-band expired password change
+        let sqlite_cfg = ConnectionConfig::demo_sqlite();
+        assert!(matches!(
+            connect_and_change_expired_password(&sqlite_cfg, "new_pw").await,
+            Err(DbError::QueryFailed(_))
         ));
     }
 }

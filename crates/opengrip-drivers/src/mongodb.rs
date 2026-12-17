@@ -38,7 +38,17 @@ fn query_error(err: mongodb::error::Error) -> DbError {
 }
 
 fn connect_error(err: mongodb::error::Error) -> DbError {
-    DbError::ConnectionFailed(err.to_string())
+    let msg = err.to_string();
+    let is_auth = matches!(*err.kind, mongodb::error::ErrorKind::Authentication { .. })
+        || matches!(
+            *err.kind,
+            mongodb::error::ErrorKind::Command(ref cmd) if cmd.code == 18 || cmd.code == 13
+        );
+    if is_auth {
+        DbError::AuthenticationFailed(msg)
+    } else {
+        DbError::ConnectionFailed(msg)
+    }
 }
 
 /// Percent-encodes a user name or password for use in a connection string.

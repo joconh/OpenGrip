@@ -317,6 +317,12 @@ impl RedisDriver {
         // Verify connectivity via PING
         let resp = drv.send_command(&["PING".to_string()]).await?;
         if let RespValue::Error(e) = resp {
+            let upper = e.to_ascii_uppercase();
+            if upper.starts_with("NOAUTH") || upper.starts_with("WRONGPASS") {
+                return Err(DbError::AuthenticationFailed(format!(
+                    "Redis PING failed: {e}"
+                )));
+            }
             return Err(DbError::ConnectionFailed(format!("Redis PING failed: {e}")));
         }
         Ok(drv)
@@ -375,7 +381,9 @@ impl RedisDriver {
                 .await
                 .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
             if let RespValue::Error(e) = read_resp_value(&mut reader).await? {
-                return Err(DbError::ConnectionFailed(format!("Redis AUTH failed: {e}")));
+                return Err(DbError::AuthenticationFailed(format!(
+                    "Redis AUTH failed: {e}"
+                )));
             }
         }
         let db = self.active_db();

@@ -118,6 +118,12 @@ impl LibSqlDriver {
             .map_err(|e| DbError::QueryFailed(e.to_string()))?
             .to_bytes();
         let body = String::from_utf8_lossy(&bytes).into_owned();
+        if status == hyper::StatusCode::UNAUTHORIZED {
+            return Err(DbError::AuthenticationFailed(format!(
+                "LibSQL HTTP {status}: {}",
+                body.trim()
+            )));
+        }
         if !status.is_success() {
             return Err(DbError::QueryFailed(format!(
                 "LibSQL HTTP {status}: {}",

@@ -165,6 +165,12 @@ impl ClickHouseDriver {
             .to_bytes();
         let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
+        if status == hyper::StatusCode::UNAUTHORIZED {
+            return Err(DbError::AuthenticationFailed(format!(
+                "ClickHouse ({status}): {}",
+                body.trim()
+            )));
+        }
         if !status.is_success() {
             return Err(DbError::QueryFailed(format!(
                 "ClickHouse ({status}): {}",

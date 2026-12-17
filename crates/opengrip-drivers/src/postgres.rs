@@ -136,6 +136,7 @@ async fn open_pg_client(
             .await
             {
                 Ok(client) => (client, Some(tls)),
+                Err(err @ DbError::AuthenticationFailed(_)) => return Err(err),
                 Err(tls_err) => {
                     tracing::info!(
                         "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
@@ -296,6 +297,30 @@ fn dispatch_pg_message(
     }
 }
 
+pub(crate) fn classify_pg_sqlstate_connect_error(
+    code: Option<&tokio_postgres::error::SqlState>,
+    formatted: String,
+    tls: bool,
+) -> DbError {
+    if matches!(
+        code,
+        Some(c)
+            if *c == tokio_postgres::error::SqlState::INVALID_PASSWORD
+                || *c == tokio_postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION
+    ) {
+        DbError::AuthenticationFailed(formatted)
+    } else if tls {
+        DbError::ConnectionFailed(format!("TLS connection failed: {formatted}"))
+    } else {
+        DbError::ConnectionFailed(formatted)
+    }
+}
+
+pub(crate) fn build_pg_alter_user_password_sql(new_password: &str) -> String {
+    let escaped = new_password.replace('\'', "''");
+    format!("ALTER USER CURRENT_USER WITH PASSWORD '{escaped}'")
+}
+
 async fn connect_plain(
     pg_cfg: &tokio_postgres::Config,
     notices: Arc<Mutex<Vec<String>>>,
@@ -304,7 +329,7 @@ async fn connect_plain(
     let (client, mut connection) = pg_cfg
         .connect(NoTls)
         .await
-        .map_err(|e| DbError::ConnectionFailed(format_pg_error(&e)))?;
+        .map_err(|e| classify_pg_sqlstate_connect_error(e.code(), format_pg_error(&e), false))?;
     tokio::spawn(async move {
         while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             match msg {
@@ -335,9 +360,10 @@ async fn connect_tls(
     notices: Arc<Mutex<Vec<String>>>,
     live_subscribers: LiveMessageSubscribers,
 ) -> Result<Client, DbError> {
-    let (client, mut connection) = pg_cfg.connect(tls).await.map_err(|e| {
-        DbError::ConnectionFailed(format!("TLS connection failed: {}", format_pg_error(&e)))
-    })?;
+    let (client, mut connection) = pg_cfg
+        .connect(tls)
+        .await
+        .map_err(|e| classify_pg_sqlstate_connect_error(e.code(), format_pg_error(&e), true))?;
     tokio::spawn(async move {
         while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             match msg {
@@ -593,6 +619,23 @@ impl DatabaseDriver for PostgresDriver {
             subs.push(tx);
         }
         Some(rx)
+    }
+
+    fn supports_password_change(&self) -> bool {
+        true
+    }
+
+    async fn change_password(
+        &self,
+        _old_password: &str,
+        new_password: &str,
+    ) -> Result<(), DbError> {
+        let client = self.active_client();
+        let sql = build_pg_alter_user_password_sql(new_password);
+        client
+            .batch_execute(&sql)
+            .await
+            .map_err(|e| DbError::QueryFailed(format_pg_error(&e)))
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
@@ -1812,5 +1855,31 @@ j843X0qCuJotOam8betpwQ==\n\
             .unwrap();
         let err_rows: Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> = Err(pg_err2);
         assert!(err_rows.or_warn("indexes").is_empty());
+
+        // Classify SQLSTATE auth errors vs TLS/plain connection errors
+        assert!(matches!(
+            classify_pg_sqlstate_connect_error(
+                Some(&tokio_postgres::error::SqlState::INVALID_PASSWORD),
+                "password authentication failed for user \"alice\"".into(),
+                true,
+            ),
+            DbError::AuthenticationFailed(_)
+        ));
+        assert!(matches!(
+            classify_pg_sqlstate_connect_error(
+                Some(&tokio_postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION),
+                "role \"alice\" is not permitted to log in".into(),
+                false,
+            ),
+            DbError::AuthenticationFailed(_)
+        ));
+        assert!(matches!(
+            classify_pg_sqlstate_connect_error(None, "connection refused".into(), true),
+            DbError::ConnectionFailed(ref m) if m.starts_with("TLS connection failed:")
+        ));
+        assert_eq!(
+            build_pg_alter_user_password_sql("s'ecret"),
+            "ALTER USER CURRENT_USER WITH PASSWORD 's''ecret'"
+        );
     }
 }

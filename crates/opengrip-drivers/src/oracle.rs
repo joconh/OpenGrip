@@ -60,6 +60,22 @@ fn oracle_connect_string_for(
     }
 }
 
+/// Classify an Oracle connection error into expired password, authentication failure, or generic error.
+pub(crate) fn classify_oracle_connect_error(msg: impl Into<String>) -> DbError {
+    let msg = msg.into();
+    let upper = msg.to_ascii_uppercase();
+    if upper.contains("ORA-28001") {
+        DbError::PasswordExpired {
+            message: msg,
+            can_change_in_band: true,
+        }
+    } else if upper.contains("ORA-01017") {
+        DbError::AuthenticationFailed(msg)
+    } else {
+        DbError::ConnectionFailed(msg)
+    }
+}
+
 pub struct OracleDriver {
     label: String,
     read_only: bool,
@@ -72,6 +88,22 @@ pub struct OracleDriver {
 
 impl OracleDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
+        Self::connect_inner(config, None).await
+    }
+
+    /// Connect to Oracle while atomically updating an expired password (`ORA-28001`)
+    /// using the native `oracledb` login password-change handshake.
+    pub async fn connect_changing_password(
+        config: &ConnectionConfig,
+        new_password: &str,
+    ) -> Result<Self, DbError> {
+        Self::connect_inner(config, Some(new_password.to_string())).await
+    }
+
+    async fn connect_inner(
+        config: &ConnectionConfig,
+        new_password: Option<String>,
+    ) -> Result<Self, DbError> {
         let (host, port, service, user, password, tls, connection_type, tns_admin) =
             match &config.target {
                 ConnectionTarget::Oracle {
@@ -128,15 +160,19 @@ impl OracleDriver {
         let pass_clone = password.clone();
 
         let conn = tokio::task::spawn_blocking(move || {
-            let base = if no_auth {
+            let mut base = if no_auth {
                 OracleConfig::default()
             } else {
                 OracleConfig::default().set_credentials(&user_clone, &pass_clone)
             };
+            if let Some(ref next_pw) = new_password {
+                base = base.set_new_password(next_pw);
+            }
             let cfg = base
                 .set_connect_string(&connect_str)
                 .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-            let c = oracledb::connect(cfg).map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            let c =
+                oracledb::connect(cfg).map_err(|e| classify_oracle_connect_error(e.to_string()))?;
             // Enable Oracle DBMS_OUTPUT buffer so PL/SQL `DBMS_OUTPUT.PUT_LINE(...)` logs are captured.
             let _ = c.execute("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[]);
             Ok::<_, DbError>(c)
@@ -172,6 +208,26 @@ impl DatabaseDriver for OracleDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn supports_password_change(&self) -> bool {
+        true
+    }
+
+    async fn change_password(&self, old_password: &str, new_password: &str) -> Result<(), DbError> {
+        let conn = Arc::clone(&self.conn);
+        let old_pw = old_password.to_string();
+        let new_pw = new_password.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::ConnectionFailed("Oracle mutex poisoned".to_string()))?;
+            guard
+                .change_password(&old_pw, &new_pw)
+                .map_err(|e| DbError::QueryFailed(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -1033,11 +1089,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn classify_oracle_connect_errors_and_new_password_config() {
+        assert!(matches!(
+            classify_oracle_connect_error("ORA-28001: the password has expired"),
+            DbError::PasswordExpired {
+                can_change_in_band: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_oracle_connect_error("ora-01017: invalid username/password; logon denied"),
+            DbError::AuthenticationFailed(_)
+        ));
+        assert!(matches!(
+            classify_oracle_connect_error("ORA-12541: TNS:no listener"),
+            DbError::ConnectionFailed(_)
+        ));
+
+        // Verify set_new_password builds cleanly with a connect string.
+        OracleConfig::default()
+            .set_credentials("app_user", "old_pw")
+            .set_new_password("new_pw")
+            .set_connect_string("localhost:1521/FREEPDB1")
+            .expect("set_new_password config must parse");
+    }
+
     #[tokio::test]
     async fn oracle_connect_rejects_wrong_target() {
         let wrong = ConnectionConfig::demo_sqlite();
         assert!(matches!(
             OracleDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            OracleDriver::connect_changing_password(&wrong, "new_pw").await,
             Err(DbError::InvalidConfig(_))
         ));
     }

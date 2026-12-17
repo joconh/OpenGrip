@@ -105,7 +105,7 @@ impl Endpoint {
                     config.host(host);
                     config.port(port);
                 }
-                Err(err) => return Err(DbError::ConnectionFailed(describe(&err))),
+                Err(err) => return Err(classify_mssql_connect_error(&err)),
             }
         }
         Err(DbError::ConnectionFailed(
@@ -124,6 +124,40 @@ fn describe(err: &tiberius::error::Error) -> String {
         ),
         other => other.to_string(),
     }
+}
+
+pub(crate) fn classify_mssql_server_code(code: u32, message: String) -> DbError {
+    match code {
+        // 18487: password expired; 18488: password must be changed before login
+        18487 | 18488 => DbError::PasswordExpired {
+            message,
+            can_change_in_band: false,
+        },
+        // 18456: Login failed for user
+        18456 => DbError::AuthenticationFailed(message),
+        _ => DbError::ConnectionFailed(message),
+    }
+}
+
+fn classify_mssql_connect_error(err: &tiberius::error::Error) -> DbError {
+    let msg = describe(err);
+    match err {
+        tiberius::error::Error::Server(token) => classify_mssql_server_code(token.code(), msg),
+        _ => DbError::ConnectionFailed(msg),
+    }
+}
+
+pub(crate) fn build_mssql_alter_login_password_sql(
+    user: &str,
+    old_password: &str,
+    new_password: &str,
+) -> String {
+    let escaped_user = user.replace(']', "]]");
+    let escaped_new = new_password.replace('\'', "''");
+    let escaped_old = old_password.replace('\'', "''");
+    format!(
+        "ALTER LOGIN [{escaped_user}] WITH PASSWORD = '{escaped_new}' OLD_PASSWORD = '{escaped_old}'"
+    )
 }
 
 fn query_error(err: tiberius::error::Error) -> DbError {
@@ -577,6 +611,18 @@ impl DatabaseDriver for MsSqlDriver {
             )
         }))
     }
+
+    fn supports_password_change(&self) -> bool {
+        true
+    }
+
+    async fn change_password(&self, old_password: &str, new_password: &str) -> Result<(), DbError> {
+        let sql =
+            build_mssql_alter_login_password_sql(&self.endpoint.user, old_password, new_password);
+        with_client!(self, |client| {
+            run_batch(client, &sql, 0).await.map(|_| ())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -614,6 +660,36 @@ mod tests {
             let cfg_empty_db = ep.config("");
             assert_eq!(cfg_empty_db.get_addr(), "127.0.0.1:1433");
         }
+    }
+
+    #[test]
+    fn mssql_error_classification_and_alter_login_sql() {
+        assert!(matches!(
+            classify_mssql_server_code(18487, "Login failed: password expired".into()),
+            DbError::PasswordExpired {
+                can_change_in_band: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_mssql_server_code(18488, "Login failed: password must change".into()),
+            DbError::PasswordExpired {
+                can_change_in_band: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_mssql_server_code(18456, "Login failed for user 'sa'".into()),
+            DbError::AuthenticationFailed(_)
+        ));
+        assert!(matches!(
+            classify_mssql_server_code(4060, "Cannot open database".into()),
+            DbError::ConnectionFailed(_)
+        ));
+        assert_eq!(
+            build_mssql_alter_login_password_sql("my]user", "o'ld", "n'ew"),
+            "ALTER LOGIN [my]]user] WITH PASSWORD = 'n''ew' OLD_PASSWORD = 'o''ld'"
+        );
     }
 
     #[tokio::test]

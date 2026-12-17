@@ -8,6 +8,15 @@ pub enum DbError {
     #[error("Connection failed: {0}")]
     ConnectionFailed(String),
 
+    #[error("Password expired: {message}")]
+    PasswordExpired {
+        message: String,
+        can_change_in_band: bool,
+    },
+
+    #[error("Authentication failed: {0}")]
+    AuthenticationFailed(String),
+
     #[error("Query error: {0}")]
     QueryFailed(String),
 
@@ -146,6 +155,23 @@ pub trait DatabaseDriver: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether this engine supports changing the active user's password while connected.
+    fn supports_password_change(&self) -> bool {
+        false
+    }
+
+    /// Change the connected user's password on the database server.
+    async fn change_password(
+        &self,
+        _old_password: &str,
+        _new_password: &str,
+    ) -> Result<(), DbError> {
+        Err(DbError::QueryFailed(format!(
+            "Changing passwords is not supported on {}",
+            self.engine().display_name()
+        )))
+    }
+
     fn cancel_handle(&self) -> Option<CancelHandle> {
         None
     }
@@ -245,6 +271,18 @@ mod tests {
             "Connection failed: refused"
         );
         assert_eq!(
+            DbError::PasswordExpired {
+                message: "ORA-28001: the password has expired".into(),
+                can_change_in_band: true,
+            }
+            .to_string(),
+            "Password expired: ORA-28001: the password has expired"
+        );
+        assert_eq!(
+            DbError::AuthenticationFailed("invalid credentials".into()).to_string(),
+            "Authentication failed: invalid credentials"
+        );
+        assert_eq!(
             DbError::QueryFailed("syntax error".into()).to_string(),
             "Query error: syntax error"
         );
@@ -296,5 +334,8 @@ mod tests {
 
         assert!(block_on(driver.load_locks()).unwrap().is_empty());
         assert!(block_on(driver.load_roles()).unwrap().is_empty());
+        assert!(!driver.supports_password_change());
+        let chg_err = block_on(driver.change_password("old", "new")).unwrap_err();
+        assert!(matches!(chg_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));
     }
 }
