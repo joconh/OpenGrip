@@ -41,13 +41,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use opengrip_core::{
-    CellEdit, CellSelectionStats, CellValue, ColumnInputKind, ConnectionConfig, ConnectionTarget,
-    CsvDelimiter, DataExtractorFormat, DatabaseDriver, EngineKind, EnvironmentTag, ExportOptions,
-    ForeignKeyInfo, LockInfo, ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo,
-    SqlAuditCategory, SqlAuditEntry, SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields,
-    TableInfo, TableKind, build_table_query, calendar_month_grid, classify_column_type,
-    csv_to_insert_statements, find_referencing_foreign_keys, find_table_in_schemas, limited_select,
-    qualified_table, quote_ident_for, sql_literal, validate_and_parse_cell_input,
+    AuthType, CellEdit, CellSelectionStats, CellValue, ColumnInputKind, ConnectionConfig,
+    ConnectionTarget, CsvDelimiter, DataExtractorFormat, DatabaseDriver, EngineKind,
+    EnvironmentTag, ExportOptions, ForeignKeyInfo, LockInfo, OracleConnectionType,
+    ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry,
+    SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind,
+    build_table_query, calendar_month_grid, classify_column_type, csv_to_insert_statements,
+    find_referencing_foreign_keys, find_table_in_schemas, limited_select, qualified_table,
+    quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
     AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, LiveTemplate, RowDiffKind, SafetyWarning,
@@ -794,6 +795,10 @@ pub struct OpenGripWorkspace {
     connect_env: EnvironmentTag,
     connect_ssl: SslMode,
     connect_ssl_root_cert_input: Entity<InputState>,
+    connect_auth_type: AuthType,
+    connect_url_only: bool,
+    connect_oracle_conn_type: OracleConnectionType,
+    connect_oracle_tns_admin_input: Entity<InputState>,
     connect_use_ssh: bool,
     connect_ssh_use_agent: bool,
     connect_use_aws_iam: bool,
@@ -1487,6 +1492,10 @@ impl OpenGripWorkspace {
             InputState::new(window, cx)
                 .placeholder("/path/to/global-bundle.pem (blank = OS trust store)")
         });
+        let connect_oracle_tns_admin_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Path to tnsnames.ora or TNS_ADMIN dir (optional)")
+        });
         let connect_ssh_host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("bastion.example.com:22"));
         let connect_ssh_user_input = cx.new(|cx| {
@@ -1806,6 +1815,10 @@ impl OpenGripWorkspace {
             connect_env: EnvironmentTag::Development,
             connect_ssl: SslMode::Prefer,
             connect_ssl_root_cert_input,
+            connect_auth_type: AuthType::UserAndPassword,
+            connect_url_only: false,
+            connect_oracle_conn_type: OracleConnectionType::ServiceName,
+            connect_oracle_tns_admin_input,
             connect_use_ssh: false,
             connect_ssh_use_agent: false,
             connect_use_aws_iam: false,

@@ -223,6 +223,7 @@ impl StructuredConnectionFields {
                 user,
                 password,
                 tls,
+                ..
             } => Self {
                 host: host.clone(),
                 port: port.to_string(),
@@ -511,6 +512,102 @@ impl EnvironmentTag {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OracleConnectionType {
+    #[default]
+    ServiceName,
+    Sid,
+    Tns,
+    UrlOnly,
+}
+
+impl OracleConnectionType {
+    pub const ALL: &'static [Self] = &[Self::ServiceName, Self::Sid, Self::Tns, Self::UrlOnly];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ServiceName => "Service Name",
+            Self::Sid => "SID",
+            Self::Tns => "TNS",
+            Self::UrlOnly => "URL Only",
+        }
+    }
+
+    pub fn service_field_label(&self) -> &'static str {
+        match self {
+            Self::ServiceName => "Service Name",
+            Self::Sid => "SID",
+            Self::Tns => "TNS Alias",
+            Self::UrlOnly => "Connect URL / Descriptor",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::ServiceName => Self::Sid,
+            Self::Sid => Self::Tns,
+            Self::Tns => Self::UrlOnly,
+            Self::UrlOnly => Self::ServiceName,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AuthType {
+    #[default]
+    UserAndPassword,
+    NoAuth,
+    PgPass,
+    AwsRdsIam,
+}
+
+impl AuthType {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::UserAndPassword => "User & Password",
+            Self::NoAuth => "No Auth",
+            Self::PgPass => "pgpass",
+            Self::AwsRdsIam => "AWS RDS IAM",
+        }
+    }
+
+    pub fn supported_for(engine: EngineKind) -> &'static [Self] {
+        match engine {
+            EngineKind::Postgres => &[
+                Self::UserAndPassword,
+                Self::PgPass,
+                Self::NoAuth,
+                Self::AwsRdsIam,
+            ],
+            EngineKind::MySql => &[Self::UserAndPassword, Self::NoAuth, Self::AwsRdsIam],
+            EngineKind::Oracle
+            | EngineKind::MsSql
+            | EngineKind::ClickHouse
+            | EngineKind::MongoDb
+            | EngineKind::Redis => &[Self::UserAndPassword, Self::NoAuth],
+            EngineKind::Sqlite
+            | EngineKind::DuckDb
+            | EngineKind::LibSql
+            | EngineKind::Snowflake
+            | EngineKind::BigQuery => &[Self::UserAndPassword],
+        }
+    }
+
+    pub fn next_for(self, engine: EngineKind) -> Self {
+        let supported = Self::supported_for(engine);
+        let idx = supported.iter().position(|&a| a == self).unwrap_or(0);
+        supported[(idx + 1) % supported.len()]
+    }
+
+    pub fn uses_username(&self) -> bool {
+        matches!(self, Self::UserAndPassword | Self::PgPass | Self::AwsRdsIam)
+    }
+
+    pub fn uses_password(&self) -> bool {
+        matches!(self, Self::UserAndPassword)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SslMode {
     Disable,
     #[default]
@@ -662,6 +759,10 @@ pub enum ConnectionTarget {
         /// Connect over TCPS (`oracles://`), one-way TLS against the system roots.
         #[serde(default)]
         tls: bool,
+        #[serde(default)]
+        connection_type: OracleConnectionType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tns_admin: Option<PathBuf>,
     },
     LibSql {
         url: String,
@@ -725,9 +826,13 @@ pub enum ConnectionTarget {
     },
 }
 
-/// Optional enterprise authentication & TLS settings (AWS IAM RDS tokens, mTLS client certs, ProxyJump).
+/// Optional enterprise authentication & TLS settings (auth mode, URL-only, AWS IAM RDS tokens, mTLS client certs, ProxyJump).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnterpriseAuthConfig {
+    #[serde(default)]
+    pub auth_type: AuthType,
+    #[serde(default)]
+    pub url_only: bool,
     #[serde(default)]
     pub aws_iam_region: Option<String>,
     #[serde(default)]
@@ -1113,15 +1218,40 @@ impl ConnectionConfig {
         })
     }
 
-    /// Parse an Oracle URI such as `oracle://user:pass@localhost:1521/FREEPDB1`.
+    /// Parse an Oracle URI such as `oracle://user:pass@localhost:1521/FREEPDB1`,
+    /// `oracles://user:pass@host:2484/ORCL`, or a raw Oracle connect descriptor `(DESCRIPTION=...)`.
     pub fn from_oracle_uri(name: impl Into<String>, uri: &str) -> Result<Self, String> {
         let trimmed = uri.trim();
+        if trimmed.starts_with('(') {
+            return Ok(Self {
+                id: Uuid::new_v4(),
+                name: name.into(),
+                folder: None,
+                target: ConnectionTarget::Oracle {
+                    host: String::new(),
+                    port: 1521,
+                    service: trimmed.to_string(),
+                    user: String::new(),
+                    password: String::new(),
+                    tls: false,
+                    connection_type: OracleConnectionType::UrlOnly,
+                    tns_admin: None,
+                },
+                ssh_tunnel: None,
+                enterprise_auth: EnterpriseAuthConfig {
+                    url_only: true,
+                    ..EnterpriseAuthConfig::default()
+                },
+                read_only: false,
+                environment: EnvironmentTag::Development,
+            });
+        }
         let (tls, rest) = match trimmed.strip_prefix("oracles://") {
             Some(rest) => (true, rest),
             None => (
                 false,
                 trimmed.strip_prefix("oracle://").ok_or_else(|| {
-                    "Oracle URI must start with oracle:// or oracles:// (e.g. oracle://user:pass@localhost:1521/FREEPDB1)"
+                    "Oracle URI must start with oracle://, oracles://, or an Oracle (DESCRIPTION=...) descriptor"
                         .to_string()
                 })?,
             ),
@@ -1140,6 +1270,8 @@ impl ConnectionConfig {
                 user: parts.user,
                 password: parts.password,
                 tls,
+                connection_type: OracleConnectionType::ServiceName,
+                tns_admin: None,
             },
             ssh_tunnel: None,
             enterprise_auth: EnterpriseAuthConfig::default(),
@@ -1338,6 +1470,21 @@ impl ConnectionConfig {
         })
     }
 
+    pub fn effective_auth_type(&self) -> AuthType {
+        if self.enterprise_auth.auth_type != AuthType::UserAndPassword {
+            return self.enterprise_auth.auth_type;
+        }
+        if self
+            .enterprise_auth
+            .aws_iam_region
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+        {
+            return AuthType::AwsRdsIam;
+        }
+        AuthType::UserAndPassword
+    }
+
     pub fn engine(&self) -> EngineKind {
         match self.target {
             ConnectionTarget::Sqlite { .. } => EngineKind::Sqlite,
@@ -1510,14 +1657,20 @@ impl ConnectionConfig {
                 user,
                 password,
                 tls,
-            } => {
-                let scheme = if *tls { "oracles" } else { "oracle" };
-                if password.is_empty() {
-                    format!("{scheme}://{user}@{host}:{port}/{service}")
-                } else {
-                    format!("{scheme}://{user}:{password}@{host}:{port}/{service}")
+                connection_type,
+                ..
+            } => match connection_type {
+                OracleConnectionType::UrlOnly => service.clone(),
+                OracleConnectionType::Tns => format!("oracle://{user}@tns/{service}"),
+                OracleConnectionType::ServiceName | OracleConnectionType::Sid => {
+                    let scheme = if *tls { "oracles" } else { "oracle" };
+                    if password.is_empty() {
+                        format!("{scheme}://{user}@{host}:{port}/{service}")
+                    } else {
+                        format!("{scheme}://{user}:{password}@{host}:{port}/{service}")
+                    }
                 }
-            }
+            },
             ConnectionTarget::LibSql { url, auth_token } => {
                 if auth_token.is_empty() {
                     url.clone()
@@ -1654,11 +1807,20 @@ impl ConnectionConfig {
                 service,
                 user,
                 tls,
+                connection_type,
                 ..
-            } => {
-                let scheme = if *tls { "oracles" } else { "oracle" };
-                format!("{scheme}://{user}@{host}:{port}/{service}")
-            }
+            } => match connection_type {
+                OracleConnectionType::ServiceName => {
+                    let scheme = if *tls { "oracles" } else { "oracle" };
+                    format!("{scheme}://{user}@{host}:{port}/{service}")
+                }
+                OracleConnectionType::Sid => {
+                    let scheme = if *tls { "oracles" } else { "oracle" };
+                    format!("{scheme}://{user}@{host}:{port}:{service} (SID)")
+                }
+                OracleConnectionType::Tns => format!("oracle://{user}@tns/{service}"),
+                OracleConnectionType::UrlOnly => format!("oracle (URL): {service}"),
+            },
             ConnectionTarget::LibSql { url, .. } => url.clone(),
             ConnectionTarget::MsSql {
                 host,
@@ -1839,6 +2001,267 @@ fn parse_sql_uri_parts(
 
 fn whoami_default() -> String {
     std::env::var("USER").unwrap_or_else(|_| "postgres".to_string())
+}
+
+fn expand_home_path(path: &std::path::Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if raw == "~" {
+        if let Some(h) = home {
+            return PathBuf::from(h);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(h) = home
+    {
+        return PathBuf::from(h).join(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Default `.pgpass` file location (`$PGPASSFILE`, `~/.pgpass`, or `%APPDATA%\postgresql\pgpass.conf`).
+pub fn default_pgpass_path() -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("PGPASSFILE").filter(|v| !v.is_empty()) {
+        return Some(expand_home_path(std::path::Path::new(&env_path)));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("postgresql")
+                    .join("pgpass.conf"),
+            );
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".pgpass"))
+}
+
+fn split_pgpass_fields(line: &str) -> Option<[String; 5]> {
+    let mut fields: Vec<String> = Vec::with_capacity(5);
+    let mut cur = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            } else {
+                cur.push('\\');
+            }
+        } else if ch == ':' && fields.len() < 4 {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    if fields.len() == 5 {
+        Some([
+            fields.remove(0),
+            fields.remove(0),
+            fields.remove(0),
+            fields.remove(0),
+            fields.remove(0),
+        ])
+    } else {
+        None
+    }
+}
+
+/// Match a PostgreSQL `.pgpass` file's contents against `(host, port, database, user)`.
+pub fn parse_pgpass_password(
+    content: &str,
+    host: &str,
+    port: u16,
+    database: &str,
+    user: &str,
+) -> Option<String> {
+    let port_str = port.to_string();
+    let effective_db = if database.is_empty() {
+        "postgres"
+    } else {
+        database
+    };
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some([f_host, f_port, f_db, f_user, f_pass]) = split_pgpass_fields(line) else {
+            continue;
+        };
+        let host_ok = f_host == "*" || f_host == host;
+        let port_ok = f_port == "*" || f_port == port_str;
+        let db_ok = f_db == "*" || f_db == effective_db || f_db == database;
+        let user_ok = f_user == "*" || f_user == user;
+        if host_ok && port_ok && db_ok && user_ok {
+            return Some(f_pass);
+        }
+    }
+    None
+}
+
+/// Resolve a PostgreSQL password from `~/.pgpass` (or `$PGPASSFILE` / `path_override`).
+pub fn resolve_pgpass_password(
+    host: &str,
+    port: u16,
+    database: &str,
+    user: &str,
+    path_override: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let path = path_override
+        .map(expand_home_path)
+        .or_else(default_pgpass_path)
+        .ok_or_else(|| "Could not locate ~/.pgpass (HOME and PGPASSFILE are unset)".to_string())?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read pgpass file '{}': {e}", path.display()))?;
+    parse_pgpass_password(&content, host, port, database, user).ok_or_else(|| {
+        format!(
+            "No matching entry in '{}' for {}:{}:{}:{}",
+            path.display(),
+            host,
+            port,
+            if database.is_empty() {
+                "postgres"
+            } else {
+                database
+            },
+            user
+        )
+    })
+}
+
+/// Parse Oracle `tnsnames.ora` content into `(alias, connect_descriptor)` pairs.
+pub fn parse_tnsnames_ora(content: &str) -> Vec<(String, String)> {
+    // Strip `#` comments line-by-line while keeping spacing clean.
+    let mut cleaned = String::with_capacity(content.len());
+    for line in content.lines() {
+        let uncommented = line.split('#').next().unwrap_or("");
+        cleaned.push_str(uncommented);
+        cleaned.push('\n');
+    }
+
+    let mut entries = Vec::new();
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b'(' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let aliases_raw = cleaned[name_start..i].trim();
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            continue;
+        }
+        let desc_start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let descriptor: String = cleaned[desc_start..i]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("");
+        if descriptor.starts_with('(') && descriptor.ends_with(')') {
+            for alias in aliases_raw.split(',') {
+                let a = alias.trim();
+                if !a.is_empty() {
+                    entries.push((a.to_string(), descriptor.clone()));
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Resolve an Oracle TNS alias from an explicit `tns_admin` file/directory or standard `$TNS_ADMIN` paths.
+pub fn resolve_tns_alias(
+    alias: &str,
+    tns_admin: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let alias_trimmed = alias.trim();
+    if alias_trimmed.is_empty() {
+        return Err("TNS alias cannot be empty".to_string());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = tns_admin.filter(|p| !p.as_os_str().is_empty()) {
+        let expanded = expand_home_path(p);
+        if expanded.is_dir() {
+            candidates.push(expanded.join("tnsnames.ora"));
+        } else {
+            candidates.push(expanded);
+        }
+    } else {
+        if let Some(env_dir) = std::env::var_os("TNS_ADMIN").filter(|v| !v.is_empty()) {
+            let p = expand_home_path(std::path::Path::new(&env_dir));
+            candidates.push(if p.is_dir() {
+                p.join("tnsnames.ora")
+            } else {
+                p
+            });
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let h = PathBuf::from(home);
+            candidates.push(h.join("network").join("admin").join("tnsnames.ora"));
+            candidates.push(h.join(".tnsnames.ora"));
+        }
+        candidates.push(PathBuf::from("/etc/tnsnames.ora"));
+    }
+
+    let mut checked = Vec::new();
+    for path in candidates {
+        checked.push(path.display().to_string());
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some((_, desc)) = parse_tnsnames_ora(&content)
+            .into_iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(alias_trimmed))
+        {
+            return Ok(desc);
+        }
+        return Err(format!(
+            "TNS alias '{alias_trimmed}' not found in '{}'",
+            path.display()
+        ));
+    }
+
+    Err(format!(
+        "Could not locate tnsnames.ora for TNS alias '{alias_trimmed}' (checked: {})",
+        checked.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -2626,5 +3049,129 @@ Host *.internal
         });
         assert_eq!(with_ssh.ssh_secret(), None);
         assert_eq!(with_ssh.redacted_for_storage().ssh_secret(), None);
+    }
+
+    #[test]
+    fn oracle_connection_types_auth_types_pgpass_and_tnsnames_work() {
+        // OracleConnectionType cycle & labels
+        assert_eq!(
+            OracleConnectionType::ServiceName.next(),
+            OracleConnectionType::Sid
+        );
+        assert_eq!(OracleConnectionType::Sid.next(), OracleConnectionType::Tns);
+        assert_eq!(
+            OracleConnectionType::Tns.next(),
+            OracleConnectionType::UrlOnly
+        );
+        assert_eq!(
+            OracleConnectionType::UrlOnly.next(),
+            OracleConnectionType::ServiceName
+        );
+        assert_eq!(OracleConnectionType::Sid.service_field_label(), "SID");
+        assert_eq!(OracleConnectionType::Tns.service_field_label(), "TNS Alias");
+
+        // Raw Oracle (DESCRIPTION=...) descriptor parses as UrlOnly
+        let desc = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.local)(PORT=1521))(CONNECT_DATA=(SID=ORCL)))";
+        let ora_url = ConnectionConfig::from_oracle_uri("OraRaw", desc).unwrap();
+        assert!(matches!(
+            ora_url.target,
+            ConnectionTarget::Oracle {
+                connection_type: OracleConnectionType::UrlOnly,
+                ref service,
+                ..
+            } if service == desc
+        ));
+        assert_eq!(ora_url.connection_string(), desc);
+        assert!(ora_url.subtitle().contains("oracle (URL):"));
+
+        // AuthType cycle per engine & effective_auth_type backwards compatibility
+        assert_eq!(
+            AuthType::UserAndPassword.next_for(EngineKind::Postgres),
+            AuthType::PgPass
+        );
+        assert_eq!(
+            AuthType::PgPass.next_for(EngineKind::Postgres),
+            AuthType::NoAuth
+        );
+        assert_eq!(
+            AuthType::NoAuth.next_for(EngineKind::Postgres),
+            AuthType::AwsRdsIam
+        );
+        assert_eq!(
+            AuthType::AwsRdsIam.next_for(EngineKind::Postgres),
+            AuthType::UserAndPassword
+        );
+        assert_eq!(
+            AuthType::UserAndPassword.next_for(EngineKind::Oracle),
+            AuthType::NoAuth
+        );
+        assert!(!AuthType::NoAuth.uses_username());
+        assert!(!AuthType::PgPass.uses_password());
+        assert!(AuthType::PgPass.uses_username());
+
+        let mut legacy_iam = ConnectionConfig::postgres("RDS", "db.rds", 5432, "app", "iam", "");
+        legacy_iam.enterprise_auth.aws_iam_region = Some("us-east-1".into());
+        assert_eq!(legacy_iam.effective_auth_type(), AuthType::AwsRdsIam);
+
+        // .pgpass parsing (wildcards, comments, escaped colons & backslashes)
+        let pgpass = "\
+# comment line
+db.example.com:5432:appdb:alice:sec\\:ret\\\\pw
+*:5432:*:readonly:ro_pass
+localhost:*:postgres:*:local_pw
+";
+        assert_eq!(
+            parse_pgpass_password(pgpass, "db.example.com", 5432, "appdb", "alice").as_deref(),
+            Some("sec:ret\\pw")
+        );
+        assert_eq!(
+            parse_pgpass_password(pgpass, "any.host", 5432, "other", "readonly").as_deref(),
+            Some("ro_pass")
+        );
+        assert_eq!(
+            parse_pgpass_password(pgpass, "localhost", 5439, "", "someone").as_deref(),
+            Some("local_pw")
+        );
+        assert_eq!(
+            parse_pgpass_password(pgpass, "unknown", 5433, "db", "bob"),
+            None
+        );
+
+        let pgpass_path = std::env::temp_dir().join(format!("opengrip-pgpass-{}", Uuid::new_v4()));
+        std::fs::write(&pgpass_path, pgpass).unwrap();
+        assert_eq!(
+            resolve_pgpass_password("db.example.com", 5432, "appdb", "alice", Some(&pgpass_path))
+                .unwrap(),
+            "sec:ret\\pw"
+        );
+        assert!(resolve_pgpass_password("miss", 5432, "db", "u", Some(&pgpass_path)).is_err());
+        let _ = std::fs::remove_file(&pgpass_path);
+
+        // tnsnames.ora parsing (multi-line, comments, comma-separated aliases)
+        let tns = "\
+# Oracle TNS config
+PROD_ERP, PROD_ALIAS =
+  (DESCRIPTION =
+    (ADDRESS = (PROTOCOL = TCP)(HOST = erp.internal)(PORT = 1521))
+    (CONNECT_DATA =
+      (SERVICE_NAME = ERPDB)
+    )
+  )
+
+LEGACY_SID = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=old.internal)(PORT=1521))(CONNECT_DATA=(SID=ORCL)))
+";
+        let parsed = parse_tnsnames_ora(tns);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0, "PROD_ERP");
+        assert_eq!(parsed[1].0, "PROD_ALIAS");
+        assert!(parsed[0].1.contains("(SERVICE_NAME=ERPDB)"));
+
+        let tns_dir = std::env::temp_dir().join(format!("opengrip-tns-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tns_dir).unwrap();
+        std::fs::write(tns_dir.join("tnsnames.ora"), tns).unwrap();
+        let resolved = resolve_tns_alias("prod_alias", Some(&tns_dir)).unwrap();
+        assert!(resolved.contains("(HOST=erp.internal)"));
+        assert!(resolve_tns_alias("MISSING", Some(&tns_dir)).is_err());
+        let _ = std::fs::remove_dir_all(&tns_dir);
     }
 }

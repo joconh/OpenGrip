@@ -77,40 +77,79 @@ pub fn emit_live_message(subs: &LiveMessageSubscribers, msg: impl Into<String>) 
 /// Connect to SQLite, PostgreSQL, MySQL, DuckDB, or ClickHouse using a unified `ConnectionConfig`.
 pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver>, DbError> {
     let mut effective_cfg = config.clone();
-    // If AWS RDS IAM Auth is enabled, generate a fresh 15-minute SigV4 token automatically.
-    if let Some(region) = effective_cfg
-        .enterprise_auth
-        .aws_iam_region
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .map(str::to_string)
-    {
-        match &mut effective_cfg.target {
-            ConnectionTarget::Postgres {
-                host,
-                port,
-                user,
-                password,
-                ..
+    match effective_cfg.effective_auth_type() {
+        opengrip_core::AuthType::NoAuth => match &mut effective_cfg.target {
+            ConnectionTarget::Postgres { password, .. }
+            | ConnectionTarget::MySql { password, .. }
+            | ConnectionTarget::Oracle { password, .. }
+            | ConnectionTarget::MsSql { password, .. }
+            | ConnectionTarget::ClickHouse { password, .. }
+            | ConnectionTarget::MongoDb { password, .. } => {
+                password.clear();
             }
-            | ConnectionTarget::MySql {
-                host,
-                port,
-                user,
-                password,
-                ..
+            ConnectionTarget::Redis {
+                username, password, ..
             } => {
-                if password.trim().is_empty() {
-                    let token = generate_rds_iam_auth_token_now(
-                        host, *port, &region, user, None, None, None,
-                    )
-                    .map_err(DbError::ConnectionFailed)?;
-                    *password = token;
-                }
+                username.clear();
+                password.clear();
             }
             _ => {}
+        },
+        opengrip_core::AuthType::PgPass => {
+            if let ConnectionTarget::Postgres {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ..
+            } = &mut effective_cfg.target
+                && password.is_empty()
+            {
+                let resolved =
+                    opengrip_core::resolve_pgpass_password(host, *port, database, user, None)
+                        .map_err(DbError::ConnectionFailed)?;
+                *password = resolved;
+            }
         }
+        opengrip_core::AuthType::AwsRdsIam => {
+            // If AWS RDS IAM Auth is enabled, generate a fresh 15-minute SigV4 token automatically.
+            if let Some(region) = effective_cfg
+                .enterprise_auth
+                .aws_iam_region
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+            {
+                match &mut effective_cfg.target {
+                    ConnectionTarget::Postgres {
+                        host,
+                        port,
+                        user,
+                        password,
+                        ..
+                    }
+                    | ConnectionTarget::MySql {
+                        host,
+                        port,
+                        user,
+                        password,
+                        ..
+                    } => {
+                        if password.trim().is_empty() {
+                            let token = generate_rds_iam_auth_token_now(
+                                host, *port, &region, user, None, None, None,
+                            )
+                            .map_err(DbError::ConnectionFailed)?;
+                            *password = token;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        opengrip_core::AuthType::UserAndPassword => {}
     }
     let config = &effective_cfg;
     match &config.target {
@@ -423,6 +462,8 @@ mod tests {
                     user: "sys".into(),
                     password: String::new(),
                     tls: false,
+                    connection_type: opengrip_core::OracleConnectionType::ServiceName,
+                    tns_admin: None,
                 },
                 ssh_tunnel: None,
                 enterprise_auth: EnterpriseAuthConfig::default(),

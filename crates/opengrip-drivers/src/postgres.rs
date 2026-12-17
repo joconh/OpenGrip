@@ -88,8 +88,10 @@ async fn open_pg_client(
     pg_cfg
         .host(&params.connect_host)
         .port(params.connect_port)
-        .user(&params.user)
         .application_name("OpenGrip");
+    if !params.user.is_empty() {
+        pg_cfg.user(&params.user);
+    }
     if !database.is_empty() {
         pg_cfg.dbname(database);
     }
