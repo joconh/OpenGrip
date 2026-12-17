@@ -700,6 +700,7 @@ impl OpenGripWorkspace {
             return;
         }
         let cfg = entry.config.clone();
+        let cfg_for_prompt = cfg.clone();
         let name = cfg.name.clone();
         let engine_name = cfg.engine().display_name();
         self.is_connecting = true;
@@ -803,7 +804,17 @@ impl OpenGripWorkspace {
                         );
                         ws.active_tab_mut().last_error =
                             Some(format!("Failed to connect to {name}: {err}"));
-                        ws.status_notice = Some(format!("Connection failed ({name})"));
+                        if ws.maybe_handle_password_error(
+                            &err,
+                            cfg_for_prompt,
+                            PasswordRetryAction::ConnectAndRefresh { conn_id: target_id },
+                            None,
+                            cx,
+                        ) {
+                            ws.status_notice = Some(format!("Password update required ({name})"));
+                        } else {
+                            ws.status_notice = Some(format!("Connection failed ({name})"));
+                        }
                     }
                 }
                 cx.notify();
@@ -990,6 +1001,7 @@ impl OpenGripWorkspace {
             return;
         }
         let cfg = entry.config.clone();
+        let cfg_for_prompt = cfg.clone();
         let name = cfg.name.clone();
         let engine_name = cfg.engine().display_name();
         let desired_db = if self.active_connection_id == id {
@@ -1129,9 +1141,19 @@ impl OpenGripWorkspace {
                         let err_msg = format!("Connection failed: {err}");
                         ws.active_tab_mut().last_error =
                             Some(format!("Failed to connect to {name}: {err}"));
-                        ws.status_notice = Some(format!("Connection failed ({name})"));
-                        ws.open_edit_connection_modal(id, window, cx);
-                        ws.connect_error = Some(err_msg);
+                        if ws.maybe_handle_password_error(
+                            &err,
+                            cfg_for_prompt,
+                            PasswordRetryAction::ConnectSaved { conn_id: id },
+                            Some(window),
+                            cx,
+                        ) {
+                            ws.status_notice = Some(format!("Password update required ({name})"));
+                        } else {
+                            ws.status_notice = Some(format!("Connection failed ({name})"));
+                            ws.open_edit_connection_modal(id, window, cx);
+                            ws.connect_error = Some(err_msg);
+                        }
                     }
                 }
                 cx.notify();
@@ -2133,7 +2155,11 @@ impl OpenGripWorkspace {
         build_connection_config_from_values(values)
     }
 
-    pub(super) fn test_connection_from_form(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn test_connection_from_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_testing_connection {
             return;
         }
@@ -2153,6 +2179,7 @@ impl OpenGripWorkspace {
         let conn_name = cfg.name.clone();
         let engine_name = cfg.engine().display_name();
         let subtitle = cfg.subtitle();
+        let cfg_for_prompt = cfg.clone();
         let (rx, abort) = runtime::spawn_db_abortable(async move {
             let started = std::time::Instant::now();
             let driver = opengrip_drivers::connect(&cfg).await?;
@@ -2162,7 +2189,7 @@ impl OpenGripWorkspace {
         let test_gen = self.start_test_conn_op(abort, cx);
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = rx.await else {
                 let _ = this.update(cx, |ws, cx| {
                     let _ = ws.finish_test_conn_op(test_gen);
@@ -2170,7 +2197,7 @@ impl OpenGripWorkspace {
                 });
                 return;
             };
-            let _ = this.update(cx, |ws, cx| {
+            let _ = this.update_in(cx, |ws, window, cx| {
                 let Some(elapsed_ms) = ws.finish_test_conn_op(test_gen) else {
                     return;
                 };
@@ -2196,6 +2223,13 @@ impl OpenGripWorkspace {
                             Some(err.to_string()),
                         );
                         ws.connect_test_result = Some(Err(format!("Test failed: {err}")));
+                        ws.maybe_handle_password_error(
+                            &err,
+                            cfg_for_prompt,
+                            PasswordRetryAction::TestConnectModal,
+                            Some(window),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -2315,7 +2349,18 @@ impl OpenGripWorkspace {
                             Some(err.to_string()),
                         );
                         ws.connect_error = Some(err.to_string());
-                        ws.status_notice = Some("Connection failed".to_string());
+                        if ws.maybe_handle_password_error(
+                            &err,
+                            cfg,
+                            PasswordRetryAction::SubmitConnectModal { persist },
+                            Some(window),
+                            cx,
+                        ) {
+                            ws.status_notice =
+                                Some(format!("Password update required ({conn_name})"));
+                        } else {
+                            ws.status_notice = Some("Connection failed".to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -3519,8 +3564,8 @@ impl OpenGripWorkspace {
                                 } else {
                                     "Test Connection".to_string()
                                 })
-                                .on_click(cx.listener(|ws, _, _, cx| {
-                                    ws.test_connection_from_form(cx);
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.test_connection_from_form(window, cx);
                                 })),
                         )
                         .when(self.is_testing_connection, |row| {
@@ -4449,6 +4494,1113 @@ impl OpenGripWorkspace {
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.confirm_delete_connection = None;
                                 ws.delete_saved_connection(conn_id, window, cx);
+                            })),
+                    ),
+            );
+
+        card.into_any_element()
+    }
+
+    pub(super) fn clear_password_prompt_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.password_prompt_old_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value("", window, cx);
+        });
+        self.password_prompt_new_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value("", window, cx);
+        });
+        self.password_prompt_confirm_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value("", window, cx);
+        });
+    }
+
+    pub(super) fn apply_pending_password_prompt_init(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(initial_old) = self
+            .password_prompt
+            .as_mut()
+            .and_then(|p| p.pending_input_init.take())
+        else {
+            return;
+        };
+        self.password_prompt_old_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value(initial_old, window, cx);
+        });
+        self.password_prompt_new_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value("", window, cx);
+        });
+        self.password_prompt_confirm_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value("", window, cx);
+        });
+    }
+
+    pub(super) fn open_password_prompt(
+        &mut self,
+        mode: PasswordPromptMode,
+        action: PasswordRetryAction,
+        config: ConnectionConfig,
+        server_message: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_old = if mode.uses_change_password_fields() {
+            config.credential_password().unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        let save_default = match &action {
+            PasswordRetryAction::SubmitConnectModal { persist } => *persist,
+            PasswordRetryAction::TestConnectModal => self.connect_save,
+            _ => true,
+        };
+        let pending_input_init = if let Some(w) = window {
+            self.password_prompt_old_input.update(cx, |inp, cx| {
+                inp.set_masked(true, w, cx);
+                inp.set_value(initial_old.clone(), w, cx);
+            });
+            self.password_prompt_new_input.update(cx, |inp, cx| {
+                inp.set_masked(true, w, cx);
+                inp.set_value("", w, cx);
+            });
+            self.password_prompt_confirm_input.update(cx, |inp, cx| {
+                inp.set_masked(true, w, cx);
+                inp.set_value("", w, cx);
+            });
+            None
+        } else {
+            Some(initial_old)
+        };
+        self.password_prompt = Some(PasswordPromptState {
+            mode,
+            action,
+            config,
+            server_message,
+            save_in_keychain: save_default,
+            submitting: false,
+            error: None,
+            pending_input_init,
+        });
+        cx.notify();
+    }
+
+    /// Inspect a connection error and open the DataGrip-style password prompt if it is
+    /// an expired server password or an out-of-date/invalid credential. Returns `true` if handled.
+    pub(super) fn maybe_handle_password_error(
+        &mut self,
+        err: &DbError,
+        config: ConnectionConfig,
+        action: PasswordRetryAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match err {
+            DbError::PasswordExpired {
+                message,
+                can_change_in_band,
+            } => {
+                let reset_hint = (!can_change_in_band)
+                    .then(|| config.expired_password_reset_hint())
+                    .flatten();
+                self.open_password_prompt(
+                    PasswordPromptMode::Expired {
+                        can_change_in_band: *can_change_in_band,
+                        reset_hint,
+                    },
+                    action,
+                    config,
+                    message.clone(),
+                    window,
+                    cx,
+                );
+                true
+            }
+            DbError::AuthenticationFailed(message) => {
+                if config.credential_password().is_none() {
+                    return false;
+                }
+                self.open_password_prompt(
+                    PasswordPromptMode::OutOfDate,
+                    action,
+                    config,
+                    message.clone(),
+                    window,
+                    cx,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn open_change_active_password_prompt(
+        &mut self,
+        conn_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_connection_hydrated(conn_id);
+        let Some(entry) = self.connection_by_id(conn_id).cloned() else {
+            return;
+        };
+        if entry.is_demo || entry.driver.is_none() || !entry.config.supports_password_change() {
+            return;
+        }
+        self.open_password_prompt(
+            PasswordPromptMode::ChangeActive,
+            PasswordRetryAction::ChangeActiveConnection { conn_id },
+            entry.config,
+            String::new(),
+            Some(window),
+            cx,
+        );
+    }
+
+    fn sync_connect_modal_password_field(
+        &mut self,
+        new_password: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_connect_modal {
+            self.connect_password_input.update(cx, |inp, cx| {
+                inp.set_value(new_password.to_string(), window, cx);
+            });
+            self.sync_url_from_structured_fields(window, cx);
+        }
+    }
+
+    pub(super) fn submit_password_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.password_prompt.clone() else {
+            return;
+        };
+        if state.submitting {
+            return;
+        }
+        let old_pw = self.password_prompt_old_input.read(cx).value().to_string();
+        let new_pw = self.password_prompt_new_input.read(cx).value().to_string();
+        let confirm_pw = self
+            .password_prompt_confirm_input
+            .read(cx)
+            .value()
+            .to_string();
+
+        match validate_password_prompt_inputs(&state.mode, &old_pw, &new_pw, &confirm_pw) {
+            PasswordPromptValidation::Ok => {}
+            PasswordPromptValidation::EmptyPassword => {
+                if let Some(p) = self.password_prompt.as_mut() {
+                    p.error = Some("Password cannot be empty.".to_string());
+                }
+                cx.notify();
+                return;
+            }
+            PasswordPromptValidation::EmptyNewPassword => {
+                if let Some(p) = self.password_prompt.as_mut() {
+                    p.error = Some("New password cannot be empty.".to_string());
+                }
+                cx.notify();
+                return;
+            }
+            PasswordPromptValidation::MismatchConfirmation => {
+                if let Some(p) = self.password_prompt.as_mut() {
+                    p.error = Some("New password and confirmation do not match.".to_string());
+                }
+                cx.notify();
+                return;
+            }
+            PasswordPromptValidation::SameAsOldPassword => {
+                if let Some(p) = self.password_prompt.as_mut() {
+                    p.error =
+                        Some("New password must differ from the current password.".to_string());
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        if let Some(p) = self.password_prompt.as_mut() {
+            p.submitting = true;
+            p.error = None;
+        }
+        cx.notify();
+
+        let conn_name = state.config.name.clone();
+        let engine_name = state.config.engine().display_name();
+        let save_in_keychain = state.save_in_keychain;
+
+        // Mode C: Proactive "Change Password..." on an already-connected database
+        if let PasswordRetryAction::ChangeActiveConnection { conn_id } = state.action.clone() {
+            let Some(active_driver) = self
+                .connection_by_id(conn_id)
+                .and_then(|e| e.driver.clone())
+            else {
+                if let Some(p) = self.password_prompt.as_mut() {
+                    p.submitting = false;
+                    p.error = Some("Connection is no longer active.".to_string());
+                }
+                cx.notify();
+                return;
+            };
+            let mut updated_cfg = state.config.clone();
+            updated_cfg.set_credential_password(new_pw.clone());
+            let reconnect_cfg = updated_cfg.clone();
+            let old_for_db = old_pw.clone();
+            let new_for_db = new_pw.clone();
+            let started = std::time::Instant::now();
+            let rx = runtime::spawn_db(async move {
+                active_driver
+                    .change_password(&old_for_db, &new_for_db)
+                    .await?;
+                // Re-establish a fresh pooled driver with the new password so future pool
+                // connections / switch_database calls never use the old password.
+                let fresh_driver = opengrip_drivers::connect(&reconnect_cfg).await.ok();
+                Ok::<_, DbError>(fresh_driver)
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(outcome) = rx.await else {
+                    let _ = this.update(cx, |ws, cx| {
+                        if let Some(p) = ws.password_prompt.as_mut() {
+                            p.submitting = false;
+                            p.error = Some("Password change task was cancelled.".to_string());
+                        }
+                        cx.notify();
+                    });
+                    return;
+                };
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    match outcome {
+                        Ok(fresh_driver) => {
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CHANGE PASSWORD {conn_name} ({engine_name})"),
+                                elapsed_ms,
+                                None,
+                                None,
+                            );
+                            if let Some(slot) =
+                                ws.connections.iter_mut().find(|c| c.config.id == conn_id)
+                            {
+                                slot.config.set_credential_password(new_pw.clone());
+                                if let Some(drv) = fresh_driver {
+                                    slot.driver = Some(drv);
+                                }
+                                if save_in_keychain && !slot.is_demo {
+                                    if let Err(err) = ws.store.save_connection(&slot.config) {
+                                        tracing::warn!(
+                                            "Failed to save updated password to keychain: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                            ws.close_native_dialog(
+                                NativeDialogKind::PasswordPrompt,
+                                Some(window),
+                                cx,
+                            );
+                            ws.status_notice = Some(if save_in_keychain {
+                                format!("Password changed for {conn_name} (saved in Keychain)")
+                            } else {
+                                format!("Password changed for {conn_name}")
+                            });
+                        }
+                        Err(err) => {
+                            ws.record_audit_log(
+                                SqlAuditCategory::Connection,
+                                format!("CHANGE PASSWORD {conn_name} ({engine_name})"),
+                                elapsed_ms,
+                                None,
+                                Some(err.to_string()),
+                            );
+                            if let Some(p) = ws.password_prompt.as_mut() {
+                                p.submitting = false;
+                                p.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Modes A & B: Change expired password in-band, OR reconnect with updated password
+        let is_in_band_expired = matches!(
+            state.mode,
+            PasswordPromptMode::Expired {
+                can_change_in_band: true,
+                ..
+            }
+        );
+        let mut connect_cfg = state.config.clone();
+        if is_in_band_expired {
+            if !old_pw.is_empty() {
+                connect_cfg.set_credential_password(old_pw.clone());
+            }
+        } else {
+            connect_cfg.set_credential_password(new_pw.clone());
+            if connect_cfg.enterprise_auth.auth_type == AuthType::NoAuth {
+                connect_cfg.enterprise_auth.auth_type = AuthType::UserAndPassword;
+            }
+        }
+
+        let desired_db = match &state.action {
+            PasswordRetryAction::ConnectSaved { conn_id } => {
+                if self.active_connection_id == *conn_id {
+                    self.active_database.clone()
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    self.connection_by_id(*conn_id)
+                        .and_then(|e| e.cached_active_database.clone())
+                })
+            }
+            _ => None,
+        };
+        let needs_refresh = matches!(state.action, PasswordRetryAction::ConnectAndRefresh { .. });
+        let new_pw_for_db = new_pw.clone();
+        let started = std::time::Instant::now();
+
+        let rx = runtime::spawn_db(async move {
+            let driver = if is_in_band_expired {
+                opengrip_drivers::connect_and_change_expired_password(&connect_cfg, &new_pw_for_db)
+                    .await?
+            } else {
+                opengrip_drivers::connect(&connect_cfg).await?
+            };
+            driver.test_connection().await?;
+            if let Some(ref db) = desired_db {
+                if driver.current_database().as_deref() != Some(db.as_str()) {
+                    let _ = driver.switch_database(db).await;
+                }
+            }
+            let refreshed = if needs_refresh {
+                let schemas = driver.load_schema().await?;
+                let databases = driver.list_databases().await.unwrap_or_default();
+                let current_db = driver.current_database();
+                Some((schemas, databases, current_db))
+            } else {
+                None
+            };
+            Ok::<_, DbError>((driver, refreshed))
+        });
+
+        let action = state.action.clone();
+        let base_cfg = state.config.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    if let Some(p) = ws.password_prompt.as_mut() {
+                        p.submitting = false;
+                        p.error = Some("Connection attempt was cancelled.".to_string());
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                match outcome {
+                    Ok((driver, refreshed)) => {
+                        let audit_verb = if is_in_band_expired {
+                            "CHANGE EXPIRED PASSWORD & CONNECT"
+                        } else {
+                            "UPDATE PASSWORD & CONNECT"
+                        };
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("{audit_verb} {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            None,
+                        );
+                        ws.complete_password_prompt_success(
+                            action,
+                            base_cfg,
+                            new_pw,
+                            save_in_keychain,
+                            is_in_band_expired,
+                            elapsed_ms,
+                            driver,
+                            refreshed,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        ws.record_audit_log(
+                            SqlAuditCategory::Connection,
+                            format!("PASSWORD PROMPT {conn_name} ({engine_name})"),
+                            elapsed_ms,
+                            None,
+                            Some(err.to_string()),
+                        );
+                        // Two-step DataGrip flow: if the user entered the right password for an
+                        // OutOfDate prompt and the server now reports PasswordExpired, transition
+                        // directly into the Expired password-change mode with the entered password
+                        // pre-filled as Current Password.
+                        if let DbError::PasswordExpired {
+                            message,
+                            can_change_in_band,
+                        } = &err
+                            && !is_in_band_expired
+                        {
+                            let mut next_cfg = base_cfg.clone();
+                            next_cfg.set_credential_password(new_pw.clone());
+                            let reset_hint = (!can_change_in_band)
+                                .then(|| next_cfg.expired_password_reset_hint())
+                                .flatten();
+                            ws.open_password_prompt(
+                                PasswordPromptMode::Expired {
+                                    can_change_in_band: *can_change_in_band,
+                                    reset_hint,
+                                },
+                                action,
+                                next_cfg,
+                                message.clone(),
+                                Some(window),
+                                cx,
+                            );
+                        } else if let Some(p) = ws.password_prompt.as_mut() {
+                            p.submitting = false;
+                            p.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_password_prompt_success(
+        &mut self,
+        action: PasswordRetryAction,
+        mut config: ConnectionConfig,
+        new_password: String,
+        save_in_keychain: bool,
+        changed_on_server: bool,
+        elapsed_ms: u64,
+        driver: Arc<dyn DatabaseDriver>,
+        refreshed: Option<(Vec<SchemaInfo>, Vec<String>, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        config.set_credential_password(new_password.clone());
+        if config.enterprise_auth.auth_type == AuthType::NoAuth {
+            config.enterprise_auth.auth_type = AuthType::UserAndPassword;
+        }
+        let name = config.name.clone();
+        let engine_name = config.engine().display_name();
+        let subtitle = config.subtitle();
+
+        self.close_native_dialog(NativeDialogKind::PasswordPrompt, Some(window), cx);
+
+        match action {
+            PasswordRetryAction::ConnectSaved { conn_id } => {
+                let driver_db = driver.current_database();
+                let engine = driver.engine();
+                let mut restored_cache: Option<(
+                    Vec<String>,
+                    Option<String>,
+                    Vec<SchemaInfo>,
+                    Option<String>,
+                )> = None;
+                if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
+                    slot.config.set_credential_password(new_password.clone());
+                    if slot.config.enterprise_auth.auth_type == AuthType::NoAuth {
+                        slot.config.enterprise_auth.auth_type = AuthType::UserAndPassword;
+                    }
+                    if save_in_keychain && !slot.is_demo {
+                        if let Err(err) = self.store.save_connection(&slot.config) {
+                            tracing::warn!("Failed to persist updated password: {err}");
+                        }
+                    }
+                    slot.driver = Some(driver);
+                    slot.in_transaction = false;
+                    slot.uncommitted_changes = 0;
+                    let candidate_key = driver_db
+                        .clone()
+                        .or_else(|| slot.cached_active_database.clone())
+                        .unwrap_or_default();
+                    if let Some(schemas) = slot
+                        .schema_cache(&self.store)
+                        .get(&candidate_key)
+                        .or_else(|| {
+                            slot.cached_active_database
+                                .as_deref()
+                                .and_then(|k| slot.schema_cache(&self.store).get(k))
+                        })
+                        .or_else(|| slot.schema_cache(&self.store).get(""))
+                        .cloned()
+                    {
+                        restored_cache = Some((
+                            slot.cached_databases.clone(),
+                            driver_db.or_else(|| slot.cached_active_database.clone()),
+                            schemas,
+                            slot.cached_active_schema.clone(),
+                        ));
+                    }
+                }
+                self.active_connection_id = conn_id;
+                self.persist_active_connection_id();
+                if let Ok(mut guard) = self.shared_engine.write() {
+                    *guard = engine;
+                }
+                self.ensure_active_tab_for_connection(conn_id, window, cx);
+                self.expanded_tables.clear();
+                self.selected_table = None;
+                self.active_tab_mut().last_error = None;
+                if let Some((dbs, active_db, schemas, active_schema)) = restored_cache {
+                    self.databases = dbs;
+                    self.active_database = active_db.clone();
+                    self.schemas = schemas;
+                    self.active_schema = active_schema.or_else(|| {
+                        self.schemas
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case("public"))
+                            .or_else(|| self.schemas.first())
+                            .map(|s| s.name.clone())
+                    });
+                    if let Some(ref db_name) = active_db {
+                        self.expanded_tables.insert(format!("db:{db_name}"));
+                    }
+                    if let Some(focus_schema) = self
+                        .active_schema
+                        .clone()
+                        .or_else(|| self.schemas.first().map(|s| s.name.clone()))
+                    {
+                        self.expanded_tables
+                            .insert(format!("schema:{focus_schema}"));
+                        self.expanded_tables
+                            .insert(format!("folder:{focus_schema}:tables"));
+                    }
+                    self.sync_shared_schemas();
+                    let active_id = self.active_tab().id;
+                    self.refresh_tab_diagnostics(active_id, cx);
+                } else {
+                    self.schemas.clear();
+                    self.databases.clear();
+                    self.active_database = None;
+                    self.active_schema = None;
+                    self.refresh_schema(cx);
+                }
+                self.reload_history(cx);
+                self.status_notice = Some(if changed_on_server {
+                    format!("Password changed & connected to {name}")
+                } else {
+                    format!("Password updated & connected to {name}")
+                });
+            }
+            PasswordRetryAction::ConnectAndRefresh { conn_id } => {
+                let engine = driver.engine();
+                let (schemas, databases, current_db) = refreshed.unwrap_or_default();
+                if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
+                    slot.config.set_credential_password(new_password.clone());
+                    if slot.config.enterprise_auth.auth_type == AuthType::NoAuth {
+                        slot.config.enterprise_auth.auth_type = AuthType::UserAndPassword;
+                    }
+                    if save_in_keychain && !slot.is_demo {
+                        if let Err(err) = self.store.save_connection(&slot.config) {
+                            tracing::warn!("Failed to persist updated password: {err}");
+                        }
+                    }
+                    slot.driver = Some(driver);
+                    slot.in_transaction = false;
+                    slot.uncommitted_changes = 0;
+                    slot.cached_databases = databases.clone();
+                    slot.cached_active_database = current_db.clone();
+                    let db_key = current_db.clone().unwrap_or_default();
+                    slot.schema_cache_mut(&self.store)
+                        .insert(db_key, schemas.clone());
+                }
+                if self.active_connection_id == conn_id {
+                    if let Ok(mut guard) = self.shared_engine.write() {
+                        *guard = engine;
+                    }
+                    self.databases = databases;
+                    self.active_database = current_db.clone();
+                    self.schemas = schemas;
+                    self.selected_table = None;
+                    self.expanded_tables.clear();
+                    if let Some(ref db_name) = current_db {
+                        self.expanded_tables.insert(format!("db:{db_name}"));
+                    }
+                    self.active_schema = self
+                        .schemas
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case("public"))
+                        .or_else(|| self.schemas.first())
+                        .map(|s| s.name.clone());
+                    if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id)
+                    {
+                        slot.cached_active_schema = self.active_schema.clone();
+                    }
+                    if let Some(ref focus_schema) = self.active_schema {
+                        self.expanded_tables
+                            .insert(format!("schema:{focus_schema}"));
+                        self.expanded_tables
+                            .insert(format!("folder:{focus_schema}:tables"));
+                    }
+                    self.sync_shared_schemas();
+                    let active_id = self.active_tab().id;
+                    self.refresh_tab_diagnostics(active_id, cx);
+                    self.active_tab_mut().last_error = None;
+                }
+                self.persist_connection_metadata_cache(conn_id);
+                self.status_notice = Some(if changed_on_server {
+                    format!("Password changed & refreshed {name}")
+                } else {
+                    format!("Password updated & refreshed {name}")
+                });
+            }
+            PasswordRetryAction::SubmitConnectModal { persist } => {
+                self.sync_connect_modal_password_field(&new_password, window, cx);
+                let should_persist = persist || save_in_keychain;
+                if should_persist {
+                    if let Err(err) = self.store.save_connection(&config) {
+                        tracing::warn!("Failed to persist connection: {err}");
+                    }
+                }
+                let target_id = config.id;
+                if let Some(slot) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.config.id == target_id)
+                {
+                    slot.config = config;
+                    slot.driver = Some(driver);
+                    slot.in_transaction = false;
+                    slot.uncommitted_changes = 0;
+                    slot.clear_schema_cache();
+                } else {
+                    self.connections.push(ConnectionEntry {
+                        config,
+                        driver: Some(driver),
+                        is_demo: false,
+                        auto_commit: true,
+                        in_transaction: false,
+                        uncommitted_changes: 0,
+                        cached_databases: Vec::new(),
+                        cached_active_database: None,
+                        schema_cache: OnceCell::new(),
+                        cached_active_schema: None,
+                    });
+                }
+                self.show_connect_modal = false;
+                self.editing_connection_id = None;
+                self.connect_error = None;
+                self.connect_test_result = None;
+                self.switch_connection(target_id, window, cx);
+                self.status_notice = Some(if changed_on_server {
+                    format!("Password changed & connected to {name}")
+                } else {
+                    format!("Password updated & connected to {name}")
+                });
+            }
+            PasswordRetryAction::TestConnectModal => {
+                self.sync_connect_modal_password_field(&new_password, window, cx);
+                if save_in_keychain
+                    && let Some(edit_id) = self.editing_connection_id
+                    && let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == edit_id)
+                {
+                    slot.config.set_credential_password(new_password.clone());
+                    if !slot.is_demo {
+                        let _ = self.store.save_connection(&slot.config);
+                    }
+                }
+                self.connect_error = None;
+                self.connect_test_result = Some(Ok(if changed_on_server {
+                    format!(
+                        "Password changed & test succeeded in {elapsed_ms} ms · {engine_name} ({subtitle})"
+                    )
+                } else {
+                    format!("Succeeded in {elapsed_ms} ms · {engine_name} ({subtitle})")
+                }));
+            }
+            PasswordRetryAction::ChangeActiveConnection { .. } => {}
+        }
+    }
+
+    pub(super) fn render_password_prompt_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(state) = self.password_prompt.as_ref() else {
+            return div().into_any_element();
+        };
+        let engine = state.config.engine();
+        let conn_name = state.config.name.clone();
+        let username = state
+            .config
+            .credential_username()
+            .filter(|u| !u.trim().is_empty())
+            .map(str::to_string);
+        let subtitle = state.config.subtitle();
+        let uses_change_fields = state.mode.uses_change_password_fields();
+        let is_token_engine = matches!(
+            engine,
+            EngineKind::LibSql | EngineKind::Snowflake | EngineKind::BigQuery
+        );
+        let save_in_keychain = state.save_in_keychain;
+        let submitting = state.submitting;
+        let inline_error = state.error.clone();
+        let server_message = state.server_message.clone();
+
+        let (headline, sub_copy, submit_label, reset_hint) = match &state.mode {
+            PasswordPromptMode::Expired {
+                can_change_in_band: true,
+                ..
+            } => (
+                "Database Password Expired",
+                "Enter a new password to update your account directly on the server and connect.",
+                match state.action {
+                    PasswordRetryAction::TestConnectModal => "Change Password & Test",
+                    _ => "Change Password & Connect",
+                },
+                None,
+            ),
+            PasswordPromptMode::Expired {
+                can_change_in_band: false,
+                reset_hint,
+            } => (
+                "Database Password Expired",
+                "This server disconnects expired accounts before an in-band password change can be negotiated. Reset the password with the command below, then enter your new password to connect.",
+                match state.action {
+                    PasswordRetryAction::TestConnectModal => "Update Password & Test",
+                    _ => "Update Password & Connect",
+                },
+                reset_hint.clone(),
+            ),
+            PasswordPromptMode::ChangeActive => (
+                "Change Database Password",
+                "Update the login password for this active database connection.",
+                "Change Password",
+                None,
+            ),
+            PasswordPromptMode::OutOfDate => (
+                if is_token_engine {
+                    "Access Token Out of Date"
+                } else {
+                    "Password Out of Date"
+                },
+                if is_token_engine {
+                    "Authentication failed. Enter your updated access token to reconnect."
+                } else {
+                    "Authentication failed. Enter your updated password to reconnect."
+                },
+                match state.action {
+                    PasswordRetryAction::TestConnectModal => "Test Connection",
+                    _ => "Connect",
+                },
+                None,
+            ),
+        };
+
+        let busy_label = if uses_change_fields {
+            "Changing Password…"
+        } else {
+            "Connecting…"
+        };
+
+        let mut body = v_flex()
+            .flex_1()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(render_engine_icon(engine, 16.))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(match &username {
+                                                Some(u) => {
+                                                    format!("{conn_name} · {u} · {subtitle}")
+                                                }
+                                                None => format!("{conn_name} · {subtitle}"),
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(cx.theme().secondary)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(engine.short_tag()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(sub_copy),
+            );
+
+        if !server_message.is_empty() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(cx.theme().warning.opacity(0.10))
+                    .border_1()
+                    .border_color(cx.theme().warning.opacity(0.35))
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child(server_message),
+            );
+        }
+
+        if let Some(hint) = reset_hint {
+            let hint_for_copy = hint.clone();
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Reset command"),
+                            )
+                            .child(
+                                Button::new("copy-pw-reset-hint")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy Command")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            hint_for_copy.clone(),
+                                        ));
+                                        ws.status_notice = Some(
+                                            "Copied password reset command to clipboard"
+                                                .to_string(),
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(11.))
+                            .text_color(cx.theme().foreground)
+                            .child(hint),
+                    ),
+            );
+        }
+
+        if uses_change_fields {
+            body = body
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Current Password"),
+                        )
+                        .child(Input::new(&self.password_prompt_old_input).small()),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("New Password"),
+                        )
+                        .child(Input::new(&self.password_prompt_new_input).small()),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Confirm New Password"),
+                        )
+                        .child(Input::new(&self.password_prompt_confirm_input).small()),
+                );
+        } else {
+            let field_label = if matches!(state.mode, PasswordPromptMode::Expired { .. }) {
+                "New / Updated Password"
+            } else if is_token_engine {
+                "Access Token"
+            } else {
+                "Password"
+            };
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(field_label),
+                    )
+                    .child(Input::new(&self.password_prompt_new_input).small()),
+            );
+        }
+
+        body = body.child(
+            h_flex()
+                .id("pw-prompt-save-toggle")
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    if let Some(p) = ws.password_prompt.as_mut() {
+                        p.save_in_keychain = !p.save_in_keychain;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .size(px(14.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(if save_in_keychain {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(if save_in_keychain {
+                            cx.theme().primary
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().primary_foreground)
+                        .child(if save_in_keychain { "✓" } else { "" }),
+                )
+                .child(div().text_xs().text_color(cx.theme().foreground).child(
+                    if is_token_engine {
+                        "Save updated token in Keychain"
+                    } else {
+                        "Save new password in Keychain"
+                    },
+                )),
+        );
+
+        if let Some(err) = inline_error {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(cx.theme().danger.opacity(0.10))
+                    .border_1()
+                    .border_color(cx.theme().danger.opacity(0.35))
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(err),
+            );
+        }
+
+        let card = v_flex()
+            .id("password-prompt-modal")
+            .size_full()
+            .bg(cx.theme().popover)
+            .child(body)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("cancel-pw-prompt")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.close_native_dialog(
+                                    NativeDialogKind::PasswordPrompt,
+                                    Some(window),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("submit-pw-prompt")
+                            .primary()
+                            .small()
+                            .label(if submitting { busy_label } else { submit_label })
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.submit_password_prompt(window, cx);
                             })),
                     ),
             );

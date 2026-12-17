@@ -42,7 +42,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use opengrip_core::{
     AuthType, CellEdit, CellSelectionStats, CellValue, ColumnInputKind, ConnectionConfig,
-    ConnectionTarget, CsvDelimiter, DataExtractorFormat, DatabaseDriver, EngineKind,
+    ConnectionTarget, CsvDelimiter, DataExtractorFormat, DatabaseDriver, DbError, EngineKind,
     EnvironmentTag, ExportOptions, ForeignKeyInfo, LockInfo, OracleConnectionType,
     ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry,
     SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind,
@@ -565,6 +565,86 @@ enum NativeDialogKind {
     NewFolder,
     ManageDatabases,
     ManageSchemas,
+    PasswordPrompt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasswordPromptMode {
+    /// Server rejected login because password expired (`ORA-28001`, MySQL `1820`/`1862`, MSSQL `18487`/`18488`).
+    Expired {
+        can_change_in_band: bool,
+        reset_hint: Option<String>,
+    },
+    /// Stored password or access token failed authentication (`28P01`, `ORA-01017`, MySQL `1045`, MSSQL `18456`, etc.).
+    OutOfDate,
+    /// User-initiated "Change Password..." on an already-connected database.
+    ChangeActive,
+}
+
+impl PasswordPromptMode {
+    fn uses_change_password_fields(&self) -> bool {
+        matches!(
+            self,
+            Self::Expired {
+                can_change_in_band: true,
+                ..
+            } | Self::ChangeActive
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PasswordRetryAction {
+    ConnectSaved { conn_id: Uuid },
+    ConnectAndRefresh { conn_id: Uuid },
+    SubmitConnectModal { persist: bool },
+    TestConnectModal,
+    ChangeActiveConnection { conn_id: Uuid },
+}
+
+#[derive(Debug, Clone)]
+struct PasswordPromptState {
+    mode: PasswordPromptMode,
+    action: PasswordRetryAction,
+    config: ConnectionConfig,
+    server_message: String,
+    save_in_keychain: bool,
+    submitting: bool,
+    error: Option<String>,
+    /// Deferred initial "Current Password" value when opened from an async path without a `Window`.
+    pending_input_init: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasswordPromptValidation {
+    Ok,
+    EmptyPassword,
+    EmptyNewPassword,
+    MismatchConfirmation,
+    SameAsOldPassword,
+}
+
+fn validate_password_prompt_inputs(
+    mode: &PasswordPromptMode,
+    old_pw: &str,
+    new_pw: &str,
+    confirm_pw: &str,
+) -> PasswordPromptValidation {
+    if mode.uses_change_password_fields() {
+        if new_pw.is_empty() {
+            PasswordPromptValidation::EmptyNewPassword
+        } else if new_pw != confirm_pw {
+            PasswordPromptValidation::MismatchConfirmation
+        } else if !old_pw.is_empty() && new_pw == old_pw {
+            PasswordPromptValidation::SameAsOldPassword
+        } else {
+            PasswordPromptValidation::Ok
+        }
+    } else if new_pw.is_empty() {
+        PasswordPromptValidation::EmptyPassword
+    } else {
+        PasswordPromptValidation::Ok
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -823,6 +903,11 @@ pub struct OpenGripWorkspace {
     connect_ssh_key_input: Entity<InputState>,
     connect_error: Option<String>,
     connect_test_result: Option<Result<String, String>>,
+    // DataGrip-style Expired & Out-of-Date Password Prompt Modal
+    password_prompt: Option<PasswordPromptState>,
+    password_prompt_old_input: Entity<InputState>,
+    password_prompt_new_input: Entity<InputState>,
+    password_prompt_confirm_input: Entity<InputState>,
     is_testing_connection: bool,
     is_connecting: bool,
     conn_op_started_at: Option<std::time::Instant>,
@@ -1484,6 +1569,21 @@ impl OpenGripWorkspace {
                 .placeholder("Password (saved in Keychain)")
                 .masked(true)
         });
+        let password_prompt_old_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Current password")
+                .masked(true)
+        });
+        let password_prompt_new_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New password")
+                .masked(true)
+        });
+        let password_prompt_confirm_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Confirm new password")
+                .masked(true)
+        });
         let connect_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("postgres://user:pass@localhost:5432/postgres?sslmode=prefer")
@@ -1587,6 +1687,34 @@ impl OpenGripWorkspace {
             |ws, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     ws.sync_structured_fields_from_url(window, cx);
+                }
+            },
+        );
+        let password_prompt_new_sub = cx.subscribe_in(
+            &password_prompt_new_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && ws
+                        .password_prompt
+                        .as_ref()
+                        .is_some_and(|p| !p.mode.uses_change_password_fields() && !p.submitting)
+                {
+                    ws.submit_password_prompt(window, cx);
+                }
+            },
+        );
+        let password_prompt_confirm_sub = cx.subscribe_in(
+            &password_prompt_confirm_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && ws
+                        .password_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.mode.uses_change_password_fields() && !p.submitting)
+                {
+                    ws.submit_password_prompt(window, cx);
                 }
             },
         );
@@ -1844,6 +1972,10 @@ impl OpenGripWorkspace {
             connect_ssh_key_input,
             connect_error: None,
             connect_test_result: None,
+            password_prompt: None,
+            password_prompt_old_input,
+            password_prompt_new_input,
+            password_prompt_confirm_input,
             is_testing_connection: false,
             is_connecting: false,
             conn_op_started_at: None,
@@ -2004,6 +2136,8 @@ impl OpenGripWorkspace {
                 user_sub,
                 pass_sub,
                 uri_sub,
+                password_prompt_new_sub,
+                password_prompt_confirm_sub,
                 schema_filter_sub,
                 db_search_sub,
                 inline_edit_sub,
@@ -3747,6 +3881,244 @@ mod headless_workspace_tests {
                     .as_deref()
                     .is_some_and(|e| e.contains("Enable AI Assistant"))
             );
+        });
+    }
+
+    #[test]
+    fn password_prompt_validation_covers_all_modes() {
+        use super::{
+            PasswordPromptMode, PasswordPromptValidation, validate_password_prompt_inputs,
+        };
+
+        let in_band_expired = PasswordPromptMode::Expired {
+            can_change_in_band: true,
+            reset_hint: None,
+        };
+        assert_eq!(
+            validate_password_prompt_inputs(&in_band_expired, "old", "", ""),
+            PasswordPromptValidation::EmptyNewPassword
+        );
+        assert_eq!(
+            validate_password_prompt_inputs(&in_band_expired, "old", "new1", "new2"),
+            PasswordPromptValidation::MismatchConfirmation
+        );
+        assert_eq!(
+            validate_password_prompt_inputs(&in_band_expired, "same", "same", "same"),
+            PasswordPromptValidation::SameAsOldPassword
+        );
+        assert_eq!(
+            validate_password_prompt_inputs(&in_band_expired, "old", "fresh_pw", "fresh_pw"),
+            PasswordPromptValidation::Ok
+        );
+
+        assert_eq!(
+            validate_password_prompt_inputs(&PasswordPromptMode::ChangeActive, "old", "n1", "n2"),
+            PasswordPromptValidation::MismatchConfirmation
+        );
+        assert_eq!(
+            validate_password_prompt_inputs(&PasswordPromptMode::ChangeActive, "old", "n1", "n1"),
+            PasswordPromptValidation::Ok
+        );
+
+        let strict_expired = PasswordPromptMode::Expired {
+            can_change_in_band: false,
+            reset_hint: Some("mysql --connect-expired-password ...".into()),
+        };
+        assert_eq!(
+            validate_password_prompt_inputs(&strict_expired, "", "", ""),
+            PasswordPromptValidation::EmptyPassword
+        );
+        assert_eq!(
+            validate_password_prompt_inputs(&strict_expired, "", "updated_pw", ""),
+            PasswordPromptValidation::Ok
+        );
+
+        assert_eq!(
+            validate_password_prompt_inputs(&PasswordPromptMode::OutOfDate, "", "", ""),
+            PasswordPromptValidation::EmptyPassword
+        );
+        assert_eq!(
+            validate_password_prompt_inputs(&PasswordPromptMode::OutOfDate, "", "rotated_pw", ""),
+            PasswordPromptValidation::Ok
+        );
+    }
+
+    #[gpui::test]
+    fn password_prompt_modal_handles_expired_out_of_date_and_connect_modal_priority(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use opengrip_core::{ConnectionTarget, DbError, OracleConnectionType, SslMode};
+
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        // 1. Oracle ORA-28001 (in-band expired password) opens PasswordPrompt with old password prefilled
+        let oracle_cfg = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "Oracle Prod".into(),
+            folder: None,
+            target: ConnectionTarget::Oracle {
+                host: "ora.internal".into(),
+                port: 1521,
+                service: "FREEPDB1".into(),
+                user: "scott".into(),
+                password: "tiger_old".into(),
+                tls: false,
+                connection_type: OracleConnectionType::ServiceName,
+                tns_admin: None,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Production,
+        };
+        view.update_in(cx, |ws, window, cx| {
+            let err = DbError::PasswordExpired {
+                message: "ORA-28001: the password has expired".into(),
+                can_change_in_band: true,
+            };
+            assert!(ws.maybe_handle_password_error(
+                &err,
+                oracle_cfg.clone(),
+                super::PasswordRetryAction::ConnectSaved {
+                    conn_id: oracle_cfg.id
+                },
+                Some(window),
+                cx,
+            ));
+            assert_eq!(
+                ws.active_dialog_kind(),
+                Some(NativeDialogKind::PasswordPrompt)
+            );
+            assert_eq!(
+                ws.password_prompt_old_input.read(cx).value().as_ref(),
+                "tiger_old"
+            );
+            let (title, _, _) = ws.native_dialog_spec(NativeDialogKind::PasswordPrompt);
+            assert!(title.contains("Password Expired"));
+
+            // Submitting empty new password keeps modal open with inline validation error
+            ws.submit_password_prompt(window, cx);
+            assert!(ws.password_prompt.is_some());
+            assert!(
+                ws.password_prompt
+                    .as_ref()
+                    .and_then(|p| p.error.as_deref())
+                    .is_some_and(|e| e.contains("New password"))
+            );
+
+            // Submitting mismatched confirmation keeps modal open with mismatch error
+            ws.password_prompt_new_input
+                .update(cx, |inp, cx| inp.set_value("NewPass1!", window, cx));
+            ws.password_prompt_confirm_input
+                .update(cx, |inp, cx| inp.set_value("Different1!", window, cx));
+            ws.submit_password_prompt(window, cx);
+            assert!(
+                ws.password_prompt
+                    .as_ref()
+                    .and_then(|p| p.error.as_deref())
+                    .is_some_and(|e| e.contains("do not match"))
+            );
+
+            // Closing clears state and inputs
+            ws.close_native_dialog(NativeDialogKind::PasswordPrompt, Some(window), cx);
+            assert!(ws.password_prompt.is_none());
+            assert!(ws.password_prompt_old_input.read(cx).value().is_empty());
+            assert!(ws.password_prompt_new_input.read(cx).value().is_empty());
+        });
+
+        // 2. MySQL 1862 (strict disconnect expired password) populates pure-Rust reset hint
+        let mysql_cfg = ConnectionConfig {
+            id: Uuid::new_v4(),
+            name: "MySQL Prod".into(),
+            folder: None,
+            target: ConnectionTarget::MySql {
+                host: "mysql.internal".into(),
+                port: 3306,
+                database: "app".into(),
+                user: "deploy".into(),
+                password: "old".into(),
+                ssl_mode: SslMode::Prefer,
+            },
+            ssh_tunnel: None,
+            enterprise_auth: opengrip_core::EnterpriseAuthConfig::default(),
+            read_only: false,
+            environment: EnvironmentTag::Production,
+        };
+        view.update_in(cx, |ws, window, cx| {
+            let err = DbError::PasswordExpired {
+                message: "Your password has expired".into(),
+                can_change_in_band: false,
+            };
+            assert!(ws.maybe_handle_password_error(
+                &err,
+                mysql_cfg.clone(),
+                super::PasswordRetryAction::ConnectAndRefresh {
+                    conn_id: mysql_cfg.id
+                },
+                None,
+                cx,
+            ));
+            let prompt = ws.password_prompt.as_ref().expect("prompt open");
+            assert!(matches!(
+                &prompt.mode,
+                super::PasswordPromptMode::Expired {
+                    can_change_in_band: false,
+                    reset_hint: Some(h),
+                } if h.contains("mysql --connect-expired-password")
+            ));
+            ws.apply_pending_password_prompt_init(window, cx);
+            assert!(
+                ws.password_prompt
+                    .as_ref()
+                    .unwrap()
+                    .pending_input_init
+                    .is_none()
+            );
+            ws.close_native_dialog(NativeDialogKind::PasswordPrompt, Some(window), cx);
+        });
+
+        // 3. Postgres 28P01 (AuthenticationFailed) triggered over Connect modal takes precedence,
+        // and cancelling returns cleanly to Connect modal.
+        let pg_cfg = ConnectionConfig::postgres("PG Dev", "localhost", 5432, "app", "alice", "bad");
+        view.update_in(cx, |ws, window, cx| {
+            ws.show_connect_modal = true;
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Connect));
+
+            let err = DbError::AuthenticationFailed(
+                "password authentication failed for user \"alice\"".into(),
+            );
+            assert!(ws.maybe_handle_password_error(
+                &err,
+                pg_cfg.clone(),
+                super::PasswordRetryAction::TestConnectModal,
+                Some(window),
+                cx,
+            ));
+            assert_eq!(
+                ws.active_dialog_kind(),
+                Some(NativeDialogKind::PasswordPrompt)
+            );
+            assert_eq!(
+                ws.password_prompt.as_ref().map(|p| &p.mode),
+                Some(&super::PasswordPromptMode::OutOfDate)
+            );
+
+            // Cancel returns to the open Connect modal
+            ws.close_native_dialog(NativeDialogKind::PasswordPrompt, Some(window), cx);
+            assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Connect));
+            ws.close_all_modals();
+            assert_eq!(ws.active_dialog_kind(), None);
+
+            // Non-auth errors (ConnectionFailed) do NOT trigger the password prompt
+            assert!(!ws.maybe_handle_password_error(
+                &DbError::ConnectionFailed("connection refused".into()),
+                pg_cfg.clone(),
+                super::PasswordRetryAction::ConnectSaved { conn_id: pg_cfg.id },
+                Some(window),
+                cx,
+            ));
+            assert!(ws.password_prompt.is_none());
         });
     }
 }

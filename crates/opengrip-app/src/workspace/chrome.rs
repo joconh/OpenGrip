@@ -50,6 +50,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::DeleteConnectionConfirm)
         } else if self.show_prod_confirm_modal {
             Some(NativeDialogKind::ProdConfirm)
+        } else if self.password_prompt.is_some() {
+            Some(NativeDialogKind::PasswordPrompt)
         } else if self.show_params_modal {
             Some(NativeDialogKind::Params)
         } else if self.history_detail_entry.is_some() {
@@ -256,6 +258,36 @@ impl OpenGripWorkspace {
             NativeDialogKind::ManageSchemas => {
                 ("Manage Schemas".to_string(), size(px(460.), px(500.)), true)
             }
+            NativeDialogKind::PasswordPrompt => {
+                match self.password_prompt.as_ref().map(|p| &p.mode) {
+                    Some(PasswordPromptMode::Expired {
+                        can_change_in_band: true,
+                        ..
+                    }) => (
+                        "Password Expired — Change Password".to_string(),
+                        size(px(480.), px(430.)),
+                        false,
+                    ),
+                    Some(PasswordPromptMode::Expired {
+                        can_change_in_band: false,
+                        ..
+                    }) => (
+                        "Password Expired — Reset Required".to_string(),
+                        size(px(530.), px(400.)),
+                        false,
+                    ),
+                    Some(PasswordPromptMode::ChangeActive) => (
+                        "Change Database Password".to_string(),
+                        size(px(480.), px(400.)),
+                        false,
+                    ),
+                    _ => (
+                        "Authentication Required".to_string(),
+                        size(px(460.), px(310.)),
+                        false,
+                    ),
+                }
+            }
         }
     }
 
@@ -330,6 +362,12 @@ impl OpenGripWorkspace {
                 self.show_manage_schemas_modal = false;
                 self.manage_target_conn_id = None;
             }
+            NativeDialogKind::PasswordPrompt => {
+                self.password_prompt = None;
+                if let Some(w) = window {
+                    self.clear_password_prompt_inputs(w, cx);
+                }
+            }
         }
         if matches!(
             self.dialog_window_state,
@@ -356,6 +394,7 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_pending_password_prompt_init(window, cx);
         let desired = self.active_dialog_kind();
         let current = match self.dialog_window_state {
             DialogWindowState::Closed => None,
@@ -521,6 +560,9 @@ impl OpenGripWorkspace {
             NativeDialogKind::ManageSchemas => {
                 self.render_manage_schemas_modal(cx).into_any_element()
             }
+            NativeDialogKind::PasswordPrompt => {
+                self.render_password_prompt_modal(cx).into_any_element()
+            }
         }
     }
 
@@ -651,6 +693,7 @@ impl OpenGripWorkspace {
         self.designer_alter_target = None;
         self.designer_alter_ops.clear();
         self.confirm_delete_connection = None;
+        self.password_prompt = None;
         self.history_detail_entry = None;
         // Also close any transient menus, popovers, or inline cell editors
         self.connect_engine_dropdown_open = false;

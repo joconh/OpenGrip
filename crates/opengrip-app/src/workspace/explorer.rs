@@ -1347,7 +1347,30 @@ impl OpenGripWorkspace {
                                 .text_color(cx.theme().foreground)
                                 .child("⏏ Disconnect"),
                         ),
-                );
+                )
+                .when(!is_demo && entry.config.supports_password_change(), |m| {
+                    m.child(
+                        h_flex()
+                            .id("ctx-change-password")
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.conn_context_menu = None;
+                                ws.open_change_active_password_prompt(conn_id, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child("🔑 Change Password..."),
+                            ),
+                    )
+                });
         } else {
             menu = menu
                 .child(

@@ -14,6 +14,81 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
 
+/// Classify a MySQL server error code during connect into expired password, auth failure, or generic error.
+pub(crate) fn classify_mysql_server_code(code: u16, msg: String) -> DbError {
+    match code {
+        // ER_MUST_CHANGE_PASSWORD (sandbox mode, disconnect_on_expired_password=OFF)
+        1820 => DbError::PasswordExpired {
+            message: msg,
+            can_change_in_band: true,
+        },
+        // ER_PASSWORD_EXPIRED (strict disconnect, disconnect_on_expired_password=ON)
+        1862 => DbError::PasswordExpired {
+            message: msg,
+            can_change_in_band: false,
+        },
+        // ER_ACCESS_DENIED_ERROR / ER_ACCESS_DENIED_NO_PASSWORD_ERROR
+        1045 | 1698 => DbError::AuthenticationFailed(msg),
+        _ => DbError::ConnectionFailed(msg),
+    }
+}
+
+fn classify_mysql_connect_error(err: mysql_async::Error) -> DbError {
+    let msg = err.to_string();
+    match &err {
+        mysql_async::Error::Server(se) => classify_mysql_server_code(se.code, msg),
+        _ => DbError::ConnectionFailed(msg),
+    }
+}
+
+pub(crate) fn build_mysql_alter_user_password_sql(new_password: &str) -> String {
+    let escaped = new_password.replace('\\', "\\\\").replace('\'', "''");
+    format!("ALTER USER USER() IDENTIFIED BY '{escaped}'")
+}
+
+fn build_mysql_opts(
+    connect_host: String,
+    connect_port: u16,
+    database: &str,
+    user: &str,
+    password: &str,
+    ssl_mode: SslMode,
+    read_only: bool,
+) -> OptsBuilder {
+    let mut opts = OptsBuilder::default()
+        .ip_or_hostname(connect_host)
+        .tcp_port(connect_port)
+        .user(Some(user.to_string()))
+        .pass((!password.is_empty()).then(|| password.to_string()))
+        .db_name((!database.is_empty()).then(|| database.to_string()));
+
+    match ssl_mode {
+        SslMode::Disable | SslMode::Prefer => {}
+        SslMode::Require => {
+            opts = opts.ssl_opts(Some(
+                SslOpts::default()
+                    .with_danger_accept_invalid_certs(true)
+                    .with_danger_skip_domain_validation(true),
+            ));
+        }
+        SslMode::VerifyCa => {
+            opts = opts.ssl_opts(Some(
+                SslOpts::default().with_danger_skip_domain_validation(true),
+            ));
+        }
+        SslMode::VerifyFull => {
+            opts = opts.ssl_opts(Some(SslOpts::default()));
+        }
+    }
+
+    if read_only {
+        // The server enforces it too, including inside functions called from a `SELECT`.
+        // `setup` runs again whenever the pool resets a connection.
+        opts = opts.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
+    }
+    opts
+}
+
 pub struct MySqlDriver {
     label: String,
     read_only: bool,
@@ -52,49 +127,111 @@ impl MySqlDriver {
             None => (host.clone(), port, None),
         };
 
-        let mut opts = OptsBuilder::default()
-            .ip_or_hostname(connect_host)
-            .tcp_port(connect_port)
-            .user(Some(user.clone()))
-            .pass((!password.is_empty()).then(|| password.clone()))
-            .db_name((!database.is_empty()).then(|| database.clone()));
-
-        match ssl_mode {
-            SslMode::Disable | SslMode::Prefer => {}
-            SslMode::Require => {
-                opts = opts.ssl_opts(Some(
-                    SslOpts::default()
-                        .with_danger_accept_invalid_certs(true)
-                        .with_danger_skip_domain_validation(true),
-                ));
-            }
-            SslMode::VerifyCa => {
-                opts = opts.ssl_opts(Some(
-                    SslOpts::default().with_danger_skip_domain_validation(true),
-                ));
-            }
-            SslMode::VerifyFull => {
-                opts = opts.ssl_opts(Some(SslOpts::default()));
-            }
-        }
-
-        if config.read_only {
-            // The server enforces it too, including inside functions called from a `SELECT`.
-            // `setup` runs again whenever the pool resets a connection.
-            opts = opts.setup(vec!["SET SESSION TRANSACTION READ ONLY"]);
-        }
+        let opts = build_mysql_opts(
+            connect_host,
+            connect_port,
+            database,
+            user,
+            password,
+            ssl_mode,
+            config.read_only,
+        );
 
         let pool = Pool::new(opts);
         // Verify connection immediately
         let mut conn = pool
             .get_conn()
             .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            .map_err(classify_mysql_connect_error)?;
         let _: Option<i32> = conn
             .query_first("SELECT 1")
             .await
-            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            .map_err(classify_mysql_connect_error)?;
         drop(conn);
+
+        Ok(Self {
+            label: config.name.clone(),
+            read_only: config.read_only,
+            database: database.clone(),
+            active_schema: RwLock::new((!database.is_empty()).then(|| database.clone())),
+            pool,
+            tx_conn: Arc::new(AsyncMutex::new(None)),
+            live_subscribers: new_live_subscribers(),
+            _ssh_tunnel: ssh_tunnel,
+        })
+    }
+
+    /// Connect to a MySQL/MariaDB server whose password is expired in sandbox mode (`1820`),
+    /// execute `ALTER USER USER() IDENTIFIED BY ...`, and then open a normal pooled driver
+    /// using the new password.
+    pub async fn connect_changing_password(
+        config: &ConnectionConfig,
+        new_password: &str,
+    ) -> Result<Self, DbError> {
+        let (host, port, database, user, password, ssl_mode) = match &config.target {
+            ConnectionTarget::MySql {
+                host,
+                port,
+                database,
+                user,
+                password,
+                ssl_mode,
+            } => (host, *port, database, user, password, *ssl_mode),
+            _ => {
+                return Err(DbError::InvalidConfig(
+                    "Expected MySQL connection config".to_string(),
+                ));
+            }
+        };
+
+        let (connect_host, connect_port, ssh_tunnel) = match &config.ssh_tunnel {
+            Some(ssh) => {
+                let tunnel = SshTunnel::start(ssh, host, port).await?;
+                let local_port = tunnel.local_port();
+                ("127.0.0.1".to_string(), local_port, Some(tunnel))
+            }
+            None => (host.clone(), port, None),
+        };
+
+        // Open a direct sandbox connection (no `SET SESSION TRANSACTION READ ONLY`, no `SELECT 1`).
+        let sandbox_opts = build_mysql_opts(
+            connect_host.clone(),
+            connect_port,
+            database,
+            user,
+            password,
+            ssl_mode,
+            false,
+        );
+        let mut conn = Conn::new(sandbox_opts)
+            .await
+            .map_err(classify_mysql_connect_error)?;
+        let alter_sql = build_mysql_alter_user_password_sql(new_password);
+        conn.query_drop(alter_sql)
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let _ = conn.disconnect().await;
+
+        // Now establish the regular pool using the new password (reusing the same SSH tunnel).
+        let fresh_opts = build_mysql_opts(
+            connect_host,
+            connect_port,
+            database,
+            user,
+            new_password,
+            ssl_mode,
+            config.read_only,
+        );
+        let pool = Pool::new(fresh_opts);
+        let mut verify_conn = pool
+            .get_conn()
+            .await
+            .map_err(classify_mysql_connect_error)?;
+        let _: Option<i32> = verify_conn
+            .query_first("SELECT 1")
+            .await
+            .map_err(classify_mysql_connect_error)?;
+        drop(verify_conn);
 
         Ok(Self {
             label: config.name.clone(),
@@ -125,6 +262,27 @@ impl DatabaseDriver for MySqlDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn supports_password_change(&self) -> bool {
+        true
+    }
+
+    async fn change_password(
+        &self,
+        _old_password: &str,
+        new_password: &str,
+    ) -> Result<(), DbError> {
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let sql = build_mysql_alter_user_password_sql(new_password);
+        conn.query_drop(sql)
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        Ok(())
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -1062,11 +1220,49 @@ mod lock_role_tests {
         );
     }
 
+    #[test]
+    fn mysql_error_classification_and_alter_user_sql() {
+        assert!(matches!(
+            classify_mysql_server_code(1820, "You must reset your password".into()),
+            DbError::PasswordExpired {
+                can_change_in_band: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_mysql_server_code(1862, "Your password has expired".into()),
+            DbError::PasswordExpired {
+                can_change_in_band: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_mysql_server_code(1045, "Access denied for user".into()),
+            DbError::AuthenticationFailed(_)
+        ));
+        assert!(matches!(
+            classify_mysql_server_code(1698, "Access denied".into()),
+            DbError::AuthenticationFailed(_)
+        ));
+        assert!(matches!(
+            classify_mysql_server_code(1049, "Unknown database".into()),
+            DbError::ConnectionFailed(_)
+        ));
+        assert_eq!(
+            build_mysql_alter_user_password_sql("p'a\\ss"),
+            "ALTER USER USER() IDENTIFIED BY 'p''a\\\\ss'"
+        );
+    }
+
     #[tokio::test]
     async fn mysql_connect_rejects_wrong_target() {
         let wrong = ConnectionConfig::demo_sqlite();
         assert!(matches!(
             MySqlDriver::connect(&wrong).await,
+            Err(DbError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            MySqlDriver::connect_changing_password(&wrong, "new_pw").await,
             Err(DbError::InvalidConfig(_))
         ));
     }

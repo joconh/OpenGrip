@@ -108,6 +108,15 @@ impl BigQueryDriver {
             .to_bytes();
         let val: Value = serde_json::from_slice(&bytes)
             .map_err(|e| DbError::QueryFailed(format!("Invalid BigQuery JSON ({status}): {e}")))?;
+        if status == hyper::StatusCode::UNAUTHORIZED {
+            let msg = val
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Unauthorized");
+            return Err(DbError::AuthenticationFailed(format!(
+                "BigQuery ({status}): {msg}"
+            )));
+        }
         if !status.is_success() {
             let msg = val
                 .pointer("/error/message")
