@@ -7,6 +7,29 @@ pub(super) fn clamp_window_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
+/// Center a dialog window over `parent_bounds` (when available) while keeping it completely
+/// inside `display_bounds` on the parent window's active display.
+pub(super) fn compute_dialog_bounds_on_display(
+    parent_bounds: Option<Bounds<Pixels>>,
+    display_bounds: Bounds<Pixels>,
+    dialog_size: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let fitted_size = size(
+        dialog_size.width.min(display_bounds.size.width),
+        dialog_size.height.min(display_bounds.size.height),
+    );
+    let target = parent_bounds.unwrap_or(display_bounds);
+    let raw_x = target.origin.x + (target.size.width - fitted_size.width) * 0.5;
+    let raw_y = target.origin.y + (target.size.height - fitted_size.height) * 0.5;
+    let max_x = (display_bounds.origin.x + display_bounds.size.width - fitted_size.width)
+        .max(display_bounds.origin.x);
+    let max_y = (display_bounds.origin.y + display_bounds.size.height - fitted_size.height)
+        .max(display_bounds.origin.y);
+    let clamped_x = raw_x.max(display_bounds.origin.x).min(max_x);
+    let clamped_y = raw_y.max(display_bounds.origin.y).min(max_y);
+    Bounds::new(point(clamped_x, clamped_y), fitted_size)
+}
+
 impl OpenGripWorkspace {
     pub(crate) fn persist_window_size(&self, size: Size<Pixels>) {
         let (width, height) = clamp_window_size(f32::from(size.width), f32::from(size.height));
@@ -328,7 +351,11 @@ impl OpenGripWorkspace {
         }
     }
 
-    pub(super) fn sync_native_dialog_window(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_native_dialog_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let desired = self.active_dialog_kind();
         let current = match self.dialog_window_state {
             DialogWindowState::Closed => None,
@@ -351,8 +378,19 @@ impl OpenGripWorkspace {
             Some(kind) => {
                 self.dialog_window_state = DialogWindowState::Opening(kind);
                 let entity = cx.entity();
+                let display = window.display(cx);
+                let display_id = display.as_ref().map(|d| d.id());
+                let display_visible_bounds = display.as_ref().map(|d| d.visible_bounds());
+                let parent_bounds = window.bounds();
                 cx.defer(move |cx| {
-                    Self::spawn_native_dialog_window(entity, kind, cx);
+                    Self::spawn_native_dialog_window(
+                        entity,
+                        kind,
+                        display_id,
+                        Some(parent_bounds),
+                        display_visible_bounds,
+                        cx,
+                    );
                 });
             }
         }
@@ -361,6 +399,9 @@ impl OpenGripWorkspace {
     pub(super) fn spawn_native_dialog_window(
         workspace: Entity<Self>,
         kind: NativeDialogKind,
+        display_id: Option<DisplayId>,
+        parent_bounds: Option<Bounds<Pixels>>,
+        display_visible_bounds: Option<Bounds<Pixels>>,
         cx: &mut App,
     ) {
         let spec = {
@@ -380,9 +421,13 @@ impl OpenGripWorkspace {
             return;
         };
 
-        let bounds = Bounds::centered(None, win_size, cx);
+        let bounds = match display_visible_bounds {
+            Some(visible) => compute_dialog_bounds_on_display(parent_bounds, visible, win_size),
+            None => Bounds::centered(display_id, win_size, cx),
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(SharedString::from(title)),
                 appears_transparent: false,
@@ -3385,7 +3430,7 @@ impl OpenGripWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_window_size;
+    use super::{Bounds, clamp_window_size, compute_dialog_bounds_on_display, point, px, size};
     use std::prelude::v1::test;
 
     #[test]
@@ -3395,5 +3440,33 @@ mod tests {
         assert_eq!(clamp_window_size(1440.6, 900.4), (1441.0, 900.0));
         assert_eq!(clamp_window_size(960.0, 640.0), (960.0, 640.0));
         assert_eq!(clamp_window_size(2560.0, 1600.0), (2560.0, 1600.0));
+    }
+
+    #[test]
+    fn compute_dialog_bounds_centers_over_parent_and_clamps_to_active_display() {
+        let display = Bounds::new(point(px(0.), px(25.)), size(px(1920.), px(1055.)));
+        let parent = Bounds::new(point(px(200.), px(100.)), size(px(1200.), px(800.)));
+        let dialog = size(px(600.), px(400.));
+
+        let centered = compute_dialog_bounds_on_display(Some(parent), display, dialog);
+        assert_eq!(centered.origin, point(px(500.), px(300.)));
+        assert_eq!(centered.size, dialog);
+
+        // Parent near left/top edge clamps cleanly inside visible display bounds (below menu bar)
+        let edge_parent = Bounds::new(point(px(-100.), px(0.)), size(px(500.), px(300.)));
+        let clamped_top_left = compute_dialog_bounds_on_display(Some(edge_parent), display, dialog);
+        assert_eq!(clamped_top_left.origin, point(px(0.), px(25.)));
+
+        // Secondary display with negative or offset origin (e.g. X11/Windows global coords)
+        let left_display = Bounds::new(point(px(-1440.), px(0.)), size(px(1440.), px(900.)));
+        let left_parent = Bounds::new(point(px(-1240.), px(100.)), size(px(1000.), px(700.)));
+        let on_left = compute_dialog_bounds_on_display(Some(left_parent), left_display, dialog);
+        assert_eq!(on_left.origin, point(px(-1040.), px(250.)));
+
+        // Dialog larger than display shrinks to fit display bounds
+        let tiny_display = Bounds::new(point(px(0.), px(25.)), size(px(500.), px(350.)));
+        let fitted = compute_dialog_bounds_on_display(None, tiny_display, dialog);
+        assert_eq!(fitted.origin, point(px(0.), px(25.)));
+        assert_eq!(fitted.size, size(px(500.), px(350.)));
     }
 }

@@ -2110,7 +2110,7 @@ impl Render for OpenGripWorkspace {
             }
         }
 
-        self.sync_native_dialog_window(cx);
+        self.sync_native_dialog_window(window, cx);
 
         v_flex()
             .relative()
