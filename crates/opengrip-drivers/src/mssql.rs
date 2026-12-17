@@ -57,17 +57,18 @@ impl Endpoint {
         config.application_name("OpenGrip");
         config.authentication(AuthMethod::sql_server(&self.user, &self.password));
         // `Disable` still encrypts the login, so the password never crosses the network bare.
-        // As with libpq, only `Require` verifies the server certificate.
+        // As with libpq, `Require` encrypts without rejecting private/self-signed CAs;
+        // `VerifyCa` and `VerifyFull` verify the server certificate.
         match self.ssl_mode {
             SslMode::Disable => {
                 config.encryption(EncryptionLevel::Off);
                 config.trust_cert();
             }
-            SslMode::Prefer => {
+            SslMode::Prefer | SslMode::Require => {
                 config.encryption(EncryptionLevel::Required);
                 config.trust_cert();
             }
-            SslMode::Require => {
+            SslMode::VerifyCa | SslMode::VerifyFull => {
                 config.encryption(EncryptionLevel::Required);
                 config.hostname_in_certificate(&self.server_name);
                 if let Ok(path) = std::env::var(EXTRA_CA_ENV) {
@@ -593,7 +594,13 @@ mod tests {
             "closed".into()
         )));
 
-        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
+        for mode in [
+            SslMode::Disable,
+            SslMode::Prefer,
+            SslMode::Require,
+            SslMode::VerifyCa,
+            SslMode::VerifyFull,
+        ] {
             let ep = Endpoint {
                 host: "127.0.0.1".into(),
                 port: 1433,

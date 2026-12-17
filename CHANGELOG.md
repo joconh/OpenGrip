@@ -2,6 +2,16 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.16.1] - PostgreSQL / AWS RDS TLS Compatibility & Custom CA Support
+
+### Fixed
+- **AWS RDS & Private-CA TLS Connections**: Aligned `SslMode::Prefer` and `SslMode::Require` with standard `libpq` semantics so TLS connections encrypt without rejecting private CAs (such as AWS RDS's `rds-ca-*` roots) with `UnknownIssuer`.
+- **SSH-Tunnel TLS SNI**: Preserved the original remote database hostname for TLS SNI and hostname verification when tunneling PostgreSQL connections over SSH (`127.0.0.1`).
+
+### Added
+- **Full `verify-ca` & `verify-full` SSL Modes**: Extended `SslMode` across PostgreSQL, MySQL, and MSSQL with `Verify CA` (`verify-ca`) and `Verify Full` (`verify-full`) modes.
+- **Custom CA Certificate Bundle (`.pem`)**: Added optional `ssl_root_cert` support (`?sslrootcert=...` in PostgreSQL URIs and a **CA Certificate (.pem)** picker in the Connection modal when `Verify CA` / `Verify Full` is selected).
+
 ## [0.16.0] - Milestone 4 (Cross-Platform GA, Git Panel, Plugin API & Auto-Updater)
 
 ### Added

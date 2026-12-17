@@ -8,8 +8,15 @@ use opengrip_core::{
     SchemaInfo, SequenceInfo, SessionInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident,
 };
 use opengrip_sql::analyze_sql;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,17 +30,40 @@ use uuid::Uuid;
 struct PgConnectParams {
     connect_host: String,
     connect_port: u16,
+    /// Original target host for TLS SNI & hostname verification when tunnelling via SSH.
+    tls_server_name: Option<String>,
     user: String,
     password: String,
     ssl_mode: SslMode,
+    ssl_root_cert: Option<PathBuf>,
     read_only: bool,
+}
+
+#[derive(Clone)]
+struct PgTlsConnect {
+    inner: MakeRustlsConnect,
+    server_name_override: Option<String>,
+}
+
+impl<S> tokio_postgres::tls::MakeTlsConnect<S> for PgTlsConnect
+where
+    MakeRustlsConnect: tokio_postgres::tls::MakeTlsConnect<S>,
+{
+    type Stream = <MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::Stream;
+    type TlsConnect = <MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::TlsConnect;
+    type Error = <MakeRustlsConnect as tokio_postgres::tls::MakeTlsConnect<S>>::Error;
+
+    fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let effective = self.server_name_override.as_deref().unwrap_or(domain);
+        self.inner.make_tls_connect(effective)
+    }
 }
 
 struct PgActiveClient {
     database: String,
     client: Arc<Client>,
     cancel_token: CancelToken,
-    tls_connector: Option<MakeRustlsConnect>,
+    tls_connector: Option<PgTlsConnect>,
     notices: Arc<Mutex<Vec<String>>>,
 }
 
@@ -74,8 +104,12 @@ async fn open_pg_client(
                 connect_plain(&pg_cfg, Arc::clone(&notices), Arc::clone(&live_subscribers)).await?;
             (client, None)
         }
-        SslMode::Require => {
-            let tls = build_rustls_connector()?;
+        SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+            let tls = build_rustls_connector(
+                params.ssl_mode,
+                params.ssl_root_cert.as_deref(),
+                params.tls_server_name.clone(),
+            )?;
             let client = connect_tls(
                 &pg_cfg,
                 tls.clone(),
@@ -86,7 +120,11 @@ async fn open_pg_client(
             (client, Some(tls))
         }
         SslMode::Prefer => {
-            let tls = build_rustls_connector()?;
+            let tls = build_rustls_connector(
+                SslMode::Prefer,
+                params.ssl_root_cert.as_deref(),
+                params.tls_server_name.clone(),
+            )?;
             match connect_tls(
                 &pg_cfg,
                 tls.clone(),
@@ -137,7 +175,7 @@ async fn open_pg_client(
 
 impl PostgresDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, DbError> {
-        let (host, port, database, user, password, ssl_mode) = match &config.target {
+        let (host, port, database, user, password, ssl_mode, ssl_root_cert) = match &config.target {
             ConnectionTarget::Postgres {
                 host,
                 port,
@@ -145,7 +183,16 @@ impl PostgresDriver {
                 user,
                 password,
                 ssl_mode,
-            } => (host, *port, database, user, password, *ssl_mode),
+                ssl_root_cert,
+            } => (
+                host,
+                *port,
+                database,
+                user,
+                password,
+                *ssl_mode,
+                ssl_root_cert.clone(),
+            ),
             _ => {
                 return Err(DbError::InvalidConfig(
                     "Expected PostgreSQL connection config".to_string(),
@@ -153,21 +200,28 @@ impl PostgresDriver {
             }
         };
 
-        let (connect_host, connect_port, ssh_tunnel) = match &config.ssh_tunnel {
+        let (connect_host, connect_port, tls_server_name, ssh_tunnel) = match &config.ssh_tunnel {
             Some(ssh) => {
                 let tunnel = SshTunnel::start(ssh, host, port).await?;
                 let local_port = tunnel.local_port();
-                ("127.0.0.1".to_string(), local_port, Some(tunnel))
+                (
+                    "127.0.0.1".to_string(),
+                    local_port,
+                    Some(host.clone()),
+                    Some(tunnel),
+                )
             }
-            None => (host.clone(), port, None),
+            None => (host.clone(), port, None, None),
         };
 
         let conn_params = PgConnectParams {
             connect_host,
             connect_port,
+            tls_server_name,
             user: user.clone(),
             password: password.clone(),
             ssl_mode,
+            ssl_root_cert,
             read_only: config.read_only,
         };
 
@@ -275,7 +329,7 @@ async fn connect_plain(
 
 async fn connect_tls(
     pg_cfg: &tokio_postgres::Config,
-    tls: MakeRustlsConnect,
+    tls: PgTlsConnect,
     notices: Arc<Mutex<Vec<String>>>,
     live_subscribers: LiveMessageSubscribers,
 ) -> Result<Client, DbError> {
@@ -309,21 +363,212 @@ async fn connect_tls(
     Ok(client)
 }
 
-fn build_rustls_connector() -> Result<MakeRustlsConnect, DbError> {
-    let mut roots = RootCertStore::empty();
-    let cert_result = rustls_native_certs::load_native_certs();
-    for cert in cert_result.certs {
-        let _ = roots.add(cert);
+/// Verifier for `sslmode=prefer` / `sslmode=require`: encrypts the channel and verifies TLS
+/// handshake signatures without requiring the peer certificate to chain to a system/custom CA
+/// (matching standard `libpq` semantics so private-CA services like AWS RDS work out of the box).
+#[derive(Debug)]
+struct NoCertVerification {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for NoCertVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
     }
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls_config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| DbError::ConnectionFailed(format!("TLS protocol init failed: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
 
-    Ok(MakeRustlsConnect::new(tls_config))
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Verifier for `sslmode=verify-ca`: strictly validates the certificate chain, expiry, and
+/// signatures against the configured trust roots, while permitting hostname mismatches.
+#[derive(Debug)]
+struct VerifyCaServerCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for VerifyCaServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn expand_tilde_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw == "~" {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn load_root_cert_store(ssl_root_cert: Option<&Path>) -> Result<RootCertStore, DbError> {
+    let mut roots = RootCertStore::empty();
+    if let Some(cert_path) = ssl_root_cert.filter(|p| !p.as_os_str().is_empty()) {
+        let expanded = expand_tilde_path(cert_path);
+        let bytes = std::fs::read(&expanded).map_err(|e| {
+            DbError::ConnectionFailed(format!(
+                "Failed to read CA certificate '{}': {e}",
+                expanded.display()
+            ))
+        })?;
+        let mut added = 0usize;
+        for cert in CertificateDer::pem_slice_iter(&bytes) {
+            let cert = cert.map_err(|e| {
+                DbError::ConnectionFailed(format!(
+                    "Failed to parse PEM CA certificate '{}': {e}",
+                    expanded.display()
+                ))
+            })?;
+            if roots.add(cert).is_ok() {
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return Err(DbError::ConnectionFailed(format!(
+                "No valid PEM certificates found in '{}'",
+                expanded.display()
+            )));
+        }
+    } else {
+        let cert_result = rustls_native_certs::load_native_certs();
+        for cert in cert_result.certs {
+            let _ = roots.add(cert);
+        }
+    }
+    Ok(roots)
+}
+
+fn build_rustls_connector(
+    ssl_mode: SslMode,
+    ssl_root_cert: Option<&Path>,
+    server_name_override: Option<String>,
+) -> Result<PgTlsConnect, DbError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| DbError::ConnectionFailed(format!("TLS protocol init failed: {e}")))?;
+
+    let tls_config = match ssl_mode {
+        SslMode::Disable | SslMode::Prefer | SslMode::Require => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerification { provider }))
+            .with_no_client_auth(),
+        SslMode::VerifyCa => {
+            let roots = load_root_cert_store(ssl_root_cert)?;
+            if roots.is_empty() {
+                return Err(DbError::ConnectionFailed(
+                    "No root CA certificates available in OS trust store; select a CA certificate (.pem) file or use SSL mode 'Require'".to_string(),
+                ));
+            }
+            let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| {
+                    DbError::ConnectionFailed(format!("TLS CA verifier init failed: {e}"))
+                })?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(VerifyCaServerCertVerifier {
+                    inner: webpki,
+                }))
+                .with_no_client_auth()
+        }
+        SslMode::VerifyFull => {
+            let roots = load_root_cert_store(ssl_root_cert)?;
+            builder.with_root_certificates(roots).with_no_client_auth()
+        }
+    };
+
+    Ok(PgTlsConnect {
+        inner: MakeRustlsConnect::new(tls_config),
+        server_name_override,
+    })
 }
 
 #[async_trait]
@@ -1444,7 +1689,98 @@ mod tests {
         let raw = <RawPgBytes as FromSql>::from_sql(&Type::BYTEA, b"abc").unwrap();
         assert_eq!(raw.0, b"abc");
 
-        assert!(build_rustls_connector().is_ok());
+        // Throwaway self-signed EC test CA PEM (private key discarded; valid 2026..2126)
+        const TEST_CA_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIBjDCCATOgAwIBAgIUVTu8zA+FfAOQX32CPaqQmgMEPqIwCgYIKoZIzj0EAwIw\n\
+GzEZMBcGA1UEAwwQT3BlbkdyaXAgVGVzdCBDQTAgFw0yNjEyMTcwOTU0NDJaGA8y\n\
+MTI2MTEyMzA5NTQ0MlowGzEZMBcGA1UEAwwQT3BlbkdyaXAgVGVzdCBDQTBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABBbXRfdUwDAc1KNc192XSL2KNk/6tp1AAn5x\n\
+0hjPSd00KyqE/XADCwRxuisgS/j89qMHudfYzZilCBlWVwKvPaujUzBRMB0GA1Ud\n\
+DgQWBBSzwFRjDW/7c/cLTBJ3CY+jGyHbZTAfBgNVHSMEGDAWgBSzwFRjDW/7c/cL\n\
+TBJ3CY+jGyHbZTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIFS8\n\
+VALFe5CbbJnCp40OZZpdcQFntO3es0/vhdhjCWMYAiBDlRmUEayS7723lmsUpmmL\n\
+j843X0qCuJotOam8betpwQ==\n\
+-----END CERTIFICATE-----\n";
+
+        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
+            assert!(build_rustls_connector(mode, None, None).is_ok());
+        }
+
+        // Valid custom CA bundle works for VerifyCa and VerifyFull on every environment
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), TEST_CA_PEM).unwrap();
+        assert!(build_rustls_connector(SslMode::VerifyCa, Some(ca_file.path()), None).is_ok());
+        assert!(build_rustls_connector(SslMode::VerifyFull, Some(ca_file.path()), None).is_ok());
+
+        // SSH tunnel SNI override keeps the real remote hostname
+        let mut tunneled = build_rustls_connector(
+            SslMode::VerifyFull,
+            Some(ca_file.path()),
+            Some("mydb.abc.us-east-1.rds.amazonaws.com".to_string()),
+        )
+        .unwrap();
+        assert!(
+            tokio_postgres::tls::MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(
+                &mut tunneled,
+                "127.0.0.1",
+            )
+            .is_ok()
+        );
+
+        // Verify verifier semantics directly:
+        // - NoCertVerification accepts private/unknown CA certs (like AWS RDS under sslmode=require)
+        // - VerifyCaServerCertVerifier validates against the CA store and ignores hostname mismatch
+        let cert_der = CertificateDer::pem_slice_iter(TEST_CA_PEM)
+            .next()
+            .unwrap()
+            .unwrap();
+        let server_name = ServerName::try_from("mydb.us-east-1.rds.amazonaws.com").unwrap();
+        let test_time = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_800_000_000));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
+        let no_verify = NoCertVerification {
+            provider: Arc::clone(&provider),
+        };
+        assert!(!no_verify.supported_verify_schemes().is_empty());
+        assert!(
+            no_verify
+                .verify_server_cert(&cert_der, &[], &server_name, &[], test_time)
+                .is_ok()
+        );
+
+        let roots = load_root_cert_store(Some(ca_file.path())).unwrap();
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        let verify_ca = VerifyCaServerCertVerifier { inner: webpki };
+        assert!(!verify_ca.supported_verify_schemes().is_empty());
+        // The test cert is a CA cert without serverAuth/SAN for rds.amazonaws.com, so webpki rejects
+        // it cleanly (and VerifyCa propagates non-hostname errors like InvalidCert/UnknownIssuer).
+        assert!(
+            verify_ca
+                .verify_server_cert(&cert_der, &[], &server_name, &[], test_time)
+                .is_err()
+        );
+
+        // Missing or invalid CA certificate paths fail cleanly
+        let missing = Path::new("/nonexistent/path/to/rds-ca.pem");
+        assert!(build_rustls_connector(SslMode::VerifyCa, Some(missing), None).is_err());
+        assert!(build_rustls_connector(SslMode::VerifyFull, Some(missing), None).is_err());
+        // Require does not load CA file even if a path was left configured
+        assert!(build_rustls_connector(SslMode::Require, Some(missing), None).is_ok());
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"not a pem cert").unwrap();
+        assert!(build_rustls_connector(SslMode::VerifyFull, Some(tmp.path()), None).is_err());
+
+        // Tilde expansion helper
+        let expanded = expand_tilde_path(Path::new("~/rds-ca.pem"));
+        assert!(expanded.ends_with("rds-ca.pem"));
+        assert_eq!(
+            expand_tilde_path(Path::new("/abs/rds-ca.pem")),
+            PathBuf::from("/abs/rds-ca.pem")
+        );
 
         let ok_rows: Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> = Ok(Vec::new());
         assert!(ok_rows.or_warn("test").is_empty());

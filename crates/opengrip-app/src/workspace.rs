@@ -793,6 +793,7 @@ pub struct OpenGripWorkspace {
     connect_save: bool,
     connect_env: EnvironmentTag,
     connect_ssl: SslMode,
+    connect_ssl_root_cert_input: Entity<InputState>,
     connect_use_ssh: bool,
     connect_ssh_use_agent: bool,
     connect_use_aws_iam: bool,
@@ -1482,6 +1483,10 @@ impl OpenGripWorkspace {
                 .placeholder("postgres://user:pass@localhost:5432/postgres?sslmode=prefer")
                 .default_value("postgres://postgres@localhost:5432/postgres")
         });
+        let connect_ssl_root_cert_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/path/to/global-bundle.pem (blank = OS trust store)")
+        });
         let connect_ssh_host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("bastion.example.com:22"));
         let connect_ssh_user_input = cx.new(|cx| {
@@ -1800,6 +1805,7 @@ impl OpenGripWorkspace {
             connect_save: true,
             connect_env: EnvironmentTag::Development,
             connect_ssl: SslMode::Prefer,
+            connect_ssl_root_cert_input,
             connect_use_ssh: false,
             connect_ssh_use_agent: false,
             connect_use_aws_iam: false,

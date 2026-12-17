@@ -1,5 +1,5 @@
 cask "opengrip" do
-  version "0.16.0"
+  version "0.16.1"
   sha256 :no_check
 
   url "https://github.com/joconh/OpenGrip/releases/download/v#{version}/OpenGrip-#{version}-macos-universal.dmg"
