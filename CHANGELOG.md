@@ -2,6 +2,18 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.18.0] - DataGrip-Style Expired & Out-of-Date Password Prompt & Update Checker Fix
+
+### Added
+- **DataGrip-Style Expired & Out-of-Date Password Prompt**:
+  - Automatically intercepts expired server passwords (Oracle `ORA-28001`, MySQL `1820` / `1862`, SQL Server `18487` / `18488`) and out-of-date saved credentials (PostgreSQL `28P01` / `28000`, Oracle `ORA-01017`, MySQL `1045`, MSSQL `18456`, Redis `WRONGPASS` / `NOAUTH`, MongoDB auth errors, and HTTP `401` across ClickHouse, Snowflake, BigQuery, and LibSQL).
+  - Native in-band expired password rotation on **Oracle** (`oracledb::Config::set_new_password`) and **MySQL / MariaDB** sandbox mode (`ALTER USER USER() IDENTIFIED BY ...`), with two-step `OutOfDate` → `Expired` transition, Keychain persistence, and automatic retry of the triggering action.
+  - Pure-Rust reset guidance with exact copyable SQL/CLI commands for servers that disconnect expired accounts prior to negotiation (MySQL `1862`, SQL Server `18487` / `18488`).
+- **Proactive "Change Password..." Action**: Right-click any connected PostgreSQL, Oracle, MySQL, or SQL Server connection in the Database Explorer to rotate the login password on the server and update Keychain credentials seamlessly.
+
+### Fixed
+- **Settings → Check for Updates**: Updated release API queries to `joconh/OpenGrip`, added HTTP status validation & request timeout handling, and added a clickable **Open Download Page ↗** button when a newer version is available.
+
 ## [0.17.0] - DataGrip Connection & Auth Types, Multi-Monitor Dialogs, Styled macOS DMG & Docs Site
 
 ### Added
