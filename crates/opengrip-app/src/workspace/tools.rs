@@ -1386,6 +1386,7 @@ impl OpenGripWorkspace {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .px_4()
                     .py_2p5()
                     .items_center()
@@ -1401,12 +1402,17 @@ impl OpenGripWorkspace {
             )
             .child(
                 v_flex()
+                    .id("transfer-modal-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .p_4()
                     .gap_3p5()
+                    .overflow_y_scroll()
                     .child(
                         v_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .p_3()
                             .gap_2()
                             .rounded_md()
@@ -1454,6 +1460,7 @@ impl OpenGripWorkspace {
                     .child(
                         v_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .p_3()
                             .gap_2()
                             .rounded_md()
@@ -1493,6 +1500,7 @@ impl OpenGripWorkspace {
                     .child(
                         v_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .p_3()
                             .gap_2()
                             .rounded_md()
@@ -2444,9 +2452,13 @@ impl OpenGripWorkspace {
             .overflow_hidden()
             .child(
                 v_flex()
+                    .id("dump-modal-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .p_4()
                     .gap_3()
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .text_xs()
@@ -2628,9 +2640,13 @@ impl OpenGripWorkspace {
             .overflow_hidden()
             .child(
                 v_flex()
+                    .id("import-wizard-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .p_4()
                     .gap_3()
+                    .overflow_y_scroll()
                     .child(
                         h_flex()
                             .gap_2()
@@ -2700,6 +2716,7 @@ impl OpenGripWorkspace {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .px_4()
                     .py_3()
                     .justify_end()
