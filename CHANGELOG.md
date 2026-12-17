@@ -2,6 +2,20 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.17.0] - DataGrip Connection & Auth Types, Multi-Monitor Dialogs, Styled macOS DMG & Docs Site
+
+### Added
+- **DataGrip-Style Connection Types & Authentication Modes**:
+  - Oracle connection types: `Service Name`, `SID` (TNS connect descriptor), `TNS` (automatic `tnsnames.ora` / `$TNS_ADMIN` resolution), and `URL Only`.
+  - General `Default` vs `URL Only` connection mode for PostgreSQL, MySQL, MSSQL, MongoDB, and Redis.
+  - Per-engine authentication modes: `User & Password`, `pgpass` (`~/.pgpass` / `$PGPASSFILE` parser), `No Auth`, and `AWS RDS IAM`.
+- **Styled macOS `.dmg` Drag-to-Applications Installer**: Retina background artwork (`1x` & `@2x`), custom volume icon, and clean 660×400 Finder layout pointing `OpenGrip.app` to `Applications`.
+- **GitHub Pages Website**: Feature showcase, platform downloads, and OS install guide (including macOS `xattr -dr com.apple.quarantine /Applications/OpenGrip.app`) at `https://joconh.github.io/OpenGrip/`.
+
+### Fixed
+- **Multi-Monitor Dialog Placement**: Floating dialogs now open centered over the workspace window on its active display rather than always on the primary screen.
+- **Scrollable Import / Export Dialogs**: Added vertical scrolling to Import/Export Connections, Dump/Restore, Import Wizard, and the Connection modal so content is never clipped.
+
 ## [0.16.1] - PostgreSQL / AWS RDS TLS Compatibility & Custom CA Support
 
 ### Fixed
