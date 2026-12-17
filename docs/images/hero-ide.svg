@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 750" width="1200" height="750">
+  <defs>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#21D789"/>
+      <stop offset="45%" stop-color="#22D3EE"/>
+      <stop offset="80%" stop-color="#3574F0"/>
+      <stop offset="100%" stop-color="#9775FA"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif; }
+      .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace; }
+    </style>
+  </defs>
+
+  <!-- Window shell -->
+  <rect width="1200" height="750" rx="14" fill="#13161E"/>
+  <rect width="1200" height="3" fill="url(#accent)"/>
+
+  <!-- Titlebar -->
+  <rect x="0" y="3" width="1200" height="38" fill="#181C26"/>
+  <line x1="0" y1="41" x2="1200" y2="41" stroke="#262C3B" stroke-width="1"/>
+  <circle cx="22" cy="22" r="6" fill="#FF5F56"/>
+  <circle cx="42" cy="22" r="6" fill="#FFBD2E"/>
+  <circle cx="62" cy="22" r="6" fill="#27C93F"/>
+  <text x="92" y="26" class="sans" font-size="12" font-weight="600" fill="#E2E8F0">OpenGrip</text>
+  <rect x="164" y="11" width="160" height="21" rx="6" fill="#212736" stroke="#2E364A"/>
+  <circle cx="176" cy="21.5" r="3.5" fill="#21D789"/>
+  <text x="186" y="25" class="sans" font-size="11" fill="#CBD5E1">aws-prod-rds · postgres</text>
+  <rect x="334" y="11" width="44" height="21" rx="6" fill="#EF4444" fill-opacity="0.18" stroke="#EF4444" stroke-opacity="0.45"/>
+  <text x="356" y="25" text-anchor="middle" class="sans" font-size="10" font-weight="700" fill="#FCA5A5">PROD</text>
+  <!-- Top right action pills -->
+  <rect x="920" y="10" width="76" height="23" rx="6" fill="#21D789"/>
+  <text x="958" y="25" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#071318">▶ Run</text>
+  <rect x="1006" y="10" width="84" height="23" rx="6" fill="#212736" stroke="#2E364A"/>
+  <text x="1048" y="25" text-anchor="middle" class="sans" font-size="11" fill="#CBD5E1">ER Diagram</text>
+  <rect x="1098" y="10" width="86" height="23" rx="6" fill="#9775FA" fill-opacity="0.2" stroke="#9775FA" stroke-opacity="0.5"/>
+  <text x="1141" y="25" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#D8B4FE">✦ AI Assist</text>
+
+  <!-- Left Database Explorer Sidebar -->
+  <rect x="0" y="41" width="262" height="681" fill="#10131A"/>
+  <line x1="262" y1="41" x2="262" y2="722" stroke="#232938" stroke-width="1"/>
+  <text x="16" y="66" class="sans" font-size="10.5" font-weight="700" fill="#64748B" letter-spacing="0.8">DATABASE EXPLORER</text>
+  <rect x="218" y="52" width="28" height="20" rx="5" fill="#212736" stroke="#2E364A"/>
+  <text x="232" y="66" text-anchor="middle" class="sans" font-size="13" fill="#21D789">+</text>
+
+  <!-- Tree items -->
+  <g class="sans" font-size="12">
+    <rect x="8" y="78" width="246" height="28" rx="6" fill="#1C2333"/>
+    <circle cx="22" cy="92" r="4" fill="#21D789"/>
+    <text x="34" y="96" font-weight="600" fill="#F8FAFC">aws-prod-rds</text>
+    <rect x="196" y="83" width="48" height="17" rx="4" fill="#3574F0" fill-opacity="0.22"/>
+    <text x="220" y="95" text-anchor="middle" font-size="9.5" font-weight="700" fill="#93C5FD">PG 16</text>
+
+    <text x="30" y="124" fill="#94A3B8">▾ public (14 tables)</text>
+    <rect x="22" y="133" width="224" height="24" rx="5" fill="#21D789" fill-opacity="0.12"/>
+    <text x="44" y="149" fill="#21D789" font-weight="600">⊞ orders</text>
+    <text x="214" y="149" font-size="10" fill="#64748B">412k</text>
+    <text x="44" y="175" fill="#CBD5E1">⊞ order_items</text>
+    <text x="214" y="175" font-size="10" fill="#64748B">1.2M</text>
+    <text x="44" y="199" fill="#CBD5E1">⊞ customers</text>
+    <text x="214" y="199" font-size="10" fill="#64748B">89k</text>
+    <text x="44" y="223" fill="#CBD5E1">⊞ payments</text>
+    <text x="214" y="223" font-size="10" fill="#64748B">410k</text>
+    <text x="44" y="247" fill="#CBD5E1">⊞ subscriptions</text>
+    <text x="44" y="271" fill="#94A3B8">◈ v_monthly_mrr</text>
+    <text x="44" y="295" fill="#94A3B8">ƒ calc_ltv(uuid)</text>
+
+    <line x1="16" y1="316" x2="246" y2="316" stroke="#1E2433"/>
+    <circle cx="22" cy="338" r="4" fill="#22D3EE"/>
+    <text x="34" y="342" fill="#CBD5E1">oracle-erp-prod</text>
+    <rect x="196" y="329" width="48" height="17" rx="4" fill="#F97316" fill-opacity="0.2"/>
+    <text x="220" y="341" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FDBA74">Oracle</text>
+
+    <circle cx="22" cy="368" r="4" fill="#F59E0B"/>
+    <text x="34" y="372" fill="#CBD5E1">analytics-local.duckdb</text>
+    <rect x="196" y="359" width="48" height="17" rx="4" fill="#EAB308" fill-opacity="0.2"/>
+    <text x="220" y="371" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FDE047">DuckDB</text>
+
+    <circle cx="22" cy="398" r="4" fill="#64748B"/>
+    <text x="34" y="402" fill="#94A3B8">mysql-billing-eu</text>
+    <rect x="196" y="389" width="48" height="17" rx="4" fill="#06B6D4" fill-opacity="0.2"/>
+    <text x="220" y="401" text-anchor="middle" font-size="9.5" font-weight="700" fill="#67E8F9">MySQL</text>
+
+    <circle cx="22" cy="428" r="4" fill="#64748B"/>
+    <text x="34" y="432" fill="#94A3B8">clickhouse-events</text>
+    <rect x="196" y="419" width="48" height="17" rx="4" fill="#A855F7" fill-opacity="0.2"/>
+    <text x="220" y="431" text-anchor="middle" font-size="9.5" font-weight="700" fill="#D8B4FE">CH</text>
+  </g>
+
+  <!-- Editor Tabs Bar -->
+  <rect x="262" y="41" width="938" height="34" fill="#151923"/>
+  <line x1="262" y1="75" x2="1200" y2="75" stroke="#232938"/>
+  <rect x="262" y="41" width="185" height="34" fill="#13161E"/>
+  <rect x="262" y="41" width="185" height="2" fill="#21D789"/>
+  <text x="278" y="62" class="sans" font-size="11.5" font-weight="600" fill="#F1F5F9">revenue_cohort.sql</text>
+  <text x="466" y="62" class="sans" font-size="11.5" fill="#64748B">orders (Data)</text>
+  <text x="580" y="62" class="sans" font-size="11.5" fill="#64748B">EXPLAIN ANALYZE</text>
+
+  <!-- SQL Editor Code Area -->
+  <rect x="262" y="75" width="938" height="300" fill="#13161E"/>
+  <!-- Gutter -->
+  <rect x="262" y="75" width="44" height="300" fill="#10131A"/>
+  <g class="mono" font-size="12.5" fill="#475569" text-anchor="end">
+    <text x="296" y="102">1</text>
+    <text x="296" y="124">2</text>
+    <text x="296" y="146">3</text>
+    <text x="296" y="168">4</text>
+    <text x="296" y="190">5</text>
+    <text x="296" y="212">6</text>
+    <text x="296" y="234">7</text>
+    <text x="296" y="256">8</text>
+    <text x="296" y="278">9</text>
+    <text x="296" y="300">10</text>
+    <text x="296" y="322">11</text>
+    <text x="296" y="344">12</text>
+  </g>
+  <!-- Active line highlight -->
+  <rect x="306" y="152" width="894" height="22" fill="#1D2434"/>
+
+  <g class="mono" font-size="13">
+    <text x="320" y="102"><tspan fill="#9775FA" font-weight="600">WITH</tspan><tspan fill="#E2E8F0"> monthly_revenue </tspan><tspan fill="#9775FA" font-weight="600">AS</tspan><tspan fill="#94A3B8"> (</tspan></text>
+    <text x="320" y="124"><tspan fill="#9775FA" font-weight="600">  SELECT</tspan><tspan fill="#22D3EE"> date_trunc</tspan><tspan fill="#94A3B8">(</tspan><tspan fill="#21D789">'month'</tspan><tspan fill="#94A3B8">, o.created_at) </tspan><tspan fill="#9775FA">AS</tspan><tspan fill="#E2E8F0"> month,</tspan></text>
+    <text x="320" y="146"><tspan fill="#E2E8F0">         c.plan_tier,</tspan></text>
+    <text x="320" y="168"><tspan fill="#22D3EE">         COUNT</tspan><tspan fill="#94A3B8">(</tspan><tspan fill="#9775FA">DISTINCT</tspan><tspan fill="#E2E8F0"> o.id</tspan><tspan fill="#94A3B8">) </tspan><tspan fill="#9775FA">AS</tspan><tspan fill="#E2E8F0"> order_count,</tspan></text>
+    <text x="320" y="190"><tspan fill="#22D3EE">         ROUND</tspan><tspan fill="#94A3B8">(</tspan><tspan fill="#22D3EE">SUM</tspan><tspan fill="#94A3B8">(o.total_cents) / </tspan><tspan fill="#F59E0B">100.0</tspan><tspan fill="#94A3B8">, </tspan><tspan fill="#F59E0B">2</tspan><tspan fill="#94A3B8">) </tspan><tspan fill="#9775FA">AS</tspan><tspan fill="#E2E8F0"> revenue_usd</tspan></text>
+    <text x="320" y="212"><tspan fill="#9775FA" font-weight="600">  FROM</tspan><tspan fill="#60A5FA"> public.orders</tspan><tspan fill="#E2E8F0"> o</tspan></text>
+    <text x="320" y="234"><tspan fill="#9775FA" font-weight="600">  JOIN</tspan><tspan fill="#60A5FA"> public.customers</tspan><tspan fill="#E2E8F0"> c </tspan><tspan fill="#9775FA">ON</tspan><tspan fill="#E2E8F0"> c.id = o.customer_id</tspan></text>
+    <text x="320" y="256"><tspan fill="#9775FA" font-weight="600">  WHERE</tspan><tspan fill="#E2E8F0"> o.status = </tspan><tspan fill="#21D789">'paid'</tspan><tspan fill="#9775FA"> AND</tspan><tspan fill="#E2E8F0"> o.created_at &gt;= </tspan><tspan fill="#22D3EE">NOW</tspan><tspan fill="#94A3B8">() - </tspan><tspan fill="#9775FA">INTERVAL</tspan><tspan fill="#21D789"> '90 days'</tspan></text>
+    <text x="320" y="278"><tspan fill="#9775FA" font-weight="600">  GROUP BY</tspan><tspan fill="#F59E0B"> 1</tspan><tspan fill="#94A3B8">, </tspan><tspan fill="#F59E0B">2</tspan></text>
+    <text x="320" y="300"><tspan fill="#94A3B8">)</tspan></text>
+    <text x="320" y="322"><tspan fill="#9775FA" font-weight="600">SELECT</tspan><tspan fill="#E2E8F0"> *, </tspan><tspan fill="#22D3EE">RANK</tspan><tspan fill="#94A3B8">() </tspan><tspan fill="#9775FA">OVER</tspan><tspan fill="#94A3B8"> (</tspan><tspan fill="#9775FA">PARTITION BY</tspan><tspan fill="#E2E8F0"> month </tspan><tspan fill="#9775FA">ORDER BY</tspan><tspan fill="#E2E8F0"> revenue_usd </tspan><tspan fill="#9775FA">DESC</tspan><tspan fill="#94A3B8">) </tspan><tspan fill="#9775FA">AS</tspan><tspan fill="#E2E8F0"> tier_rank</tspan></text>
+    <text x="320" y="344"><tspan fill="#9775FA" font-weight="600">FROM</tspan><tspan fill="#E2E8F0"> monthly_revenue </tspan><tspan fill="#9775FA" font-weight="600">ORDER BY</tspan><tspan fill="#E2E8F0"> month </tspan><tspan fill="#9775FA">DESC</tspan><tspan fill="#94A3B8">, </tspan><tspan fill="#E2E8F0">revenue_usd </tspan><tspan fill="#9775FA">DESC</tspan><tspan fill="#94A3B8">;</tspan></text>
+  </g>
+
+  <!-- Results Grid Header -->
+  <line x1="262" y1="375" x2="1200" y2="375" stroke="#262C3B" stroke-width="1.5"/>
+  <rect x="262" y="376" width="938" height="32" fill="#171B25"/>
+  <text x="278" y="396" class="sans" font-size="11.5" font-weight="600" fill="#21D789">✓ Result 1</text>
+  <text x="356" y="396" class="sans" font-size="11" fill="#94A3B8">6 rows · 12.4 ms · Page 1</text>
+  <rect x="1040" y="382" width="66" height="20" rx="5" fill="#212736" stroke="#2E364A"/>
+  <text x="1073" y="396" text-anchor="middle" class="sans" font-size="10.5" fill="#CBD5E1">Export ▾</text>
+  <rect x="1114" y="382" width="72" height="20" rx="5" fill="#212736" stroke="#2E364A"/>
+  <text x="1150" y="396" text-anchor="middle" class="sans" font-size="10.5" fill="#CBD5E1">Chart</text>
+
+  <!-- Table Column Headers -->
+  <rect x="262" y="408" width="938" height="30" fill="#1B202E"/>
+  <line x1="262" y1="438" x2="1200" y2="438" stroke="#262C3B"/>
+  <g class="mono" font-size="11.5" font-weight="600" fill="#94A3B8">
+    <text x="278" y="427">#</text>
+    <text x="320" y="427">month</text>
+    <text x="530" y="427">plan_tier</text>
+    <text x="720" y="427">order_count</text>
+    <text x="900" y="427">revenue_usd</text>
+    <text x="1080" y="427">tier_rank</text>
+  </g>
+
+  <!-- Table Rows -->
+  <g class="mono" font-size="12">
+    <rect x="262" y="439" width="938" height="36" fill="#161B26"/>
+    <text x="278" y="461" fill="#64748B">1</text>
+    <text x="320" y="461" fill="#E2E8F0">2026-12-01 00:00:00+00</text>
+    <rect x="526" y="447" width="88" height="20" rx="5" fill="#9775FA" fill-opacity="0.22"/>
+    <text x="538" y="461" fill="#D8B4FE">enterprise</text>
+    <text x="720" y="461" fill="#22D3EE">1,482</text>
+    <text x="900" y="461" fill="#21D789" font-weight="600">294,810.00</text>
+    <text x="1080" y="461" fill="#F59E0B">1</text>
+
+    <rect x="262" y="475" width="938" height="36" fill="#13161E"/>
+    <text x="278" y="497" fill="#64748B">2</text>
+    <text x="320" y="497" fill="#E2E8F0">2026-12-01 00:00:00+00</text>
+    <rect x="526" y="483" width="60" height="20" rx="5" fill="#3574F0" fill-opacity="0.22"/>
+    <text x="538" y="497" fill="#93C5FD">pro</text>
+    <text x="720" y="497" fill="#22D3EE">3,920</text>
+    <text x="900" y="497" fill="#21D789" font-weight="600">152,880.00</text>
+    <text x="1080" y="497" fill="#CBD5E1">2</text>
+
+    <rect x="262" y="511" width="938" height="36" fill="#161B26"/>
+    <text x="278" y="533" fill="#64748B">3</text>
+    <text x="320" y="533" fill="#E2E8F0">2026-12-01 00:00:00+00</text>
+    <rect x="526" y="519" width="76" height="20" rx="5" fill="#21D789" fill-opacity="0.18"/>
+    <text x="538" y="533" fill="#6EE7B7">starter</text>
+    <text x="720" y="533" fill="#22D3EE">5,104</text>
+    <text x="900" y="533" fill="#21D789" font-weight="600">61,248.00</text>
+    <text x="1080" y="533" fill="#CBD5E1">3</text>
+
+    <rect x="262" y="547" width="938" height="36" fill="#13161E"/>
+    <text x="278" y="569" fill="#64748B">4</text>
+    <text x="320" y="569" fill="#E2E8F0">2026-11-01 00:00:00+00</text>
+    <rect x="526" y="555" width="88" height="20" rx="5" fill="#9775FA" fill-opacity="0.22"/>
+    <text x="538" y="569" fill="#D8B4FE">enterprise</text>
+    <text x="720" y="569" fill="#22D3EE">1,391</text>
+    <text x="900" y="569" fill="#21D789" font-weight="600">276,420.00</text>
+    <text x="1080" y="569" fill="#F59E0B">1</text>
+
+    <rect x="262" y="583" width="938" height="36" fill="#161B26"/>
+    <text x="278" y="605" fill="#64748B">5</text>
+    <text x="320" y="605" fill="#E2E8F0">2026-11-01 00:00:00+00</text>
+    <rect x="526" y="591" width="60" height="20" rx="5" fill="#3574F0" fill-opacity="0.22"/>
+    <text x="538" y="605" fill="#93C5FD">pro</text>
+    <text x="720" y="605" fill="#22D3EE">3,640</text>
+    <text x="900" y="605" fill="#21D789" font-weight="600">141,960.00</text>
+    <text x="1080" y="605" fill="#CBD5E1">2</text>
+
+    <rect x="262" y="619" width="938" height="36" fill="#13161E"/>
+    <text x="278" y="641" fill="#64748B">6</text>
+    <text x="320" y="641" fill="#E2E8F0">2026-11-01 00:00:00+00</text>
+    <rect x="526" y="627" width="76" height="20" rx="5" fill="#21D789" fill-opacity="0.18"/>
+    <text x="538" y="641" fill="#6EE7B7">starter</text>
+    <text x="720" y="641" fill="#22D3EE">4,882</text>
+    <text x="900" y="641" fill="#21D789" font-weight="600">58,584.00</text>
+    <text x="1080" y="641" fill="#CBD5E1">3</text>
+  </g>
+
+  <!-- Status Bar -->
+  <rect x="0" y="722" width="1200" height="28" rx="0" fill="#0D1017"/>
+  <line x1="0" y1="722" x2="1200" y2="722" stroke="#232938"/>
+  <g class="sans" font-size="11" fill="#94A3B8">
+    <circle cx="18" cy="736" r="3.5" fill="#21D789"/>
+    <text x="28" y="740">Connected · PostgreSQL 16.4 (TLS: verify-full · RDS CA)</text>
+    <text x="955" y="740" fill="#CBD5E1">12.4 ms · 6 rows · UTF-8 · GPUI 120 FPS</text>
+  </g>
+</svg>

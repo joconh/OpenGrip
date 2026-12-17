@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600">
+  <defs>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#2A3245"/>
+    </pattern>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif; }
+      .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace; }
+    </style>
+  </defs>
+
+  <rect width="960" height="600" fill="#10131B"/>
+  <rect width="960" height="600" fill="url(#grid)"/>
+
+  <!-- Top floating toolbar -->
+  <rect x="20" y="16" width="920" height="40" rx="10" fill="#171C28" stroke="#2B3347"/>
+  <text x="38" y="40" class="sans" font-size="12.5" font-weight="700" fill="#F1F5F9">ER Diagram — public (Sugiyama Layered Layout)</text>
+  <rect x="654" y="25" width="66" height="22" rx="6" fill="#212736" stroke="#334155"/>
+  <text x="687" y="40" text-anchor="middle" class="sans" font-size="10.5" fill="#CBD5E1">Zoom 100%</text>
+  <rect x="728" y="25" width="92" height="22" rx="6" fill="#21D789" fill-opacity="0.16" stroke="#21D789" stroke-opacity="0.5"/>
+  <text x="774" y="40" text-anchor="middle" class="sans" font-size="10.5" font-weight="600" fill="#21D789">Copy Routed SVG</text>
+  <rect x="828" y="25" width="98" height="22" rx="6" fill="#212736" stroke="#334155"/>
+  <text x="877" y="40" text-anchor="middle" class="sans" font-size="10.5" fill="#CBD5E1">Export Mermaid</text>
+
+  <!-- Orthogonal Manhattan FK Connectors -->
+  <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <!-- organizations -> users -->
+    <path d="M 244 185 H 295 V 225 H 346" stroke="#22D3EE"/>
+    <circle cx="244" cy="185" r="4" fill="#21D789"/>
+    <path d="M 336 219 L 346 225 L 336 231" stroke="#22D3EE"/>
+
+    <!-- users -> orders -->
+    <path d="M 556 205 H 612 V 175 H 670" stroke="#21D789"/>
+    <circle cx="556" cy="205" r="4" fill="#21D789"/>
+    <path d="M 660 169 L 670 175 L 660 181" stroke="#21D789"/>
+
+    <!-- orders -> order_items -->
+    <path d="M 785 280 V 330 H 505 V 370" stroke="#3574F0"/>
+    <circle cx="785" cy="280" r="4" fill="#21D789"/>
+    <path d="M 499 360 L 505 370 L 511 360" stroke="#3574F0"/>
+
+    <!-- orders -> payments -->
+    <path d="M 815 280 V 370" stroke="#9775FA"/>
+    <circle cx="815" cy="280" r="4" fill="#21D789"/>
+    <path d="M 809 360 L 815 370 L 821 360" stroke="#9775FA"/>
+  </g>
+
+  <!-- Card 1: organizations -->
+  <g transform="translate(34, 110)">
+    <rect width="210" height="156" rx="10" fill="#181D2B" stroke="#2E3850" stroke-width="1.2"/>
+    <rect width="210" height="32" rx="10" fill="#20283A"/>
+    <text x="14" y="21" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">organizations</text>
+    <g class="mono" font-size="11">
+      <text x="14" y="56" fill="#21D789" font-weight="700">PK</text><text x="38" y="56" fill="#E2E8F0">id</text><text x="142" y="56" fill="#64748B">uuid</text>
+      <text x="38" y="80" fill="#CBD5E1">name</text><text x="142" y="80" fill="#64748B">text</text>
+      <text x="38" y="104" fill="#CBD5E1">plan_tier</text><text x="142" y="104" fill="#64748B">text</text>
+      <text x="38" y="128" fill="#CBD5E1">created_at</text><text x="142" y="128" fill="#64748B">timestamptz</text>
+    </g>
+  </g>
+
+  <!-- Card 2: users -->
+  <g transform="translate(346, 130)">
+    <rect width="210" height="176" rx="10" fill="#181D2B" stroke="#22D3EE" stroke-opacity="0.55" stroke-width="1.3"/>
+    <rect width="210" height="32" rx="10" fill="#20283A"/>
+    <text x="14" y="21" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">users</text>
+    <g class="mono" font-size="11">
+      <text x="14" y="56" fill="#21D789" font-weight="700">PK</text><text x="38" y="56" fill="#E2E8F0">id</text><text x="142" y="56" fill="#64748B">uuid</text>
+      <text x="14" y="80" fill="#22D3EE" font-weight="700">FK</text><text x="38" y="80" fill="#E2E8F0">org_id</text><text x="142" y="80" fill="#64748B">uuid</text>
+      <text x="38" y="104" fill="#CBD5E1">email</text><text x="142" y="104" fill="#64748B">text</text>
+      <text x="38" y="128" fill="#CBD5E1">role</text><text x="142" y="128" fill="#64748B">varchar</text>
+      <text x="38" y="152" fill="#CBD5E1">last_login</text><text x="142" y="152" fill="#64748B">timestamptz</text>
+    </g>
+  </g>
+
+  <!-- Card 3: orders -->
+  <g transform="translate(670, 100)">
+    <rect width="246" height="180" rx="10" fill="#181D2B" stroke="#21D789" stroke-opacity="0.6" stroke-width="1.4"/>
+    <rect width="246" height="32" rx="10" fill="#20283A"/>
+    <text x="14" y="21" class="sans" font-size="12.5" font-weight="700" fill="#21D789">orders</text>
+    <g class="mono" font-size="11">
+      <text x="14" y="56" fill="#21D789" font-weight="700">PK</text><text x="38" y="56" fill="#E2E8F0">id</text><text x="166" y="56" fill="#64748B">uuid</text>
+      <text x="14" y="80" fill="#22D3EE" font-weight="700">FK</text><text x="38" y="80" fill="#E2E8F0">customer_id</text><text x="166" y="80" fill="#64748B">uuid</text>
+      <text x="38" y="104" fill="#CBD5E1">status</text><text x="166" y="104" fill="#64748B">text</text>
+      <text x="38" y="128" fill="#CBD5E1">total_cents</text><text x="166" y="128" fill="#64748B">bigint</text>
+      <text x="38" y="152" fill="#CBD5E1">created_at</text><text x="166" y="152" fill="#64748B">timestamptz</text>
+    </g>
+  </g>
+
+  <!-- Card 4: order_items -->
+  <g transform="translate(360, 370)">
+    <rect width="240" height="176" rx="10" fill="#181D2B" stroke="#3574F0" stroke-opacity="0.6" stroke-width="1.3"/>
+    <rect width="240" height="32" rx="10" fill="#20283A"/>
+    <text x="14" y="21" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">order_items</text>
+    <g class="mono" font-size="11">
+      <text x="14" y="56" fill="#21D789" font-weight="700">PK</text><text x="38" y="56" fill="#E2E8F0">id</text><text x="160" y="56" fill="#64748B">uuid</text>
+      <text x="14" y="80" fill="#22D3EE" font-weight="700">FK</text><text x="38" y="80" fill="#E2E8F0">order_id</text><text x="160" y="80" fill="#64748B">uuid</text>
+      <text x="38" y="104" fill="#CBD5E1">sku</text><text x="160" y="104" fill="#64748B">text</text>
+      <text x="38" y="128" fill="#CBD5E1">quantity</text><text x="160" y="128" fill="#64748B">integer</text>
+      <text x="38" y="152" fill="#CBD5E1">unit_cents</text><text x="160" y="152" fill="#64748B">bigint</text>
+    </g>
+  </g>
+
+  <!-- Card 5: payments -->
+  <g transform="translate(680, 370)">
+    <rect width="236" height="176" rx="10" fill="#181D2B" stroke="#9775FA" stroke-opacity="0.6" stroke-width="1.3"/>
+    <rect width="236" height="32" rx="10" fill="#20283A"/>
+    <text x="14" y="21" class="sans" font-size="12.5" font-weight="700" fill="#F8FAFC">payments</text>
+    <g class="mono" font-size="11">
+      <text x="14" y="56" fill="#21D789" font-weight="700">PK</text><text x="38" y="56" fill="#E2E8F0">id</text><text x="156" y="56" fill="#64748B">uuid</text>
+      <text x="14" y="80" fill="#22D3EE" font-weight="700">FK</text><text x="38" y="80" fill="#E2E8F0">order_id</text><text x="156" y="80" fill="#64748B">uuid</text>
+      <text x="38" y="104" fill="#CBD5E1">provider</text><text x="156" y="104" fill="#64748B">text</text>
+      <text x="38" y="128" fill="#CBD5E1">amount_cents</text><text x="156" y="128" fill="#64748B">bigint</text>
+      <text x="38" y="152" fill="#CBD5E1">settled_at</text><text x="156" y="152" fill="#64748B">timestamptz</text>
+    </g>
+  </g>
+</svg>

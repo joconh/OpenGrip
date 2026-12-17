@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif; }
+      .mono { font-family: 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace; }
+    </style>
+  </defs>
+
+  <rect width="960" height="600" fill="#13161E"/>
+
+  <!-- Left Pane: Inline SQL Diff Preview -->
+  <rect x="0" y="0" width="536" height="600" fill="#13161E"/>
+  <line x1="536" y1="0" x2="536" y2="600" stroke="#262C3B" stroke-width="1.5"/>
+
+  <rect x="0" y="0" width="536" height="44" fill="#171B26"/>
+  <line x1="0" y1="44" x2="536" y2="44" stroke="#262C3B"/>
+  <text x="18" y="27" class="sans" font-size="12.5" font-weight="700" fill="#F1F5F9">Inline SQL Diff Preview</text>
+  <rect x="372" y="11" width="70" height="24" rx="6" fill="#212736" stroke="#334155"/>
+  <text x="407" y="27" text-anchor="middle" class="sans" font-size="11" fill="#CBD5E1">Discard</text>
+  <rect x="450" y="11" width="70" height="24" rx="6" fill="#21D789"/>
+  <text x="485" y="27" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#061218">Apply</text>
+
+  <!-- Diff lines -->
+  <g class="mono" font-size="12.5">
+    <text x="20" y="82" fill="#94A3B8">  SELECT o.id, o.total_cents, c.email</text>
+    <text x="20" y="108" fill="#94A3B8">  FROM public.orders o</text>
+    <text x="20" y="134" fill="#94A3B8">  JOIN public.customers c ON c.id = o.customer_id</text>
+
+    <!-- Removed lines -->
+    <rect x="12" y="148" width="512" height="26" rx="4" fill="#EF4444" fill-opacity="0.16"/>
+    <text x="20" y="166" fill="#FCA5A5">- WHERE EXTRACT(YEAR FROM o.created_at) = 2026</text>
+    <rect x="12" y="176" width="512" height="26" rx="4" fill="#EF4444" fill-opacity="0.16"/>
+    <text x="20" y="194" fill="#FCA5A5">-   AND LOWER(o.status) = 'paid'</text>
+
+    <!-- Added sargable lines -->
+    <rect x="12" y="210" width="512" height="26" rx="4" fill="#21D789" fill-opacity="0.15"/>
+    <text x="20" y="228" fill="#6EE7B7">+ WHERE o.created_at &gt;= TIMESTAMPTZ '2026-01-01'</text>
+    <rect x="12" y="238" width="512" height="26" rx="4" fill="#21D789" fill-opacity="0.15"/>
+    <text x="20" y="256" fill="#6EE7B7">+   AND o.created_at &lt;  TIMESTAMPTZ '2027-01-01'</text>
+    <rect x="12" y="266" width="512" height="26" rx="4" fill="#21D789" fill-opacity="0.15"/>
+    <text x="20" y="284" fill="#6EE7B7">+   AND o.status = 'paid'</text>
+
+    <text x="20" y="316" fill="#94A3B8">  ORDER BY o.created_at DESC</text>
+    <text x="20" y="342" fill="#94A3B8">  LIMIT 100;</text>
+  </g>
+
+  <!-- Bottom EXPLAIN delta card -->
+  <rect x="18" y="388" width="500" height="184" rx="10" fill="#171C28" stroke="#283145"/>
+  <text x="36" y="416" class="sans" font-size="11.5" font-weight="700" fill="#22D3EE">EXPLAIN ANALYZE IMPACT</text>
+  <g class="mono" font-size="12">
+    <text x="36" y="446" fill="#FCA5A5">Before: Seq Scan on orders  ·  412,900 rows  ·  284.6 ms</text>
+    <text x="36" y="474" fill="#21D789">After:  Index Scan idx_orders_status_created ·    3.1 ms</text>
+  </g>
+  <rect x="36" y="496" width="464" height="54" rx="8" fill="#0F131B" stroke="#232B3D"/>
+  <text x="50" y="518" class="mono" font-size="11" fill="#9775FA">CREATE INDEX CONCURRENTLY</text>
+  <text x="50" y="538" class="mono" font-size="11" fill="#E2E8F0">  idx_orders_status_created ON orders (status, created_at DESC);</text>
+
+  <!-- Right Pane: Streaming AI Assistant Sidebar -->
+  <rect x="537" y="0" width="423" height="600" fill="#10131B"/>
+  <rect x="537" y="0" width="423" height="44" fill="#171B26"/>
+  <line x1="537" y1="44" x2="960" y2="44" stroke="#262C3B"/>
+  <text x="556" y="27" class="sans" font-size="12.5" font-weight="700" fill="#D8B4FE">✦ AI SQL Assistant</text>
+
+  <!-- Provider Pills -->
+  <rect x="556" y="58" width="76" height="24" rx="12" fill="#9775FA" fill-opacity="0.25" stroke="#9775FA"/>
+  <text x="594" y="74" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#E9D5FF">Claude</text>
+  <rect x="640" y="58" width="76" height="24" rx="12" fill="#1B202E" stroke="#2E364A"/>
+  <text x="678" y="74" text-anchor="middle" class="sans" font-size="11" fill="#94A3B8">OpenAI</text>
+  <rect x="724" y="58" width="76" height="24" rx="12" fill="#1B202E" stroke="#2E364A"/>
+  <text x="762" y="74" text-anchor="middle" class="sans" font-size="11" fill="#94A3B8">Ollama</text>
+
+  <!-- User Message -->
+  <rect x="556" y="100" width="384" height="62" rx="10" fill="#1C2333" stroke="#2B364E"/>
+  <text x="572" y="121" class="sans" font-size="10.5" font-weight="700" fill="#22D3EE">YOU</text>
+  <text x="572" y="143" class="sans" font-size="12" fill="#F1F5F9">Why is this query doing a Seq Scan on orders?</text>
+
+  <!-- Streaming Assistant Message -->
+  <rect x="556" y="178" width="384" height="316" rx="10" fill="#161B28" stroke="#9775FA" stroke-opacity="0.45"/>
+  <circle cx="574" cy="198" r="4" fill="#21D789"/>
+  <text x="586" y="202" class="sans" font-size="10.5" font-weight="700" fill="#D8B4FE">CLAUDE · STREAMING · SCHEMA CONTEXT</text>
+  <g class="sans" font-size="12" fill="#CBD5E1">
+    <text x="572" y="230">Wrapping <tspan class="mono" fill="#FCA5A5">o.created_at</tspan> in <tspan class="mono" fill="#FCA5A5">EXTRACT()</tspan> and</text>
+    <text x="572" y="250"><tspan class="mono" fill="#FCA5A5">LOWER(o.status)</tspan> prevents Postgres from</text>
+    <text x="572" y="270">using a B-tree index on <tspan class="mono" fill="#60A5FA">public.orders</tspan>.</text>
+
+    <text x="572" y="304" font-weight="600" fill="#F8FAFC">Recommended optimizations:</text>
+    <text x="572" y="328">1. Rewrite date filter as a sargable range</text>
+    <text x="572" y="348">   (<tspan class="mono" fill="#6EE7B7">&gt;= 2026-01-01</tspan> and <tspan class="mono" fill="#6EE7B7">&lt; 2027-01-01</tspan>).</text>
+    <text x="572" y="374">2. Match <tspan class="mono" fill="#6EE7B7">o.status = 'paid'</tspan> directly.</text>
+    <text x="572" y="400">3. Add composite index <tspan class="mono" fill="#22D3EE">(status, created_at)</tspan>.</text>
+  </g>
+  <rect x="572" y="432" width="168" height="30" rx="7" fill="#21D789"/>
+  <text x="656" y="451" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#061218">Preview Inline Diff</text>
+
+  <!-- Input box -->
+  <rect x="556" y="518" width="384" height="56" rx="10" fill="#181D2B" stroke="#2E364A"/>
+  <text x="572" y="544" class="sans" font-size="12" fill="#64748B">Ask follow-up about schema or query plan...</text>
+  <rect x="876" y="532" width="52" height="28" rx="6" fill="#3574F0"/>
+  <text x="902" y="550" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#FFFFFF">Send</text>
+</svg>

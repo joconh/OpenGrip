@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenGrip — Native Rust SQL IDE &amp; Database Workbench</title>
+  <meta name="description" content="A fast, 100% Rust GPU-accelerated SQL IDE and database workbench supporting 12 engines: PostgreSQL, MySQL, Oracle, MSSQL, DuckDB, SQLite, ClickHouse, Redis, MongoDB, Snowflake, BigQuery, and LibSQL.">
+  <link rel="icon" type="image/svg+xml" href="images/logo.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="images/logo.svg" alt="OpenGrip logo" class="brand-logo" width="32" height="32">
+        <span class="brand-name">OpenGrip</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#engines">12 Engines</a>
+        <a href="#download">Download</a>
+        <a href="#install">How to Install</a>
+        <a href="https://github.com/joconh/OpenGrip" target="_blank" rel="noopener noreferrer" class="nav-github">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="container hero-inner">
+        <div class="version-pill">
+          <span class="dot"></span>
+          <span id="release-badge">Latest Release · Open Source (MIT)</span>
+        </div>
+        <h1>The 100% Rust SQL IDE<br><span class="gradient-text">built for instant speed.</span></h1>
+        <p class="hero-subtitle">
+          A native GPU-accelerated database workbench for macOS, Linux, and Windows.
+          Query 12 database engines, visualize ER diagrams, diff schemas, and optimize SQL with a streaming AI assistant — with zero JVM overhead.
+        </p>
+        <div class="hero-actions">
+          <a id="hero-download-btn" class="btn btn-primary" href="https://github.com/joconh/OpenGrip/releases/latest">
+            <span id="hero-download-label">Download OpenGrip</span>
+          </a>
+          <a class="btn btn-secondary" href="#install">Installation Guide</a>
+          <a class="btn btn-ghost" href="https://github.com/joconh/OpenGrip" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+        <p id="hero-download-note" class="hero-note">
+          macOS (Apple Silicon &amp; Intel) · Linux (.AppImage, .deb, .tar.gz) · Windows (.msi, .zip)
+        </p>
+
+        <figure class="hero-frame">
+          <img src="images/hero-ide.svg" alt="OpenGrip SQL IDE workspace showing Database Explorer, syntax-highlighted SQL editor, and fast results table" loading="eager">
+        </figure>
+      </div>
+    </section>
+
+    <!-- 12 Engines -->
+    <section id="engines" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Universal Connectivity</span>
+          <h2>12 database engines, one native binary</h2>
+          <p>Pure-Rust drivers with SSH tunnels, OS keychains, AWS RDS IAM SigV4 auth, and full <code>libpq</code> TLS modes (<code>prefer</code>, <code>require</code>, <code>verify-ca</code>, <code>verify-full</code> + custom CA <code>.pem</code>).</p>
+        </div>
+        <div class="engines-grid">
+          <div class="engine-chip"><strong>PostgreSQL</strong><span>pgpass · AWS RDS IAM · Custom CA</span></div>
+          <div class="engine-chip"><strong>MySQL / MariaDB</strong><span>TLS · SSH · Roles &amp; Locks</span></div>
+          <div class="engine-chip"><strong>Oracle</strong><span>Service Name · SID · TNS · URL Only</span></div>
+          <div class="engine-chip"><strong>SQL Server (MSSQL)</strong><span>TDS 7.4 · TLS · Windows/SQL Auth</span></div>
+          <div class="engine-chip"><strong>DuckDB</strong><span>Bundled · Parquet / CSV / JSON</span></div>
+          <div class="engine-chip"><strong>SQLite</strong><span>Bundled · Built-in Demo DB</span></div>
+          <div class="engine-chip"><strong>ClickHouse</strong><span>HTTP / HTTPS · Server-side limits</span></div>
+          <div class="engine-chip"><strong>LibSQL / Turso</strong><span>Edge HTTP · Token Auth</span></div>
+          <div class="engine-chip"><strong>Snowflake</strong><span>SQL REST API v2 · Warehouse</span></div>
+          <div class="engine-chip"><strong>Google BigQuery</strong><span>REST API v2 · Datasets</span></div>
+          <div class="engine-chip"><strong>Redis</strong><span>RESP2 / RESP3 · Key Browser · TLS</span></div>
+          <div class="engine-chip"><strong>MongoDB</strong><span>OP_MSG · BSON · mongodb+srv</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Feature Spotlights -->
+    <section id="features" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Core Features</span>
+          <h2>Everything you expect from a modern database IDE</h2>
+          <p>Built on GPUI for 120 FPS scrolling, low memory footprint, and crisp native typography.</p>
+        </div>
+
+        <div class="spotlight">
+          <div class="spotlight-copy">
+            <span class="badge">Visual Architecture</span>
+            <h3>Layered ER Diagrams &amp; Selective Schema Diff</h3>
+            <p>
+              Automatically lay out schemas with thousands of tables using topological Sugiyama layering and orthogonal Manhattan FK routing. Export to SVG or Mermaid, compare schemas side-by-side with cherry-picked DDL, and copy tables directly between live databases.
+            </p>
+            <ul class="check-list">
+              <li>Interactive zoom, search, and paginated 1,000+ table rendering</li>
+              <li>Visual <code>CREATE TABLE</code> &amp; <code>ALTER TABLE</code> designer with live SQL preview</li>
+              <li>Foreign-key cell navigation (jump to parent &amp; reverse child lookups)</li>
+            </ul>
+          </div>
+          <figure class="spotlight-media">
+            <img src="images/er-diagram.svg" alt="OpenGrip interactive layered ER diagram with orthogonal foreign-key connectors" loading="lazy">
+          </figure>
+        </div>
+
+        <div class="spotlight spotlight-reverse">
+          <div class="spotlight-copy">
+            <span class="badge badge-violet">AI SQL Assistant</span>
+            <h3>Streaming, Schema-Aware AI SQL Assistant</h3>
+            <p>
+              Generate, explain, refactor, and optimize SQL directly inside your workspace with live token streaming, multi-turn conversation history, and one-click undoable inline SQL diff previews.
+            </p>
+            <ul class="check-list">
+              <li>Works with <strong>Anthropic Claude</strong>, <strong>OpenAI</strong>, and local <strong>Ollama</strong></li>
+              <li>One-click <em>Fix SQL Error with AI</em> directly on query error banners</li>
+              <li><em>Explain &amp; Optimize Plan with AI</em> on <code>EXPLAIN ANALYZE</code> output</li>
+            </ul>
+          </div>
+          <figure class="spotlight-media">
+            <img src="images/ai-assistant.svg" alt="OpenGrip Streaming AI SQL Assistant with inline SQL diff preview and Apply button" loading="lazy">
+          </figure>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h4>Pro SQL Editor Ergonomics</h4>
+            <p>Tree-sitter syntax highlighting, dialect-aware autocomplete &amp; hover, multi-cursor <code>Cmd/Ctrl+D</code>, code folding, bracket jump, interactive Rename Symbol (<code>F2</code>), and editable Live Templates.</p>
+          </article>
+          <article class="feature-card">
+            <h4>High-Speed Data Grid &amp; Export</h4>
+            <p>Virtual scrolling over wide/deep result sets, inline transactional editing with staged SQL diff preview, Raw/JSON/XML/Hex cell viewers, and export to CSV, JSON, SQL, Markdown, and native <code>.xlsx</code>.</p>
+          </article>
+          <article class="feature-card">
+            <h4>Server Monitor &amp; Safety Guards</h4>
+            <p>Inspect live sessions, blocking locks, and roles/grants. Production environment color badges, read-only locks, and destructive query confirmation guards protect live databases.</p>
+          </article>
+          <article class="feature-card">
+            <h4>Native Security &amp; Extensibility</h4>
+            <p>Secrets stored in macOS Keychain, Linux Secret Service (<code>libsecret</code>), or Windows Credential Manager — plus DataGrip connection import, an in-app Git panel, and JSON dialect/export plugins.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Downloads -->
+    <section id="download" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Downloads</span>
+          <h2>Get OpenGrip <span id="download-version">Latest</span></h2>
+          <p>Pre-built binaries with SHA-256 checksums are published automatically via GitHub Releases.</p>
+        </div>
+
+        <div class="download-grid">
+          <div class="download-card">
+            <div class="download-card-head">
+              <h3>macOS</h3>
+              <span class="platform-req">macOS 13 Ventura or later</span>
+            </div>
+            <div class="download-links">
+              <a class="dl-link dl-primary" data-asset="macos-universal.dmg" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Universal Installer (Apple Silicon + Intel)</span>
+                <code>.dmg</code>
+              </a>
+              <a class="dl-link" data-asset="macos-arm64.dmg" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Apple Silicon (M1–M4)</span>
+                <code>arm64 .dmg</code>
+              </a>
+              <a class="dl-link" data-asset="macos-x86_64.dmg" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Intel Mac</span>
+                <code>x86_64 .dmg</code>
+              </a>
+              <a class="dl-link" data-asset="macos-universal.app.zip" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Portable Universal App Archive</span>
+                <code>.app.zip</code>
+              </a>
+            </div>
+          </div>
+
+          <div class="download-card">
+            <div class="download-card-head">
+              <h3>Linux</h3>
+              <span class="platform-req">x86_64 · Wayland / X11 + Vulkan</span>
+            </div>
+            <div class="download-links">
+              <a class="dl-link dl-primary" data-asset="linux-x86_64.AppImage" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Universal AppImage</span>
+                <code>.AppImage</code>
+              </a>
+              <a class="dl-link" data-asset="linux-x86_64.deb" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Debian / Ubuntu Package</span>
+                <code>.deb</code>
+              </a>
+              <a class="dl-link" data-asset="linux-x86_64.tar.gz" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Tarball Archive</span>
+                <code>.tar.gz</code>
+              </a>
+            </div>
+          </div>
+
+          <div class="download-card">
+            <div class="download-card-head">
+              <h3>Windows</h3>
+              <span class="platform-req">Windows 10 / 11 (x86_64)</span>
+            </div>
+            <div class="download-links">
+              <a class="dl-link dl-primary" data-asset="windows-x86_64.msi" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Windows Installer</span>
+                <code>.msi</code>
+              </a>
+              <a class="dl-link" data-asset="windows-x86_64.zip" href="https://github.com/joconh/OpenGrip/releases/latest">
+                <span>Portable Zip</span>
+                <code>.zip</code>
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="checksums-bar">
+          <a id="all-releases-link" href="https://github.com/joconh/OpenGrip/releases" target="_blank" rel="noopener noreferrer">Browse all releases &amp; release notes →</a>
+          <a data-asset="SHA256SUMS.txt" href="https://github.com/joconh/OpenGrip/releases/latest" target="_blank" rel="noopener noreferrer">Download SHA256SUMS.txt →</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Installation Guide -->
+    <section id="install" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Installation Guide</span>
+          <h2>Up and running in 30 seconds</h2>
+          <p>Select your platform below for step-by-step setup instructions.</p>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="Operating system installation instructions">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="macos">macOS</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="linux">Linux</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="windows">Windows</button>
+        </div>
+
+        <!-- macOS Panel -->
+        <div class="tab-panel active" id="tab-macos" role="tabpanel">
+          <ol class="steps-list">
+            <li>
+              <strong>Open the <code>.dmg</code> and drag OpenGrip into Applications.</strong>
+              <p>Download the Universal (or Apple Silicon / Intel) <code>.dmg</code> above, double-click it, and drag <strong>OpenGrip.app</strong> onto the <strong>Applications</strong> folder.</p>
+            </li>
+            <li>
+              <strong>Remove the macOS Gatekeeper quarantine attribute.</strong>
+              <p>OpenGrip is open-source and currently ad-hoc signed. If macOS says <em>“OpenGrip is damaged and can’t be opened”</em> or <em>“cannot verify developer”</em>, open <strong>Terminal</strong> and run:</p>
+              <div class="code-block">
+                <pre><code id="cmd-mac-xattr">xattr -dr com.apple.quarantine /Applications/OpenGrip.app</code></pre>
+                <button class="copy-btn" data-copy="cmd-mac-xattr">Copy</button>
+              </div>
+              <p class="callout-tip">Tip: You only need to run this once after installing or updating an ad-hoc signed build.</p>
+            </li>
+            <li>
+              <strong>Launch OpenGrip!</strong>
+              <p>Open <strong>OpenGrip</strong> from Spotlight or <code>/Applications</code>. You can explore immediately with the built-in Demo SQLite database or click <strong>+ New Connection</strong>.</p>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Linux Panel -->
+        <div class="tab-panel" id="tab-linux" role="tabpanel">
+          <ol class="steps-list">
+            <li>
+              <strong>AppImage (works on most distros):</strong>
+              <div class="code-block">
+                <pre><code id="cmd-linux-appimage">chmod +x OpenGrip-*-linux-x86_64.AppImage
+./OpenGrip-*-linux-x86_64.AppImage</code></pre>
+                <button class="copy-btn" data-copy="cmd-linux-appimage">Copy</button>
+              </div>
+            </li>
+            <li>
+              <strong>Debian / Ubuntu (<code>.deb</code>):</strong>
+              <div class="code-block">
+                <pre><code id="cmd-linux-deb">sudo apt install ./OpenGrip-*-linux-x86_64.deb
+opengrip</code></pre>
+                <button class="copy-btn" data-copy="cmd-linux-deb">Copy</button>
+              </div>
+            </li>
+            <li>
+              <strong>Tarball (<code>.tar.gz</code>):</strong>
+              <div class="code-block">
+                <pre><code id="cmd-linux-tar">tar -xzf OpenGrip-*-linux-x86_64.tar.gz
+./OpenGrip-*-linux-x86_64/opengrip</code></pre>
+                <button class="copy-btn" data-copy="cmd-linux-tar">Copy</button>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Windows Panel -->
+        <div class="tab-panel" id="tab-windows" role="tabpanel">
+          <ol class="steps-list">
+            <li>
+              <strong>Windows Installer (<code>.msi</code>):</strong>
+              <p>Download <code>OpenGrip-*-windows-x86_64.msi</code> and double-click to install into <code>Program Files\OpenGrip</code> with Start Menu shortcuts. If Windows SmartScreen appears, click <strong>More info → Run anyway</strong>.</p>
+            </li>
+            <li>
+              <strong>Portable Archive (<code>.zip</code>):</strong>
+              <p>Extract <code>OpenGrip-*-windows-x86_64.zip</code> anywhere and launch <code>opengrip.exe</code> directly — passwords are stored securely in Windows Credential Manager.</p>
+            </li>
+          </ol>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="images/logo.svg" alt="" width="24" height="24">
+        <span>OpenGrip · MIT Licensed</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/joconh/OpenGrip" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/joconh/OpenGrip/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/joconh/OpenGrip/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/joconh/OpenGrip/blob/main/ROADMAP.md" target="_blank" rel="noopener noreferrer">Roadmap</a>
+        <a href="https://github.com/joconh/OpenGrip/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

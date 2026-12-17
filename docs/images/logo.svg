@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Soft Apple HIG Dock drop shadow -->
+    <filter id="dockShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+    <!-- Inner tile subtle elevation -->
+    <filter id="tileShadow" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#04070D" flood-opacity="0.58"/>
+    </filter>
+    <!-- Clip path for 824x824 macOS HIG squircle -->
+    <clipPath id="squircleClip">
+      <rect x="100" y="100" width="824" height="824" rx="186" ry="186"/>
+    </clipPath>
+    <!-- Primary DataGrip-inspired emerald -> cyan -> cobalt -> violet prism -->
+    <linearGradient id="prismBase" x1="8%" y1="4%" x2="94%" y2="96%">
+      <stop offset="0%" stop-color="#21D789"/>
+      <stop offset="34%" stop-color="#22D3EE"/>
+      <stop offset="68%" stop-color="#3574F0"/>
+      <stop offset="100%" stop-color="#9775FA"/>
+    </linearGradient>
+    <!-- Faceted ribbon overlays for JetBrains geometric depth -->
+    <linearGradient id="facetTopLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3EF2A4" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="facetBottomRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="facetDiagonal" x1="15%" y1="100%" x2="85%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#21D789" stop-opacity="0.0"/>
+    </linearGradient>
+    <!-- Top-edge macOS glass specular rim -->
+    <linearGradient id="rimLight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.22"/>
+    </linearGradient>
+    <!-- Obsidian inner JetBrains product tile -->
+    <linearGradient id="innerTile" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#24272F"/>
+      <stop offset="100%" stop-color="#111318"/>
+    </linearGradient>
+    <linearGradient id="tileRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#4A5060"/>
+      <stop offset="100%" stop-color="#1D2028"/>
+    </linearGradient>
+    <!-- Signature JetBrains bottom bar accent -->
+    <linearGradient id="barAccent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#21D789"/>
+      <stop offset="55%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#3574F0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer macOS Squircle with Drop Shadow -->
+  <g filter="url(#dockShadow)">
+    <g clip-path="url(#squircleClip)">
+      <rect x="100" y="100" width="824" height="824" fill="url(#prismBase)"/>
+      <!-- Overlapping DataGrip-inspired geometric prism facets -->
+      <polygon points="100,100 660,100 320,560 100,440" fill="url(#facetTopLeft)"/>
+      <polygon points="924,260 924,924 280,924 620,470" fill="url(#facetBottomRight)"/>
+      <polygon points="100,620 790,100 924,100 924,330 260,924 100,924" fill="url(#facetDiagonal)"/>
+    </g>
+    <!-- Crisp macOS specular squircle border -->
+    <rect x="103" y="103" width="818" height="818" rx="183" ry="183" fill="none" stroke="url(#rimLight)" stroke-width="6"/>
+  </g>
+
+  <!-- Centered Dark JetBrains-style Inner Product Tile -->
+  <g filter="url(#tileShadow)">
+    <rect x="234" y="234" width="556" height="556" rx="116" ry="116" fill="url(#innerTile)" stroke="url(#tileRim)" stroke-width="4"/>
+  </g>
+
+  <!-- Subtle Stacked Database Disc Emblem (top-right of inner tile) -->
+  <g opacity="0.92">
+    <ellipse cx="694" cy="316" rx="34" ry="11" fill="none" stroke="#21D789" stroke-width="7"/>
+    <path d="M660 316 v24 c0 6 15 11 34 11 s34-5 34-11 v-24" fill="none" stroke="#22D3EE" stroke-width="7" stroke-linecap="round"/>
+    <path d="M660 340 v24 c0 6 15 11 34 11 s34-5 34-11 v-24" fill="none" stroke="#3574F0" stroke-width="7" stroke-linecap="round"/>
+  </g>
+
+  <!-- Crisp Geometric Vector 'OG' Monogram (font-independent paths) -->
+  <g fill="#F8FAFC">
+    <!-- 'O' -->
+    <path fill-rule="evenodd" d="
+      M 388 378
+      C 444 378 486 420 486 482
+      C 486 544 444 586 388 586
+      C 332 586 290 544 290 482
+      C 290 420 332 378 388 378 Z
+      M 388 424
+      C 358 424 338 448 338 482
+      C 338 516 358 540 388 540
+      C 418 540 438 516 438 482
+      C 438 448 418 424 388 424 Z"/>
+    <!-- 'G' -->
+    <path d="
+      M 622 378
+      C 662 378 693 397 707 429
+      L 665 449
+      C 657 433 642 423 622 423
+      C 588 423 565 448 565 482
+      C 565 517 588 541 624 541
+      C 649 541 667 529 672 511
+      L 622 511
+      L 622 472
+      L 716 472
+      L 716 502
+      C 716 555 677 586 623 586
+      C 560 586 517 544 517 482
+      C 517 420 561 378 622 378 Z"/>
+  </g>
+
+  <!-- Signature JetBrains Bottom-Left Gradient Accent Bar -->
+  <rect x="296" y="654" width="236" height="34" rx="17" fill="url(#barAccent)"/>
+</svg>
