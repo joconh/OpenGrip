@@ -5159,6 +5159,7 @@ impl OpenGripWorkspace {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_h_0()
                             .w_full()
                             .p_3()
                             .gap_1()
@@ -5197,6 +5198,7 @@ impl OpenGripWorkspace {
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_shrink_0()
                             .px_4()
                             .py_3()
                             .justify_between()
