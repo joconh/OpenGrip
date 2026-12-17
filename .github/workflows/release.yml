@@ -33,6 +33,9 @@ jobs:
             target/x86_64-apple-darwin/release/opengrip \
             -output target/release/opengrip
 
+      - name: Install create-dmg for styled macOS DMG installer
+        run: brew install create-dmg
+
       - name: Bundle arm64, x86_64 & universal .app.zip + .dmg
         env:
           REF_TYPE: ${{ github.ref_type }}
