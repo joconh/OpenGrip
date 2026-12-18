@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.19.0] - Folder Rename, Multi-Select Connections, Command Palette Tabs, Editable Shortcuts & Oracle All-Schemas
+
+### Added
+- **Rename Connection Folders**: Right-click any folder in the Database Explorer → **✎ Rename Folder…** (or press `F2`) to rename root or nested folders while automatically migrating subfolders, connections, collapsed state, and selection.
+- **Finder-Style Multi-Select Connections**: Use `⌘+Click` / `Ctrl+Click` to toggle and `Shift+Click` to range-select multiple connections, then drag the selection onto any folder/Root or right-click to bulk **Move to Folder** or **Delete N Connections…**.
+- **Command Palette (`⌘K`) Tabs & Direct Shortcuts**: Added interactive **`All | Actions | Connections | Objects`** tabs (`Tab` / `Shift+Tab` cycling) with direct customizable shortcuts (`⌘K`, `⇧⌘P`, `⇧⌘O`, `⌘P` on macOS; `Ctrl+K`, `Ctrl+Shift+P`, `Ctrl+Shift+O`, `Ctrl+P` elsewhere).
+- **Full Editable Keyboard Shortcuts in Settings**: Added a dedicated **Keymap & Shortcuts** category in Settings with live keystroke recording, search filtering, conflict detection + one-click **Reassign**, per-row & global reset, persistence, and instant live reload for all 57 workspace actions.
+
+### Fixed
+- **Oracle All Accessible Schemas**: Updated Oracle schema introspection to load all accessible user schemas (Oracle 12c+ `ORACLE_MAINTAINED = 'N'` and 11g fallback, plus `PACKAGE` routines and cross-schema `DBMS_METADATA.GET_DDL`) instead of only `user_*` tables, and ensured the connected user's own schema (e.g. `SYSTEM`) is never auto-hidden.
+- **Delete Connection Dialog Truncation**: Made the Delete Connection confirmation dialog resizable with a scrollable body and fixed footer so long multi-line connection names or bulk lists never clip the **Cancel** / **Delete** buttons.
+- **Command Palette Badge Wrapping & Keyboard Scrolling**: Widened category badges so `REFACTOR` stays on a single line and wired `ScrollHandle::scroll_to_item` so `↑`/`↓` navigation scrolls with the selection.
+
 ## [0.18.0] - DataGrip-Style Expired & Out-of-Date Password Prompt & Update Checker Fix
 
 ### Added
