@@ -3812,7 +3812,7 @@ impl OpenGripWorkspace {
                                         false,
                                         None,
                                         "Edit Selected Cell",
-                                        Some("↵"),
+                                        Some(SharedString::from("↵")),
                                         cx,
                                     )
                                     .on_click(cx.listener(

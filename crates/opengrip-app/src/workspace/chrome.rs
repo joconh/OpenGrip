@@ -46,7 +46,7 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn active_dialog_kind(&self) -> Option<NativeDialogKind> {
-        if self.confirm_delete_connection.is_some() {
+        if !self.confirm_delete_connections.is_empty() {
             Some(NativeDialogKind::DeleteConnectionConfirm)
         } else if self.show_prod_confirm_modal {
             Some(NativeDialogKind::ProdConfirm)
@@ -92,6 +92,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::FindUsages)
         } else if self.show_copy_table_modal {
             Some(NativeDialogKind::CopyTable)
+        } else if self.rename_folder_source.is_some() {
+            Some(NativeDialogKind::RenameFolder)
         } else if self.show_new_folder_modal {
             Some(NativeDialogKind::NewFolder)
         } else if self.show_manage_databases_modal {
@@ -189,11 +191,22 @@ impl OpenGripWorkspace {
                 size(px(640.), px(540.)),
                 true,
             ),
-            NativeDialogKind::DeleteConnectionConfirm => (
-                "Delete Connection?".to_string(),
-                size(px(440.), px(225.)),
-                false,
-            ),
+            NativeDialogKind::DeleteConnectionConfirm => {
+                let count = self.confirm_delete_connections.len();
+                if count > 1 {
+                    (
+                        format!("Delete {count} Connections?"),
+                        size(px(500.), px(330.)),
+                        true,
+                    )
+                } else {
+                    (
+                        "Delete Connection?".to_string(),
+                        size(px(480.), px(270.)),
+                        true,
+                    )
+                }
+            }
             NativeDialogKind::DataCompare => (
                 "Data Compare — Row-Level Diff".to_string(),
                 size(px(820.), px(560.)),
@@ -249,6 +262,9 @@ impl OpenGripWorkspace {
                     "New Folder"
                 };
                 (title.to_string(), size(px(420.), px(230.)), false)
+            }
+            NativeDialogKind::RenameFolder => {
+                ("Rename Folder".to_string(), size(px(420.), px(230.)), false)
             }
             NativeDialogKind::ManageDatabases => (
                 "Manage Databases".to_string(),
@@ -310,6 +326,8 @@ impl OpenGripWorkspace {
             NativeDialogKind::Settings => {
                 self.show_settings_modal = false;
                 self.ollama_dropdown_open_settings = false;
+                self.recording_shortcut = None;
+                self.shortcut_conflict = None;
             }
             NativeDialogKind::HistoryDetail => self.history_detail_entry = None,
             NativeDialogKind::Params => {
@@ -324,7 +342,7 @@ impl OpenGripWorkspace {
             NativeDialogKind::SqlDiff => self.show_diff_modal = false,
             NativeDialogKind::InsertRow => self.show_insert_modal = false,
             NativeDialogKind::Transfer => self.show_transfer_modal = false,
-            NativeDialogKind::DeleteConnectionConfirm => self.confirm_delete_connection = None,
+            NativeDialogKind::DeleteConnectionConfirm => self.confirm_delete_connections.clear(),
             NativeDialogKind::DataCompare => self.show_data_compare_modal = false,
             NativeDialogKind::DbSearch => self.show_db_search_modal = false,
             NativeDialogKind::TableDesigner => {
@@ -352,6 +370,10 @@ impl OpenGripWorkspace {
             NativeDialogKind::NewFolder => {
                 self.show_new_folder_modal = false;
                 self.new_folder_parent = None;
+                self.new_folder_error = None;
+            }
+            NativeDialogKind::RenameFolder => {
+                self.rename_folder_source = None;
                 self.new_folder_error = None;
             }
             NativeDialogKind::ManageDatabases => {
@@ -533,13 +555,17 @@ impl OpenGripWorkspace {
             NativeDialogKind::SqlDiff => self.render_diff_modal(cx).into_any_element(),
             NativeDialogKind::InsertRow => self.render_insert_modal(cx).into_any_element(),
             NativeDialogKind::Transfer => self.render_transfer_modal(cx).into_any_element(),
-            NativeDialogKind::DeleteConnectionConfirm => self
-                .confirm_delete_connection
-                .map(|conn_id| {
-                    self.render_delete_connection_confirm_modal(conn_id, cx)
-                        .into_any_element()
-                })
-                .unwrap_or_else(|| div().into_any_element()),
+            NativeDialogKind::DeleteConnectionConfirm => {
+                if self.confirm_delete_connections.is_empty() {
+                    div().into_any_element()
+                } else {
+                    self.render_delete_connection_confirm_modal(
+                        &self.confirm_delete_connections,
+                        cx,
+                    )
+                    .into_any_element()
+                }
+            }
             NativeDialogKind::DataCompare => self.render_data_compare_modal(cx).into_any_element(),
             NativeDialogKind::DbSearch => self.render_db_search_modal(cx).into_any_element(),
             NativeDialogKind::TableDesigner => {
@@ -554,6 +580,9 @@ impl OpenGripWorkspace {
             NativeDialogKind::FindUsages => self.render_usages_modal(cx).into_any_element(),
             NativeDialogKind::CopyTable => self.render_copy_table_modal(cx).into_any_element(),
             NativeDialogKind::NewFolder => self.render_new_folder_modal(cx).into_any_element(),
+            NativeDialogKind::RenameFolder => {
+                self.render_rename_folder_modal(cx).into_any_element()
+            }
             NativeDialogKind::ManageDatabases => {
                 self.render_manage_databases_modal(cx).into_any_element()
             }
@@ -682,6 +711,7 @@ impl OpenGripWorkspace {
         self.show_usages_modal = false;
         self.show_copy_table_modal = false;
         self.show_new_folder_modal = false;
+        self.rename_folder_source = None;
         self.show_manage_databases_modal = false;
         self.show_manage_schemas_modal = false;
         self.manage_target_conn_id = None;
@@ -692,7 +722,9 @@ impl OpenGripWorkspace {
         self.new_explorer_menu_pos = None;
         self.designer_alter_target = None;
         self.designer_alter_ops.clear();
-        self.confirm_delete_connection = None;
+        self.confirm_delete_connections.clear();
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
         self.password_prompt = None;
         self.history_detail_entry = None;
         // Also close any transient menus, popovers, or inline cell editors
@@ -813,33 +845,76 @@ impl OpenGripWorkspace {
         KeymapPreset::from_id(&self.keymap_preset)
     }
 
-    pub(super) fn shortcut(&self, id: ShortcutId) -> &'static str {
-        shortcut_label_current(id, self.keymap_preset_enum())
+    pub(super) fn shortcut(&self, id: ShortcutId) -> SharedString {
+        SharedString::from(effective_shortcut_label(
+            id,
+            self.keymap_preset_enum(),
+            Platform::current(),
+            &self.custom_keybindings,
+        ))
     }
 
     pub(super) fn refresh_palette_items(&mut self, cx: &mut Context<Self>) {
         let query = self.palette_input.read(cx).value().to_string();
         let configs: Vec<ConnectionConfig> =
             self.connections.iter().map(|c| c.config.clone()).collect();
-        self.palette_items = build_palette_items_for_keymap(
+        self.palette_items = build_palette_items_for_tab(
             &query,
+            self.palette_tab,
             &configs,
             &self.schemas,
             &self.saved_scripts,
             self.keymap_preset_enum(),
             Platform::current(),
+            &self.custom_keybindings,
         );
         self.palette_selected = 0;
+        self.palette_scroll_handle.scroll_to_item(0);
         cx.notify();
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_tab(PaletteTab::All, window, cx);
+    }
+
+    pub(super) fn open_palette_tab(
+        &mut self,
+        tab: PaletteTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_all_modals();
+        self.palette_tab = tab;
         self.show_palette = true;
         self.palette_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
             inp.focus(window, cx);
         });
+        self.refresh_palette_items(cx);
+    }
+
+    pub(super) fn toggle_palette_tab(
+        &mut self,
+        tab: PaletteTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_palette {
+            if self.palette_tab == tab {
+                self.close_palette(window, cx);
+            } else {
+                self.set_palette_tab(tab, cx);
+                self.palette_input.update(cx, |inp, cx| {
+                    inp.focus(window, cx);
+                });
+            }
+        } else if !self.has_open_modal() {
+            self.open_palette_tab(tab, window, cx);
+        }
+    }
+
+    pub(super) fn set_palette_tab(&mut self, tab: PaletteTab, cx: &mut Context<Self>) {
+        self.palette_tab = tab;
         self.refresh_palette_items(cx);
     }
 
@@ -1261,7 +1336,9 @@ impl OpenGripWorkspace {
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .tooltip({
                                 let sc = self.shortcut(ShortcutId::TogglePalette);
-                                move |_, cx| JbTooltip::build("Search Everywhere", Some(sc), cx)
+                                move |_, cx| {
+                                    JbTooltip::build("Search Everywhere", Some(sc.clone()), cx)
+                                }
                             })
                             .on_click(cx.listener(|ws, _, window, cx| ws.open_palette(window, cx)))
                             .child(render_ui_icon(
@@ -2028,9 +2105,6 @@ impl OpenGripWorkspace {
                     );
                 }
 
-                let shortcuts =
-                    settings_shortcut_rows(self.keymap_preset_enum(), Platform::current());
-
                 detail_body = detail_body
                     .child(
                         v_flex()
@@ -2176,39 +2250,35 @@ impl OpenGripWorkspace {
                                     ),
                             )
                             .child(
-                                v_flex()
+                                h_flex()
                                     .w_full()
+                                    .justify_between()
+                                    .items_center()
                                     .p_2p5()
-                                    .gap_1()
                                     .rounded_md()
                                     .bg(cx.theme().sidebar)
                                     .border_1()
                                     .border_color(cx.theme().border)
-                                    .children(shortcuts.into_iter().map(|(keys, desc)| {
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(desc),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(cx.theme().background)
-                                                    .border_1()
-                                                    .border_color(cx.theme().border)
-                                                    .text_size(px(10.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(keys),
-                                            )
-                                    })),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{} customizable shortcuts ({} customized)",
+                                                ShortcutId::EDITABLE_ALL.len(),
+                                                self.custom_keybindings.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("open-keymap-tab-btn")
+                                            .secondary()
+                                            .xsmall()
+                                            .label("Edit Shortcuts →")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.settings_category = SettingsCategory::Keymap;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                     .child(div().w_full().h(px(1.)).bg(cx.theme().border))
@@ -2356,6 +2426,277 @@ impl OpenGripWorkspace {
                                 v.child(div().text_xs().text_color(cx.theme().danger).child(err))
                             })
                     });
+            }
+            SettingsCategory::Keymap => {
+                let preset = self.keymap_preset_enum();
+                let platform = Platform::current();
+                let filter_q = self
+                    .settings_shortcut_filter_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_ascii_lowercase();
+                let recording = self.recording_shortcut;
+                let has_custom = !self.custom_keybindings.is_empty();
+
+                let mut rows_col = v_flex().w_full().gap_1();
+                let mut shown_count = 0usize;
+                for &sid in ShortcutId::EDITABLE_ALL {
+                    let ks = effective_keystroke(sid, preset, platform, &self.custom_keybindings);
+                    let label = format_keystroke_label(&ks, platform);
+                    let desc = sid.description();
+                    let cat = sid.category();
+                    if !filter_q.is_empty()
+                        && !desc.to_ascii_lowercase().contains(&filter_q)
+                        && !cat.to_ascii_lowercase().contains(&filter_q)
+                        && !label.to_ascii_lowercase().contains(&filter_q)
+                        && !ks.to_ascii_lowercase().contains(&filter_q)
+                    {
+                        continue;
+                    }
+                    shown_count += 1;
+                    let is_recording_this = recording == Some(sid);
+                    let is_customized = self.custom_keybindings.contains_key(sid.id());
+
+                    rows_col =
+                        rows_col.child(
+                            h_flex()
+                                .id(SharedString::from(format!("shortcut-row-{}", sid.id())))
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .bg(if is_recording_this {
+                                    cx.theme().primary.opacity(0.14)
+                                } else {
+                                    cx.theme().sidebar
+                                })
+                                .border_1()
+                                .border_color(if is_recording_this {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().border
+                                })
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(72.))
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(cx.theme().secondary)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().muted_foreground)
+                                                .whitespace_nowrap()
+                                                .text_center()
+                                                .child(cat),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(desc),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "edit-shortcut-{}",
+                                                sid.id()
+                                            )))
+                                            .xsmall()
+                                            .with_variant(if is_recording_this {
+                                                ButtonVariant::Primary
+                                            } else if is_customized {
+                                                ButtonVariant::Secondary
+                                            } else {
+                                                ButtonVariant::Ghost
+                                            })
+                                            .label(if is_recording_this {
+                                                "Press keys… (Esc cancel)".to_string()
+                                            } else {
+                                                label
+                                            })
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                ws.shortcut_conflict = None;
+                                                if ws.recording_shortcut == Some(sid) {
+                                                    ws.recording_shortcut = None;
+                                                } else {
+                                                    ws.recording_shortcut = Some(sid);
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .when(is_customized, |h| {
+                                            h.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "reset-shortcut-{}",
+                                                    sid.id()
+                                                )))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↺")
+                                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                                    ws.reset_custom_shortcut(sid, cx);
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        );
+                }
+                if shown_count == 0 {
+                    rows_col = rows_col.child(
+                        div()
+                            .p_3()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No shortcuts match your filter."),
+                    );
+                }
+
+                detail_body = detail_body
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("keymap-tab-macos")
+                                            .xsmall()
+                                            .with_variant(if self.keymap_preset == "macos" {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label(KeymapPreset::Native.label(platform))
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.set_keymap_preset("macos", cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("keymap-tab-datagrip")
+                                            .xsmall()
+                                            .with_variant(if self.keymap_preset == "datagrip" {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label("DataGrip")
+                                            .on_click(cx.listener(|ws, _, _, cx| {
+                                                ws.set_keymap_preset("datagrip", cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                Button::new("reset-all-shortcuts-btn")
+                                    .secondary()
+                                    .xsmall()
+                                    .disabled(!has_custom)
+                                    .label("Reset All Defaults")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.reset_all_custom_shortcuts(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .child(Input::new(&self.settings_shortcut_filter_input).small()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Click any shortcut pill to record a new key combination (Backspace clears, Esc cancels). Changes take effect immediately."),
+                    )
+                    .when_some(self.shortcut_conflict.clone(), |v, (target, ks, conflicts)| {
+                        let key_lbl = format_keystroke_label(&ks, platform);
+                        let conflict_names: String = conflicts
+                            .iter()
+                            .map(|c| c.description())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let ks_reassign = ks.clone();
+                        let conflicts_reassign = conflicts.clone();
+                        v.child(
+                            h_flex()
+                                .w_full()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(cx.theme().warning.opacity(0.12))
+                                .border_1()
+                                .border_color(cx.theme().warning.opacity(0.4))
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .child(format!(
+                                            "{key_lbl} is already assigned to: {conflict_names}"
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("conflict-cancel-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.shortcut_conflict = None;
+                                                    ws.recording_shortcut = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("conflict-reassign-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Reassign")
+                                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                                    for &other in &conflicts_reassign {
+                                                        ws.custom_keybindings.insert(
+                                                            other.id().to_string(),
+                                                            String::new(),
+                                                        );
+                                                    }
+                                                    ws.set_custom_shortcut(
+                                                        target,
+                                                        ks_reassign.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(rows_col);
             }
             SettingsCategory::Security => {
                 detail_body = detail_body
@@ -2990,7 +3331,15 @@ impl OpenGripWorkspace {
 
     pub(super) fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = DataGripTokens::for_theme(cx);
-        let mut list = v_flex().w_full().gap_0p5().p_1p5();
+        let mut list = v_flex()
+            .id("palette-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .gap_0p5()
+            .p_1p5()
+            .overflow_y_scroll()
+            .track_scroll(&self.palette_scroll_handle);
         if self.palette_items.is_empty() {
             list = list.child(
                 div()
@@ -2998,7 +3347,12 @@ impl OpenGripWorkspace {
                     .py_4()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No matching tables, connections, scripts, or actions."),
+                    .child(match self.palette_tab {
+                        PaletteTab::All => "No matching tables, connections, scripts, or actions.",
+                        PaletteTab::Actions => "No matching actions.",
+                        PaletteTab::Connections => "No matching connections.",
+                        PaletteTab::Objects => "No matching tables, views, or scripts.",
+                    }),
             );
         } else {
             for (idx, item) in self.palette_items.iter().enumerate() {
@@ -3008,6 +3362,7 @@ impl OpenGripWorkspace {
                     h_flex()
                         .id(SharedString::from(format!("pal-item-{idx}")))
                         .w_full()
+                        .flex_shrink_0()
                         .px_2p5()
                         .py_1p5()
                         .rounded_md()
@@ -3023,12 +3378,15 @@ impl OpenGripWorkspace {
                         }))
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .gap_2()
                                 .items_center()
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .w(px(58.))
+                                        .w(px(74.))
+                                        .flex_shrink_0()
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
@@ -3036,10 +3394,14 @@ impl OpenGripWorkspace {
                                         .text_size(px(10.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(cx.theme().muted_foreground)
+                                        .whitespace_nowrap()
+                                        .text_center()
                                         .child(item.category),
                                 )
                                 .child(
                                     v_flex()
+                                        .flex_1()
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .child(
                                             div()
@@ -3058,9 +3420,10 @@ impl OpenGripWorkspace {
                                         ),
                                 ),
                         )
-                        .when_some(item.shortcut, |row, sc| {
+                        .when_some(item.shortcut.clone(), |row, sc| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_sm()
@@ -3069,11 +3432,69 @@ impl OpenGripWorkspace {
                                     .border_color(cx.theme().border)
                                     .text_size(px(10.))
                                     .text_color(cx.theme().muted_foreground)
+                                    .whitespace_nowrap()
                                     .child(sc),
                             )
                         }),
                 );
             }
+        }
+
+        let mut tab_strip = h_flex().items_center().gap_1();
+        for &tab in PaletteTab::ALL {
+            let is_active = self.palette_tab == tab;
+            let sc_label = self.shortcut(tab.shortcut_id());
+            tab_strip = tab_strip.child(
+                h_flex()
+                    .id(SharedString::from(format!("pal-tab-{tab:?}")))
+                    .px_2()
+                    .py_0p5()
+                    .gap_1()
+                    .rounded_sm()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        cx.theme().primary.opacity(0.18)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        cx.theme().primary.opacity(0.45)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.set_palette_tab(tab, cx);
+                        ws.palette_input.update(cx, |inp, cx| inp.focus(window, cx));
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_active {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(tab.label()),
+                    )
+                    .when(sc_label != "Unbound", |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(cx.theme().muted_foreground)
+                                .whitespace_nowrap()
+                                .child(sc_label),
+                        )
+                    }),
+            );
         }
 
         div()
@@ -3089,8 +3510,8 @@ impl OpenGripWorkspace {
                 v_flex()
                     .id("palette-card")
                     .key_context("CommandPalette")
-                    .w(px(640.))
-                    .max_h(px(470.))
+                    .w(px(660.))
+                    .max_h(px(480.))
                     .rounded_lg()
                     .bg(cx.theme().popover)
                     .border_1()
@@ -3100,11 +3521,13 @@ impl OpenGripWorkspace {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .w_full()
-                            .h(px(28.))
+                            .h(px(34.))
                             .px_3()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .bg(cx.theme().tab_bar)
                             .border_b_1()
                             .border_color(cx.theme().border)
@@ -3112,40 +3535,32 @@ impl OpenGripWorkspace {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .child(render_ui_icon(UiIcon::Search, 12., cx.theme().primary))
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().foreground)
-                                            .child("Search Everywhere"),
+                                            .whitespace_nowrap()
+                                            .child("Command Palette"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("All · Tables · Connections · Scripts · Actions"),
-                            ),
+                            .child(tab_strip),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w_full()
                             .p_2()
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(Input::new(&self.palette_input)),
                     )
-                    .child(
-                        v_flex()
-                            .id("palette-scroll")
-                            .flex_1()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .child(list),
-                    )
+                    .child(list)
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .w_full()
                             .px_3()
                             .py_1p5()
@@ -3157,7 +3572,7 @@ impl OpenGripWorkspace {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("↑↓ Navigate · ↵ Select · Esc Close"),
+                                    .child("↑↓ Navigate · Tab Switch Tab · ↵ Select · Esc Close"),
                             )
                             .child(
                                 div()
@@ -3296,11 +3711,112 @@ impl OpenGripWorkspace {
             )
     }
 
+    pub(super) fn persist_and_reapply_keybindings(&mut self, cx: &mut Context<Self>) {
+        if let Ok(json) = serde_json::to_string(&self.custom_keybindings) {
+            let _ = self.store.set_setting(CUSTOM_KEYBINDINGS_KEY, &json);
+        }
+        let preset = self.keymap_preset_enum();
+        let overrides = self.custom_keybindings.clone();
+        reapply_keybindings(preset, &overrides, cx);
+        if self.show_palette {
+            self.refresh_palette_items(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_custom_shortcut(
+        &mut self,
+        id: ShortcutId,
+        keystroke: String,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = crate::keymap::normalize_keystroke(&keystroke);
+        let default_ks = crate::keymap::normalize_keystroke(crate::keymap::default_keystroke(
+            id,
+            self.keymap_preset_enum(),
+            Platform::current(),
+        ));
+        if norm == default_ks {
+            self.custom_keybindings.remove(id.id());
+        } else {
+            self.custom_keybindings
+                .insert(id.id().to_string(), norm.clone());
+        }
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        let display = format_keystroke_label(&norm, Platform::current());
+        self.status_notice = Some(format!("Shortcut '{}' set to {display}", id.description()));
+        self.persist_and_reapply_keybindings(cx);
+    }
+
+    pub(super) fn reset_custom_shortcut(&mut self, id: ShortcutId, cx: &mut Context<Self>) {
+        self.custom_keybindings.remove(id.id());
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        self.status_notice = Some(format!("Reset shortcut '{}' to default", id.description()));
+        self.persist_and_reapply_keybindings(cx);
+    }
+
+    pub(super) fn reset_all_custom_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.custom_keybindings.clear();
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
+        self.status_notice = Some("Reset all keyboard shortcuts to preset defaults".to_string());
+        self.persist_and_reapply_keybindings(cx);
+    }
+
+    pub(super) fn handle_shortcut_record_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.recording_shortcut else {
+            return false;
+        };
+        let key_lower = ev.keystroke.key.trim().to_ascii_lowercase();
+        let mods = ev.keystroke.modifiers;
+        let has_any_mod = mods.control || mods.alt || mods.shift || mods.platform;
+
+        if key_lower == "escape" && !has_any_mod {
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
+            cx.notify();
+            return true;
+        }
+        if (key_lower == "backspace" || key_lower == "delete") && !has_any_mod {
+            self.set_custom_shortcut(target, String::new(), cx);
+            return true;
+        }
+        let Some(ks) = keystroke_from_key_down(ev) else {
+            return true;
+        };
+        let conflicts = find_keybinding_conflicts(
+            target,
+            &ks,
+            self.keymap_preset_enum(),
+            Platform::current(),
+            &self.custom_keybindings,
+        );
+        if !conflicts.is_empty() {
+            self.shortcut_conflict = Some((target, ks, conflicts));
+            self.recording_shortcut = None;
+            cx.notify();
+            return true;
+        }
+        self.set_custom_shortcut(target, ks, cx);
+        true
+    }
+
     pub(super) fn set_keymap_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
         self.keymap_preset = preset.to_string();
         let _ = self.store.set_setting(KEYMAP_PRESET_KEY, preset);
         let label = KeymapPreset::from_id(preset).label(Platform::current());
         self.status_notice = Some(format!("Keymap preset set to {label}"));
+        let overrides = self.custom_keybindings.clone();
+        reapply_keybindings(KeymapPreset::from_id(preset), &overrides, cx);
+        if self.show_palette {
+            self.refresh_palette_items(cx);
+        }
         cx.notify();
     }
 

@@ -218,6 +218,10 @@ fn main() {
             configure_sql_editor(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
+            // Snapshot gpui_kit's baseline keybindings so runtime shortcut customization
+            // can cleanly clear and re-apply OpenGrip keybindings without losing input bindings.
+            let baseline_bindings = cx.key_bindings().borrow().bindings().cloned().collect();
+            cx.set_global(keymap::BaselineKeybindings(baseline_bindings));
             cx.bind_keys(keymap::build_keybindings(keymap::Platform::current()));
 
             cx.set_menus(build_app_menus());

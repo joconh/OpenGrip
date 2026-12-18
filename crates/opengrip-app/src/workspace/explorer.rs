@@ -803,6 +803,16 @@ impl OpenGripWorkspace {
                 .get(&conn_id)
                 .is_some_and(|h| h.contains(&key))
         } else {
+            // Never auto-hide the connected Oracle user's own default schema (e.g. SYSTEM).
+            if let Some(entry) = self.connection_by_id(conn_id)
+                && entry.config.engine() == EngineKind::Oracle
+                && entry
+                    .config
+                    .credential_username()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(schema_name))
+            {
+                return false;
+            }
             Self::is_system_schema_name(schema_name)
         }
     }
@@ -1246,6 +1256,135 @@ impl OpenGripWorkspace {
         let Some(entry) = self.connection_by_id(conn_id) else {
             return div().id("conn-ctx-empty");
         };
+        let is_bulk_selection = self.selected_connection_ids.len() > 1
+            && self.selected_connection_ids.contains(&conn_id);
+        if is_bulk_selection {
+            let bulk_ids: Vec<Uuid> = self
+                .visible_non_demo_connection_ids()
+                .into_iter()
+                .filter(|id| self.selected_connection_ids.contains(id))
+                .collect();
+            let bulk_count = bulk_ids.len();
+            let folders = self.all_connection_folders();
+            let mut bulk_menu = v_flex()
+                .id("conn-ctx-card")
+                .absolute()
+                .left(pos.x)
+                .top(pos.y)
+                .w(px(235.))
+                .py_1()
+                .rounded_md()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{bulk_count} connections selected")),
+                )
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child({
+                    let ids_root = bulk_ids.clone();
+                    h_flex()
+                        .id("ctx-bulk-move-root")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.move_connections_to_folder(&ids_root, None, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("📁 Move to Root"),
+                        )
+                });
+            for (fidx, folder) in folders.into_iter().enumerate() {
+                let ids_f = bulk_ids.clone();
+                let target_f = folder.clone();
+                bulk_menu = bulk_menu.child(
+                    h_flex()
+                        .id(SharedString::from(format!("ctx-bulk-move-f-{fidx}")))
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.conn_context_menu = None;
+                            ws.move_connections_to_folder(&ids_f, Some(target_f.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(format!("📁 Move to {folder}")),
+                        ),
+                );
+            }
+            let ids_del = bulk_ids.clone();
+            bulk_menu = bulk_menu
+                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .id("ctx-bulk-delete")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.close_all_modals();
+                            ws.confirm_delete_connections = ids_del.clone();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(format!("✕ Delete {bulk_count} Connections…")),
+                        ),
+                );
+
+            return div()
+                .id("conn-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, _, cx| {
+                        ws.conn_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, _, _, cx| {
+                        ws.conn_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(bulk_menu);
+        }
+
         let is_connected = entry.driver.is_some();
         let is_demo = entry.is_demo;
         let conn_name = entry.config.name.clone();
@@ -1599,7 +1738,7 @@ impl OpenGripWorkspace {
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.close_all_modals();
-                            ws.confirm_delete_connection = Some(conn_id);
+                            ws.confirm_delete_connections = vec![conn_id];
                             cx.notify();
                         }))
                         .child(
@@ -3217,6 +3356,53 @@ impl OpenGripWorkspace {
             .child(menu)
     }
 
+    pub(super) fn visible_non_demo_connection_ids(&self) -> Vec<Uuid> {
+        fn collect_node(
+            node: &ConnFolderNode,
+            parent_path: &str,
+            connections: &[ConnectionEntry],
+            expanded_tables: &HashSet<String>,
+            out: &mut Vec<Uuid>,
+        ) {
+            for (folder_name, child_node) in &node.subfolders {
+                let full_path = if parent_path.is_empty() {
+                    folder_name.clone()
+                } else {
+                    format!("{parent_path}/{folder_name}")
+                };
+                let is_expanded = !expanded_tables.contains(&conn_folder_collapsed_key(&full_path));
+                if is_expanded {
+                    collect_node(child_node, &full_path, connections, expanded_tables, out);
+                }
+            }
+            for &idx in &node.connection_indices {
+                if let Some(entry) = connections.get(idx)
+                    && !entry.is_demo
+                {
+                    out.push(entry.config.id);
+                }
+            }
+        }
+
+        let tree = build_conn_folder_tree(
+            &self.connection_folders,
+            self.connections
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, c.is_demo, c.config.folder.as_deref())),
+            self.show_demo_connection,
+        );
+        let mut out = Vec::new();
+        collect_node(
+            &tree,
+            "",
+            &self.connections,
+            &self.expanded_tables,
+            &mut out,
+        );
+        out
+    }
+
     pub(super) fn handle_explorer_drop(
         &mut self,
         item: &ExplorerDragItem,
@@ -3225,26 +3411,8 @@ impl OpenGripWorkspace {
     ) {
         let dest = normalize_folder_path(target_folder.as_deref());
         match item {
-            ExplorerDragItem::Connection { id, name, .. } => {
-                self.ensure_connection_hydrated(*id);
-                let Some(entry) = self
-                    .connections
-                    .iter_mut()
-                    .find(|c| c.config.id == *id && !c.is_demo)
-                else {
-                    return;
-                };
-                if normalize_folder_path(entry.config.folder.as_deref()) == dest {
-                    return;
-                }
-                entry.config.folder = dest.clone();
-                let cfg_clone = entry.config.clone();
-                let _ = self.store.save_connection(&cfg_clone);
-                self.status_notice = Some(match dest {
-                    Some(ref f) => format!("Moved '{name}' into folder '{f}'"),
-                    None => format!("Moved '{name}' to Root"),
-                });
-                cx.notify();
+            ExplorerDragItem::Connections { ids, .. } => {
+                self.move_connections_to_folder(ids, dest, cx);
             }
             ExplorerDragItem::Folder { path: src_path, .. } => {
                 // Rewrite persisted empty/explicit folders first
@@ -3708,6 +3876,7 @@ impl OpenGripWorkspace {
     ) -> impl IntoElement {
         let f_new_conn = folder_path.clone();
         let f_sub = folder_path.clone();
+        let f_rename = folder_path.clone();
         let f_copy = folder_path.clone();
         let f_dup = folder_path.clone();
         let f_paste_folder = folder_path.clone();
@@ -3780,6 +3949,33 @@ impl OpenGripWorkspace {
                             .text_xs()
                             .text_color(cx.theme().foreground)
                             .child("📁 New Subfolder…"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("ctx-folder-rename")
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.folder_context_menu = None;
+                        ws.open_rename_folder_modal(f_rename.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("✎ Rename Folder…"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.shortcut(ShortcutId::RenameFolder)),
                     ),
             )
             .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
@@ -4421,7 +4617,7 @@ impl OpenGripWorkspace {
                         |item, _pos, _window, cx| {
                             let label = match item {
                                 ExplorerDragItem::Folder { name, .. } => name.clone(),
-                                ExplorerDragItem::Connection { name, .. } => name.clone(),
+                                ExplorerDragItem::Connections { label, .. } => label.clone(),
                             };
                             cx.new(|_| ExplorerDragGhost {
                                 label,
@@ -4546,7 +4742,28 @@ impl OpenGripWorkspace {
                 is_active && is_connected && self.is_loading_schema && self.databases.is_empty();
             let show_conn_expanded = is_expanded || is_connecting_this || is_loading_dbs_under_conn;
 
+            let is_multi_selected = !is_demo && self.selected_connection_ids.contains(&id);
+            let is_bulk_highlighted = is_multi_selected && self.selected_connection_ids.len() > 1;
             let drag_name = conn_name.clone();
+            let drag_payload = if is_bulk_highlighted {
+                let ids: Vec<Uuid> = self
+                    .visible_non_demo_connection_ids()
+                    .into_iter()
+                    .filter(|cid| self.selected_connection_ids.contains(cid))
+                    .collect();
+                let n = ids.len();
+                ExplorerDragItem::Connections {
+                    ids,
+                    label: format!("Move {n} connections"),
+                    engine: None,
+                }
+            } else {
+                ExplorerDragItem::Connections {
+                    ids: vec![id],
+                    label: drag_name,
+                    engine: Some(engine),
+                }
+            };
             let mut row = div()
                 .id(SharedString::from(format!("conn-{id}")))
                 .w_full()
@@ -4556,22 +4773,73 @@ impl OpenGripWorkspace {
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .when(conn_selected, |el| el.bg(cx.theme().sidebar_accent))
+                .when(is_bulk_highlighted, |el| {
+                    el.bg(tokens.selection_bg)
+                        .border_l_2()
+                        .border_color(cx.theme().primary)
+                })
+                .when(!is_bulk_highlighted && conn_selected, |el| {
+                    el.bg(cx.theme().sidebar_accent)
+                })
                 .hover(|s| s.bg(cx.theme().list_hover))
-                .on_click(cx.listener(move |ws, _, window, cx| {
+                .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
                     ws.sidebar_focus_handle.focus(window, cx);
                     ws.selected_explorer_node = Some(conn_sel_row.clone());
-                    if !is_active {
-                        // Switch active connection without auto-expanding its tree
-                        // (only clicking the arrow or pressing Right expands it).
-                        ws.switch_connection(id, window, cx);
-                        ws.expanded_tables.insert(collapsed_key_row.clone());
+                    let mods = ev.modifiers();
+                    let toggle_mod = if cfg!(target_os = "macos") {
+                        mods.platform
+                    } else {
+                        mods.control
+                    };
+                    if mods.shift && !is_demo {
+                        let visible = ws.visible_non_demo_connection_ids();
+                        let range = compute_connection_range_selection(
+                            &visible,
+                            ws.selection_anchor_conn_id,
+                            id,
+                        );
+                        ws.selected_connection_ids = range.into_iter().collect();
+                        if ws.selection_anchor_conn_id.is_none() {
+                            ws.selection_anchor_conn_id = Some(id);
+                        }
+                    } else if toggle_mod && !is_demo {
+                        if ws.selected_connection_ids.is_empty()
+                            && let Some(anchor) = ws.selection_anchor_conn_id
+                            && anchor != id
+                        {
+                            ws.selected_connection_ids.insert(anchor);
+                        }
+                        if !ws.selected_connection_ids.remove(&id) {
+                            ws.selected_connection_ids.insert(id);
+                        }
+                        ws.selection_anchor_conn_id = Some(id);
+                    } else {
+                        ws.selected_connection_ids.clear();
+                        if !is_demo {
+                            ws.selected_connection_ids.insert(id);
+                            ws.selection_anchor_conn_id = Some(id);
+                        } else {
+                            ws.selection_anchor_conn_id = None;
+                        }
+                        if !is_active {
+                            // Switch active connection without auto-expanding its tree
+                            // (only clicking the arrow or pressing Right expands it).
+                            ws.switch_connection(id, window, cx);
+                            ws.expanded_tables.insert(collapsed_key_row.clone());
+                        }
                     }
                     cx.notify();
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                        if !ws.selected_connection_ids.contains(&id) {
+                            ws.selected_connection_ids.clear();
+                            if !is_demo {
+                                ws.selected_connection_ids.insert(id);
+                                ws.selection_anchor_conn_id = Some(id);
+                            }
+                        }
                         ws.conn_context_menu = Some((id, ev.position));
                         cx.stop_propagation();
                         cx.notify();
@@ -4579,22 +4847,15 @@ impl OpenGripWorkspace {
                 );
 
             if !is_demo {
-                row = row.on_drag(
-                    ExplorerDragItem::Connection {
-                        id,
-                        name: drag_name,
-                        engine,
-                    },
-                    |item, _pos, _window, cx| {
-                        let (label, eng) = match item {
-                            ExplorerDragItem::Connection { name, engine, .. } => {
-                                (name.clone(), Some(*engine))
-                            }
-                            ExplorerDragItem::Folder { name, .. } => (name.clone(), None),
-                        };
-                        cx.new(|_| ExplorerDragGhost { label, engine: eng })
-                    },
-                );
+                row = row.on_drag(drag_payload, |item, _pos, _window, cx| {
+                    let (label, eng) = match item {
+                        ExplorerDragItem::Connections { label, engine, .. } => {
+                            (label.clone(), *engine)
+                        }
+                        ExplorerDragItem::Folder { name, .. } => (name.clone(), None),
+                    };
+                    cx.new(|_| ExplorerDragGhost { label, engine: eng })
+                });
             }
 
             let mut conn_node = v_flex().w_full().gap_0p5().child(
