@@ -9,12 +9,16 @@ use crate::assets::{
 };
 use crate::charts::{ChartKind, build_chart_svg, extract_chart_series, render_chart_canvas};
 use crate::keymap::{
-    KeymapPreset, Platform, ShortcutId, settings_shortcut_rows, shortcut_label_current,
+    CustomKeybindings, KeymapPreset, Platform, ShortcutId, effective_keystroke,
+    effective_shortcut_label, find_keybinding_conflicts, format_keystroke_label,
+    keystroke_from_key_down, reapply_keybindings,
 };
 use crate::m1_helpers::{
     format_hex_dump, format_json_preview, format_xml_preview, minify_json_value,
 };
-use crate::palette::{ExportFormat, PaletteAction, PaletteItem, build_palette_items_for_keymap};
+use crate::palette::{
+    ExportFormat, PaletteAction, PaletteItem, PaletteTab, build_palette_items_for_tab,
+};
 use crate::runtime;
 use crate::sql_lsp::{
     SharedEngine, SharedLiveTemplates, SharedPlugins, SharedSchemas, SqlLspProvider,
@@ -35,8 +39,8 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState};
 use gpui_kit::component::table::{DataTable, TableEvent};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Theme, h_flex, h_resizable, resizable_panel, v_flex,
-    v_resizable,
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, h_resizable, resizable_panel,
+    v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -100,6 +104,7 @@ const SCHEMA_VIS_CONFIGURED_KEY: &str = "schema_vis_configured_conns";
 const HIDDEN_DATABASES_KEY: &str = "hidden_databases_by_conn";
 const RESULTS_ON_RIGHT_KEY: &str = "results_on_right";
 const KEYMAP_PRESET_KEY: &str = "keymap_preset";
+const CUSTOM_KEYBINDINGS_KEY: &str = "custom_keybindings";
 const VIM_MODE_KEY: &str = "vim_mode";
 const AI_ENABLED_KEY: &str = "ai_enabled";
 const AI_PROVIDER_KEY: &str = "ai_provider";
@@ -154,20 +159,40 @@ actions!(
         ExtractCte,
         CancelQuery,
         TogglePalette,
+        OpenPaletteActions,
+        OpenPaletteConnections,
+        OpenPaletteObjects,
+        PaletteNextTab,
+        PalettePrevTab,
         ToggleConnect,
         ToggleSidebar,
         ToggleResultsLayout,
         ToggleChartView,
         ToggleTranspose,
+        ToggleVimMode,
+        ToggleInspector,
+        ToggleTheme,
         OpenTransfer,
         OpenErDiagram,
         OpenSchemaDiff,
         OpenDataCompare,
         OpenTableDesigner,
+        InspectTableDdl,
         OpenDumpRestore,
         OpenImportWizard,
         OpenSessionMonitor,
         OpenAiAssistant,
+        OpenDiffPreview,
+        OpenInsertRow,
+        OpenExportDialog,
+        ExportCsv,
+        ExportJsonl,
+        ExportSql,
+        ExportMarkdown,
+        ImportCsv,
+        ReconnectActive,
+        ShowHistory,
+        RenameFolder,
         OpenDbSearch,
         OpenSettings,
         OpenAbout,
@@ -249,15 +274,36 @@ impl ConnectionEntry {
 /// Drag-and-drop payload for organizing connections and nested folders in the Database Explorer.
 #[derive(Clone, Debug)]
 enum ExplorerDragItem {
-    Connection {
-        id: Uuid,
-        name: String,
-        engine: EngineKind,
+    Connections {
+        ids: Vec<Uuid>,
+        label: String,
+        engine: Option<EngineKind>,
     },
     Folder {
         path: String,
         name: String,
     },
+}
+
+/// Compute Finder-style contiguous range selection between `anchor` and `clicked`
+/// using the visible ordered list of non-demo connection IDs.
+pub(super) fn compute_connection_range_selection(
+    visible_ids: &[Uuid],
+    anchor: Option<Uuid>,
+    clicked: Uuid,
+) -> Vec<Uuid> {
+    let Some(clicked_pos) = visible_ids.iter().position(|&id| id == clicked) else {
+        return vec![clicked];
+    };
+    let Some(anchor_pos) = anchor.and_then(|a| visible_ids.iter().position(|&id| id == a)) else {
+        return vec![clicked];
+    };
+    let (start, end) = if anchor_pos <= clicked_pos {
+        (anchor_pos, clicked_pos)
+    } else {
+        (clicked_pos, anchor_pos)
+    };
+    visible_ids[start..=end].to_vec()
 }
 
 struct ExplorerDragGhost {
@@ -491,6 +537,7 @@ enum SettingsCategory {
     #[default]
     Appearance,
     EditorData,
+    Keymap,
     Security,
     AiAssistant,
     PluginsUpdates,
@@ -500,6 +547,7 @@ impl SettingsCategory {
     const ALL: &'static [SettingsCategory] = &[
         Self::Appearance,
         Self::EditorData,
+        Self::Keymap,
         Self::Security,
         Self::AiAssistant,
         Self::PluginsUpdates,
@@ -509,6 +557,7 @@ impl SettingsCategory {
         match self {
             Self::Appearance => "Appearance & Theme",
             Self::EditorData => "Editor & Data",
+            Self::Keymap => "Keymap & Shortcuts",
             Self::Security => "Database & Security",
             Self::AiAssistant => "AI Assistant",
             Self::PluginsUpdates => "Plugins & Updates",
@@ -518,7 +567,8 @@ impl SettingsCategory {
     fn subtitle(self) -> &'static str {
         match self {
             Self::Appearance => "Color themes, custom JSON skins, font sizes, and workspace layout",
-            Self::EditorData => "Query page size, default copy format, keymaps, and Vim mode",
+            Self::EditorData => "Query page size, default copy format, and Vim mode",
+            Self::Keymap => "Customize keyboard shortcuts for every command, palette tab, and tool",
             Self::Security => "Credential vault backend and saved SQL scripts directory",
             Self::AiAssistant => "Opt-in SQL assistant · schema metadata only · zero telemetry",
             Self::PluginsUpdates => {
@@ -531,6 +581,7 @@ impl SettingsCategory {
         match self {
             Self::Appearance => UiIcon::DockBottom,
             Self::EditorData => UiIcon::SqlFile,
+            Self::Keymap => UiIcon::Search,
             Self::Security => UiIcon::DatabaseExplorer,
             Self::AiAssistant => UiIcon::AiSpark,
             Self::PluginsUpdates => UiIcon::Transfer,
@@ -563,6 +614,7 @@ enum NativeDialogKind {
     FindUsages,
     CopyTable,
     NewFolder,
+    RenameFolder,
     ManageDatabases,
     ManageSchemas,
     PasswordPrompt,
@@ -701,12 +753,25 @@ impl Render for NativeDialogWindow {
             .workspace
             .update(cx, |ws, cx| ws.render_native_dialog_body(self.kind, cx));
 
+        let is_recording_shortcut = self.kind == NativeDialogKind::Settings
+            && self.workspace.read(cx).recording_shortcut.is_some();
+
         div()
             .id("native-dialog-root")
             .size_full()
             .bg(cx.theme().popover)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus_handle)
+            .when(is_recording_shortcut, |d| {
+                d.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                    let handled = this
+                        .workspace
+                        .update(cx, |ws, cx| ws.handle_shortcut_record_key_down(ev, cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 this.close(window, cx);
             }))
@@ -863,9 +928,11 @@ pub struct OpenGripWorkspace {
 
     // Command Palette (Cmd+K)
     show_palette: bool,
+    palette_tab: PaletteTab,
     palette_input: Entity<InputState>,
     palette_items: Vec<PaletteItem>,
     palette_selected: usize,
+    palette_scroll_handle: ScrollHandle,
 
     // Connection Dialog (New & Edit)
     show_connect_modal: bool,
@@ -933,11 +1000,14 @@ pub struct OpenGripWorkspace {
     copied_folder_path: Option<String>,
     show_new_folder_modal: bool,
     new_folder_parent: Option<String>,
+    rename_folder_source: Option<String>,
     new_folder_name_input: Entity<InputState>,
     new_folder_error: Option<String>,
+    selected_connection_ids: HashSet<Uuid>,
+    selection_anchor_conn_id: Option<Uuid>,
     table_context_menu: Option<(TableInfo, Point<Pixels>)>,
     pending_open_export_tab: Option<Uuid>,
-    confirm_delete_connection: Option<Uuid>,
+    confirm_delete_connections: Vec<Uuid>,
 
     // Results Copy Format Dropdown & DataGrip-style Export / Download Dialog
     copy_format: DataExtractorFormat,
@@ -964,6 +1034,10 @@ pub struct OpenGripWorkspace {
     show_db_search_modal: bool,
     db_search_input: Entity<InputState>,
     keymap_preset: String,
+    custom_keybindings: CustomKeybindings,
+    settings_shortcut_filter_input: Entity<InputState>,
+    recording_shortcut: Option<ShortcutId>,
+    shortcut_conflict: Option<(ShortcutId, String, Vec<ShortcutId>)>,
 
     // P2: Visual Table Designer, Dump/Restore, Import Wizard, Production Guard
     show_table_designer_modal: bool,
@@ -1219,6 +1293,19 @@ impl OpenGripWorkspace {
             .ok()
             .flatten()
             .unwrap_or_else(|| "macos".to_string());
+        let custom_keybindings: CustomKeybindings = store
+            .get_setting(CUSTOM_KEYBINDINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<CustomKeybindings>(&raw).ok())
+            .unwrap_or_default();
+        if cx.has_global::<crate::keymap::BaselineKeybindings>() {
+            reapply_keybindings(
+                KeymapPreset::from_id(&keymap_preset),
+                &custom_keybindings,
+                cx,
+            );
+        }
         let vim_mode = store
             .get_setting(VIM_MODE_KEY)
             .ok()
@@ -1538,6 +1625,9 @@ impl OpenGripWorkspace {
         });
         let new_folder_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Production or Analytics"));
+        let settings_shortcut_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter shortcuts by action, category, or key…")
+        });
         let connection_folders: Vec<String> = store
             .get_setting("connection_folders")
             .ok()
@@ -1729,6 +1819,23 @@ impl OpenGripWorkspace {
                 cx.notify();
             }
         });
+        let shortcut_filter_sub = cx.subscribe(
+            &settings_shortcut_filter_input,
+            |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let folder_name_sub = cx.subscribe(&new_folder_name_input, |ws, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                if ws.rename_folder_source.is_some() {
+                    ws.submit_rename_folder_modal(cx);
+                } else if ws.show_new_folder_modal {
+                    ws.submit_new_folder_modal(cx);
+                }
+            }
+        });
         let inline_edit_sub = cx.subscribe_in(
             &inline_edit_input,
             window,
@@ -1794,9 +1901,11 @@ impl OpenGripWorkspace {
             });
 
         let saved_count = connections.len().saturating_sub(1);
-        let init_palette_sc = shortcut_label_current(
+        let init_palette_sc = effective_shortcut_label(
             ShortcutId::TogglePalette,
             KeymapPreset::from_id(&keymap_preset),
+            Platform::current(),
+            &custom_keybindings,
         );
         let init_notice = if saved_count > 0 {
             format!(
@@ -1933,10 +2042,12 @@ impl OpenGripWorkspace {
             schema_diff_status: None,
             is_diffing: false,
             show_palette: false,
+            palette_tab: PaletteTab::All,
             dialog_window_state: DialogWindowState::Closed,
             palette_input,
             palette_items: Vec::new(),
             palette_selected: 0,
+            palette_scroll_handle: ScrollHandle::new(),
             show_connect_modal: false,
             editing_connection_id: None,
             connect_engine: ConnectFormEngine::Postgres,
@@ -1997,11 +2108,14 @@ impl OpenGripWorkspace {
             copied_folder_path: None,
             show_new_folder_modal: false,
             new_folder_parent: None,
+            rename_folder_source: None,
             new_folder_name_input,
             new_folder_error: None,
+            selected_connection_ids: HashSet::new(),
+            selection_anchor_conn_id: None,
             table_context_menu: None,
             pending_open_export_tab: None,
-            confirm_delete_connection: None,
+            confirm_delete_connections: Vec::new(),
             copy_format,
             copy_include_headers: true,
             copy_format_menu_pos: None,
@@ -2024,6 +2138,10 @@ impl OpenGripWorkspace {
             show_db_search_modal: false,
             db_search_input,
             keymap_preset,
+            custom_keybindings,
+            settings_shortcut_filter_input,
+            recording_shortcut: None,
+            shortcut_conflict: None,
             show_table_designer_modal: false,
             designer_table_name,
             designer_col_name,
@@ -2140,6 +2258,8 @@ impl OpenGripWorkspace {
                 password_prompt_confirm_sub,
                 schema_filter_sub,
                 db_search_sub,
+                shortcut_filter_sub,
+                folder_name_sub,
                 inline_edit_sub,
                 settings_max_rows_sub,
                 manage_filter_sub,
@@ -2358,10 +2478,122 @@ impl Render for OpenGripWorkspace {
                 ws.cancel_active_query(cx);
             }))
             .on_action(cx.listener(|ws, _: &TogglePalette, window, cx| {
+                ws.toggle_palette_tab(PaletteTab::All, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenPaletteActions, window, cx| {
+                ws.toggle_palette_tab(PaletteTab::Actions, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenPaletteConnections, window, cx| {
+                ws.toggle_palette_tab(PaletteTab::Connections, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenPaletteObjects, window, cx| {
+                ws.toggle_palette_tab(PaletteTab::Objects, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &PaletteNextTab, _window, cx| {
                 if ws.show_palette {
-                    ws.close_palette(window, cx);
-                } else if !ws.has_open_modal() {
-                    ws.open_palette(window, cx);
+                    ws.set_palette_tab(ws.palette_tab.next(), cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &PalettePrevTab, _window, cx| {
+                if ws.show_palette {
+                    ws.set_palette_tab(ws.palette_tab.prev(), cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleVimMode, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::ToggleVimMode, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleInspector, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::ToggleInspector, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleTheme, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::ToggleTheme, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &InspectTableDdl, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::InspectTableDdl, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &OpenDiffPreview, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::OpenDiffPreview, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &OpenInsertRow, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::OpenInsertRow, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &OpenExportDialog, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::OpenExportDialog, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ExportCsv, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(
+                        PaletteAction::ExportFile(ExportFormat::Csv),
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ExportJsonl, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(
+                        PaletteAction::ExportFile(ExportFormat::Jsonl),
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ExportSql, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(
+                        PaletteAction::ExportFile(ExportFormat::SqlInserts),
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ExportMarkdown, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(
+                        PaletteAction::ExportFile(ExportFormat::Markdown),
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ImportCsv, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::ImportCsv, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ReconnectActive, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::ReconnectActive, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ShowHistory, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.execute_palette_action(PaletteAction::ShowHistory, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &RenameFolder, window, cx| {
+                if !ws.has_open_modal()
+                    && let Some(folder_path) = ws
+                        .selected_explorer_node
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("folder:"))
+                        .map(str::to_string)
+                {
+                    ws.open_rename_folder_modal(folder_path, window, cx);
                 }
             }))
             .on_action(cx.listener(|ws, _: &ToggleConnect, window, cx| {
@@ -2592,6 +2824,10 @@ impl Render for OpenGripWorkspace {
                 } else if ws.new_explorer_menu_pos.is_some() {
                     ws.new_explorer_menu_pos = None;
                     cx.notify();
+                } else if ws.rename_folder_source.is_some() {
+                    ws.rename_folder_source = None;
+                    ws.new_folder_error = None;
+                    cx.notify();
                 } else if ws.show_new_folder_modal {
                     ws.show_new_folder_modal = false;
                     ws.new_folder_parent = None;
@@ -2608,8 +2844,8 @@ impl Render for OpenGripWorkspace {
                 } else if ws.table_context_menu.is_some() {
                     ws.table_context_menu = None;
                     cx.notify();
-                } else if ws.confirm_delete_connection.is_some() {
-                    ws.confirm_delete_connection = None;
+                } else if !ws.confirm_delete_connections.is_empty() {
+                    ws.confirm_delete_connections.clear();
                     cx.notify();
                 } else if ws.show_sessions_modal {
                     ws.show_sessions_modal = false;
@@ -2676,6 +2912,9 @@ impl Render for OpenGripWorkspace {
                     ws.close_rename_symbol_modal(window, cx);
                 } else if ws.show_palette {
                     ws.close_palette(window, cx);
+                } else if ws.selected_connection_ids.len() > 1 {
+                    ws.selected_connection_ids.clear();
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|ws, _: &PaletteUp, _, cx| {
@@ -2685,12 +2924,14 @@ impl Render for OpenGripWorkspace {
                     } else {
                         ws.palette_selected - 1
                     };
+                    ws.palette_scroll_handle.scroll_to_item(ws.palette_selected);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|ws, _: &PaletteDown, _, cx| {
                 if ws.show_palette && !ws.palette_items.is_empty() {
                     ws.palette_selected = (ws.palette_selected + 1) % ws.palette_items.len();
+                    ws.palette_scroll_handle.scroll_to_item(ws.palette_selected);
                     cx.notify();
                 }
             }))
@@ -3084,7 +3325,7 @@ mod workspace_unit_tests {
 
     #[test]
     fn settings_category_metadata_is_complete_and_distinct() {
-        assert_eq!(SettingsCategory::ALL.len(), 5);
+        assert_eq!(SettingsCategory::ALL.len(), 6);
         let mut labels = HashSet::new();
         let mut subtitles = HashSet::new();
         for &cat in SettingsCategory::ALL {
@@ -3095,6 +3336,7 @@ mod workspace_unit_tests {
         }
         assert_eq!(SettingsCategory::Appearance.icon(), UiIcon::DockBottom);
         assert_eq!(SettingsCategory::EditorData.icon(), UiIcon::SqlFile);
+        assert_eq!(SettingsCategory::Keymap.icon(), UiIcon::Search);
         assert_eq!(SettingsCategory::Security.icon(), UiIcon::DatabaseExplorer);
         assert_eq!(SettingsCategory::AiAssistant.icon(), UiIcon::AiSpark);
         assert_eq!(SettingsCategory::PluginsUpdates.icon(), UiIcon::Transfer);
@@ -3312,7 +3554,7 @@ mod headless_workspace_tests {
             assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::Params));
             ws.show_prod_confirm_modal = true;
             assert_eq!(ws.active_dialog_kind(), Some(NativeDialogKind::ProdConfirm));
-            ws.confirm_delete_connection = Some(Uuid::new_v4());
+            ws.confirm_delete_connections = vec![Uuid::new_v4()];
             assert_eq!(
                 ws.active_dialog_kind(),
                 Some(NativeDialogKind::DeleteConnectionConfirm)
@@ -4119,6 +4361,189 @@ mod headless_workspace_tests {
                 cx,
             ));
             assert!(ws.password_prompt.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn folder_rename_multi_select_palette_tabs_and_custom_shortcuts_work(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{
+            PaletteTab, ShortcutId, compute_connection_range_selection,
+            connections::{rename_folder_path, rewrite_folder_path_on_rename},
+        };
+
+        // 1. Pure folder rename validation & descendant rewriting
+        let existing = vec![
+            "Prod".to_string(),
+            "Prod/EU".to_string(),
+            "Staging".to_string(),
+        ];
+        assert_eq!(
+            rename_folder_path("Prod", "Production", &existing).unwrap(),
+            "Production"
+        );
+        assert_eq!(
+            rename_folder_path("Prod/EU", "EMEA", &existing).unwrap(),
+            "Prod/EMEA"
+        );
+        assert!(rename_folder_path("Prod", "Staging", &existing).is_err());
+        assert!(rename_folder_path("Prod", "Bad/Name", &existing).is_err());
+        assert_eq!(
+            rewrite_folder_path_on_rename("Prod/EU/Primary", "Prod", "Production"),
+            Some("Production/EU/Primary".to_string())
+        );
+
+        // 2. Finder-style range selection helper (forward, backward, missing anchor)
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let id3 = Uuid::new_v4();
+        let id4 = Uuid::new_v4();
+        let visible = vec![id1, id2, id3, id4];
+        assert_eq!(
+            compute_connection_range_selection(&visible, Some(id1), id3),
+            vec![id1, id2, id3]
+        );
+        assert_eq!(
+            compute_connection_range_selection(&visible, Some(id4), id2),
+            vec![id2, id3, id4]
+        );
+        assert_eq!(
+            compute_connection_range_selection(&visible, None, id2),
+            vec![id2]
+        );
+
+        // 3. End-to-end headless GPUI workspace verification
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        cx.run_until_parked();
+
+        // Add 3 saved connections (2 in Prod/EU, 1 in Root)
+        let mut c1 = ConnectionConfig::postgres(
+            "Extremely Long Production Database Name That Wraps Across Multiple Lines In The Delete Confirmation Dialog Without Clipping Buttons",
+            "db1.internal",
+            5432,
+            "app",
+            "alice",
+            "pw",
+        );
+        c1.folder = Some("Prod/EU".into());
+        let c1_id = c1.id;
+        let mut c2 =
+            ConnectionConfig::postgres("Prod Replica", "db2.internal", 5432, "app", "alice", "pw");
+        c2.folder = Some("Prod/EU".into());
+        let c2_id = c2.id;
+        let c3 = ConnectionConfig::postgres("Analytics", "db3.internal", 5432, "bi", "bob", "pw");
+        let c3_id = c3.id;
+
+        view.update_in(cx, |ws, window, cx| {
+            ws.connection_folders.push("Prod".into());
+            ws.connection_folders.push("Prod/EU".into());
+            ws.connection_folders.push("Archive".into());
+            for cfg in [c1, c2, c3] {
+                let _ = ws.store.save_connection(&cfg);
+                ws.connections.push(super::ConnectionEntry {
+                    config: cfg,
+                    driver: None,
+                    is_demo: false,
+                    auto_commit: true,
+                    in_transaction: false,
+                    uncommitted_changes: 0,
+                    cached_databases: Vec::new(),
+                    cached_active_database: None,
+                    schema_cache: std::cell::OnceCell::new(),
+                    cached_active_schema: None,
+                });
+            }
+
+            // Rename folder "Prod" -> "Production" and verify nested folder + connections migrate
+            ws.open_rename_folder_modal("Prod".into(), window, cx);
+            assert_eq!(
+                ws.active_dialog_kind(),
+                Some(NativeDialogKind::RenameFolder)
+            );
+            ws.new_folder_name_input
+                .update(cx, |inp, cx| inp.set_value("Production", window, cx));
+            ws.submit_rename_folder_modal(cx);
+            assert_eq!(ws.active_dialog_kind(), None);
+            assert!(ws.connection_folders.contains(&"Production".to_string()));
+            assert!(ws.connection_folders.contains(&"Production/EU".to_string()));
+            assert_eq!(
+                ws.connection_by_id(c1_id).unwrap().config.folder.as_deref(),
+                Some("Production/EU")
+            );
+            assert_eq!(
+                ws.connection_by_id(c2_id).unwrap().config.folder.as_deref(),
+                Some("Production/EU")
+            );
+
+            // Multi-select move of c1 + c3 into "Archive"
+            ws.move_connections_to_folder(&[c1_id, c3_id], Some("Archive".into()), cx);
+            assert_eq!(
+                ws.connection_by_id(c1_id).unwrap().config.folder.as_deref(),
+                Some("Archive")
+            );
+            assert_eq!(
+                ws.connection_by_id(c3_id).unwrap().config.folder.as_deref(),
+                Some("Archive")
+            );
+
+            // Delete connection confirm dialog spec supports single long name AND bulk selection
+            ws.confirm_delete_connections = vec![c1_id];
+            let (title1, size1, resizable1) =
+                ws.native_dialog_spec(NativeDialogKind::DeleteConnectionConfirm);
+            assert_eq!(title1, "Delete Connection?");
+            assert!(resizable1);
+            assert!(f32::from(size1.height) >= 265.0);
+
+            ws.confirm_delete_connections = vec![c1_id, c3_id];
+            let (title2, size2, resizable2) =
+                ws.native_dialog_spec(NativeDialogKind::DeleteConnectionConfirm);
+            assert_eq!(title2, "Delete 2 Connections?");
+            assert!(resizable2);
+            assert!(f32::from(size2.height) >= 320.0);
+            ws.confirm_delete_connections.clear();
+
+            // Bulk delete removes c1 and c3 while keeping c2 and demo
+            ws.delete_saved_connections(&[c1_id, c3_id], window, cx);
+            assert!(ws.connection_by_id(c1_id).is_none());
+            assert!(ws.connection_by_id(c3_id).is_none());
+            assert!(ws.connection_by_id(c2_id).is_some());
+
+            // Command Palette direct tab shortcuts & tab switching
+            ws.toggle_palette_tab(PaletteTab::Connections, window, cx);
+            assert!(ws.show_palette);
+            assert_eq!(ws.palette_tab, PaletteTab::Connections);
+            assert!(ws.palette_items.iter().all(|i| i.category == "CONN"));
+
+            ws.toggle_palette_tab(PaletteTab::Actions, window, cx);
+            assert!(ws.show_palette);
+            assert_eq!(ws.palette_tab, PaletteTab::Actions);
+            assert!(ws.palette_items.len() > 35);
+
+            // Pressing the same tab shortcut closes the palette
+            ws.toggle_palette_tab(PaletteTab::Actions, window, cx);
+            assert!(!ws.show_palette);
+
+            // Custom shortcut override persists, updates labels & palette, and resets cleanly
+            ws.set_custom_shortcut(ShortcutId::OpenErDiagram, "cmd-shift-e".into(), cx);
+            assert_eq!(
+                ws.custom_keybindings
+                    .get(ShortcutId::OpenErDiagram.id())
+                    .map(String::as_str),
+                Some("shift-cmd-e")
+            );
+            let stored = ws
+                .store
+                .get_setting(super::CUSTOM_KEYBINDINGS_KEY)
+                .unwrap()
+                .unwrap();
+            assert!(stored.contains("open_er_diagram"));
+
+            ws.reset_custom_shortcut(ShortcutId::OpenErDiagram, cx);
+            assert!(
+                !ws.custom_keybindings
+                    .contains_key(ShortcutId::OpenErDiagram.id())
+            );
         });
     }
 }

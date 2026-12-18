@@ -14,11 +14,10 @@ pub struct JbTooltip {
 impl JbTooltip {
     pub fn build(
         label: impl Into<SharedString>,
-        shortcut: Option<&'static str>,
+        shortcut: Option<SharedString>,
         cx: &mut App,
     ) -> AnyView {
         let label = label.into();
-        let shortcut = shortcut.map(SharedString::from);
         cx.new(|_| Self { label, shortcut }).into()
     }
 }
@@ -69,7 +68,7 @@ pub fn jb_icon_btn(
     active: bool,
     tint: Option<Hsla>,
     tooltip: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
     let tokens = DataGripTokens::for_theme(cx);
@@ -94,7 +93,7 @@ pub fn jb_icon_btn(
             cx.theme().transparent
         })
         .hover(|s| s.bg(cx.theme().list_hover))
-        .tooltip(move |_window, cx| JbTooltip::build(tooltip, shortcut, cx))
+        .tooltip(move |_window, cx| JbTooltip::build(tooltip, shortcut.clone(), cx))
         .child(render_ui_icon(icon, icon_size, icon_color))
 }
 
@@ -104,7 +103,7 @@ pub fn jb_rail_btn(
     icon: UiIcon,
     active: bool,
     tooltip: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
     let tokens = DataGripTokens::for_theme(cx);
@@ -127,7 +126,7 @@ pub fn jb_rail_btn(
             cx.theme().transparent
         })
         .hover(|s| s.bg(cx.theme().list_hover))
-        .tooltip(move |_window, cx| JbTooltip::build(tooltip, shortcut, cx))
+        .tooltip(move |_window, cx| JbTooltip::build(tooltip, shortcut.clone(), cx))
         .child(render_ui_icon(icon, 16., icon_color))
 }
 

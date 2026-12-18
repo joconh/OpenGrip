@@ -2488,7 +2488,11 @@ impl OpenGripWorkspace {
                                     .tooltip({
                                         let sc = self.shortcut(ShortcutId::RenameSymbol);
                                         move |_, cx| {
-                                            JbTooltip::build("Rename SQL Symbol", Some(sc), cx)
+                                            JbTooltip::build(
+                                                "Rename SQL Symbol",
+                                                Some(sc.clone()),
+                                                cx,
+                                            )
                                         }
                                     })
                                     .child("Rename"),
@@ -2510,7 +2514,11 @@ impl OpenGripWorkspace {
                                     .tooltip({
                                         let sc = self.shortcut(ShortcutId::ExpandSelectStar);
                                         move |_, cx| {
-                                            JbTooltip::build("Expand SELECT *", Some(sc), cx)
+                                            JbTooltip::build(
+                                                "Expand SELECT *",
+                                                Some(sc.clone()),
+                                                cx,
+                                            )
                                         }
                                     })
                                     .child("Expand *"),
@@ -2532,7 +2540,11 @@ impl OpenGripWorkspace {
                                     .tooltip({
                                         let sc = self.shortcut(ShortcutId::QualifyColumns);
                                         move |_, cx| {
-                                            JbTooltip::build("Qualify Columns", Some(sc), cx)
+                                            JbTooltip::build(
+                                                "Qualify Columns",
+                                                Some(sc.clone()),
+                                                cx,
+                                            )
                                         }
                                     })
                                     .child("Qualify"),
@@ -2556,7 +2568,7 @@ impl OpenGripWorkspace {
                                         move |_, cx| {
                                             JbTooltip::build(
                                                 "Extract Subquery to CTE",
-                                                Some(sc),
+                                                Some(sc.clone()),
                                                 cx,
                                             )
                                         }
@@ -3288,7 +3300,13 @@ impl OpenGripWorkspace {
             rgb(0x2b2d30)
         };
 
-        let item_row = |id: &'static str, label: &'static str, shortcut: &'static str, cx: &App| {
+        fn item_row(
+            id: &'static str,
+            label: &'static str,
+            shortcut: impl Into<SharedString>,
+            cx: &App,
+        ) -> Stateful<Div> {
+            let shortcut: SharedString = shortcut.into();
             h_flex()
                 .id(id)
                 .w_full()
@@ -3313,7 +3331,7 @@ impl OpenGripWorkspace {
                             .child(shortcut),
                     )
                 })
-        };
+        }
 
         let menu = v_flex()
             .id("editor-ctx-card")

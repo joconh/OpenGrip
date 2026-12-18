@@ -63,6 +63,47 @@ pub(super) fn validate_new_folder_name(
     })
 }
 
+/// Validate a folder rename leaf name and return the full new folder path.
+pub(super) fn rename_folder_path(
+    old_path: &str,
+    new_leaf_name: &str,
+    existing_folders: &[String],
+) -> Result<String, String> {
+    let old_norm = normalize_folder_path(Some(old_path))
+        .ok_or_else(|| "Original folder path is invalid.".to_string())?;
+    let parent = old_norm.rsplit_once('/').map(|(p, _)| p);
+    let new_path = validate_new_folder_name(new_leaf_name, parent)?;
+    if new_path == old_norm {
+        return Ok(new_path);
+    }
+    if existing_folders
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(&new_path) && !f.eq_ignore_ascii_case(&old_norm))
+    {
+        return Err(format!("A folder named '{new_path}' already exists."));
+    }
+    Ok(new_path)
+}
+
+/// Rewrite `current` folder path when `old_path` is renamed to `new_path`.
+/// Returns `Some(updated)` if `current` equals `old_path` or is a descendant of `old_path`.
+pub(super) fn rewrite_folder_path_on_rename(
+    current: &str,
+    old_path: &str,
+    new_path: &str,
+) -> Option<String> {
+    let cur = normalize_folder_path(Some(current))?;
+    let old = normalize_folder_path(Some(old_path))?;
+    let new = normalize_folder_path(Some(new_path))?;
+    if cur == old {
+        Some(new)
+    } else if let Some(suffix) = cur.strip_prefix(&format!("{old}/")) {
+        Some(format!("{new}/{suffix}"))
+    } else {
+        None
+    }
+}
+
 pub(super) fn next_duplicate_folder_name(
     src_path: &str,
     target_parent: Option<&str>,
@@ -3912,6 +3953,281 @@ impl OpenGripWorkspace {
             )
     }
 
+    pub(super) fn open_rename_folder_modal(
+        &mut self,
+        folder_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(norm) = normalize_folder_path(Some(&folder_path)) else {
+            return;
+        };
+        let leaf = norm.rsplit('/').next().unwrap_or(&norm).to_string();
+        self.close_all_modals();
+        self.rename_folder_source = Some(norm);
+        self.new_folder_error = None;
+        self.new_folder_name_input.update(cx, |inp, cx| {
+            inp.set_value(leaf, window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn submit_rename_folder_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(old_path) = self.rename_folder_source.clone() else {
+            return;
+        };
+        let raw_name = self.new_folder_name_input.read(cx).value().to_string();
+        let existing = self.all_connection_folders();
+        let new_path = match rename_folder_path(&old_path, &raw_name, &existing) {
+            Ok(p) => p,
+            Err(err) => {
+                self.new_folder_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        if new_path != old_path {
+            // 1. Update persisted folder list (exact match + nested descendants)
+            let mut updated_folders: Vec<String> = self
+                .connection_folders
+                .iter()
+                .map(|f| {
+                    rewrite_folder_path_on_rename(f, &old_path, &new_path)
+                        .unwrap_or_else(|| f.clone())
+                })
+                .collect();
+            if !updated_folders.iter().any(|f| f == &new_path) {
+                updated_folders.push(new_path.clone());
+            }
+            updated_folders.sort();
+            updated_folders.dedup();
+            self.connection_folders = updated_folders;
+            self.persist_connection_folders();
+
+            // 2. Rewrite & persist all non-demo connections in this folder or its subfolders
+            let mut to_update: Vec<(Uuid, String)> = Vec::new();
+            for entry in &self.connections {
+                if entry.is_demo {
+                    continue;
+                }
+                if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref())
+                    && let Some(rewritten) =
+                        rewrite_folder_path_on_rename(&norm, &old_path, &new_path)
+                {
+                    to_update.push((entry.config.id, rewritten));
+                }
+            }
+            let moved_count = to_update.len();
+            for (cid, updated_folder) in to_update {
+                self.ensure_connection_hydrated(cid);
+                if let Some(entry) = self.connections.iter_mut().find(|c| c.config.id == cid) {
+                    entry.config.folder = Some(updated_folder);
+                    let cfg_clone = entry.config.clone();
+                    let _ = self.store.save_connection(&cfg_clone);
+                }
+            }
+
+            // 3. Migrate collapsed folder state, selection, and copied folder path
+            let migrated_keys: Vec<(String, String)> = self
+                .expanded_tables
+                .iter()
+                .filter_map(|k| {
+                    let path = k.strip_prefix("conn-folder-collapsed:")?;
+                    let rewritten = rewrite_folder_path_on_rename(path, &old_path, &new_path)?;
+                    Some((k.clone(), format!("conn-folder-collapsed:{rewritten}")))
+                })
+                .collect();
+            for (old_k, new_k) in migrated_keys {
+                self.expanded_tables.remove(&old_k);
+                self.expanded_tables.insert(new_k);
+            }
+            if let Some(sel) = self
+                .selected_explorer_node
+                .as_deref()
+                .and_then(|s| s.strip_prefix("folder:"))
+                && let Some(rewritten) = rewrite_folder_path_on_rename(sel, &old_path, &new_path)
+            {
+                self.selected_explorer_node = Some(format!("folder:{rewritten}"));
+            }
+            if let Some(copied) = self.copied_folder_path.as_deref()
+                && let Some(rewritten) = rewrite_folder_path_on_rename(copied, &old_path, &new_path)
+            {
+                self.copied_folder_path = Some(rewritten);
+            }
+
+            self.status_notice = Some(if moved_count > 0 {
+                format!("Renamed folder '{old_path}' → '{new_path}' ({moved_count} connection(s))")
+            } else {
+                format!("Renamed folder '{old_path}' → '{new_path}'")
+            });
+        }
+
+        self.rename_folder_source = None;
+        self.new_folder_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn render_rename_folder_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_path = self.rename_folder_source.clone().unwrap_or_default();
+        let parent_label = current_path
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_else(|| "Root".to_string());
+        v_flex()
+            .size_full()
+            .bg(cx.theme().popover)
+            .p_4()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(render_object_icon(
+                                SchemaObjectIcon::Folder,
+                                15.,
+                                cx.theme().warning_foreground,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(format!("Renaming '{current_path}' in {parent_label}")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("New Folder Name"),
+                            )
+                            .child(Input::new(&self.new_folder_name_input).small()),
+                    )
+                    .when_some(self.new_folder_error.as_ref(), |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err.clone()),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("rename-folder-cancel")
+                            .secondary()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.rename_folder_source = None;
+                                ws.new_folder_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-folder-confirm")
+                            .primary()
+                            .small()
+                            .label("Rename Folder")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.submit_rename_folder_modal(cx);
+                            })),
+                    ),
+            )
+    }
+
+    pub(super) fn move_connections_to_folder(
+        &mut self,
+        ids: &[Uuid],
+        target_folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let dest = normalize_folder_path(target_folder.as_deref());
+        let mut moved_names: Vec<String> = Vec::new();
+        for &id in ids {
+            self.ensure_connection_hydrated(id);
+            let Some(entry) = self
+                .connections
+                .iter_mut()
+                .find(|c| c.config.id == id && !c.is_demo)
+            else {
+                continue;
+            };
+            if normalize_folder_path(entry.config.folder.as_deref()) == dest {
+                continue;
+            }
+            entry.config.folder = dest.clone();
+            let cfg_clone = entry.config.clone();
+            moved_names.push(entry.config.name.clone());
+            let _ = self.store.save_connection(&cfg_clone);
+        }
+        if moved_names.is_empty() {
+            return;
+        }
+        if let Some(ref f) = dest {
+            self.expanded_tables
+                .remove(&explorer::conn_folder_collapsed_key(f));
+        }
+        let dest_label = dest
+            .as_deref()
+            .map(|f| format!("folder '{f}'"))
+            .unwrap_or_else(|| "Root".to_string());
+        self.status_notice = Some(if moved_names.len() == 1 {
+            format!("Moved '{}' to {dest_label}", moved_names[0])
+        } else {
+            format!("Moved {} connections to {dest_label}", moved_names.len())
+        });
+        cx.notify();
+    }
+
+    pub(super) fn delete_saved_connections(
+        &mut self,
+        ids: &[Uuid],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to_delete: Vec<Uuid> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.connections
+                    .iter()
+                    .any(|c| c.config.id == *id && !c.is_demo)
+            })
+            .collect();
+        let count = to_delete.len();
+        for id in to_delete {
+            self.selected_connection_ids.remove(&id);
+            if self.selection_anchor_conn_id == Some(id) {
+                self.selection_anchor_conn_id = None;
+            }
+            self.delete_saved_connection(id, window, cx);
+        }
+        if count > 1 {
+            self.status_notice = Some(format!("Deleted {count} connections"));
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_connection_dropdown(
         &self,
         pos: Point<Pixels>,
@@ -4401,24 +4717,156 @@ impl OpenGripWorkspace {
 
     pub(super) fn render_delete_connection_confirm_modal(
         &self,
-        conn_id: Uuid,
+        conn_ids: &[Uuid],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(entry) = self.connection_by_id(conn_id) else {
+        let targets: Vec<&ConnectionEntry> = conn_ids
+            .iter()
+            .filter_map(|id| self.connection_by_id(*id))
+            .filter(|e| !e.is_demo)
+            .collect();
+        if targets.is_empty() {
             return div().into_any_element();
-        };
-        let conn_name = entry.config.name.clone();
-        let conn_sub = entry.config.subtitle();
+        }
+        let delete_ids: Vec<Uuid> = targets.iter().map(|e| e.config.id).collect();
+        let is_bulk = targets.len() > 1;
+        let count = targets.len();
+
+        let mut body = v_flex()
+            .id("delete-conn-confirm-body")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_2p5();
+
+        if !is_bulk {
+            let entry = targets[0];
+            let conn_name = entry.config.name.clone();
+            let conn_sub = entry.config.subtitle();
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child("Are you sure you want to permanently delete this connection?"),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_2()
+                        .gap_0p5()
+                        .rounded_md()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child(conn_name),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(conn_sub),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This will also remove its Keychain credentials, query history, and saved consoles."),
+                );
+        } else {
+            let mut list_box = v_flex()
+                .w_full()
+                .min_w_0()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .bg(cx.theme().sidebar)
+                .border_1()
+                .border_color(cx.theme().border);
+            for entry in &targets {
+                list_box = list_box.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(render_engine_icon(entry.config.engine(), 12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(entry.config.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(entry.config.engine().short_tag()),
+                        ),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(format!(
+                            "Are you sure you want to permanently delete these {count} connections?"
+                        )),
+                )
+                .child(list_box)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This will also remove their Keychain credentials, query history, and saved consoles."),
+                );
+        }
 
         let card = v_flex()
             .id("confirm-delete-conn-card")
             .size_full()
-            .justify_between()
             .bg(cx.theme().popover)
             .overflow_hidden()
             .child({
                 let tokens = DataGripTokens::for_theme(cx);
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .px_4()
                     .py_2p5()
@@ -4434,41 +4882,10 @@ impl OpenGripWorkspace {
                             .child("Permanent Action"),
                     )
             })
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_4()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(format!(
-                                "Are you sure you want to permanently delete \"{conn_name}\"?"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(cx.theme().sidebar)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(conn_sub),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("This will also remove its Keychain credentials, query history, and saved consoles."),
-                    ),
-            )
+            .child(body)
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .px_4()
                     .py_3()
@@ -4482,7 +4899,7 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.confirm_delete_connection = None;
+                                ws.confirm_delete_connections.clear();
                                 cx.notify();
                             })),
                     )
@@ -4490,10 +4907,14 @@ impl OpenGripWorkspace {
                         Button::new("confirm-del-conn")
                             .danger()
                             .small()
-                            .label("Delete Connection")
+                            .label(if is_bulk {
+                                format!("Delete {count} Connections")
+                            } else {
+                                "Delete Connection".to_string()
+                            })
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.confirm_delete_connection = None;
-                                ws.delete_saved_connection(conn_id, window, cx);
+                                ws.confirm_delete_connections.clear();
+                                ws.delete_saved_connections(&delete_ids, window, cx);
                             })),
                     ),
             );

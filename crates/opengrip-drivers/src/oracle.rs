@@ -60,6 +60,89 @@ fn oracle_connect_string_for(
     }
 }
 
+/// Built-in Oracle internal schemas excluded from bulk `ALL_*` metadata queries
+/// (unless explicitly matching the connected user's own schema).
+const ORACLE_BUILTIN_SCHEMAS: &[&str] = &[
+    "ANONYMOUS",
+    "APPQOSSYS",
+    "AUDSYS",
+    "CTXSYS",
+    "DBSFWUSER",
+    "DBSNMP",
+    "DIP",
+    "DVF",
+    "DVSYS",
+    "EXFSYS",
+    "FLOWS_FILES",
+    "GGSYS",
+    "GSMADMIN_INTERNAL",
+    "GSMCATUSER",
+    "GSMUSER",
+    "LBACSYS",
+    "MDDATA",
+    "MDSYS",
+    "MGMT_VIEW",
+    "OJVMSYS",
+    "OLAPSYS",
+    "ORACLE_OCM",
+    "ORDDATA",
+    "ORDPLUGINS",
+    "ORDSYS",
+    "OUTLN",
+    "OWBSYS",
+    "OWBSYS_AUDIT",
+    "PUBLIC",
+    "REMOTE_SCHEDULER_AGENT",
+    "SI_INFORMTN_SCHEMA",
+    "SPATIAL_CSW_ADMIN_USR",
+    "SPATIAL_WFS_ADMIN_USR",
+    "SYS",
+    "SYS$UMF",
+    "SYSBACKUP",
+    "SYSDG",
+    "SYSKM",
+    "SYSRAC",
+    "SYSTEM",
+    "WMSYS",
+    "XDB",
+    "XS$NULL",
+];
+
+pub(crate) fn is_oracle_builtin_schema(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    ORACLE_BUILTIN_SCHEMAS.contains(&upper.as_str())
+        || upper.starts_with("APEX_")
+        || upper.starts_with("FLOWS_")
+}
+
+/// Build an Oracle SQL `WHERE` predicate (for the given `owner_col`, e.g. `owner` or `c.owner`)
+/// that selects all accessible user schemas plus the connected user's own schema.
+///
+/// On Oracle 12c+ (`has_oracle_maintained == true`), uses `ALL_USERS.ORACLE_MAINTAINED = 'N'`;
+/// on Oracle 11g, falls back to excluding [`ORACLE_BUILTIN_SCHEMAS`].
+pub(crate) fn oracle_owner_filter_sql(
+    owner_col: &str,
+    current_owner: &str,
+    has_oracle_maintained: bool,
+) -> String {
+    let escaped_owner = current_owner.replace('\'', "''");
+    if has_oracle_maintained {
+        format!(
+            "({owner_col} = '{escaped_owner}' OR {owner_col} IN (SELECT username FROM all_users WHERE oracle_maintained = 'N'))"
+        )
+    } else {
+        let excluded: Vec<String> = ORACLE_BUILTIN_SCHEMAS
+            .iter()
+            .filter(|s| !s.eq_ignore_ascii_case(current_owner))
+            .map(|s| format!("'{s}'"))
+            .collect();
+        format!(
+            "({owner_col} = '{escaped_owner}' OR ({owner_col} NOT IN ({}) AND {owner_col} NOT LIKE 'APEX_%' AND {owner_col} NOT LIKE 'FLOWS_%'))",
+            excluded.join(", ")
+        )
+    }
+}
+
 /// Classify an Oracle connection error into expired password, authentication failure, or generic error.
 pub(crate) fn classify_oracle_connect_error(msg: impl Into<String>) -> DbError {
     let msg = msg.into();
@@ -253,140 +336,214 @@ impl DatabaseDriver for OracleDriver {
                 .lock()
                 .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
 
-            // Tables and views owned by the current user
-            let mut objects: Vec<(String, TableKind, Option<i64>)> = Vec::new();
+            // 1. Discover all accessible schemas from ALL_USERS (Oracle 12c+ has ORACLE_MAINTAINED).
+            let mut schema_names: BTreeMap<String, ()> = BTreeMap::new();
+            let has_oracle_maintained = match guard.query(
+                "SELECT username, oracle_maintained FROM all_users ORDER BY username",
+                &[],
+            ) {
+                Ok(cursor) => {
+                    for row_res in cursor.flatten() {
+                        if let Ok(uname) = row_res.get::<String>(0) {
+                            let maintained = row_res
+                                .get::<String>(1)
+                                .map(|v| v.eq_ignore_ascii_case("Y"))
+                                .unwrap_or(false);
+                            if !maintained || uname.eq_ignore_ascii_case(&owner) {
+                                schema_names.insert(uname, ());
+                            }
+                        }
+                    }
+                    true
+                }
+                Err(_) => {
+                    if let Ok(cursor) =
+                        guard.query("SELECT username FROM all_users ORDER BY username", &[])
+                    {
+                        for row_res in cursor.flatten() {
+                            if let Ok(uname) = row_res.get::<String>(0) {
+                                if !is_oracle_builtin_schema(&uname)
+                                    || uname.eq_ignore_ascii_case(&owner)
+                                {
+                                    schema_names.insert(uname, ());
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+            };
+            if !owner.is_empty() {
+                schema_names.insert(owner.clone(), ());
+            }
+
+            let filter_owner = oracle_owner_filter_sql("owner", &owner, has_oracle_maintained);
+            let filter_c_owner = oracle_owner_filter_sql("c.owner", &owner, has_oracle_maintained);
+            let filter_i_owner = oracle_owner_filter_sql("i.owner", &owner, has_oracle_maintained);
+
+            // 2. Tables and views across all accessible schemas
+            let mut objects: Vec<(String, String, TableKind, Option<i64>)> = Vec::new();
+            let tbl_sql = format!(
+                "SELECT owner, table_name, num_rows FROM all_tables WHERE {filter_owner} ORDER BY owner, table_name"
+            );
             let tbl_cursor = guard
-                .query(
-                    "SELECT table_name, num_rows FROM user_tables ORDER BY table_name",
-                    &[],
-                )
+                .query(&tbl_sql, &[])
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
             for row_res in tbl_cursor {
                 let row = row_res.map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                let name: String = row
+                let sch: String = row
                     .get(0)
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                let num_rows: Option<i64> = row.get(1).ok().flatten();
-                objects.push((name, TableKind::Table, num_rows));
+                let name: String = row
+                    .get(1)
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let num_rows: Option<i64> = row.get(2).ok().flatten();
+                schema_names.insert(sch.clone(), ());
+                objects.push((sch, name, TableKind::Table, num_rows));
             }
 
-            if let Ok(view_cursor) =
-                guard.query("SELECT view_name FROM user_views ORDER BY view_name", &[])
-            {
-                for row_res in view_cursor {
-                    if let Ok(row) = row_res {
-                        if let Ok(name) = row.get::<String>(0) {
-                            objects.push((name, TableKind::View, None));
-                        }
+            let view_sql = format!(
+                "SELECT owner, view_name FROM all_views WHERE {filter_owner} ORDER BY owner, view_name"
+            );
+            if let Ok(view_cursor) = guard.query(&view_sql, &[]) {
+                for row_res in view_cursor.flatten() {
+                    if let (Ok(sch), Ok(name)) =
+                        (row_res.get::<String>(0), row_res.get::<String>(1))
+                    {
+                        schema_names.insert(sch.clone(), ());
+                        objects.push((sch, name, TableKind::View, None));
                     }
                 }
             }
 
-            // Primary keys
-            let mut pk_cols: HashSet<(String, String)> = HashSet::new();
-            if let Ok(pk_cursor) = guard.query(
-                "SELECT cc.table_name, cc.column_name
-                 FROM user_constraints c
-                 JOIN user_cons_columns cc ON c.constraint_name = cc.constraint_name
-                 WHERE c.constraint_type = 'P'",
-                &[],
-            ) {
-                for row_res in pk_cursor {
-                    if let Ok(row) = row_res {
-                        if let (Ok(tbl), Ok(col)) = (row.get::<String>(0), row.get::<String>(1)) {
-                            pk_cols.insert((tbl, col));
-                        }
+            // 3. Primary keys keyed by (owner, table_name, column_name)
+            let mut pk_cols: HashSet<(String, String, String)> = HashSet::new();
+            let pk_sql = format!(
+                "SELECT c.owner, cc.table_name, cc.column_name
+                 FROM all_constraints c
+                 JOIN all_cons_columns cc
+                   ON c.owner = cc.owner AND c.constraint_name = cc.constraint_name
+                 WHERE c.constraint_type = 'P' AND {filter_c_owner}"
+            );
+            if let Ok(pk_cursor) = guard.query(&pk_sql, &[]) {
+                for row_res in pk_cursor.flatten() {
+                    if let (Ok(sch), Ok(tbl), Ok(col)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                    ) {
+                        pk_cols.insert((sch, tbl, col));
                     }
                 }
             }
 
-            // Foreign keys
-            let mut fks_by_table: BTreeMap<String, Vec<ForeignKeyInfo>> = BTreeMap::new();
-            if let Ok(fk_cursor) = guard.query(
-                "SELECT a.table_name, a.column_name, c_pk.owner, c_pk.table_name, b.column_name
-                 FROM user_cons_columns a
-                 JOIN user_constraints c ON a.constraint_name = c.constraint_name
-                 JOIN user_constraints c_pk ON c.r_constraint_name = c_pk.constraint_name
-                 JOIN user_cons_columns b ON c_pk.constraint_name = b.constraint_name
-                   AND a.position = b.position
-                 WHERE c.constraint_type = 'R'",
-                &[],
-            ) {
-                for row_res in fk_cursor {
-                    if let Ok(row) = row_res {
-                        if let (Ok(tbl), Ok(col), Ok(tgt_owner), Ok(tgt_tbl), Ok(tgt_col)) = (
-                            row.get::<String>(0),
-                            row.get::<String>(1),
-                            row.get::<String>(2),
-                            row.get::<String>(3),
-                            row.get::<String>(4),
-                        ) {
-                            fks_by_table.entry(tbl).or_default().push(ForeignKeyInfo {
+            // 4. Foreign keys keyed by (owner, table_name)
+            let mut fks_by_table: BTreeMap<(String, String), Vec<ForeignKeyInfo>> = BTreeMap::new();
+            let fk_sql = format!(
+                "SELECT c.owner, a.table_name, a.column_name, c_pk.owner, c_pk.table_name, b.column_name
+                 FROM all_cons_columns a
+                 JOIN all_constraints c
+                   ON a.owner = c.owner AND a.constraint_name = c.constraint_name
+                 JOIN all_constraints c_pk
+                   ON c.r_owner = c_pk.owner AND c.r_constraint_name = c_pk.constraint_name
+                 JOIN all_cons_columns b
+                   ON c_pk.owner = b.owner AND c_pk.constraint_name = b.constraint_name
+                  AND a.position = b.position
+                 WHERE c.constraint_type = 'R' AND {filter_c_owner}"
+            );
+            if let Ok(fk_cursor) = guard.query(&fk_sql, &[]) {
+                for row_res in fk_cursor.flatten() {
+                    if let (Ok(sch), Ok(tbl), Ok(col), Ok(tgt_owner), Ok(tgt_tbl), Ok(tgt_col)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                        row_res.get::<String>(3),
+                        row_res.get::<String>(4),
+                        row_res.get::<String>(5),
+                    ) {
+                        fks_by_table
+                            .entry((sch, tbl))
+                            .or_default()
+                            .push(ForeignKeyInfo {
                                 column: col,
                                 target_schema: tgt_owner,
                                 target_table: tgt_tbl,
                                 target_column: tgt_col,
                             });
-                        }
                     }
                 }
             }
 
-            // Comments
-            let mut col_comments: std::collections::HashMap<(String, String), String> =
+            // 5. Comments keyed by (owner, table_name[, column_name])
+            let mut col_comments: std::collections::HashMap<(String, String, String), String> =
                 std::collections::HashMap::new();
-            if let Ok(cc_cursor) = guard.query(
-                "SELECT table_name, column_name, comments FROM user_col_comments WHERE comments IS NOT NULL",
-                &[],
-            ) {
+            let cc_sql = format!(
+                "SELECT owner, table_name, column_name, comments
+                 FROM all_col_comments
+                 WHERE comments IS NOT NULL AND {filter_owner}"
+            );
+            if let Ok(cc_cursor) = guard.query(&cc_sql, &[]) {
                 for row_res in cc_cursor.flatten() {
-                    if let (Ok(t), Ok(c), Ok(d)) = (
+                    if let (Ok(sch), Ok(t), Ok(c), Ok(d)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                        row_res.get::<String>(3),
+                    ) {
+                        col_comments.insert((sch, t, c), d);
+                    }
+                }
+            }
+            let mut tbl_comments: std::collections::HashMap<(String, String), String> =
+                std::collections::HashMap::new();
+            let tc_sql = format!(
+                "SELECT owner, table_name, comments
+                 FROM all_tab_comments
+                 WHERE comments IS NOT NULL AND {filter_owner}"
+            );
+            if let Ok(tc_cursor) = guard.query(&tc_sql, &[]) {
+                for row_res in tc_cursor.flatten() {
+                    if let (Ok(sch), Ok(t), Ok(d)) = (
                         row_res.get::<String>(0),
                         row_res.get::<String>(1),
                         row_res.get::<String>(2),
                     ) {
-                        col_comments.insert((t, c), d);
-                    }
-                }
-            }
-            let mut tbl_comments: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            if let Ok(tc_cursor) = guard.query(
-                "SELECT table_name, comments FROM user_tab_comments WHERE comments IS NOT NULL",
-                &[],
-            ) {
-                for row_res in tc_cursor.flatten() {
-                    if let (Ok(t), Ok(d)) = (row_res.get::<String>(0), row_res.get::<String>(1)) {
-                        tbl_comments.insert(t, d);
+                        tbl_comments.insert((sch, t), d);
                     }
                 }
             }
 
-            // Columns
-            let mut cols_by_table: BTreeMap<String, Vec<ColumnInfo>> = BTreeMap::new();
+            // 6. Columns keyed by (owner, table_name)
+            let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
+            let col_sql = format!(
+                "SELECT owner, table_name, column_name, data_type, nullable
+                 FROM all_tab_columns
+                 WHERE {filter_owner}
+                 ORDER BY owner, table_name, column_id"
+            );
             let col_cursor = guard
-                .query(
-                    "SELECT table_name, column_name, data_type, nullable
-                     FROM user_tab_columns
-                     ORDER BY table_name, column_id",
-                    &[],
-                )
+                .query(&col_sql, &[])
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
             for row_res in col_cursor {
                 let row = row_res.map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                let tbl: String = row
+                let sch: String = row
                     .get(0)
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                let col: String = row
+                let tbl: String = row
                     .get(1)
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                let dtype: String = row
+                let col: String = row
                     .get(2)
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-                let nullable_str: String = row.get(3).unwrap_or_else(|_| "Y".to_string());
-                let is_pk = pk_cols.contains(&(tbl.clone(), col.clone()));
-                let comment = col_comments.get(&(tbl.clone(), col.clone())).cloned();
-                cols_by_table.entry(tbl).or_default().push(ColumnInfo {
+                let dtype: String = row
+                    .get(3)
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let nullable_str: String = row.get(4).unwrap_or_else(|_| "Y".to_string());
+                let is_pk = pk_cols.contains(&(sch.clone(), tbl.clone(), col.clone()));
+                let comment = col_comments
+                    .get(&(sch.clone(), tbl.clone(), col.clone()))
+                    .cloned();
+                cols_by_table.entry((sch, tbl)).or_default().push(ColumnInfo {
                     name: col,
                     data_type: dtype,
                     nullable: nullable_str.eq_ignore_ascii_case("Y"),
@@ -396,132 +553,169 @@ impl DatabaseDriver for OracleDriver {
                 });
             }
 
-            // Indexes
-            let mut idxs_by_table: BTreeMap<String, Vec<IndexInfo>> = BTreeMap::new();
-            if let Ok(idx_cursor) = guard.query(
-                "SELECT i.table_name, i.index_name, i.uniqueness, c.column_name
-                 FROM user_indexes i
-                 JOIN user_ind_columns c ON i.index_name = c.index_name
-                 ORDER BY i.table_name, i.index_name, c.column_position",
-                &[],
-            ) {
-                for row_res in idx_cursor {
-                    if let Ok(row) = row_res {
-                        if let (Ok(tbl), Ok(idx_name), Ok(uniq), Ok(col)) = (
-                            row.get::<String>(0),
-                            row.get::<String>(1),
-                            row.get::<String>(2),
-                            row.get::<String>(3),
-                        ) {
-                            let entry = idxs_by_table.entry(tbl).or_default();
-                            if let Some(existing) = entry.iter_mut().find(|ix| ix.name == idx_name)
-                            {
-                                existing.columns.push(col);
-                            } else {
-                                entry.push(IndexInfo {
-                                    is_primary: idx_name.to_ascii_uppercase().contains("PK"),
-                                    is_unique: uniq.eq_ignore_ascii_case("UNIQUE"),
-                                    name: idx_name,
-                                    columns: vec![col],
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Triggers
-            let mut trgs_by_table: BTreeMap<String, Vec<TriggerInfo>> = BTreeMap::new();
-            if let Ok(trg_cursor) = guard.query(
-                "SELECT table_name, trigger_name, trigger_type, triggering_event
-                 FROM user_triggers
-                 ORDER BY table_name, trigger_name",
-                &[],
-            ) {
-                for row_res in trg_cursor {
-                    if let Ok(row) = row_res {
-                        if let (Ok(tbl), Ok(name), Ok(timing), Ok(event)) = (
-                            row.get::<String>(0),
-                            row.get::<String>(1),
-                            row.get::<String>(2),
-                            row.get::<String>(3),
-                        ) {
-                            trgs_by_table.entry(tbl).or_default().push(TriggerInfo {
-                                name,
-                                timing,
-                                event,
+            // 7. Indexes keyed by (owner, table_name)
+            let mut idxs_by_table: BTreeMap<(String, String), Vec<IndexInfo>> = BTreeMap::new();
+            let idx_sql = format!(
+                "SELECT i.table_owner, i.table_name, i.index_name, i.uniqueness, c.column_name
+                 FROM all_indexes i
+                 JOIN all_ind_columns c
+                   ON i.owner = c.index_owner AND i.index_name = c.index_name
+                 WHERE {filter_i_owner}
+                 ORDER BY i.table_owner, i.table_name, i.index_name, c.column_position"
+            );
+            if let Ok(idx_cursor) = guard.query(&idx_sql, &[]) {
+                for row_res in idx_cursor.flatten() {
+                    if let (Ok(sch), Ok(tbl), Ok(idx_name), Ok(uniq), Ok(col)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                        row_res.get::<String>(3),
+                        row_res.get::<String>(4),
+                    ) {
+                        let entry = idxs_by_table.entry((sch, tbl)).or_default();
+                        if let Some(existing) = entry.iter_mut().find(|ix| ix.name == idx_name) {
+                            existing.columns.push(col);
+                        } else {
+                            entry.push(IndexInfo {
+                                is_primary: idx_name.to_ascii_uppercase().contains("PK"),
+                                is_unique: uniq.eq_ignore_ascii_case("UNIQUE"),
+                                name: idx_name,
+                                columns: vec![col],
                             });
                         }
                     }
                 }
             }
 
-            // Functions & Procedures
-            let mut routines: Vec<RoutineInfo> = Vec::new();
-            if let Ok(r_cursor) = guard.query(
-                "SELECT object_name, object_type
-                 FROM user_objects
-                 WHERE object_type IN ('FUNCTION', 'PROCEDURE')
-                 ORDER BY object_type, object_name",
-                &[],
-            ) {
-                for row_res in r_cursor {
-                    if let Ok(row) = row_res {
-                        if let (Ok(name), Ok(kind)) = (row.get::<String>(0), row.get::<String>(1)) {
-                            routines.push(RoutineInfo {
+            // 8. Triggers keyed by (table_owner, table_name)
+            let mut trgs_by_table: BTreeMap<(String, String), Vec<TriggerInfo>> = BTreeMap::new();
+            let trg_sql = format!(
+                "SELECT table_owner, table_name, trigger_name, trigger_type, triggering_event
+                 FROM all_triggers
+                 WHERE {filter_owner}
+                 ORDER BY table_owner, table_name, trigger_name"
+            );
+            if let Ok(trg_cursor) = guard.query(&trg_sql, &[]) {
+                for row_res in trg_cursor.flatten() {
+                    if let (Ok(sch), Ok(tbl), Ok(name), Ok(timing), Ok(event)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                        row_res.get::<String>(3),
+                        row_res.get::<String>(4),
+                    ) {
+                        trgs_by_table
+                            .entry((sch, tbl))
+                            .or_default()
+                            .push(TriggerInfo {
+                                name,
+                                timing,
+                                event,
+                            });
+                    }
+                }
+            }
+
+            // 9. Functions, Procedures & Packages keyed by owner
+            let mut routines_by_schema: BTreeMap<String, Vec<RoutineInfo>> = BTreeMap::new();
+            let r_sql = format!(
+                "SELECT owner, object_name, object_type
+                 FROM all_objects
+                 WHERE object_type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE') AND {filter_owner}
+                 ORDER BY owner, object_type, object_name"
+            );
+            if let Ok(r_cursor) = guard.query(&r_sql, &[]) {
+                for row_res in r_cursor.flatten() {
+                    if let (Ok(sch), Ok(name), Ok(kind)) = (
+                        row_res.get::<String>(0),
+                        row_res.get::<String>(1),
+                        row_res.get::<String>(2),
+                    ) {
+                        schema_names.insert(sch.clone(), ());
+                        routines_by_schema
+                            .entry(sch)
+                            .or_default()
+                            .push(RoutineInfo {
                                 name,
                                 kind,
                                 return_type: None,
                                 arguments: String::new(),
                             });
-                        }
                     }
                 }
             }
 
-            // Sequences
-            let mut sequences: Vec<SequenceInfo> = Vec::new();
-            if let Ok(seq_cursor) = guard.query(
-                "SELECT sequence_name FROM user_sequences ORDER BY sequence_name",
-                &[],
-            ) {
-                for row_res in seq_cursor {
-                    if let Ok(row) = row_res {
-                        if let Ok(name) = row.get::<String>(0) {
-                            sequences.push(SequenceInfo { name });
-                        }
+            // 10. Sequences keyed by sequence_owner
+            let mut sequences_by_schema: BTreeMap<String, Vec<SequenceInfo>> = BTreeMap::new();
+            let filter_seq_owner =
+                oracle_owner_filter_sql("sequence_owner", &owner, has_oracle_maintained);
+            let seq_sql = format!(
+                "SELECT sequence_owner, sequence_name
+                 FROM all_sequences
+                 WHERE {filter_seq_owner}
+                 ORDER BY sequence_owner, sequence_name"
+            );
+            if let Ok(seq_cursor) = guard.query(&seq_sql, &[]) {
+                for row_res in seq_cursor.flatten() {
+                    if let (Ok(sch), Ok(name)) =
+                        (row_res.get::<String>(0), row_res.get::<String>(1))
+                    {
+                        schema_names.insert(sch.clone(), ());
+                        sequences_by_schema
+                            .entry(sch)
+                            .or_default()
+                            .push(SequenceInfo { name });
                     }
                 }
             }
 
-            let tables: Vec<TableInfo> = objects
+            // 11. Group tables by schema and order with the connected user's schema first
+            let mut tables_by_schema: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
+            for (sch, name, kind, row_estimate) in objects {
+                let key = (sch.clone(), name.clone());
+                let columns = cols_by_table.remove(&key).unwrap_or_default();
+                let foreign_keys = fks_by_table.remove(&key).unwrap_or_default();
+                let indexes = idxs_by_table.remove(&key).unwrap_or_default();
+                let triggers = trgs_by_table.remove(&key).unwrap_or_default();
+                let comment = tbl_comments.get(&key).cloned();
+                tables_by_schema.entry(sch.clone()).or_default().push(TableInfo {
+                    schema: sch,
+                    name,
+                    kind,
+                    columns,
+                    foreign_keys,
+                    indexes,
+                    triggers,
+                    row_estimate,
+                    comment,
+                });
+            }
+
+            let mut ordered_names: Vec<String> = schema_names.into_keys().collect();
+            if let Some(pos) = ordered_names
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(&owner))
+            {
+                let own = ordered_names.remove(pos);
+                ordered_names.insert(0, own);
+            }
+
+            let schemas: Vec<SchemaInfo> = ordered_names
                 .into_iter()
-                .map(|(name, kind, row_estimate)| {
-                    let columns = cols_by_table.remove(&name).unwrap_or_default();
-                    let foreign_keys = fks_by_table.remove(&name).unwrap_or_default();
-                    let indexes = idxs_by_table.remove(&name).unwrap_or_default();
-                    let triggers = trgs_by_table.remove(&name).unwrap_or_default();
-                    let comment = tbl_comments.get(&name).cloned();
-                    TableInfo {
-                        schema: owner.clone(),
-                        name,
-                        kind,
-                        columns,
-                        foreign_keys,
-                        indexes,
-                        triggers,
-                        row_estimate,
-                        comment,
+                .map(|sch| {
+                    let tables = tables_by_schema.remove(&sch).unwrap_or_default();
+                    let routines = routines_by_schema.remove(&sch).unwrap_or_default();
+                    let sequences = sequences_by_schema.remove(&sch).unwrap_or_default();
+                    SchemaInfo {
+                        name: sch,
+                        tables: tables.into(),
+                        routines: routines.into(),
+                        sequences: sequences.into(),
                     }
                 })
                 .collect();
 
-            Ok(vec![SchemaInfo {
-                name: owner,
-                tables: tables.into(),
-                routines: routines.into(),
-                sequences: sequences.into(),
-            }])
+            Ok(schemas)
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?
@@ -564,11 +758,20 @@ impl DatabaseDriver for OracleDriver {
             let guard = conn
                 .lock()
                 .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
-            let sql = format!(
-                "SELECT DBMS_METADATA.GET_DDL('{}', '{}') FROM dual",
-                obj_type.replace('\'', "''"),
-                obj_name.replace('\'', "''")
-            );
+            let sql = if obj_schema.trim().is_empty() {
+                format!(
+                    "SELECT DBMS_METADATA.GET_DDL('{}', '{}') FROM dual",
+                    obj_type.replace('\'', "''"),
+                    obj_name.replace('\'', "''")
+                )
+            } else {
+                format!(
+                    "SELECT DBMS_METADATA.GET_DDL('{}', '{}', '{}') FROM dual",
+                    obj_type.replace('\'', "''"),
+                    obj_name.replace('\'', "''"),
+                    obj_schema.replace('\'', "''")
+                )
+            };
             let ddl = guard
                 .query(&sql, &[])
                 .ok()
@@ -1113,6 +1316,25 @@ mod tests {
             .set_new_password("new_pw")
             .set_connect_string("localhost:1521/FREEPDB1")
             .expect("set_new_password config must parse");
+    }
+
+    #[test]
+    fn oracle_schema_filter_covers_12c_and_11g_and_builtin_detection() {
+        assert!(is_oracle_builtin_schema("SYS"));
+        assert!(is_oracle_builtin_schema("mdsys"));
+        assert!(is_oracle_builtin_schema("APEX_230200"));
+        assert!(!is_oracle_builtin_schema("HR"));
+        assert!(!is_oracle_builtin_schema("APP_PROD"));
+
+        let f12 = oracle_owner_filter_sql("owner", "SYSTEM", true);
+        assert!(f12.contains("owner = 'SYSTEM'"));
+        assert!(f12.contains("oracle_maintained = 'N'"));
+
+        let f11 = oracle_owner_filter_sql("c.owner", "SYSTEM", false);
+        assert!(f11.contains("c.owner = 'SYSTEM'"));
+        assert!(f11.contains("'SYS'"));
+        assert!(!f11.contains("'SYSTEM',"));
+        assert!(f11.contains("NOT LIKE 'APEX_%'"));
     }
 
     #[tokio::test]
