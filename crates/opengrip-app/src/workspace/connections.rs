@@ -163,7 +163,16 @@ pub(super) fn build_connection_config_from_values(
 ) -> Result<ConnectionConfig, String> {
     let name = values.name.trim().to_string();
     let folder = values.folder.unwrap_or_default();
-    let target_str = values.target_str.trim().to_string();
+    let raw_target_str = values.target_str.trim().to_string();
+    let target_str = if raw_target_str.to_ascii_lowercase().starts_with("jdbc:") {
+        if let Some(parsed) = parse_connection_url_any(&raw_target_str, values.engine.to_engine_kind()) {
+            parsed.normalized_uri.unwrap_or(raw_target_str)
+        } else {
+            raw_target_str
+        }
+    } else {
+        raw_target_str
+    };
 
     if target_str.is_empty()
         && values.engine != ConnectFormEngine::DuckDb
@@ -670,8 +679,7 @@ impl OpenGripWorkspace {
                     .insert(format!("folder:{focus_schema}:tables"));
             }
             self.sync_shared_schemas();
-            let active_id = self.active_tab().id;
-            self.refresh_tab_diagnostics(active_id, cx);
+            self.refresh_active_connection_tab_diagnostics(cx);
             self.status_notice = Some(if is_connected {
                 format!("Switched to {} (cached)", entry.config.name)
             } else {
@@ -829,8 +837,7 @@ impl OpenGripWorkspace {
                                     .insert(format!("folder:{focus_schema}:tables"));
                             }
                             ws.sync_shared_schemas();
-                            let active_id = ws.active_tab().id;
-                            ws.refresh_tab_diagnostics(active_id, cx);
+                            ws.refresh_active_connection_tab_diagnostics(cx);
                             ws.status_notice = Some(format!("Connected & refreshed {name}"));
                         }
                         ws.persist_connection_metadata_cache(target_id);
@@ -1157,8 +1164,7 @@ impl OpenGripWorkspace {
                                     .insert(format!("folder:{focus_schema}:tables"));
                             }
                             ws.sync_shared_schemas();
-                            let active_id = ws.active_tab().id;
-                            ws.refresh_tab_diagnostics(active_id, cx);
+                            ws.refresh_active_connection_tab_diagnostics(cx);
                             ws.status_notice =
                                 Some(format!("Connected to {name} (loaded from cache)"));
                         } else {
@@ -1242,27 +1248,81 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    pub(super) fn read_structured_fields(&self, cx: &App) -> StructuredConnectionFields {
+        let existing_url = self.connect_uri_input.read(cx).value().to_string();
+        let lower = existing_url.trim().to_ascii_lowercase();
+        let use_https = lower.starts_with("https://")
+            || lower.starts_with("rediss://")
+            || lower.starts_with("oracles://")
+            || lower.starts_with("mongodb+srv://")
+            || lower.starts_with("libsql://");
+        StructuredConnectionFields {
+            host: self.connect_host_input.read(cx).value().to_string(),
+            port: self.connect_port_input.read(cx).value().to_string(),
+            database: self.connect_db_input.read(cx).value().to_string(),
+            user: self.connect_user_input.read(cx).value().to_string(),
+            password: self.connect_password_input.read(cx).value().to_string(),
+            use_https,
+        }
+    }
+
+    pub(super) fn is_default_or_auto_connect_name(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        if self
+            .connect_last_auto_name
+            .as_deref()
+            .is_some_and(|auto_name| auto_name == trimmed)
+        {
+            return true;
+        }
+        matches!(
+            trimmed,
+            "Local Postgres"
+                | "Local MySQL"
+                | "Local Oracle"
+                | "Local ClickHouse"
+                | "Turso LibSQL"
+                | "DuckDB Analytics"
+                | "Local SQLite"
+        ) || ConnectFormEngine::ALL
+            .iter()
+            .any(|e| e.label().eq_ignore_ascii_case(trimmed))
+    }
+
     pub(super) fn apply_structured_fields_to_inputs(
         &mut self,
         fields: &StructuredConnectionFields,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.connect_host_input.update(cx, |inp, cx| {
-            inp.set_value(fields.host.clone(), window, cx);
-        });
-        self.connect_port_input.update(cx, |inp, cx| {
-            inp.set_value(fields.port.clone(), window, cx);
-        });
-        self.connect_db_input.update(cx, |inp, cx| {
-            inp.set_value(fields.database.clone(), window, cx);
-        });
-        self.connect_user_input.update(cx, |inp, cx| {
-            inp.set_value(fields.user.clone(), window, cx);
-        });
-        self.connect_password_input.update(cx, |inp, cx| {
-            inp.set_value(fields.password.clone(), window, cx);
-        });
+        if self.connect_host_input.read(cx).value().as_ref() != fields.host.as_str() {
+            self.connect_host_input.update(cx, |inp, cx| {
+                inp.set_value(fields.host.clone(), window, cx);
+            });
+        }
+        if self.connect_port_input.read(cx).value().as_ref() != fields.port.as_str() {
+            self.connect_port_input.update(cx, |inp, cx| {
+                inp.set_value(fields.port.clone(), window, cx);
+            });
+        }
+        if self.connect_db_input.read(cx).value().as_ref() != fields.database.as_str() {
+            self.connect_db_input.update(cx, |inp, cx| {
+                inp.set_value(fields.database.clone(), window, cx);
+            });
+        }
+        if self.connect_user_input.read(cx).value().as_ref() != fields.user.as_str() {
+            self.connect_user_input.update(cx, |inp, cx| {
+                inp.set_value(fields.user.clone(), window, cx);
+            });
+        }
+        if self.connect_password_input.read(cx).value().as_ref() != fields.password.as_str() {
+            self.connect_password_input.update(cx, |inp, cx| {
+                inp.set_value(fields.password.clone(), window, cx);
+            });
+        }
     }
 
     pub(super) fn sync_url_from_structured_fields(
@@ -1277,73 +1337,116 @@ impl OpenGripWorkspace {
         if eng.is_file_based() {
             return;
         }
-        let existing_url = self.connect_uri_input.read(cx).value().to_string();
-        let use_https = existing_url.trim().starts_with("https://");
-        let fields = StructuredConnectionFields {
-            host: self.connect_host_input.read(cx).value().to_string(),
-            port: self.connect_port_input.read(cx).value().to_string(),
-            database: self.connect_db_input.read(cx).value().to_string(),
-            user: self.connect_user_input.read(cx).value().to_string(),
-            password: self.connect_password_input.read(cx).value().to_string(),
-            use_https,
-        };
+        let fields = self.read_structured_fields(cx);
+        // Ignore asynchronous Change events echoed back from sync_structured_fields_from_url.
+        if fields == self.connect_last_synced_fields {
+            return;
+        }
+        self.connect_last_synced_fields = fields.clone();
         let new_url = if self.connect_url_show_secret {
             fields.to_url(eng)
         } else {
             fields.to_redacted_url(eng)
         };
-        self.connect_syncing_fields = true;
-        self.connect_uri_input.update(cx, |inp, cx| {
-            inp.set_value(new_url, window, cx);
-        });
-        self.connect_syncing_fields = false;
+        self.connect_last_synced_url = new_url.clone();
+        if self.connect_uri_input.read(cx).value().as_ref() != new_url.as_str() {
+            self.connect_syncing_fields = true;
+            self.connect_uri_input.update(cx, |inp, cx| {
+                inp.set_value(new_url, window, cx);
+            });
+            self.connect_syncing_fields = false;
+        }
     }
 
     pub(super) fn sync_structured_fields_from_url(
         &mut self,
+        redact_url: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.connect_syncing_fields {
             return;
         }
-        let eng = self.connect_engine.to_engine_kind();
-        if eng.is_file_based() {
+        let url = self.connect_uri_input.read(cx).value().to_string();
+        if !redact_url && url == self.connect_last_synced_url {
             return;
         }
-        let url = self.connect_uri_input.read(cx).value().to_string();
-        if let Some(mut fields) = StructuredConnectionFields::from_url(eng, &url) {
+        let Some(parsed) = parse_connection_url_any(&url, self.connect_engine.to_engine_kind())
+        else {
+            return;
+        };
+
+        self.connect_last_synced_url = url.clone();
+        self.connect_syncing_fields = true;
+
+        let new_form_engine = ConnectFormEngine::from_engine_kind(parsed.engine);
+        if new_form_engine != self.connect_engine {
+            self.connect_engine = new_form_engine;
+            if !AuthType::supported_for(parsed.engine).contains(&self.connect_auth_type) {
+                self.connect_auth_type = AuthType::UserAndPassword;
+            }
+            self.connect_use_aws_iam = self.connect_auth_type == AuthType::AwsRdsIam;
+            if parsed.engine.is_file_based() {
+                self.connect_url_only = false;
+            }
+        }
+
+        if let Some(mode) = parsed.ssl_mode {
+            self.connect_ssl = mode;
+        }
+        if let Some(ca_path) = parsed.ssl_root_cert {
+            let ca_str = ca_path.display().to_string();
+            if self.connect_ssl_root_cert_input.read(cx).value().as_ref() != ca_str.as_str() {
+                self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
+                    inp.set_value(ca_str, window, cx);
+                });
+            }
+        }
+        if let Some(ct) = parsed.oracle_conn_type {
+            self.connect_oracle_conn_type = ct;
+        }
+
+        if !parsed.engine.is_file_based() {
+            let prev_host = self.connect_host_input.read(cx).value().to_string();
+            let prev_user = self.connect_user_input.read(cx).value().to_string();
+            let mut fields = parsed.fields;
             let extracted_secret = !fields.password.is_empty();
-            if !extracted_secret {
-                // Keep the password from the masked Password input when editing a redacted URL.
+            if !extracted_secret
+                && fields.host.eq_ignore_ascii_case(&prev_host)
+                && fields.user == prev_user
+            {
+                // Preserve password from the masked input when editing a redacted URL for the same target.
                 fields.password = self.connect_password_input.read(cx).value().to_string();
             }
-            let (uri_ssl_mode, uri_ssl_root_cert) = if matches!(
-                self.connect_engine,
-                ConnectFormEngine::Postgres | ConnectFormEngine::MySql
-            ) {
-                ConnectionConfig::extract_uri_ssl_params(&url)
-            } else {
-                (None, None)
-            };
-            self.connect_syncing_fields = true;
-            if let Some(mode) = uri_ssl_mode {
-                self.connect_ssl = mode;
-            }
-            if let Some(ca_path) = uri_ssl_root_cert {
-                self.connect_ssl_root_cert_input.update(cx, |inp, cx| {
-                    inp.set_value(ca_path.display().to_string(), window, cx);
-                });
-            }
+            self.connect_last_synced_fields = fields.clone();
             self.apply_structured_fields_to_inputs(&fields, window, cx);
-            if extracted_secret && !self.connect_url_show_secret {
-                let redacted = fields.to_redacted_url(eng);
-                self.connect_uri_input.update(cx, |inp, cx| {
-                    inp.set_value(redacted, window, cx);
-                });
+            if redact_url && extracted_secret && !self.connect_url_show_secret {
+                let redacted = fields.to_redacted_url(parsed.engine);
+                self.connect_last_synced_url = redacted.clone();
+                if self.connect_uri_input.read(cx).value().as_ref() != redacted.as_str() {
+                    self.connect_uri_input.update(cx, |inp, cx| {
+                        inp.set_value(redacted, window, cx);
+                    });
+                }
             }
-            self.connect_syncing_fields = false;
         }
+
+        if self.editing_connection_id.is_none() {
+            if let Some(suggested) = parsed.suggested_name {
+                let current_name = self.connect_name_input.read(cx).value().to_string();
+                if self.is_default_or_auto_connect_name(&current_name) {
+                    if current_name.as_str() != suggested.as_str() {
+                        self.connect_name_input.update(cx, |inp, cx| {
+                            inp.set_value(suggested.clone(), window, cx);
+                        });
+                    }
+                    self.connect_last_auto_name = Some(suggested);
+                }
+            }
+        }
+
+        self.connect_syncing_fields = false;
+        cx.notify();
     }
 
     pub(super) fn switch_connect_engine(
@@ -1450,6 +1553,9 @@ impl OpenGripWorkspace {
                 });
             }
         }
+        self.connect_last_auto_name = None;
+        self.connect_last_synced_fields = defaults;
+        self.connect_last_synced_url = self.connect_uri_input.read(cx).value().to_string();
         self.connect_syncing_fields = false;
         cx.notify();
     }
@@ -1741,6 +1847,7 @@ impl OpenGripWorkspace {
             inp.set_value("", window, cx);
         });
         self.connect_url_show_secret = false;
+        self.connect_last_auto_name = None;
         self.connect_password_input.update(cx, |inp, cx| {
             inp.set_masked(true, window, cx);
         });
@@ -1890,6 +1997,8 @@ impl OpenGripWorkspace {
         self.connect_uri_input.update(cx, |inp, cx| {
             inp.set_value(uri_str, window, cx);
         });
+        self.connect_last_synced_fields = structured;
+        self.connect_last_synced_url = self.connect_uri_input.read(cx).value().to_string();
         self.connect_syncing_fields = false;
 
         if let Some(ssh) = cfg.ssh_tunnel {
@@ -2009,6 +2118,7 @@ impl OpenGripWorkspace {
         self.connect_test_result = None;
         self.is_testing_connection = false;
         self.connect_url_show_secret = false;
+        self.connect_last_auto_name = None;
 
         let structured = StructuredConnectionFields::from_config(&cfg);
         self.connect_syncing_fields = true;
@@ -2024,6 +2134,8 @@ impl OpenGripWorkspace {
         self.connect_uri_input.update(cx, |inp, cx| {
             inp.set_value(uri_str, window, cx);
         });
+        self.connect_last_synced_fields = structured;
+        self.connect_last_synced_url = self.connect_uri_input.read(cx).value().to_string();
         self.connect_syncing_fields = false;
 
         if let Some(ssh) = cfg.ssh_tunnel {
@@ -2291,6 +2403,75 @@ impl OpenGripWorkspace {
 
         let persist = self.connect_save;
         self.connect_and_add(cfg, persist, window, cx);
+    }
+
+    pub(super) fn save_connection_without_connecting(&mut self, cx: &mut Context<Self>) {
+        let cfg = match self.build_connection_config_from_form(cx) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.connect_error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+
+        if let Err(err) = self.store.save_connection(&cfg) {
+            self.connect_error = Some(format!("Failed to save connection: {err}"));
+            cx.notify();
+            return;
+        }
+
+        let target_id = cfg.id;
+        let name = cfg.name.clone();
+        let mut target_changed = false;
+        let was_edit =
+            if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == target_id) {
+                target_changed = slot.config.target != cfg.target
+                    || slot.config.ssh_tunnel != cfg.ssh_tunnel
+                    || slot.config.enterprise_auth != cfg.enterprise_auth;
+                slot.config = cfg;
+                if target_changed {
+                    slot.driver = None;
+                    slot.in_transaction = false;
+                    slot.uncommitted_changes = 0;
+                    slot.clear_schema_cache();
+                }
+                true
+            } else {
+                self.connections.push(ConnectionEntry {
+                    config: cfg,
+                    driver: None,
+                    is_demo: false,
+                    auto_commit: true,
+                    in_transaction: false,
+                    uncommitted_changes: 0,
+                    cached_databases: Vec::new(),
+                    cached_active_database: None,
+                    schema_cache: OnceCell::new(),
+                    cached_active_schema: None,
+                });
+                false
+            };
+
+        if was_edit && target_changed && self.active_connection_id == target_id {
+            self.schemas.clear();
+            self.databases.clear();
+            self.active_database = None;
+            self.active_schema = None;
+            self.sync_shared_schemas();
+            self.refresh_active_connection_tab_diagnostics(cx);
+        }
+
+        self.show_connect_modal = false;
+        self.editing_connection_id = None;
+        self.connect_error = None;
+        self.connect_test_result = None;
+        self.status_notice = Some(if was_edit {
+            format!("Saved changes to {name}")
+        } else {
+            format!("Saved connection {name}")
+        });
+        cx.notify();
     }
 
     pub(super) fn connect_and_add(
@@ -3642,6 +3823,17 @@ impl OpenGripWorkspace {
                                         ws.connect_error = None;
                                         ws.connect_test_result = None;
                                         cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("save-connect-only")
+                                .secondary()
+                                .small()
+                                .label("Save")
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    if !ws.is_connecting {
+                                        ws.save_connection_without_connecting(cx);
                                     }
                                 })),
                         )
@@ -5511,8 +5703,7 @@ impl OpenGripWorkspace {
                             .insert(format!("folder:{focus_schema}:tables"));
                     }
                     self.sync_shared_schemas();
-                    let active_id = self.active_tab().id;
-                    self.refresh_tab_diagnostics(active_id, cx);
+                    self.refresh_active_connection_tab_diagnostics(cx);
                 } else {
                     self.schemas.clear();
                     self.databases.clear();
@@ -5578,8 +5769,7 @@ impl OpenGripWorkspace {
                             .insert(format!("folder:{focus_schema}:tables"));
                     }
                     self.sync_shared_schemas();
-                    let active_id = self.active_tab().id;
-                    self.refresh_tab_diagnostics(active_id, cx);
+                    self.refresh_active_connection_tab_diagnostics(cx);
                     self.active_tab_mut().last_error = None;
                 }
                 self.persist_connection_metadata_cache(conn_id);

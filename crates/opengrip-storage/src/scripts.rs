@@ -84,6 +84,94 @@ pub fn write_script(path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("Failed to write SQL script {}", path.display()))
 }
 
+pub fn default_scratches_dir() -> Result<PathBuf> {
+    let base = dirs::data_dir()
+        .or_else(dirs::config_dir)
+        .ok_or_else(|| anyhow::anyhow!("Could not locate user data directory"))?;
+    let dir = base.join("OpenGrip").join("scratches");
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create scratches dir at {}", dir.display()))?;
+    Ok(dir)
+}
+
+pub fn list_scratches(dir: &Path) -> Result<Vec<SavedScript>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut scratches = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("Failed to read scratches directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "scratch.txt".to_string());
+            scratches.push(SavedScript { name, path });
+        }
+    }
+    scratches.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(scratches)
+}
+
+pub fn next_scratch_path(dir: &Path, ext: &str) -> PathBuf {
+    let mut max_idx = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some(num_str) = stem.strip_prefix("scratch_") {
+                    if let Ok(n) = num_str.parse::<usize>() {
+                        max_idx = max_idx.max(n);
+                    }
+                }
+            }
+        }
+    }
+    let clean_ext = ext.trim().trim_start_matches('.');
+    let final_ext = if clean_ext.is_empty() {
+        "txt"
+    } else {
+        clean_ext
+    };
+    dir.join(format!("scratch_{}.{final_ext}", max_idx + 1))
+}
+
+pub fn rename_scratch_extension(path: &Path, new_ext: &str) -> Result<PathBuf> {
+    let clean_ext = new_ext.trim().trim_start_matches('.');
+    let final_ext = if clean_ext.is_empty() {
+        "txt"
+    } else {
+        clean_ext
+    };
+    let current_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    if current_ext.eq_ignore_ascii_case(final_ext) {
+        return Ok(path.to_path_buf());
+    }
+    let new_path = path.with_extension(final_ext);
+    if new_path.exists() {
+        return Ok(path.to_path_buf());
+    }
+    if path.exists() {
+        std::fs::rename(path, &new_path).with_context(|| {
+            format!(
+                "Failed to rename scratch {} to {}",
+                path.display(),
+                new_path.display()
+            )
+        })?;
+    }
+    Ok(new_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +213,28 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["Alpha.SQL", "beta.sql", "zebra.sql"]);
         assert_eq!(found[0].path, dir.join("Alpha.SQL"));
+    }
+
+    #[test]
+    fn scratch_helpers_list_increment_and_rename_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("scratches");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(next_scratch_path(&dir, "txt"), dir.join("scratch_1.txt"));
+        write_script(&dir.join("scratch_1.json"), "{}").unwrap();
+        write_script(&dir.join("scratch_3.sql"), "SELECT 1;").unwrap();
+        write_script(&dir.join("notes.md"), "# hi").unwrap();
+
+        assert_eq!(next_scratch_path(&dir, "yaml"), dir.join("scratch_4.yaml"));
+
+        let listed = list_scratches(&dir).unwrap();
+        let names: Vec<&str> = listed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["notes.md", "scratch_1.json", "scratch_3.sql"]);
+
+        let renamed = rename_scratch_extension(&dir.join("scratch_1.json"), "yaml").unwrap();
+        assert_eq!(renamed, dir.join("scratch_1.yaml"));
+        assert!(renamed.exists());
+        assert!(!dir.join("scratch_1.json").exists());
     }
 }

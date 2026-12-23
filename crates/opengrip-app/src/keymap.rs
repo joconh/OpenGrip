@@ -3,7 +3,8 @@ use crate::workspace::{
     EditSelectedCell, ExpandSelectStar, ExplainQuery, ExplorerDown, ExplorerEnter, ExplorerLeft,
     ExplorerRight, ExplorerUp, ExportCsv, ExportJsonl, ExportMarkdown, ExportSql, ExtractCte,
     FoldAll, FormatSql, GoToDefinition, HideApp, HideOtherApps, ImportCsv, InspectTableDdl,
-    JumpToForeignKey, JumpToMatchingBracket, MinimizeWindow, NewTab, OpenAiAssistant,
+    JumpToForeignKey, JumpToMatchingBracket, MinimizeWindow, NewScratchFile, NewTab,
+    OpenAiAssistant,
     OpenDataCompare, OpenDbSearch, OpenDiffPreview, OpenDumpRestore, OpenErDiagram,
     OpenExportDialog, OpenImportWizard, OpenInsertRow, OpenPaletteActions, OpenPaletteConnections,
     OpenPaletteObjects, OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner,
@@ -108,6 +109,7 @@ pub enum ShortcutId {
     OpenSettings,
     ToggleConnect,
     ReconnectActive,
+    NewScratchFile,
     NewTab,
     CloseTab,
     SaveScript,
@@ -185,6 +187,7 @@ impl ShortcutId {
         Self::ToggleConnect,
         Self::ReconnectActive,
         Self::RefreshSchema,
+        Self::NewScratchFile,
         Self::NewTab,
         Self::CloseTab,
         Self::SaveScript,
@@ -252,6 +255,7 @@ impl ShortcutId {
             Self::OpenSettings => "open_settings",
             Self::ToggleConnect => "toggle_connect",
             Self::ReconnectActive => "reconnect_active",
+            Self::NewScratchFile => "new_scratch_file",
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
             Self::SaveScript => "save_script",
@@ -318,6 +322,7 @@ impl ShortcutId {
             | Self::OpenSettings
             | Self::ToggleConnect
             | Self::ReconnectActive
+            | Self::NewScratchFile
             | Self::NewTab
             | Self::CloseTab
             | Self::SaveScript
@@ -379,6 +384,7 @@ impl ShortcutId {
             Self::OpenSettings => "Open Settings",
             Self::ToggleConnect => "New Database Connection",
             Self::ReconnectActive => "Reconnect active database",
+            Self::NewScratchFile => "New Scratch File",
             Self::NewTab => "New SQL console tab",
             Self::CloseTab => "Close active tab",
             Self::SaveScript => "Save SQL script",
@@ -495,8 +501,11 @@ pub const fn default_keystroke(
         (OpenSettings, Native, Other) => "ctrl-,",
         (OpenSettings, DataGrip, Other) => "ctrl-alt-s",
 
-        (ToggleConnect, _, MacOs) => "cmd-shift-n",
-        (ToggleConnect, _, Other) => "ctrl-shift-n",
+        (ToggleConnect, _, MacOs) => "cmd-alt-n",
+        (ToggleConnect, _, Other) => "ctrl-alt-n",
+
+        (NewScratchFile, _, MacOs) => "cmd-shift-n",
+        (NewScratchFile, _, Other) => "ctrl-shift-n",
 
         (ReconnectActive, _, MacOs) => "ctrl-alt-k",
         (ReconnectActive, _, Other) => "alt-shift-k",
@@ -937,6 +946,7 @@ fn boxed_action_for_shortcut(id: ShortcutId) -> Option<Box<dyn Action>> {
         ShortcutId::OpenSettings => Box::new(OpenSettings),
         ShortcutId::ToggleConnect => Box::new(ToggleConnect),
         ShortcutId::ReconnectActive => Box::new(ReconnectActive),
+        ShortcutId::NewScratchFile => Box::new(NewScratchFile),
         ShortcutId::NewTab => Box::new(NewTab),
         ShortcutId::CloseTab => Box::new(CloseTab),
         ShortcutId::SaveScript => Box::new(SaveScript),
@@ -1008,6 +1018,7 @@ fn static_binding_for_shortcut(id: ShortcutId, keystroke: &'static str) -> Optio
         ShortcutId::OpenSettings => KeyBinding::new(ks, OpenSettings, ctx),
         ShortcutId::ToggleConnect => KeyBinding::new(ks, ToggleConnect, ctx),
         ShortcutId::ReconnectActive => KeyBinding::new(ks, ReconnectActive, ctx),
+        ShortcutId::NewScratchFile => KeyBinding::new(ks, NewScratchFile, ctx),
         ShortcutId::NewTab => KeyBinding::new(ks, NewTab, ctx),
         ShortcutId::CloseTab => KeyBinding::new(ks, CloseTab, ctx),
         ShortcutId::SaveScript => KeyBinding::new(ks, SaveScript, ctx),
@@ -1338,5 +1349,22 @@ mod tests {
 
         let rows = settings_shortcut_rows(KeymapPreset::Native, Platform::MacOs);
         assert_eq!(rows.len(), ShortcutId::EDITABLE_ALL.len());
+
+        assert_eq!(
+            super::default_keystroke(ShortcutId::NewScratchFile, KeymapPreset::Native, Platform::MacOs),
+            "cmd-shift-n"
+        );
+        assert_eq!(
+            super::default_keystroke(ShortcutId::NewScratchFile, KeymapPreset::Native, Platform::Other),
+            "ctrl-shift-n"
+        );
+        assert_eq!(
+            super::default_keystroke(ShortcutId::ToggleConnect, KeymapPreset::Native, Platform::MacOs),
+            "cmd-alt-n"
+        );
+        assert_eq!(
+            super::default_keystroke(ShortcutId::ToggleConnect, KeymapPreset::Native, Platform::Other),
+            "ctrl-alt-n"
+        );
     }
 }

@@ -42,7 +42,10 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn has_open_modal(&self) -> bool {
-        self.show_palette || self.show_rename_symbol_modal || self.active_dialog_kind().is_some()
+        self.show_palette
+            || self.show_scratch_picker
+            || self.show_rename_symbol_modal
+            || self.active_dialog_kind().is_some()
     }
 
     pub(super) fn active_dialog_kind(&self) -> Option<NativeDialogKind> {
@@ -683,10 +686,12 @@ impl OpenGripWorkspace {
             || self.database_dropdown_pos.is_some()
             || self.connection_dropdown_pos.is_some()
             || self.schema_dropdown_pos.is_some()
+            || self.scratch_lang_dropdown_pos.is_some()
     }
 
     pub(super) fn close_all_modals(&mut self) {
         self.show_palette = false;
+        self.show_scratch_picker = false;
         self.show_rename_symbol_modal = false;
         self.show_diff_modal = false;
         self.show_insert_modal = false;
@@ -739,6 +744,7 @@ impl OpenGripWorkspace {
         self.database_dropdown_pos = None;
         self.connection_dropdown_pos = None;
         self.schema_dropdown_pos = None;
+        self.scratch_lang_dropdown_pos = None;
         self.copy_format_menu_pos = None;
         self.renaming_tab_id = None;
         self.renaming_result_id = None;
@@ -947,6 +953,7 @@ impl OpenGripWorkspace {
             PaletteAction::PreviewTable(table) => self.preview_table(&table, window, cx),
             PaletteAction::SwitchConnection(id) => self.switch_connection(id, window, cx),
             PaletteAction::OpenScript(path) => self.open_script_tab(path, window, cx),
+            PaletteAction::NewScratchFile => self.open_new_scratch_picker(window, cx),
             PaletteAction::NewTab => self.new_console_tab(window, cx),
             PaletteAction::RunScript => self.run_active_tab_full_script(cx),
             PaletteAction::ExplainQuery => self.explain_active_query(cx),

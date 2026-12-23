@@ -12,10 +12,10 @@ pub use changeset::{
 };
 pub use config::{
     AuthType, ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind,
-    EnterpriseAuthConfig, EnvironmentTag, OracleConnectionType, SshAuth, SshConfigHost,
-    SshTunnelConfig, SslMode, StructuredConnectionFields, default_pgpass_path,
-    load_user_ssh_config_hosts, parse_pgpass_password, parse_ssh_config, parse_tnsnames_ora,
-    resolve_pgpass_password, resolve_tns_alias,
+    EnterpriseAuthConfig, EnvironmentTag, OracleConnectionType, ParsedConnectionUrl, SshAuth,
+    SshConfigHost, SshTunnelConfig, SslMode, StructuredConnectionFields, default_pgpass_path,
+    load_user_ssh_config_hosts, parse_connection_url_any, parse_pgpass_password, parse_ssh_config,
+    parse_tnsnames_ora, resolve_pgpass_password, resolve_tns_alias,
 };
 pub use driver::{CancelHandle, DatabaseDriver, DbError};
 pub use io::{

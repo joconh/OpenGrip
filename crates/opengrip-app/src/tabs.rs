@@ -1,4 +1,5 @@
 use crate::results_table::QueryTableDelegate;
+use crate::scratch::{CsvSemanticTokensProvider, ScratchLanguage};
 use crate::sql_lsp::{SqlLspProvider, sync_editor_fold_regions};
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::TableState;
@@ -190,12 +191,15 @@ impl StatementResult {
 pub enum TabKind {
     Console,
     TableViewer,
+    Scratch,
 }
 
 pub struct QueryTab {
     pub id: Uuid,
     pub title: String,
     pub kind: TabKind,
+    pub scratch_language: ScratchLanguage,
+    pub scratch_auto_detect: bool,
     pub file_path: Option<PathBuf>,
     pub connection_id: Uuid,
     pub table_info: Option<TableInfo>,
@@ -264,6 +268,8 @@ impl QueryTab {
             id: Uuid::new_v4(),
             title: title.into(),
             kind,
+            scratch_language: ScratchLanguage::Sql,
+            scratch_auto_detect: false,
             file_path,
             connection_id,
             table_info,
@@ -283,6 +289,112 @@ impl QueryTab {
             live_messages: Vec::new(),
             last_error: None,
             safety_warnings: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_scratch(
+        title: impl Into<String>,
+        connection_id: Uuid,
+        language: ScratchLanguage,
+        auto_detect: bool,
+        initial_content: impl Into<String>,
+        file_path: Option<PathBuf>,
+        sql_lsp: Rc<SqlLspProvider>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let content_str = initial_content.into();
+        let editor_state = cx.new(|cx| {
+            let mut ed = EditorState::new(window, cx)
+                .language(language.highlighter_name())
+                .folding(true)
+                .default_value(content_str);
+            if language == ScratchLanguage::Sql {
+                ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
+                ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
+                ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
+                sync_editor_fold_regions(&mut ed, EngineKind::Postgres, cx);
+            } else if language == ScratchLanguage::Csv {
+                ed.lsp_mut().semantic_tokens_provider = Some(Rc::new(CsvSemanticTokensProvider));
+            }
+            ed
+        });
+        let table_state = cx.new(|cx| {
+            TableState::new(QueryTableDelegate::empty(), window, cx)
+                .cell_selectable(true)
+                .row_selectable(true)
+                .col_resizable(true)
+                .col_movable(true)
+        });
+        let filter_where_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("WHERE filter (e.g. status = 'active')")
+        });
+        let filter_order_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("ORDER BY (e.g. id DESC)"));
+
+        Self {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            kind: TabKind::Scratch,
+            scratch_language: language,
+            scratch_auto_detect: auto_detect,
+            file_path,
+            connection_id,
+            table_info: None,
+            changeset: None,
+            selected_cell: None,
+            filter_where_input,
+            filter_order_input,
+            page_size: 500,
+            page_index: 0,
+            editor_state,
+            table_state,
+            results: Vec::new(),
+            active_result_idx: 0,
+            is_running: false,
+            running_query: None,
+            active_cancel: None,
+            live_messages: Vec::new(),
+            last_error: None,
+            safety_warnings: Vec::new(),
+        }
+    }
+
+    pub fn apply_scratch_language(
+        &mut self,
+        language: ScratchLanguage,
+        auto_detect: bool,
+        sql_lsp: Rc<SqlLspProvider>,
+        cx: &mut App,
+    ) {
+        let lang_changed = self.scratch_language != language;
+        self.scratch_language = language;
+        self.scratch_auto_detect = auto_detect;
+        if lang_changed {
+            self.editor_state.update(cx, |ed, cx| {
+                ed.set_highlighter(language.highlighter_name(), cx);
+                if language == ScratchLanguage::Sql {
+                    ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
+                    ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
+                    ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
+                    sync_editor_fold_regions(ed, EngineKind::Postgres, cx);
+                } else {
+                    ed.lsp_mut().completion_provider = None;
+                    ed.lsp_mut().hover_provider = None;
+                    if language == ScratchLanguage::Csv {
+                        ed.lsp_mut().semantic_tokens_provider =
+                            Some(Rc::new(CsvSemanticTokensProvider));
+                    } else {
+                        ed.lsp_mut().semantic_tokens_provider = None;
+                    }
+                    let empty_rope = gpui_kit::component::input::Rope::from("");
+                    if let Some(set) = ed.diagnostics_mut() {
+                        set.reset(&empty_rope);
+                    }
+                    cx.notify();
+                }
+            });
         }
     }
 
