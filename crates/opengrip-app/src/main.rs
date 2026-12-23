@@ -25,13 +25,12 @@ use gpui_kit::*;
 use workspace::{
     CancelQuery, CloseTab, ExpandSelectStar, ExplainQuery, ExtractCte, FoldAll, FormatSql, HideApp,
     HideOtherApps, JumpToMatchingBracket, MinimizeWindow, NewScratchFile, NewTab, OpenAbout,
-    OpenAiAssistant,
-    OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace,
-    OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner,
-    OpenTransfer, QualifyColumns, Quit, RefreshSchema, RenameSymbol, RunQuery, RunScript,
-    SaveScript, SelectNextOccurrence, ShowAllApps, ToggleChartView, ToggleConnect, ToggleFold,
-    ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTranspose,
-    UnfoldAll, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
+    OpenAiAssistant, OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram,
+    OpenGripWorkspace, OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings,
+    OpenTableDesigner, OpenTransfer, QualifyColumns, Quit, RefreshSchema, RenameSymbol, RunQuery,
+    RunScript, SaveScript, SelectNextOccurrence, ShowAllApps, ToggleChartView, ToggleConnect,
+    ToggleFold, ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar,
+    ToggleTranspose, UnfoldAll, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
 };
 
 fn build_app_menus() -> Vec<Menu> {

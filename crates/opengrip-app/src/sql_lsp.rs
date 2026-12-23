@@ -263,20 +263,14 @@ impl HoverProvider for SqlLspProvider {
             extra.live_templates = tpls.clone();
         }
         let sql = text.to_string();
-        let hover = hover_sql_in_schema(
-            &sql,
-            offset,
-            &schemas,
-            active_schema.as_deref(),
-            &extra,
-        )
-        .map(|h| Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: h.markdown,
-            }),
-            range: None,
-        });
+        let hover = hover_sql_in_schema(&sql, offset, &schemas, active_schema.as_deref(), &extra)
+            .map(|h| Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: h.markdown,
+                }),
+                range: None,
+            });
         Task::ready(Ok(hover))
     }
 }
@@ -837,7 +831,12 @@ mod tests {
                 .default_value("DELETE FROM users;");
 
             // 1. Sync diagnostics on a warning query (DELETE without WHERE)
-            sync_editor_diagnostics(&mut ed, EngineKind::Postgres, &sample_schemas(), Some("public"));
+            sync_editor_diagnostics(
+                &mut ed,
+                EngineKind::Postgres,
+                &sample_schemas(),
+                Some("public"),
+            );
             let warn_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert!(
                 warn_count > 0,

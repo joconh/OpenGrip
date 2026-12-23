@@ -521,7 +521,13 @@ fn compute_suggested_connection_name(
             .filter(|s| !s.is_empty());
     }
     let host = fields.host.trim();
-    let db = fields.database.trim().split('?').next().unwrap_or("").trim();
+    let db = fields
+        .database
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim();
     if !host.is_empty() && !db.is_empty() {
         Some(format!("{host} / {db}"))
     } else if !host.is_empty() {
@@ -577,7 +583,9 @@ fn parse_mssql_jdbc_url(rest: &str) -> Option<ParsedConnectionUrl> {
                     }
                 }
                 "trustservercertificate" => {
-                    if v.trim().eq_ignore_ascii_case("true") && ssl_mode == Some(SslMode::VerifyFull) {
+                    if v.trim().eq_ignore_ascii_case("true")
+                        && ssl_mode == Some(SslMode::VerifyFull)
+                    {
                         ssl_mode = Some(SslMode::Require);
                     }
                 }
@@ -615,10 +623,7 @@ fn parse_oracle_jdbc_url(rest: &str) -> Option<ParsedConnectionUrl> {
         if trimmed.is_empty() {
             ("system".to_string(), String::new())
         } else if let Some((u, p)) = trimmed.split_once('/') {
-            (
-                percent_decode_simple(u),
-                percent_decode_simple(p),
-            )
+            (percent_decode_simple(u), percent_decode_simple(p))
         } else {
             (percent_decode_simple(trimmed), String::new())
         }
@@ -639,7 +644,12 @@ fn parse_oracle_jdbc_url(rest: &str) -> Option<ParsedConnectionUrl> {
         if segs.len() == 3 {
             let h = segs[0].trim().to_string();
             let p = segs[1].trim().parse::<u16>().ok()?;
-            let sid = segs[2].split('?').next().unwrap_or(segs[2]).trim().to_string();
+            let sid = segs[2]
+                .split('?')
+                .next()
+                .unwrap_or(segs[2])
+                .trim()
+                .to_string();
             if h.is_empty() || sid.is_empty() {
                 return None;
             }
@@ -650,7 +660,12 @@ fn parse_oracle_jdbc_url(rest: &str) -> Option<ParsedConnectionUrl> {
             if h.is_empty() {
                 return None;
             }
-            (h, p, "FREEPDB1".to_string(), OracleConnectionType::ServiceName)
+            (
+                h,
+                p,
+                "FREEPDB1".to_string(),
+                OracleConnectionType::ServiceName,
+            )
         } else {
             return None;
         }
@@ -679,7 +694,10 @@ fn parse_oracle_jdbc_url(rest: &str) -> Option<ParsedConnectionUrl> {
 }
 
 /// Auto-detect engine and parse any supported native or JDBC connection URL.
-pub fn parse_connection_url_any(url: &str, fallback_engine: EngineKind) -> Option<ParsedConnectionUrl> {
+pub fn parse_connection_url_any(
+    url: &str,
+    fallback_engine: EngineKind,
+) -> Option<ParsedConnectionUrl> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -742,119 +760,120 @@ pub fn parse_connection_url_any(url: &str, fallback_engine: EngineKind) -> Optio
     }
 
     // Network engines
-    let (engine, normalized_input): (EngineKind, String) =
-        if effective_lower.starts_with("postgresql://") {
-            (
-                EngineKind::Postgres,
-                format!("postgresql://{}", &effective["postgresql://".len()..]),
-            )
-        } else if effective_lower.starts_with("postgres://") {
-            (
-                EngineKind::Postgres,
-                format!("postgres://{}", &effective["postgres://".len()..]),
-            )
-        } else if effective_lower.starts_with("mysql://") {
-            (
-                EngineKind::MySql,
-                format!("mysql://{}", &effective["mysql://".len()..]),
-            )
-        } else if effective_lower.starts_with("mariadb://") {
-            (
-                EngineKind::MySql,
-                format!("mariadb://{}", &effective["mariadb://".len()..]),
-            )
-        } else if effective_lower.starts_with("mssql://") {
-            (
-                EngineKind::MsSql,
-                format!("mssql://{}", &effective["mssql://".len()..]),
-            )
-        } else if effective_lower.starts_with("sqlserver://") {
-            (
-                EngineKind::MsSql,
-                format!("sqlserver://{}", &effective["sqlserver://".len()..]),
-            )
-        } else if effective_lower.starts_with("oracles://") {
-            (
-                EngineKind::Oracle,
-                format!("oracles://{}", &effective["oracles://".len()..]),
-            )
-        } else if effective_lower.starts_with("oracle://") {
-            (
-                EngineKind::Oracle,
-                format!("oracle://{}", &effective["oracle://".len()..]),
-            )
-        } else if effective_lower.starts_with("clickhouse:https://") {
-            (
-                EngineKind::ClickHouse,
-                format!("https://{}", &effective["clickhouse:https://".len()..]),
-            )
-        } else if effective_lower.starts_with("clickhouse:http://") {
-            (
-                EngineKind::ClickHouse,
-                format!("http://{}", &effective["clickhouse:http://".len()..]),
-            )
-        } else if effective_lower.starts_with("clickhouses://") {
-            (
-                EngineKind::ClickHouse,
-                format!("https://{}", &effective["clickhouses://".len()..]),
-            )
-        } else if effective_lower.starts_with("clickhouse://") || effective_lower.starts_with("ch://") {
-            let prefix_len = if effective_lower.starts_with("clickhouse://") {
-                "clickhouse://".len()
-            } else {
-                "ch://".len()
-            };
-            (
-                EngineKind::ClickHouse,
-                format!("http://{}", &effective[prefix_len..]),
-            )
-        } else if effective_lower.starts_with("libsql://") {
-            (
-                EngineKind::LibSql,
-                format!("libsql://{}", &effective["libsql://".len()..]),
-            )
-        } else if effective_lower.starts_with("rediss://") {
-            (
-                EngineKind::Redis,
-                format!("rediss://{}", &effective["rediss://".len()..]),
-            )
-        } else if effective_lower.starts_with("redis://") {
-            (
-                EngineKind::Redis,
-                format!("redis://{}", &effective["redis://".len()..]),
-            )
-        } else if effective_lower.starts_with("mongodb+srv://") {
-            (
-                EngineKind::MongoDb,
-                format!("mongodb+srv://{}", &effective["mongodb+srv://".len()..]),
-            )
-        } else if effective_lower.starts_with("mongodb://") {
-            (
-                EngineKind::MongoDb,
-                format!("mongodb://{}", &effective["mongodb://".len()..]),
-            )
-        } else if effective_lower.starts_with("snowflake://") {
-            (
-                EngineKind::Snowflake,
-                format!("snowflake://{}", &effective["snowflake://".len()..]),
-            )
-        } else if effective_lower.starts_with("bigquery://") {
-            (
-                EngineKind::BigQuery,
-                format!("bigquery://{}", &effective["bigquery://".len()..]),
-            )
-        } else if effective_lower.starts_with("http://") || effective_lower.starts_with("https://") {
-            let chosen = if matches!(fallback_engine, EngineKind::ClickHouse | EngineKind::LibSql) {
-                fallback_engine
-            } else {
-                EngineKind::ClickHouse
-            };
-            (chosen, effective.to_string())
-        } else if !is_jdbc && fallback_engine == EngineKind::Oracle && effective.starts_with('(') {
-            (EngineKind::Oracle, effective.to_string())
+    let (engine, normalized_input): (EngineKind, String) = if effective_lower
+        .starts_with("postgresql://")
+    {
+        (
+            EngineKind::Postgres,
+            format!("postgresql://{}", &effective["postgresql://".len()..]),
+        )
+    } else if effective_lower.starts_with("postgres://") {
+        (
+            EngineKind::Postgres,
+            format!("postgres://{}", &effective["postgres://".len()..]),
+        )
+    } else if effective_lower.starts_with("mysql://") {
+        (
+            EngineKind::MySql,
+            format!("mysql://{}", &effective["mysql://".len()..]),
+        )
+    } else if effective_lower.starts_with("mariadb://") {
+        (
+            EngineKind::MySql,
+            format!("mariadb://{}", &effective["mariadb://".len()..]),
+        )
+    } else if effective_lower.starts_with("mssql://") {
+        (
+            EngineKind::MsSql,
+            format!("mssql://{}", &effective["mssql://".len()..]),
+        )
+    } else if effective_lower.starts_with("sqlserver://") {
+        (
+            EngineKind::MsSql,
+            format!("sqlserver://{}", &effective["sqlserver://".len()..]),
+        )
+    } else if effective_lower.starts_with("oracles://") {
+        (
+            EngineKind::Oracle,
+            format!("oracles://{}", &effective["oracles://".len()..]),
+        )
+    } else if effective_lower.starts_with("oracle://") {
+        (
+            EngineKind::Oracle,
+            format!("oracle://{}", &effective["oracle://".len()..]),
+        )
+    } else if effective_lower.starts_with("clickhouse:https://") {
+        (
+            EngineKind::ClickHouse,
+            format!("https://{}", &effective["clickhouse:https://".len()..]),
+        )
+    } else if effective_lower.starts_with("clickhouse:http://") {
+        (
+            EngineKind::ClickHouse,
+            format!("http://{}", &effective["clickhouse:http://".len()..]),
+        )
+    } else if effective_lower.starts_with("clickhouses://") {
+        (
+            EngineKind::ClickHouse,
+            format!("https://{}", &effective["clickhouses://".len()..]),
+        )
+    } else if effective_lower.starts_with("clickhouse://") || effective_lower.starts_with("ch://") {
+        let prefix_len = if effective_lower.starts_with("clickhouse://") {
+            "clickhouse://".len()
         } else {
-            return None;
+            "ch://".len()
         };
+        (
+            EngineKind::ClickHouse,
+            format!("http://{}", &effective[prefix_len..]),
+        )
+    } else if effective_lower.starts_with("libsql://") {
+        (
+            EngineKind::LibSql,
+            format!("libsql://{}", &effective["libsql://".len()..]),
+        )
+    } else if effective_lower.starts_with("rediss://") {
+        (
+            EngineKind::Redis,
+            format!("rediss://{}", &effective["rediss://".len()..]),
+        )
+    } else if effective_lower.starts_with("redis://") {
+        (
+            EngineKind::Redis,
+            format!("redis://{}", &effective["redis://".len()..]),
+        )
+    } else if effective_lower.starts_with("mongodb+srv://") {
+        (
+            EngineKind::MongoDb,
+            format!("mongodb+srv://{}", &effective["mongodb+srv://".len()..]),
+        )
+    } else if effective_lower.starts_with("mongodb://") {
+        (
+            EngineKind::MongoDb,
+            format!("mongodb://{}", &effective["mongodb://".len()..]),
+        )
+    } else if effective_lower.starts_with("snowflake://") {
+        (
+            EngineKind::Snowflake,
+            format!("snowflake://{}", &effective["snowflake://".len()..]),
+        )
+    } else if effective_lower.starts_with("bigquery://") {
+        (
+            EngineKind::BigQuery,
+            format!("bigquery://{}", &effective["bigquery://".len()..]),
+        )
+    } else if effective_lower.starts_with("http://") || effective_lower.starts_with("https://") {
+        let chosen = if matches!(fallback_engine, EngineKind::ClickHouse | EngineKind::LibSql) {
+            fallback_engine
+        } else {
+            EngineKind::ClickHouse
+        };
+        (chosen, effective.to_string())
+    } else if !is_jdbc && fallback_engine == EngineKind::Oracle && effective.starts_with('(') {
+        (EngineKind::Oracle, effective.to_string())
+    } else {
+        return None;
+    };
 
     let fields = StructuredConnectionFields::from_url(engine, &normalized_input)?;
     let (ssl_mode, ssl_root_cert) = if matches!(
@@ -3791,7 +3810,10 @@ LEGACY_SID = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=old.internal)(PORT=1521))
         assert_eq!(pg.fields.password, "p@ss:word");
         assert_eq!(pg.ssl_mode, Some(SslMode::Require));
         assert_eq!(pg.ssl_root_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
-        assert_eq!(pg.suggested_name.as_deref(), Some("pg.internal / analytics"));
+        assert_eq!(
+            pg.suggested_name.as_deref(),
+            Some("pg.internal / analytics")
+        );
 
         // MySQL & MariaDB JDBC
         let my = parse_connection_url_any(
@@ -3806,7 +3828,12 @@ LEGACY_SID = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=old.internal)(PORT=1521))
         assert_eq!(my.fields.user, "root");
         assert_eq!(my.fields.password, "secret");
         assert_eq!(my.ssl_mode, Some(SslMode::Prefer));
-        assert!(my.normalized_uri.as_deref().unwrap().starts_with("mariadb://"));
+        assert!(
+            my.normalized_uri
+                .as_deref()
+                .unwrap()
+                .starts_with("mariadb://")
+        );
 
         // MSSQL JDBC semicolon syntax
         let ms = parse_connection_url_any(
@@ -3829,16 +3856,17 @@ LEGACY_SID = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=old.internal)(PORT=1521))
         )
         .unwrap();
         assert_eq!(ora_svc.engine, EngineKind::Oracle);
-        assert_eq!(ora_svc.oracle_conn_type, Some(OracleConnectionType::ServiceName));
+        assert_eq!(
+            ora_svc.oracle_conn_type,
+            Some(OracleConnectionType::ServiceName)
+        );
         assert_eq!(ora_svc.fields.database, "ORCLPDB1");
         assert_eq!(ora_svc.fields.user, "hr");
         assert_eq!(ora_svc.fields.password, "welcome");
 
-        let ora_sid = parse_connection_url_any(
-            "jdbc:oracle:thin:@ora.corp:1522:XE",
-            EngineKind::Postgres,
-        )
-        .unwrap();
+        let ora_sid =
+            parse_connection_url_any("jdbc:oracle:thin:@ora.corp:1522:XE", EngineKind::Postgres)
+                .unwrap();
         assert_eq!(ora_sid.engine, EngineKind::Oracle);
         assert_eq!(ora_sid.oracle_conn_type, Some(OracleConnectionType::Sid));
         assert_eq!(ora_sid.fields.database, "XE");
@@ -3858,30 +3886,46 @@ LEGACY_SID = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=old.internal)(PORT=1521))
             Some("cluster0.example.net / shop")
         );
 
-        let redis = parse_connection_url_any("rediss://acl:pw@cache.local:6380/2", EngineKind::Postgres).unwrap();
+        let redis =
+            parse_connection_url_any("rediss://acl:pw@cache.local:6380/2", EngineKind::Postgres)
+                .unwrap();
         assert_eq!(redis.engine, EngineKind::Redis);
         assert_eq!(redis.fields.database, "2");
         assert!(redis.fields.use_https);
 
-        let ch = parse_connection_url_any("jdbc:clickhouse:https://analyst:tok@ch.local:8443/events", EngineKind::Postgres).unwrap();
+        let ch = parse_connection_url_any(
+            "jdbc:clickhouse:https://analyst:tok@ch.local:8443/events",
+            EngineKind::Postgres,
+        )
+        .unwrap();
         assert_eq!(ch.engine, EngineKind::ClickHouse);
         assert_eq!(ch.fields.database, "events");
         assert!(ch.fields.use_https);
 
-        let libsql = parse_connection_url_any("libsql://my-db.turso.io?authToken=tok123", EngineKind::Postgres).unwrap();
+        let libsql = parse_connection_url_any(
+            "libsql://my-db.turso.io?authToken=tok123",
+            EngineKind::Postgres,
+        )
+        .unwrap();
         assert_eq!(libsql.engine, EngineKind::LibSql);
         assert_eq!(libsql.fields.password, "tok123");
 
-        let sf = parse_connection_url_any("snowflake://xy12345.snowflakecomputing.com/ANALYTICS?warehouse=WH", EngineKind::Postgres).unwrap();
+        let sf = parse_connection_url_any(
+            "snowflake://xy12345.snowflakecomputing.com/ANALYTICS?warehouse=WH",
+            EngineKind::Postgres,
+        )
+        .unwrap();
         assert_eq!(sf.engine, EngineKind::Snowflake);
         assert_eq!(sf.fields.database, "ANALYTICS");
 
-        let bq = parse_connection_url_any("bigquery://my-proj/events", EngineKind::Postgres).unwrap();
+        let bq =
+            parse_connection_url_any("bigquery://my-proj/events", EngineKind::Postgres).unwrap();
         assert_eq!(bq.engine, EngineKind::BigQuery);
         assert_eq!(bq.fields.database, "my-proj");
 
         // File-based JDBC URLs
-        let sq = parse_connection_url_any("jdbc:sqlite:/tmp/app.sqlite", EngineKind::Postgres).unwrap();
+        let sq =
+            parse_connection_url_any("jdbc:sqlite:/tmp/app.sqlite", EngineKind::Postgres).unwrap();
         assert_eq!(sq.engine, EngineKind::Sqlite);
         assert_eq!(sq.file_path.as_deref(), Some("/tmp/app.sqlite"));
         assert_eq!(sq.suggested_name.as_deref(), Some("app"));

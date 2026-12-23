@@ -2118,7 +2118,11 @@ fn table_has_column(tbl: &TableInfo, col_name: &str) -> bool {
         .any(|c| c.name.eq_ignore_ascii_case(col_name))
 }
 
-fn find_ident_span(trimmed: &str, target: &str, used_spans: &mut HashSet<(usize, usize)>) -> (usize, usize) {
+fn find_ident_span(
+    trimmed: &str,
+    target: &str,
+    used_spans: &mut HashSet<(usize, usize)>,
+) -> (usize, usize) {
     let toks = tokenize_sql(trimmed);
     let mut skip_next_table = false;
     for tok in toks {
@@ -2134,7 +2138,8 @@ fn find_ident_span(trimmed: &str, target: &str, used_spans: &mut HashSet<(usize,
             skip_next_table = false;
             continue;
         }
-        if unquote(tok.text).eq_ignore_ascii_case(target) && used_spans.insert((tok.start, tok.end)) {
+        if unquote(tok.text).eq_ignore_ascii_case(target) && used_spans.insert((tok.start, tok.end))
+        {
             return (tok.start, tok.end);
         }
     }
@@ -2208,9 +2213,11 @@ impl<'a> ColumnCheckCtx<'a> {
             }
         }
         // Match against bound table alias or name
-        if let Some(bound) = self.bound_tables.iter().find(|b| {
-            b.alias.eq_ignore_ascii_case(qual) || b.table.name.eq_ignore_ascii_case(qual)
-        }) {
+        if let Some(bound) = self
+            .bound_tables
+            .iter()
+            .find(|b| b.alias.eq_ignore_ascii_case(qual) || b.table.name.eq_ignore_ascii_case(qual))
+        {
             if !table_has_column(bound.table, col) {
                 self.issues.push((
                     col.to_string(),
@@ -2396,7 +2403,10 @@ fn validate_statement_columns(
 ) -> Vec<(String, String)> {
     if scope.has_unresolvable_source
         || scope.bound_tables.is_empty()
-        || scope.bound_tables.iter().any(|b| b.table.columns.is_empty())
+        || scope
+            .bound_tables
+            .iter()
+            .any(|b| b.table.columns.is_empty())
     {
         return Vec::new();
     }
@@ -5285,7 +5295,11 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
         );
         assert_eq!(bad_tbl.len(), 1);
         assert_eq!(bad_tbl[0].severity, DiagSeverity::Error);
-        assert!(bad_tbl[0].message.contains("does not exist in schema 'public'"));
+        assert!(
+            bad_tbl[0]
+                .message
+                .contains("does not exist in schema 'public'")
+        );
         assert!(bad_tbl[0].message.contains("billing"));
 
         // 4. Explicit schema-qualified table in current database passes with no errors
@@ -5335,7 +5349,25 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
         }
 
         // 8. Hover respects active_schema
-        assert!(hover_sql_in_schema("SELECT * FROM invoices;", 16, &schemas, Some("public"), &extra).is_none());
-        assert!(hover_sql_in_schema("SELECT * FROM invoices;", 16, &schemas, Some("billing"), &extra).is_some());
+        assert!(
+            hover_sql_in_schema(
+                "SELECT * FROM invoices;",
+                16,
+                &schemas,
+                Some("public"),
+                &extra
+            )
+            .is_none()
+        );
+        assert!(
+            hover_sql_in_schema(
+                "SELECT * FROM invoices;",
+                16,
+                &schemas,
+                Some("billing"),
+                &extra
+            )
+            .is_some()
+        );
     }
 }

@@ -1926,9 +1926,11 @@ impl OpenGripWorkspace {
                                         Some(self.shortcut(ShortcutId::NewScratchFile)),
                                         cx,
                                     )
-                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.open_new_scratch_picker(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.open_new_scratch_picker(window, cx);
+                                        },
+                                    )),
                                 ),
                         )
                         .child({

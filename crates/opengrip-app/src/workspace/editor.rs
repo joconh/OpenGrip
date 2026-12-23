@@ -429,7 +429,9 @@ impl OpenGripWorkspace {
         }
         if let Ok(new_path) = rename_scratch_extension(&old_path, new_lang.extension()) {
             if new_path != old_path {
-                if let Some(name) = new_path.file_name().map(|s| s.to_string_lossy().into_owned())
+                if let Some(name) = new_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
                 {
                     self.tabs[idx].title = name;
                 }
@@ -1274,11 +1276,7 @@ impl OpenGripWorkspace {
         out
     }
 
-    pub(super) fn open_new_scratch_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_new_scratch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.show_scratch_picker = true;
         self.scratch_picker_selected_idx = 0;
@@ -1289,11 +1287,7 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
-    pub(super) fn close_scratch_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn close_scratch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_scratch_picker = false;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1375,7 +1369,10 @@ impl OpenGripWorkspace {
         }
         match read_script(&path) {
             Ok(contents) => {
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
                 let (lang, auto_detect) = match ScratchLanguage::from_extension(ext) {
                     Some(l) if l != ScratchLanguage::PlainText => (l, false),
                     _ => {
@@ -1448,10 +1445,7 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
-    pub(super) fn render_scratch_picker_overlay(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn render_scratch_picker_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = DataGripTokens::for_theme(cx);
         let choices = self.filtered_scratch_picker_choices(cx);
         let selected_idx = self
@@ -1647,12 +1641,7 @@ impl OpenGripWorkspace {
                             .child("Auto-detect"),
                     )
                     .when(is_auto, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().primary)
-                                .child("✓"),
-                        )
+                        el.child(div().text_xs().text_color(cx.theme().primary).child("✓"))
                     }),
             )
             .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
@@ -2568,7 +2557,8 @@ impl OpenGripWorkspace {
             .filter(|(_, t)| t.connection_id == active_conn_id || t.kind == TabKind::Scratch)
             .collect();
         let is_scratch_active = active_tab.kind == TabKind::Scratch;
-        let is_sql_scratch = is_scratch_active && active_tab.scratch_language == ScratchLanguage::Sql;
+        let is_sql_scratch =
+            is_scratch_active && active_tab.scratch_language == ScratchLanguage::Sql;
         let can_close = conn_tabs.len() > 1;
 
         let supports_tx = active_entry
@@ -2888,9 +2878,11 @@ impl OpenGripWorkspace {
                                     Some(self.shortcut(ShortcutId::FormatSql)),
                                     cx,
                                 )
-                                .on_click(cx.listener(|ws, _, window, cx| {
-                                    ws.format_active_sql(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.format_active_sql(window, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 jb_icon_btn(
@@ -2903,9 +2895,11 @@ impl OpenGripWorkspace {
                                     Some(self.shortcut(ShortcutId::SaveScript)),
                                     cx,
                                 )
-                                .on_click(cx.listener(|ws, _, window, cx| {
-                                    ws.save_active_tab_script(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.save_active_tab_script(window, cx);
+                                    },
+                                )),
                             ),
                     )
                     .into_any_element()

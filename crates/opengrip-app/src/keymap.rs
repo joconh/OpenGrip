@@ -4,12 +4,11 @@ use crate::workspace::{
     ExplorerRight, ExplorerUp, ExportCsv, ExportJsonl, ExportMarkdown, ExportSql, ExtractCte,
     FoldAll, FormatSql, GoToDefinition, HideApp, HideOtherApps, ImportCsv, InspectTableDdl,
     JumpToForeignKey, JumpToMatchingBracket, MinimizeWindow, NewScratchFile, NewTab,
-    OpenAiAssistant,
-    OpenDataCompare, OpenDbSearch, OpenDiffPreview, OpenDumpRestore, OpenErDiagram,
-    OpenExportDialog, OpenImportWizard, OpenInsertRow, OpenPaletteActions, OpenPaletteConnections,
-    OpenPaletteObjects, OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner,
-    OpenTransfer, PaletteConfirm, PaletteDown, PaletteNextTab, PalettePrevTab, PaletteUp,
-    PasteConnection, QualifyColumns, Quit, ReconnectActive, RefreshSchema, RenameFolder,
+    OpenAiAssistant, OpenDataCompare, OpenDbSearch, OpenDiffPreview, OpenDumpRestore,
+    OpenErDiagram, OpenExportDialog, OpenImportWizard, OpenInsertRow, OpenPaletteActions,
+    OpenPaletteConnections, OpenPaletteObjects, OpenSchemaDiff, OpenSessionMonitor, OpenSettings,
+    OpenTableDesigner, OpenTransfer, PaletteConfirm, PaletteDown, PaletteNextTab, PalettePrevTab,
+    PaletteUp, PasteConnection, QualifyColumns, Quit, ReconnectActive, RefreshSchema, RenameFolder,
     RenameSymbol, RunQuery, RunScript, SaveScript, SelectAllGrid, SelectNextOccurrence,
     ShowHistory, ToggleChartView, ToggleConnect, ToggleFold, ToggleFullScreen, ToggleInspector,
     TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTheme, ToggleTranspose, ToggleVimMode,
@@ -1351,19 +1350,35 @@ mod tests {
         assert_eq!(rows.len(), ShortcutId::EDITABLE_ALL.len());
 
         assert_eq!(
-            super::default_keystroke(ShortcutId::NewScratchFile, KeymapPreset::Native, Platform::MacOs),
+            super::default_keystroke(
+                ShortcutId::NewScratchFile,
+                KeymapPreset::Native,
+                Platform::MacOs
+            ),
             "cmd-shift-n"
         );
         assert_eq!(
-            super::default_keystroke(ShortcutId::NewScratchFile, KeymapPreset::Native, Platform::Other),
+            super::default_keystroke(
+                ShortcutId::NewScratchFile,
+                KeymapPreset::Native,
+                Platform::Other
+            ),
             "ctrl-shift-n"
         );
         assert_eq!(
-            super::default_keystroke(ShortcutId::ToggleConnect, KeymapPreset::Native, Platform::MacOs),
+            super::default_keystroke(
+                ShortcutId::ToggleConnect,
+                KeymapPreset::Native,
+                Platform::MacOs
+            ),
             "cmd-alt-n"
         );
         assert_eq!(
-            super::default_keystroke(ShortcutId::ToggleConnect, KeymapPreset::Native, Platform::Other),
+            super::default_keystroke(
+                ShortcutId::ToggleConnect,
+                KeymapPreset::Native,
+                Platform::Other
+            ),
             "ctrl-alt-n"
         );
     }

@@ -478,8 +478,9 @@ pub fn build_palette_items_for_tab(
         candidates.push(PaletteItem {
             category: "ACTION",
             title: "New Scratch File".to_string(),
-            subtitle: "Create a scratch file with auto-detect or chosen language & syntax highlight"
-                .to_string(),
+            subtitle:
+                "Create a scratch file with auto-detect or chosen language & syntax highlight"
+                    .to_string(),
             shortcut: sc(ShortcutId::NewScratchFile),
             action: PaletteAction::NewScratchFile,
         });

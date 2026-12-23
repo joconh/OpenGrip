@@ -165,7 +165,9 @@ pub(super) fn build_connection_config_from_values(
     let folder = values.folder.unwrap_or_default();
     let raw_target_str = values.target_str.trim().to_string();
     let target_str = if raw_target_str.to_ascii_lowercase().starts_with("jdbc:") {
-        if let Some(parsed) = parse_connection_url_any(&raw_target_str, values.engine.to_engine_kind()) {
+        if let Some(parsed) =
+            parse_connection_url_any(&raw_target_str, values.engine.to_engine_kind())
+        {
             parsed.normalized_uri.unwrap_or(raw_target_str)
         } else {
             raw_target_str
@@ -2424,34 +2426,37 @@ impl OpenGripWorkspace {
         let target_id = cfg.id;
         let name = cfg.name.clone();
         let mut target_changed = false;
-        let was_edit =
-            if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == target_id) {
-                target_changed = slot.config.target != cfg.target
-                    || slot.config.ssh_tunnel != cfg.ssh_tunnel
-                    || slot.config.enterprise_auth != cfg.enterprise_auth;
-                slot.config = cfg;
-                if target_changed {
-                    slot.driver = None;
-                    slot.in_transaction = false;
-                    slot.uncommitted_changes = 0;
-                    slot.clear_schema_cache();
-                }
-                true
-            } else {
-                self.connections.push(ConnectionEntry {
-                    config: cfg,
-                    driver: None,
-                    is_demo: false,
-                    auto_commit: true,
-                    in_transaction: false,
-                    uncommitted_changes: 0,
-                    cached_databases: Vec::new(),
-                    cached_active_database: None,
-                    schema_cache: OnceCell::new(),
-                    cached_active_schema: None,
-                });
-                false
-            };
+        let was_edit = if let Some(slot) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.config.id == target_id)
+        {
+            target_changed = slot.config.target != cfg.target
+                || slot.config.ssh_tunnel != cfg.ssh_tunnel
+                || slot.config.enterprise_auth != cfg.enterprise_auth;
+            slot.config = cfg;
+            if target_changed {
+                slot.driver = None;
+                slot.in_transaction = false;
+                slot.uncommitted_changes = 0;
+                slot.clear_schema_cache();
+            }
+            true
+        } else {
+            self.connections.push(ConnectionEntry {
+                config: cfg,
+                driver: None,
+                is_demo: false,
+                auto_commit: true,
+                in_transaction: false,
+                uncommitted_changes: 0,
+                cached_databases: Vec::new(),
+                cached_active_database: None,
+                schema_cache: OnceCell::new(),
+                cached_active_schema: None,
+            });
+            false
+        };
 
         if was_edit && target_changed && self.active_connection_id == target_id {
             self.schemas.clear();

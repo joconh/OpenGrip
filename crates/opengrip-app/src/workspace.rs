@@ -4676,11 +4676,17 @@ mod headless_workspace_tests {
             });
             ws.sync_structured_fields_from_url(false, window, cx);
             assert_eq!(ws.connect_engine, ConnectFormEngine::MySql);
-            assert_eq!(ws.connect_host_input.read(cx).value().as_ref(), "mysql.corp");
+            assert_eq!(
+                ws.connect_host_input.read(cx).value().as_ref(),
+                "mysql.corp"
+            );
             assert_eq!(ws.connect_port_input.read(cx).value().as_ref(), "3307");
             assert_eq!(ws.connect_db_input.read(cx).value().as_ref(), "orders");
             assert_eq!(ws.connect_user_input.read(cx).value().as_ref(), "app");
-            assert_eq!(ws.connect_password_input.read(cx).value().as_ref(), "s3cret");
+            assert_eq!(
+                ws.connect_password_input.read(cx).value().as_ref(),
+                "s3cret"
+            );
             assert_eq!(ws.connect_ssl, super::SslMode::Require);
             assert_eq!(
                 ws.connect_name_input.read(cx).value().as_ref(),
@@ -4779,13 +4785,7 @@ mod headless_workspace_tests {
                 super::ScratchLanguage::Json
             );
             assert!(ws.active_tab().title.ends_with(".json"));
-            assert!(
-                ws.active_tab()
-                    .file_path
-                    .as_ref()
-                    .unwrap()
-                    .exists()
-            );
+            assert!(ws.active_tab().file_path.as_ref().unwrap().exists());
 
             // Format JSON via format_active_sql
             ws.format_active_sql(window, cx);

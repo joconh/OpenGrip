@@ -98,7 +98,12 @@ impl ScratchLanguage {
     }
 
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "sql" | "ddl" | "dml" => Some(Self::Sql),
             "json" | "jsonl" | "ndjson" | "jsonc" => Some(Self::Json),
             "xml" | "html" | "htm" | "svg" | "xhtml" => Some(Self::Xml),
@@ -181,7 +186,9 @@ pub fn detect_scratch_language(content: &str) -> ScratchLanguage {
         || (upper.starts_with("WITH ") && upper.contains(" AS ("))
         || upper.starts_with("EXPLAIN ")
         || (trimmed.starts_with("--")
-            && (upper.contains("\nSELECT ") || upper.contains("\nINSERT INTO ") || upper.contains("\nWITH ")));
+            && (upper.contains("\nSELECT ")
+                || upper.contains("\nINSERT INTO ")
+                || upper.contains("\nWITH ")));
     if has_sql_combo {
         return ScratchLanguage::Sql;
     }
@@ -245,9 +252,9 @@ pub fn detect_scratch_language(content: &str) -> ScratchLanguage {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    let has_toml_header = lines
-        .iter()
-        .any(|l| l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[ ") && !l.contains('('));
+    let has_toml_header = lines.iter().any(|l| {
+        l.starts_with('[') && l.ends_with(']') && !l.starts_with("[[ ") && !l.contains('(')
+    });
     let has_toml_kv = lines.iter().any(|l| {
         l.split_once('=').is_some_and(|(k, v)| {
             let kt = k.trim();
@@ -591,9 +598,15 @@ mod tests {
     #[core::prelude::v1::test]
     fn maps_extensions_roundtrip() {
         for &lang in ScratchLanguage::ALL {
-            assert_eq!(ScratchLanguage::from_extension(lang.extension()), Some(lang));
+            assert_eq!(
+                ScratchLanguage::from_extension(lang.extension()),
+                Some(lang)
+            );
         }
-        assert_eq!(ScratchLanguage::from_extension("yml"), Some(ScratchLanguage::Yaml));
+        assert_eq!(
+            ScratchLanguage::from_extension("yml"),
+            Some(ScratchLanguage::Yaml)
+        );
         assert_eq!(ScratchLanguage::from_extension("unknown_ext"), None);
     }
 }
