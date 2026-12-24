@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{AsyncMessage, CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -79,15 +79,39 @@ pub struct PostgresDriver {
     _ssh_tunnel: Option<SshTunnel>,
 }
 
+const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum PgConnectAttemptError {
+    TimedOut(String),
+    Other(DbError),
+}
+
+fn format_connect_timeout(timeout: Duration) -> String {
+    format!(
+        "PostgreSQL connection timed out after {:.1}s waiting for server handshake",
+        timeout.as_secs_f64()
+    )
+}
+
 async fn open_pg_client(
     params: &PgConnectParams,
     database: &str,
     live_subscribers: LiveMessageSubscribers,
 ) -> Result<PgActiveClient, DbError> {
+    open_pg_client_with_timeout(params, database, live_subscribers, PG_CONNECT_TIMEOUT).await
+}
+
+async fn open_pg_client_with_timeout(
+    params: &PgConnectParams,
+    database: &str,
+    live_subscribers: LiveMessageSubscribers,
+    timeout: Duration,
+) -> Result<PgActiveClient, DbError> {
     let mut pg_cfg = tokio_postgres::Config::new();
     pg_cfg
         .host(&params.connect_host)
         .port(params.connect_port)
+        .connect_timeout(timeout)
         .application_name("OpenGrip");
     if !params.user.is_empty() {
         pg_cfg.user(&params.user);
@@ -102,8 +126,17 @@ async fn open_pg_client(
     let notices = Arc::new(Mutex::new(Vec::new()));
     let (client, tls_connector) = match params.ssl_mode {
         SslMode::Disable => {
-            let client =
-                connect_plain(&pg_cfg, Arc::clone(&notices), Arc::clone(&live_subscribers)).await?;
+            let client = connect_plain(
+                &pg_cfg,
+                Arc::clone(&notices),
+                Arc::clone(&live_subscribers),
+                timeout,
+            )
+            .await
+            .map_err(|e| match e {
+                PgConnectAttemptError::TimedOut(msg) => DbError::ConnectionFailed(msg),
+                PgConnectAttemptError::Other(err) => err,
+            })?;
             (client, None)
         }
         SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
@@ -117,8 +150,13 @@ async fn open_pg_client(
                 tls.clone(),
                 Arc::clone(&notices),
                 Arc::clone(&live_subscribers),
+                timeout,
             )
-            .await?;
+            .await
+            .map_err(|e| match e {
+                PgConnectAttemptError::TimedOut(msg) => DbError::ConnectionFailed(msg),
+                PgConnectAttemptError::Other(err) => err,
+            })?;
             (client, Some(tls))
         }
         SslMode::Prefer => {
@@ -132,18 +170,32 @@ async fn open_pg_client(
                 tls.clone(),
                 Arc::clone(&notices),
                 Arc::clone(&live_subscribers),
+                timeout,
             )
             .await
             {
                 Ok(client) => (client, Some(tls)),
-                Err(err @ DbError::AuthenticationFailed(_)) => return Err(err),
-                Err(tls_err) => {
+                Err(PgConnectAttemptError::TimedOut(msg)) => {
+                    return Err(DbError::ConnectionFailed(msg));
+                }
+                Err(PgConnectAttemptError::Other(err @ DbError::AuthenticationFailed(_))) => {
+                    return Err(err);
+                }
+                Err(PgConnectAttemptError::Other(tls_err)) => {
                     tracing::info!(
                         "PostgreSQL TLS connect failed under sslmode=prefer ({tls_err}); falling back to plaintext"
                     );
-                    let client =
-                        connect_plain(&pg_cfg, Arc::clone(&notices), Arc::clone(&live_subscribers))
-                            .await?;
+                    let client = connect_plain(
+                        &pg_cfg,
+                        Arc::clone(&notices),
+                        Arc::clone(&live_subscribers),
+                        timeout,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        PgConnectAttemptError::TimedOut(msg) => DbError::ConnectionFailed(msg),
+                        PgConnectAttemptError::Other(err) => err,
+                    })?;
                     (client, None)
                 }
             }
@@ -325,11 +377,18 @@ async fn connect_plain(
     pg_cfg: &tokio_postgres::Config,
     notices: Arc<Mutex<Vec<String>>>,
     live_subscribers: LiveMessageSubscribers,
-) -> Result<Client, DbError> {
-    let (client, mut connection) = pg_cfg
-        .connect(NoTls)
+    timeout: Duration,
+) -> Result<Client, PgConnectAttemptError> {
+    let (client, mut connection) = tokio::time::timeout(timeout, pg_cfg.connect(NoTls))
         .await
-        .map_err(|e| classify_pg_sqlstate_connect_error(e.code(), format_pg_error(&e), false))?;
+        .map_err(|_| PgConnectAttemptError::TimedOut(format_connect_timeout(timeout)))?
+        .map_err(|e| {
+            PgConnectAttemptError::Other(classify_pg_sqlstate_connect_error(
+                e.code(),
+                format_pg_error(&e),
+                false,
+            ))
+        })?;
     tokio::spawn(async move {
         while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             match msg {
@@ -359,11 +418,18 @@ async fn connect_tls(
     tls: PgTlsConnect,
     notices: Arc<Mutex<Vec<String>>>,
     live_subscribers: LiveMessageSubscribers,
-) -> Result<Client, DbError> {
-    let (client, mut connection) = pg_cfg
-        .connect(tls)
+    timeout: Duration,
+) -> Result<Client, PgConnectAttemptError> {
+    let (client, mut connection) = tokio::time::timeout(timeout, pg_cfg.connect(tls))
         .await
-        .map_err(|e| classify_pg_sqlstate_connect_error(e.code(), format_pg_error(&e), true))?;
+        .map_err(|_| PgConnectAttemptError::TimedOut(format_connect_timeout(timeout)))?
+        .map_err(|e| {
+            PgConnectAttemptError::Other(classify_pg_sqlstate_connect_error(
+                e.code(),
+                format_pg_error(&e),
+                true,
+            ))
+        })?;
     tokio::spawn(async move {
         while let Some(msg) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
             match msg {
@@ -1896,5 +1962,52 @@ j843X0qCuJotOam8betpwQ==\n\
             build_pg_alter_user_password_sql("s'ecret"),
             "ALTER USER CURRENT_USER WITH PASSWORD 's''ecret'"
         );
+    }
+
+    #[tokio::test]
+    async fn postgres_connect_times_out_on_silent_non_postgres_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let timeout = Duration::from_millis(150);
+        for ssl_mode in [SslMode::Disable, SslMode::Prefer] {
+            let params = PgConnectParams {
+                connect_host: "127.0.0.1".to_string(),
+                connect_port: port,
+                tls_server_name: None,
+                user: "jocon".to_string(),
+                password: String::new(),
+                ssl_mode,
+                ssl_root_cert: None,
+                read_only: false,
+            };
+            let started = Instant::now();
+            let err = open_pg_client_with_timeout(
+                &params,
+                "postgres",
+                Arc::new(Mutex::new(Vec::new())),
+                timeout,
+            )
+            .await
+            .err()
+            .expect("silent server must time out");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(err, DbError::ConnectionFailed(ref m) if m.contains("timed out")),
+                "ssl_mode={ssl_mode:?} unexpected error: {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "ssl_mode={ssl_mode:?} took too long ({elapsed:?}), Prefer may have double-waited"
+            );
+        }
+
+        server.abort();
     }
 }
