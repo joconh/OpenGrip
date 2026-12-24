@@ -23,9 +23,10 @@ pub use formatter::format_sql;
 pub use intel::{
     CompletionKind, CompletionResult, DefinitionTarget, DiagSeverity, ExtraDialectSymbols,
     FoldRegion, LiveTemplate, ScriptUsage, SqlCompletion, SqlDiagnostic, SqlHover,
-    builtin_sql_live_templates, complete_sql, complete_sql_with_extensions,
-    detect_sql_fold_regions, diagnose_sql, extract_cte_columns, find_usages_in_sources, hover_sql,
-    hover_sql_with_extensions, resolve_definition_at_offset,
+    builtin_sql_live_templates, complete_sql, complete_sql_in_schema, complete_sql_with_extensions,
+    detect_sql_fold_regions, diagnose_sql, diagnose_sql_in_schema, extract_cte_columns,
+    find_usages_in_sources, hover_sql, hover_sql_in_schema, hover_sql_with_extensions,
+    resolve_definition_at_offset,
 };
 pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
 pub use readonly::is_read_only_sql;

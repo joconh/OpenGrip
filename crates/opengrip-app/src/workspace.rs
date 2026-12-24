@@ -20,9 +20,12 @@ use crate::palette::{
     ExportFormat, PaletteAction, PaletteItem, PaletteTab, build_palette_items_for_tab,
 };
 use crate::runtime;
+use crate::scratch::{
+    ScratchLanguage, ScratchLanguageChoice, detect_scratch_language, format_scratch_content,
+};
 use crate::sql_lsp::{
-    SharedEngine, SharedLiveTemplates, SharedPlugins, SharedSchemas, SqlLspProvider,
-    sync_editor_diagnostics, sync_editor_fold_regions,
+    SharedActiveSchema, SharedEngine, SharedLiveTemplates, SharedPlugins, SharedSchemas,
+    SqlLspProvider, sync_editor_diagnostics, sync_editor_fold_regions,
 };
 use crate::tabs::{
     OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
@@ -51,8 +54,8 @@ use opengrip_core::{
     ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry,
     SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind,
     build_table_query, calendar_month_grid, classify_column_type, csv_to_insert_statements,
-    find_referencing_foreign_keys, find_table_in_schemas, limited_select, qualified_table,
-    quote_ident_for, sql_literal, validate_and_parse_cell_input,
+    find_referencing_foreign_keys, find_table_in_schemas, limited_select, parse_connection_url_any,
+    qualified_table, quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
     AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, LiveTemplate, RowDiffKind, SafetyWarning,
@@ -68,11 +71,12 @@ use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
     GitRepoStatus, NativeDumpTools, NewAiHistoryEntry, NewHistoryEntry, OpenGripPlugin,
     ParsedImportData, PasswordStorageBackend, QueryHistoryEntry, SavedConsole, SavedScript,
-    WorkspaceStore, build_import_inserts, build_sql_dump, default_plugins_dir, default_scripts_dir,
-    detect_datagrip_dirs, detect_native_dump_tools, export_connections_json, git_stage_and_commit,
-    git_status, import_connections_json, import_from_datagrip_path, infer_create_table_sql,
-    install_sample_plugin, list_scripts, load_plugins, parse_github_release_json,
-    parse_import_file, read_script, render_plugin_template, write_script, write_xlsx_file,
+    WorkspaceStore, build_import_inserts, build_sql_dump, default_plugins_dir,
+    default_scratches_dir, default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools,
+    export_connections_json, git_stage_and_commit, git_status, import_connections_json,
+    import_from_datagrip_path, infer_create_table_sql, install_sample_plugin, list_scratches,
+    list_scripts, load_plugins, next_scratch_path, parse_github_release_json, parse_import_file,
+    read_script, rename_scratch_extension, render_plugin_template, write_script, write_xlsx_file,
 };
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -202,6 +206,7 @@ actions!(
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
+        NewScratchFile,
         NewTab,
         CloseTab,
         SaveScript,
@@ -791,6 +796,7 @@ pub struct OpenGripWorkspace {
     active_connection_id: Uuid,
     schemas: Vec<SchemaInfo>,
     shared_schemas: SharedSchemas,
+    shared_active_schema: SharedActiveSchema,
     shared_engine: SharedEngine,
     active_schema: Option<String>,
     schema_dropdown_pos: Option<Point<Pixels>>,
@@ -817,6 +823,12 @@ pub struct OpenGripWorkspace {
 
     scripts_dir: PathBuf,
     saved_scripts: Vec<SavedScript>,
+    scratches_dir: PathBuf,
+    saved_scratches: Vec<SavedScript>,
+    show_scratch_picker: bool,
+    scratch_picker_input: Entity<InputState>,
+    scratch_picker_selected_idx: usize,
+    scratch_lang_dropdown_pos: Option<Point<Pixels>>,
 
     tabs: Vec<QueryTab>,
     active_tab_idx: usize,
@@ -965,6 +977,9 @@ pub struct OpenGripWorkspace {
     connect_uri_input: Entity<InputState>,
     connect_url_show_secret: bool,
     connect_syncing_fields: bool,
+    connect_last_synced_url: String,
+    connect_last_synced_fields: StructuredConnectionFields,
+    connect_last_auto_name: Option<String>,
     connect_ssh_host_input: Entity<InputState>,
     connect_ssh_user_input: Entity<InputState>,
     connect_ssh_key_input: Entity<InputState>,
@@ -1355,6 +1370,14 @@ impl OpenGripWorkspace {
             Vec::new()
         };
         let saved_scripts = list_scripts(&scripts_dir).unwrap_or_default();
+        let scratches_dir = if load_disk_extras {
+            default_scratches_dir().unwrap_or_else(|_| scripts_dir.with_file_name("scratches"))
+        } else {
+            let dir = scripts_dir.with_file_name("scratches");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        };
+        let saved_scratches = list_scratches(&scratches_dir).unwrap_or_default();
 
         let demo_config = ConnectionConfig::demo_sqlite();
         let demo_id = demo_config.id;
@@ -1412,12 +1435,14 @@ impl OpenGripWorkspace {
             .and_then(|raw| serde_json::from_str::<Vec<LiveTemplate>>(&raw).ok())
             .unwrap_or_default();
         let shared_schemas: SharedSchemas = Arc::new(RwLock::new(Vec::new()));
+        let shared_active_schema: SharedActiveSchema = Arc::new(RwLock::new(None));
         let shared_engine: SharedEngine = Arc::new(RwLock::new(EngineKind::Sqlite));
         let shared_plugins: SharedPlugins = Arc::new(RwLock::new(loaded_plugins.clone()));
         let shared_live_templates: SharedLiveTemplates =
             Arc::new(RwLock::new(custom_live_templates.clone()));
         let sql_lsp = Rc::new(SqlLspProvider::with_plugins_and_templates(
             Arc::clone(&shared_schemas),
+            Arc::clone(&shared_active_schema),
             Arc::clone(&shared_engine),
             Arc::clone(&shared_plugins),
             Arc::clone(&shared_live_templates),
@@ -1700,6 +1725,25 @@ impl OpenGripWorkspace {
                 .default_value("~/.ssh/id_ed25519")
         });
 
+        let scratch_picker_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Select scratch file type (Auto-detect, SQL, JSON, XML, YAML, ...)...")
+        });
+        let scratch_picker_sub = cx.subscribe_in(
+            &scratch_picker_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    ws.scratch_picker_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    ws.confirm_scratch_picker_selection(window, cx);
+                }
+                _ => {}
+            },
+        );
+
         let hist_sub = cx.subscribe(&history_search_input, |ws, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 ws.reload_history(cx);
@@ -1774,10 +1818,14 @@ impl OpenGripWorkspace {
         let uri_sub = cx.subscribe_in(
             &connect_uri_input,
             window,
-            |ws, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    ws.sync_structured_fields_from_url(window, cx);
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    ws.sync_structured_fields_from_url(false, window, cx);
                 }
+                InputEvent::Blur => {
+                    ws.sync_structured_fields_from_url(true, window, cx);
+                }
+                _ => {}
             },
         );
         let password_prompt_new_sub = cx.subscribe_in(
@@ -1922,6 +1970,7 @@ impl OpenGripWorkspace {
             active_connection_id: demo_id,
             schemas: Vec::new(),
             shared_schemas,
+            shared_active_schema,
             shared_engine,
             active_schema: None,
             schema_dropdown_pos: None,
@@ -1947,6 +1996,12 @@ impl OpenGripWorkspace {
             schema_filter_input,
             scripts_dir,
             saved_scripts,
+            scratches_dir,
+            saved_scratches,
+            show_scratch_picker: false,
+            scratch_picker_input,
+            scratch_picker_selected_idx: 0,
+            scratch_lang_dropdown_pos: None,
             tabs,
             active_tab_idx,
             active_tab_by_conn,
@@ -2078,6 +2133,11 @@ impl OpenGripWorkspace {
             connect_uri_input,
             connect_url_show_secret: false,
             connect_syncing_fields: false,
+            connect_last_synced_url: "postgres://postgres@localhost:5432/postgres".to_string(),
+            connect_last_synced_fields: StructuredConnectionFields::defaults_for(
+                EngineKind::Postgres,
+            ),
+            connect_last_auto_name: None,
             connect_ssh_host_input,
             connect_ssh_user_input,
             connect_ssh_key_input,
@@ -2242,6 +2302,7 @@ impl OpenGripWorkspace {
             show_demo_connection,
             _subscriptions: vec![
                 hist_sub,
+                scratch_picker_sub,
                 pal_sub,
                 insp_sub,
                 ai_prompt_sub,
@@ -2596,6 +2657,13 @@ impl Render for OpenGripWorkspace {
                     ws.open_rename_folder_modal(folder_path, window, cx);
                 }
             }))
+            .on_action(cx.listener(|ws, _: &NewScratchFile, window, cx| {
+                if ws.show_scratch_picker {
+                    ws.close_scratch_picker(window, cx);
+                } else if !ws.has_open_modal() {
+                    ws.open_new_scratch_picker(window, cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &ToggleConnect, window, cx| {
                 if ws.show_connect_modal {
                     ws.show_connect_modal = false;
@@ -2788,6 +2856,9 @@ impl Render for OpenGripWorkspace {
                 } else if ws.schema_dropdown_pos.is_some() {
                     ws.schema_dropdown_pos = None;
                     cx.notify();
+                } else if ws.scratch_lang_dropdown_pos.is_some() {
+                    ws.scratch_lang_dropdown_pos = None;
+                    cx.notify();
                 } else if ws.copy_format_menu_pos.is_some() {
                     ws.copy_format_menu_pos = None;
                     cx.notify();
@@ -2910,6 +2981,8 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_rename_symbol_modal {
                     ws.close_rename_symbol_modal(window, cx);
+                } else if ws.show_scratch_picker {
+                    ws.close_scratch_picker(window, cx);
                 } else if ws.show_palette {
                     ws.close_palette(window, cx);
                 } else if ws.selected_connection_ids.len() > 1 {
@@ -2918,7 +2991,17 @@ impl Render for OpenGripWorkspace {
                 }
             }))
             .on_action(cx.listener(|ws, _: &PaletteUp, _, cx| {
-                if ws.show_palette && !ws.palette_items.is_empty() {
+                if ws.show_scratch_picker {
+                    let count = ws.filtered_scratch_picker_choices(cx).len();
+                    if count > 0 {
+                        ws.scratch_picker_selected_idx = if ws.scratch_picker_selected_idx == 0 {
+                            count - 1
+                        } else {
+                            ws.scratch_picker_selected_idx - 1
+                        };
+                        cx.notify();
+                    }
+                } else if ws.show_palette && !ws.palette_items.is_empty() {
                     ws.palette_selected = if ws.palette_selected == 0 {
                         ws.palette_items.len() - 1
                     } else {
@@ -2929,14 +3012,23 @@ impl Render for OpenGripWorkspace {
                 }
             }))
             .on_action(cx.listener(|ws, _: &PaletteDown, _, cx| {
-                if ws.show_palette && !ws.palette_items.is_empty() {
+                if ws.show_scratch_picker {
+                    let count = ws.filtered_scratch_picker_choices(cx).len();
+                    if count > 0 {
+                        ws.scratch_picker_selected_idx =
+                            (ws.scratch_picker_selected_idx + 1) % count;
+                        cx.notify();
+                    }
+                } else if ws.show_palette && !ws.palette_items.is_empty() {
                     ws.palette_selected = (ws.palette_selected + 1) % ws.palette_items.len();
                     ws.palette_scroll_handle.scroll_to_item(ws.palette_selected);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|ws, _: &PaletteConfirm, window, cx| {
-                if ws.show_palette {
+                if ws.show_scratch_picker {
+                    ws.confirm_scratch_picker_selection(window, cx);
+                } else if ws.show_palette {
                     ws.confirm_palette_selection(window, cx);
                 }
             }))
@@ -2985,7 +3077,15 @@ impl Render for OpenGripWorkspace {
                     .overflow_hidden()
                     .child(self.render_tool_rail(cx))
                     .child(div().flex_1().h_full().overflow_hidden().child({
-                        let editor_results: AnyElement = if self.results_on_right {
+                        let is_non_sql_scratch = self.active_tab().kind == TabKind::Scratch
+                            && self.active_tab().scratch_language != ScratchLanguage::Sql;
+                        let editor_results: AnyElement = if is_non_sql_scratch {
+                            div()
+                                .size_full()
+                                .overflow_hidden()
+                                .child(self.render_editor_pane(cx))
+                                .into_any_element()
+                        } else if self.results_on_right {
                             h_resizable("editor-results-split-h")
                                 .child(
                                     resizable_panel()
@@ -3102,6 +3202,9 @@ impl Render for OpenGripWorkspace {
                                 })
                                 .when_some(self.schema_dropdown_pos, |d, pos| {
                                     d.child(self.render_schema_dropdown(pos, cx))
+                                })
+                                .when_some(self.scratch_lang_dropdown_pos, |d, pos| {
+                                    d.child(self.render_scratch_lang_dropdown(pos, cx))
                                 }),
                         )
                         .with_priority(30),
@@ -3143,6 +3246,9 @@ impl Render for OpenGripWorkspace {
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .when(self.show_palette, |d| {
                                 d.child(self.render_palette_overlay(cx))
+                            })
+                            .when(self.show_scratch_picker, |d| {
+                                d.child(self.render_scratch_picker_overlay(cx))
                             })
                             .when(self.show_rename_symbol_modal, |d| {
                                 d.child(self.render_rename_symbol_overlay(cx))
@@ -3759,11 +3865,11 @@ mod headless_workspace_tests {
                 "postgres://analyst@db.internal:5433/warehouse"
             );
 
-            // URL with embedded secret -> parses into structured fields & redacts URL
+            // URL with embedded secret -> parses into structured fields & redacts URL on blur
             ws.connect_uri_input.update(cx, |i, cx| {
                 i.set_value("postgres://admin:newpass@prod.db:5439/app", window, cx);
             });
-            ws.sync_structured_fields_from_url(window, cx);
+            ws.sync_structured_fields_from_url(true, window, cx);
             assert_eq!(ws.connect_host_input.read(cx).value().as_ref(), "prod.db");
             assert_eq!(ws.connect_port_input.read(cx).value().as_ref(), "5439");
             assert_eq!(ws.connect_db_input.read(cx).value().as_ref(), "app");
@@ -4544,6 +4650,172 @@ mod headless_workspace_tests {
                 !ws.custom_keybindings
                     .contains_key(ShortcutId::OpenErDiagram.id())
             );
+        });
+    }
+
+    #[gpui::test]
+    fn url_autocomplete_switches_engine_populates_name_and_avoids_echo(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        view.update_in(cx, |ws, window, cx| {
+            ws.open_new_connection_modal(window, cx);
+            assert_eq!(ws.connect_engine, ConnectFormEngine::Postgres);
+            assert_eq!(
+                ws.connect_name_input.read(cx).value().as_ref(),
+                "Local Postgres"
+            );
+
+            // Paste a JDBC MySQL URL while on Postgres -> auto-switches engine & populates fields + default name
+            ws.connect_uri_input.update(cx, |i, cx| {
+                i.set_value(
+                    "jdbc:mysql://app:s3cret@mysql.corp:3307/orders?sslmode=require",
+                    window,
+                    cx,
+                );
+            });
+            ws.sync_structured_fields_from_url(false, window, cx);
+            assert_eq!(ws.connect_engine, ConnectFormEngine::MySql);
+            assert_eq!(
+                ws.connect_host_input.read(cx).value().as_ref(),
+                "mysql.corp"
+            );
+            assert_eq!(ws.connect_port_input.read(cx).value().as_ref(), "3307");
+            assert_eq!(ws.connect_db_input.read(cx).value().as_ref(), "orders");
+            assert_eq!(ws.connect_user_input.read(cx).value().as_ref(), "app");
+            assert_eq!(
+                ws.connect_password_input.read(cx).value().as_ref(),
+                "s3cret"
+            );
+            assert_eq!(ws.connect_ssl, super::SslMode::Require);
+            assert_eq!(
+                ws.connect_name_input.read(cx).value().as_ref(),
+                "mysql.corp / orders"
+            );
+            // Mid-typing (redact_url = false) must NOT yank/rewrite the URL text
+            assert_eq!(
+                ws.connect_uri_input.read(cx).value().as_ref(),
+                "jdbc:mysql://app:s3cret@mysql.corp:3307/orders?sslmode=require"
+            );
+
+            // Simulated async echo from structured field Change events must be ignored
+            ws.sync_url_from_structured_fields(window, cx);
+            assert_eq!(
+                ws.connect_uri_input.read(cx).value().as_ref(),
+                "jdbc:mysql://app:s3cret@mysql.corp:3307/orders?sslmode=require"
+            );
+
+            // Blur redacts the secret in the URL input
+            ws.sync_structured_fields_from_url(true, window, cx);
+            assert_eq!(
+                ws.connect_uri_input.read(cx).value().as_ref(),
+                "mysql://app@mysql.corp:3307/orders"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn save_connection_without_connecting_creates_and_edits_without_driver(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, store, _tmp) = setup_workspace(cx, false);
+        view.update_in(cx, |ws, window, cx| {
+            // Create new connection without connecting
+            ws.open_new_connection_modal(window, cx);
+            ws.connect_name_input
+                .update(cx, |i, cx| i.set_value("Saved Only PG", window, cx));
+            ws.connect_uri_input.update(cx, |i, cx| {
+                i.set_value("postgres://alice:pw@127.0.0.1:5499/devdb", window, cx);
+            });
+            ws.save_connection_without_connecting(cx);
+            assert!(!ws.show_connect_modal);
+
+            let created = ws
+                .connections
+                .iter()
+                .find(|c| c.config.name == "Saved Only PG")
+                .expect("created connection present");
+            let created_id = created.config.id;
+            assert!(created.driver.is_none());
+
+            // Edit saved connection without connecting
+            ws.open_edit_connection_modal(created_id, window, cx);
+            ws.connect_name_input
+                .update(cx, |i, cx| i.set_value("Renamed PG", window, cx));
+            ws.save_connection_without_connecting(cx);
+            assert!(!ws.show_connect_modal);
+
+            let updated = ws
+                .connection_by_id(created_id)
+                .expect("edited connection present");
+            assert_eq!(updated.config.name, "Renamed PG");
+            assert!(updated.driver.is_none());
+        });
+
+        let persisted = store.list_connections().unwrap();
+        assert!(persisted.iter().any(|c| c.name == "Renamed PG"));
+    }
+
+    #[gpui::test]
+    fn scratch_tabs_auto_detect_switch_format_and_persist(cx: &mut gpui::TestAppContext) {
+        let (view, cx, _store, _tmp) = setup_workspace(cx, false);
+        view.update_in(cx, |ws, window, cx| {
+            ws.open_new_scratch_picker(window, cx);
+            assert!(ws.show_scratch_picker);
+            assert!(ws.has_open_modal());
+
+            // Pick Auto-detect
+            ws.create_scratch_tab(super::ScratchLanguageChoice::AutoDetect, window, cx);
+            assert!(!ws.show_scratch_picker);
+            let tab_id = ws.active_tab().id;
+            assert_eq!(ws.active_tab().kind, super::TabKind::Scratch);
+            assert!(ws.active_tab().scratch_auto_detect);
+            assert_eq!(
+                ws.active_tab().scratch_language,
+                super::ScratchLanguage::PlainText
+            );
+
+            // Paste JSON -> auto-detects JSON & renames file extension to .json
+            ws.active_tab().editor_state.update(cx, |ed, cx| {
+                ed.set_value(r#"{"a":1,"b":2}"#, window, cx);
+            });
+            ws.handle_tab_editor_change(tab_id, cx);
+            assert_eq!(
+                ws.active_tab().scratch_language,
+                super::ScratchLanguage::Json
+            );
+            assert!(ws.active_tab().title.ends_with(".json"));
+            assert!(ws.active_tab().file_path.as_ref().unwrap().exists());
+
+            // Format JSON via format_active_sql
+            ws.format_active_sql(window, cx);
+            let formatted = ws.active_tab().editor_state.read(cx).value().to_string();
+            assert!(formatted.contains("\n  \"a\": 1"));
+
+            // Switch explicitly to SQL -> disables auto_detect & attaches SQL LSP
+            ws.set_active_scratch_language(
+                super::ScratchLanguageChoice::Fixed(super::ScratchLanguage::Sql),
+                cx,
+            );
+            assert!(!ws.active_tab().scratch_auto_detect);
+            assert_eq!(
+                ws.active_tab().scratch_language,
+                super::ScratchLanguage::Sql
+            );
+            assert!(ws.active_tab().title.ends_with(".sql"));
+            assert!(
+                ws.active_tab()
+                    .editor_state
+                    .read(cx)
+                    .lsp()
+                    .completion_provider
+                    .is_some()
+            );
+
+            // Close scratch tab cleanly even with 1 console tab remaining
+            let scratch_idx = ws.tab_idx_by_id(tab_id).unwrap();
+            ws.close_tab(scratch_idx, cx);
+            assert!(ws.tab_idx_by_id(tab_id).is_none());
         });
     }
 }

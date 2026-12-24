@@ -91,6 +91,7 @@ pub enum PaletteAction {
     PreviewTable(TableInfo),
     SwitchConnection(Uuid),
     OpenScript(PathBuf),
+    NewScratchFile,
     NewTab,
     RunScript,
     ExplainQuery,
@@ -473,6 +474,15 @@ pub fn build_palette_items_for_tab(
                 .to_string(),
             shortcut: sc(ShortcutId::OpenTransferConnections),
             action: PaletteAction::OpenTransferConnections,
+        });
+        candidates.push(PaletteItem {
+            category: "ACTION",
+            title: "New Scratch File".to_string(),
+            subtitle:
+                "Create a scratch file with auto-detect or chosen language & syntax highlight"
+                    .to_string(),
+            shortcut: sc(ShortcutId::NewScratchFile),
+            action: PaletteAction::NewScratchFile,
         });
         candidates.push(PaletteItem {
             category: "ACTION",

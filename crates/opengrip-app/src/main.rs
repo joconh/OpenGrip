@@ -7,6 +7,7 @@ mod m1_helpers;
 mod palette;
 mod results_table;
 mod runtime;
+mod scratch;
 mod sql_lsp;
 mod tabs;
 mod themes;
@@ -23,13 +24,13 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use workspace::{
     CancelQuery, CloseTab, ExpandSelectStar, ExplainQuery, ExtractCte, FoldAll, FormatSql, HideApp,
-    HideOtherApps, JumpToMatchingBracket, MinimizeWindow, NewTab, OpenAbout, OpenAiAssistant,
-    OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram, OpenGripWorkspace,
-    OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner,
-    OpenTransfer, QualifyColumns, Quit, RefreshSchema, RenameSymbol, RunQuery, RunScript,
-    SaveScript, SelectNextOccurrence, ShowAllApps, ToggleChartView, ToggleConnect, ToggleFold,
-    ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTranspose,
-    UnfoldAll, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
+    HideOtherApps, JumpToMatchingBracket, MinimizeWindow, NewScratchFile, NewTab, OpenAbout,
+    OpenAiAssistant, OpenDataCompare, OpenDbSearch, OpenDumpRestore, OpenErDiagram,
+    OpenGripWorkspace, OpenImportWizard, OpenSchemaDiff, OpenSessionMonitor, OpenSettings,
+    OpenTableDesigner, OpenTransfer, QualifyColumns, Quit, RefreshSchema, RenameSymbol, RunQuery,
+    RunScript, SaveScript, SelectNextOccurrence, ShowAllApps, ToggleChartView, ToggleConnect,
+    ToggleFold, ToggleFullScreen, TogglePalette, ToggleResultsLayout, ToggleSidebar,
+    ToggleTranspose, UnfoldAll, WINDOW_HEIGHT_KEY, WINDOW_WIDTH_KEY, ZoomWindow,
 };
 
 fn build_app_menus() -> Vec<Menu> {
@@ -55,6 +56,7 @@ fn build_app_menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New SQL Console", NewTab),
+                MenuItem::action("New Scratch File...", NewScratchFile),
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::separator(),
                 MenuItem::action("New Connection...", ToggleConnect),

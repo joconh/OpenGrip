@@ -473,8 +473,7 @@ impl OpenGripWorkspace {
                                 .insert(format!("folder:{focus_schema}:tables"));
                         }
                         ws.sync_shared_schemas();
-                        let active_id = ws.active_tab().id;
-                        ws.refresh_tab_diagnostics(active_id, cx);
+                        ws.refresh_active_connection_tab_diagnostics(cx);
                     }
                     Err(err) => {
                         ws.active_tab_mut().last_error = Some(format!("Schema load failed: {err}"));
@@ -540,8 +539,7 @@ impl OpenGripWorkspace {
                         .insert(format!("folder:{focus_schema}:tables"));
                 }
                 self.sync_shared_schemas();
-                let active_id = self.active_tab().id;
-                self.refresh_tab_diagnostics(active_id, cx);
+                self.refresh_active_connection_tab_diagnostics(cx);
                 self.record_audit_log(
                     SqlAuditCategory::Connection,
                     format!("USE DATABASE {db_name} (offline — cached)"),
@@ -651,8 +649,7 @@ impl OpenGripWorkspace {
                                         .insert(format!("folder:{focus_schema}:tables"));
                                 }
                                 ws.sync_shared_schemas();
-                                let active_id = ws.active_tab().id;
-                                ws.refresh_tab_diagnostics(active_id, cx);
+                                ws.refresh_active_connection_tab_diagnostics(cx);
                                 ws.status_notice = Some(format!(
                                     "Connected & switched to {}",
                                     current_db.as_deref().unwrap_or(&database)
@@ -750,8 +747,7 @@ impl OpenGripWorkspace {
                                 .insert(format!("folder:{focus_schema}:tables"));
                         }
                         ws.sync_shared_schemas();
-                        let active_id = ws.active_tab().id;
-                        ws.refresh_tab_diagnostics(active_id, cx);
+                        ws.refresh_active_connection_tab_diagnostics(cx);
                         let resolved_db = current_db.as_deref().unwrap_or(&database);
                         ws.record_audit_log(
                             SqlAuditCategory::Connection,
@@ -921,6 +917,9 @@ impl OpenGripWorkspace {
         if let Ok(mut guard) = self.shared_schemas.write() {
             *guard = ordered;
         }
+        if let Ok(mut guard) = self.shared_active_schema.write() {
+            *guard = self.active_schema.clone();
+        }
         if let Ok(mut guard) = self.shared_engine.write() {
             *guard = self.active_engine();
         }
@@ -1058,8 +1057,7 @@ impl OpenGripWorkspace {
             }
         }
 
-        let active_id = self.active_tab().id;
-        self.refresh_tab_diagnostics(active_id, cx);
+        self.refresh_active_connection_tab_diagnostics(cx);
 
         if let Some(schema_name) = schema {
             if let Some(driver) = self.active_driver() {
@@ -1899,7 +1897,104 @@ impl OpenGripWorkspace {
                         .px_1p5()
                         .pb_2()
                         .overflow_y_scroll()
-                        .child(scripts_list),
+                        .child(scripts_list)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt_3()
+                                .pb_1()
+                                .px_0p5()
+                                .items_center()
+                                .justify_between()
+                                .border_t_1()
+                                .border_color(cx.theme().sidebar_border)
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("SCRATCHES"),
+                                )
+                                .child(
+                                    jb_icon_btn(
+                                        "files-new-scratch",
+                                        UiIcon::Plus,
+                                        12.,
+                                        false,
+                                        None,
+                                        "New Scratch File",
+                                        Some(self.shortcut(ShortcutId::NewScratchFile)),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.open_new_scratch_picker(window, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child({
+                            let mut scratch_list = v_flex().w_full().gap_0p5();
+                            if self.saved_scratches.is_empty() {
+                                scratch_list = scratch_list.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "No scratch files yet. Press {} to create one.",
+                                            self.shortcut(ShortcutId::NewScratchFile)
+                                        )),
+                                );
+                            } else {
+                                for scratch in &self.saved_scratches {
+                                    let path = scratch.path.clone();
+                                    let is_open =
+                                        self.active_tab().file_path.as_ref() == Some(&path);
+                                    let ext = path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or("txt")
+                                        .to_ascii_uppercase();
+                                    scratch_list = scratch_list.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!(
+                                                "scratch-file-{}",
+                                                scratch.name
+                                            )))
+                                            .w_full()
+                                            .h(px(24.))
+                                            .px_2()
+                                            .rounded_md()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1p5()
+                                            .cursor_pointer()
+                                            .when(is_open, |el| el.bg(cx.theme().sidebar_accent))
+                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.open_scratch_file_tab(path.clone(), window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(scratch.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(ext),
+                                            ),
+                                    );
+                                }
+                            }
+                            scratch_list
+                        }),
                 )
                 .child(
                     v_flex()

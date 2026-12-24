@@ -29,7 +29,10 @@ pub use keychain::{
     LocalEncryptedVault, MemorySecretStore, PasswordStorageBackend, SecretStore,
     SwitchableSecretStore,
 };
-pub use scripts::{SavedScript, default_scripts_dir, list_scripts, read_script, write_script};
+pub use scripts::{
+    SavedScript, default_scratches_dir, default_scripts_dir, list_scratches, list_scripts,
+    next_scratch_path, read_script, rename_scratch_extension, write_script,
+};
 pub use store::{CachedConnectionMetadata, SavedConsole, WorkspaceStore};
 pub use transfer::{
     ConnectionExportBundle, DataGripImportResult, DetectedDataGripDir, detect_datagrip_dirs,

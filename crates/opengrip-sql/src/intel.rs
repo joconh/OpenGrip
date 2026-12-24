@@ -1,5 +1,9 @@
 use crate::{analyze_sql, dialect_for, statement_at_offset, statement_ranges_for};
 use opengrip_core::{EngineKind, SchemaInfo, TableInfo};
+use sqlparser::ast::{
+    AssignmentTarget, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query,
+    SelectItem, SetExpr, Statement, TableFactor, WindowSpec, WindowType,
+};
 use sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
 
@@ -100,6 +104,7 @@ struct QueryScope<'a> {
     ctes: Vec<String>,
     bound_tables: Vec<BoundTable<'a>>,
     raw_table_refs: Vec<(String, usize, usize)>,
+    has_unresolvable_source: bool,
 }
 
 const SQL_LIVE_TEMPLATES: &[(&str, &str, &str)] = &[
@@ -298,17 +303,50 @@ fn unquote(ident: &str) -> &str {
         .unwrap_or(ident)
 }
 
-fn find_table<'a>(
+fn active_schemas_slice<'a>(
     schemas: &'a [SchemaInfo],
+    active_schema: Option<&str>,
+) -> Vec<&'a SchemaInfo> {
+    match active_schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(active) => schemas
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(active))
+            .collect(),
+        None => schemas.iter().collect(),
+    }
+}
+
+fn find_table_in_schema<'a>(
+    schemas: &'a [SchemaInfo],
+    active_schema: Option<&str>,
     schema_hint: Option<&str>,
     table_name: &str,
 ) -> Option<&'a TableInfo> {
-    for schema in schemas {
-        if let Some(sh) = schema_hint {
-            if !schema.name.eq_ignore_ascii_case(sh) {
-                continue;
+    if let Some(sh) = schema_hint {
+        for schema in schemas {
+            if schema.name.eq_ignore_ascii_case(sh) {
+                return schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(table_name));
             }
         }
+        return None;
+    }
+
+    if let Some(active) = active_schema.map(str::trim).filter(|s| !s.is_empty()) {
+        for schema in schemas {
+            if schema.name.eq_ignore_ascii_case(active) {
+                return schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(table_name));
+            }
+        }
+        return None;
+    }
+
+    for schema in schemas {
         if let Some(tbl) = schema
             .tables
             .iter()
@@ -320,7 +358,11 @@ fn find_table<'a>(
     None
 }
 
-fn extract_scope<'a>(sql: &str, schemas: &'a [SchemaInfo]) -> QueryScope<'a> {
+fn extract_scope<'a>(
+    sql: &str,
+    schemas: &'a [SchemaInfo],
+    active_schema: Option<&str>,
+) -> QueryScope<'a> {
     let toks = tokenize_sql(sql);
     let mut scope = QueryScope::default();
 
@@ -352,8 +394,9 @@ fn extract_scope<'a>(sql: &str, schemas: &'a [SchemaInfo]) -> QueryScope<'a> {
         let kw = toks[idx].text.to_ascii_uppercase();
         if matches!(kw.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") && idx + 1 < toks.len() {
             let mut cur = idx + 1;
-            // Skip subqueries `(SELECT ...)`
+            // Subquery `(SELECT ...)` — mark unresolvable source so column diagnostics skip false positives.
             if toks[cur].text == "(" {
+                scope.has_unresolvable_source = true;
                 idx += 1;
                 continue;
             }
@@ -398,7 +441,9 @@ fn extract_scope<'a>(sql: &str, schemas: &'a [SchemaInfo]) -> QueryScope<'a> {
                     }
                 }
 
-                if let Some(table_info) = find_table(schemas, schema_hint, table_name) {
+                if let Some(table_info) =
+                    find_table_in_schema(schemas, active_schema, schema_hint, table_name)
+                {
                     if !scope.bound_tables.iter().any(|b| {
                         b.alias.eq_ignore_ascii_case(&alias) && b.table.name == table_info.name
                     }) {
@@ -407,10 +452,16 @@ fn extract_scope<'a>(sql: &str, schemas: &'a [SchemaInfo]) -> QueryScope<'a> {
                             table: table_info,
                         });
                     }
+                } else {
+                    scope.has_unresolvable_source = true;
                 }
             }
         }
         idx += 1;
+    }
+
+    if !scope.ctes.is_empty() {
+        scope.has_unresolvable_source = true;
     }
 
     scope
@@ -463,6 +514,20 @@ pub fn complete_sql_with_extensions(
     engine: EngineKind,
     extra: &ExtraDialectSymbols,
 ) -> CompletionResult {
+    complete_sql_in_schema(sql, cursor_byte, schemas, None, engine, extra)
+}
+
+/// Generate context-aware SQL completions scoped to `active_schema` (if set)
+/// within the current database's loaded `schemas`. Explicit `other_schema.table`
+/// references within `schemas` remain supported.
+pub fn complete_sql_in_schema(
+    sql: &str,
+    cursor_byte: usize,
+    schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
+    engine: EngineKind,
+    extra: &ExtraDialectSymbols,
+) -> CompletionResult {
     let clamped = floor_char_boundary(sql, cursor_byte);
     if engine == EngineKind::Redis {
         let mut res = complete_redis(sql, clamped, schemas);
@@ -487,7 +552,7 @@ pub fn complete_sql_with_extensions(
     let prefix_lower = prefix.to_ascii_lowercase();
 
     let active_stmt = statement_at_offset(sql, clamped);
-    let scope = extract_scope(active_stmt, schemas);
+    let scope = extract_scope(active_stmt, schemas, active_schema);
 
     // Check if we're right after a dot (`alias.` / `table.` / `schema.`)
     if word_start > 0 && before.as_bytes()[word_start - 1] == b'.' {
@@ -544,7 +609,7 @@ pub fn complete_sql_with_extensions(
             .iter()
             .find(|b| b.alias.eq_ignore_ascii_case(qualifier))
             .map(|b| b.table)
-            .or_else(|| find_table(schemas, None, qualifier));
+            .or_else(|| find_table_in_schema(schemas, active_schema, None, qualifier));
 
         if let Some(tbl) = target_table {
             for col in &tbl.columns {
@@ -578,10 +643,10 @@ pub fn complete_sql_with_extensions(
     let mut seen: HashSet<String> = HashSet::new();
 
     // 0. DataGrip-style INSERT INTO full-fields completions
-    if let Some(insert_ctx) = detect_insert_context(&toks_before, schemas) {
+    if let Some(insert_ctx) = detect_insert_context(&toks_before, schemas, active_schema) {
         match insert_ctx {
             InsertContext::AfterInto => {
-                for schema in schemas {
+                for schema in active_schemas_slice(schemas, active_schema) {
                     for tbl in &schema.tables {
                         if tbl.kind == opengrip_core::TableKind::Table
                             && !tbl.columns.is_empty()
@@ -738,7 +803,7 @@ pub fn complete_sql_with_extensions(
                         0,
                     );
                 }
-                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
                 push_functions(&mut items, &mut seen, pl, engine);
                 if !pl.is_empty() {
                     push_keywords(&mut items, &mut seen, pl, &["CASE"], "Expression", 4);
@@ -754,7 +819,7 @@ pub fn complete_sql_with_extensions(
                     push_keywords(&mut items, &mut seen, pl, &["FROM"], "Next keyword", 0);
                 }
             } else if expecting_table {
-                push_tables(&mut items, &mut seen, &scope, schemas, pl);
+                push_tables(&mut items, &mut seen, &scope, schemas, active_schema, pl);
             } else if operand {
                 // FK-driven join condition right after `JOIN other_table alias`
                 if clause == Clause::Join && scope.bound_tables.len() >= 2 {
@@ -832,7 +897,7 @@ pub fn complete_sql_with_extensions(
                         0,
                     );
                 }
-                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
                 push_functions(&mut items, &mut seen, pl, engine);
                 if !pl.is_empty() {
                     push_keywords(
@@ -854,7 +919,7 @@ pub fn complete_sql_with_extensions(
                 words.extend(limit_keywords(engine));
                 push_keywords(&mut items, &mut seen, pl, &words, "Next clause", 3);
             } else {
-                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
                 push_functions(&mut items, &mut seen, pl, engine);
             }
         }
@@ -872,7 +937,7 @@ pub fn complete_sql_with_extensions(
                 words.extend(limit_keywords(engine));
                 push_keywords(&mut items, &mut seen, pl, &words, "Sort / next clause", 3);
             } else {
-                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
                 push_functions(&mut items, &mut seen, pl, engine);
             }
         }
@@ -888,7 +953,7 @@ pub fn complete_sql_with_extensions(
             if operand {
                 push_keywords(&mut items, &mut seen, pl, &["WHERE"], "Next clause", 3);
             } else {
-                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
                 push_functions(&mut items, &mut seen, pl, engine);
             }
         }
@@ -904,7 +969,7 @@ pub fn complete_sql_with_extensions(
                 if prev_text == "(" && !pl.is_empty() {
                     push_keywords(&mut items, &mut seen, pl, &["DISTINCT"], "Modifier", 0);
                 }
-                push_scope_columns(&mut items, &mut seen, &scope, schemas, pl, 1);
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
                 push_functions(&mut items, &mut seen, pl, engine);
                 if !pl.is_empty() {
                     push_keywords(
@@ -927,7 +992,7 @@ pub fn complete_sql_with_extensions(
         }
         Clause::Other => {
             if prev_kw == "TABLE" && matches!(first_kw.as_str(), "ALTER" | "DROP" | "TRUNCATE") {
-                push_tables(&mut items, &mut seen, &scope, schemas, pl);
+                push_tables(&mut items, &mut seen, &scope, schemas, active_schema, pl);
             }
         }
     }
@@ -1456,15 +1521,16 @@ fn push_scope_columns(
     seen: &mut HashSet<String>,
     scope: &QueryScope<'_>,
     schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
     prefix_lower: &str,
     priority: u8,
 ) {
     if scope.bound_tables.is_empty() {
-        // No FROM yet: only offer columns from any table once the user typed a prefix.
+        // No FROM yet: only offer columns from the active schema once the user typed a prefix.
         if prefix_lower.is_empty() {
             return;
         }
-        for schema in schemas {
+        for schema in active_schemas_slice(schemas, active_schema) {
             for tbl in &schema.tables {
                 for col in &tbl.columns {
                     if col.name.to_ascii_lowercase().starts_with(prefix_lower)
@@ -1514,6 +1580,7 @@ fn push_tables(
     seen: &mut HashSet<String>,
     scope: &QueryScope<'_>,
     schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
     prefix_lower: &str,
 ) {
     for cte in &scope.ctes {
@@ -1528,7 +1595,7 @@ fn push_tables(
             });
         }
     }
-    for schema in schemas {
+    for schema in active_schemas_slice(schemas, active_schema) {
         for tbl in &schema.tables {
             if matches_prefix(&tbl.name, prefix_lower)
                 && seen.insert(tbl.qualified_name().to_lowercase())
@@ -1613,6 +1680,7 @@ enum InsertContext<'a> {
 fn detect_insert_context<'a>(
     toks_before: &[Tok<'_>],
     schemas: &'a [SchemaInfo],
+    active_schema: Option<&str>,
 ) -> Option<InsertContext<'a>> {
     // Scan backwards from the end of tokens before cursor to find the most recent INSERT
     // within the current statement (stopping at ';').
@@ -1651,7 +1719,7 @@ fn detect_insert_context<'a>(
         (None, unquote(after_into[0].text), 1usize)
     };
 
-    let table = find_table(schemas, schema_hint, table_name)?;
+    let table = find_table_in_schema(schemas, active_schema, schema_hint, table_name)?;
     let rest = &after_into[next_idx..];
 
     if rest.is_empty() {
@@ -1794,6 +1862,18 @@ pub fn hover_sql_with_extensions(
     schemas: &[SchemaInfo],
     extra: &ExtraDialectSymbols,
 ) -> Option<SqlHover> {
+    hover_sql_in_schema(sql, cursor_byte, schemas, None, extra)
+}
+
+/// Produce rich Markdown hover documentation scoped to `active_schema` (if set)
+/// within the current database's loaded `schemas`.
+pub fn hover_sql_in_schema(
+    sql: &str,
+    cursor_byte: usize,
+    schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
+    extra: &ExtraDialectSymbols,
+) -> Option<SqlHover> {
     if sql.is_empty() || (schemas.is_empty() && extra.is_empty()) {
         return None;
     }
@@ -1815,7 +1895,7 @@ pub fn hover_sql_with_extensions(
 
     let word = &sql[start..end];
     let active_stmt = statement_at_offset(sql, clamped);
-    let scope = extract_scope(active_stmt, schemas);
+    let scope = extract_scope(active_stmt, schemas, active_schema);
 
     // Check if preceded by `qualifier.`
     if start > 0 && bytes[start - 1] == b'.' {
@@ -1842,7 +1922,7 @@ pub fn hover_sql_with_extensions(
                 });
             }
         }
-        if let Some(tbl) = find_table(schemas, Some(qualifier), word) {
+        if let Some(tbl) = find_table_in_schema(schemas, active_schema, Some(qualifier), word) {
             return Some(SqlHover {
                 markdown: table_hover_markdown(tbl),
             });
@@ -1861,7 +1941,7 @@ pub fn hover_sql_with_extensions(
     }
 
     // Direct table hover
-    if let Some(tbl) = find_table(schemas, None, word) {
+    if let Some(tbl) = find_table_in_schema(schemas, active_schema, None, word) {
         return Some(SqlHover {
             markdown: table_hover_markdown(tbl),
         });
@@ -1992,22 +2072,498 @@ fn column_hover_markdown(tbl: &TableInfo, col: &opengrip_core::ColumnInfo) -> St
     out
 }
 
-/// Produce inline SQL diagnostics (syntax errors, safety warnings, and unknown table warnings).
+/// Produce inline SQL diagnostics (syntax errors, safety warnings, and unknown table/column errors).
 pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Vec<SqlDiagnostic> {
+    diagnose_sql_in_schema(sql, engine, schemas, None)
+}
+
+fn is_system_catalog_ref(lower: &str) -> bool {
+    lower.starts_with("pg_")
+        || lower.starts_with("information_schema.")
+        || lower.starts_with("sqlite_")
+        || lower.starts_with("sys.")
+        || lower.starts_with("mysql.")
+        || lower.starts_with("performance_schema.")
+}
+
+fn is_sql_constant_or_pseudo_col(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "TRUE"
+            | "FALSE"
+            | "NULL"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_DATE"
+            | "CURRENT_TIME"
+            | "LOCALTIME"
+            | "LOCALTIMESTAMP"
+            | "CURRENT_USER"
+            | "SESSION_USER"
+            | "SYSTEM_USER"
+            | "USER"
+            | "ROWID"
+            | "ROWNUM"
+            | "CTID"
+            | "OID"
+            | "EXCLUDED"
+            | "NEW"
+            | "OLD"
+            | "DEFAULT"
+    )
+}
+
+fn table_has_column(tbl: &TableInfo, col_name: &str) -> bool {
+    tbl.columns
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(col_name))
+}
+
+fn find_ident_span(
+    trimmed: &str,
+    target: &str,
+    used_spans: &mut HashSet<(usize, usize)>,
+) -> (usize, usize) {
+    let toks = tokenize_sql(trimmed);
+    let mut skip_next_table = false;
+    for tok in toks {
+        let up = tok.text.to_ascii_uppercase();
+        if matches!(up.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") {
+            skip_next_table = true;
+            continue;
+        }
+        if skip_next_table {
+            if tok.text == "." {
+                continue;
+            }
+            skip_next_table = false;
+            continue;
+        }
+        if unquote(tok.text).eq_ignore_ascii_case(target) && used_spans.insert((tok.start, tok.end))
+        {
+            return (tok.start, tok.end);
+        }
+    }
+    (0, target.len().min(trimmed.len()))
+}
+
+struct ColumnCheckCtx<'a> {
+    bound_tables: &'a [BoundTable<'a>],
+    schemas: &'a [SchemaInfo],
+    select_aliases: HashSet<String>,
+    allow_aliases: bool,
+    issues: Vec<(String, String)>, // (highlight_token, message)
+}
+
+impl<'a> ColumnCheckCtx<'a> {
+    fn check_ident(&mut self, name: &str) {
+        if name.is_empty() || is_sql_constant_or_pseudo_col(name) {
+            return;
+        }
+        if self.allow_aliases && self.select_aliases.contains(&name.to_ascii_lowercase()) {
+            return;
+        }
+        if self
+            .bound_tables
+            .iter()
+            .any(|b| table_has_column(b.table, name))
+        {
+            return;
+        }
+        let msg = if self.bound_tables.len() == 1 {
+            format!(
+                "Column '{name}' does not exist in table '{}'",
+                self.bound_tables[0].table.qualified_name()
+            )
+        } else {
+            format!("Column '{name}' does not exist in referenced tables")
+        };
+        self.issues.push((name.to_string(), msg));
+    }
+
+    fn check_compound(&mut self, idents: &[sqlparser::ast::Ident]) {
+        if idents.len() < 2 {
+            if let Some(first) = idents.first() {
+                self.check_ident(&first.value);
+            }
+            return;
+        }
+        let qual = &idents[idents.len() - 2].value;
+        let col = &idents[idents.len() - 1].value;
+        if is_sql_constant_or_pseudo_col(qual) {
+            return;
+        }
+        // Check if schema.table.col (3+ parts)
+        if idents.len() >= 3 {
+            let schema_q = &idents[idents.len() - 3].value;
+            if let Some(bound) = self.bound_tables.iter().find(|b| {
+                b.table.schema.eq_ignore_ascii_case(schema_q)
+                    && (b.table.name.eq_ignore_ascii_case(qual)
+                        || b.alias.eq_ignore_ascii_case(qual))
+            }) {
+                if !table_has_column(bound.table, col) {
+                    self.issues.push((
+                        col.to_string(),
+                        format!(
+                            "Column '{col}' does not exist in table '{}'",
+                            bound.table.qualified_name()
+                        ),
+                    ));
+                }
+                return;
+            }
+        }
+        // Match against bound table alias or name
+        if let Some(bound) = self
+            .bound_tables
+            .iter()
+            .find(|b| b.alias.eq_ignore_ascii_case(qual) || b.table.name.eq_ignore_ascii_case(qual))
+        {
+            if !table_has_column(bound.table, col) {
+                self.issues.push((
+                    col.to_string(),
+                    format!(
+                        "Column '{col}' does not exist in table '{}'",
+                        bound.table.qualified_name()
+                    ),
+                ));
+            }
+            return;
+        }
+        // Skip JSON/composite field access (e.g. `payload.key`) where `qual` is actually a column name
+        if self
+            .bound_tables
+            .iter()
+            .any(|b| table_has_column(b.table, qual))
+        {
+            return;
+        }
+        // Skip explicit schema name prefix
+        if self
+            .schemas
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(qual))
+        {
+            return;
+        }
+        self.issues.push((
+            qual.to_string(),
+            format!("Table or alias '{qual}' does not exist in FROM clause"),
+        ));
+    }
+
+    fn check_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Identifier(ident) => self.check_ident(&ident.value),
+            Expr::CompoundIdentifier(idents) => self.check_compound(idents),
+            Expr::BinaryOp { left, right, .. } => {
+                self.check_expr(left);
+                self.check_expr(right);
+            }
+            Expr::UnaryOp { expr, .. }
+            | Expr::Nested(expr)
+            | Expr::IsNull(expr)
+            | Expr::IsNotNull(expr)
+            | Expr::IsTrue(expr)
+            | Expr::IsNotTrue(expr)
+            | Expr::IsFalse(expr)
+            | Expr::IsNotFalse(expr)
+            | Expr::IsUnknown(expr)
+            | Expr::IsNotUnknown(expr)
+            | Expr::Cast { expr, .. }
+            | Expr::Extract { expr, .. }
+            | Expr::Ceil { expr, .. }
+            | Expr::Floor { expr, .. }
+            | Expr::Collate { expr, .. } => {
+                self.check_expr(expr);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.check_expr(expr);
+                self.check_expr(low);
+                self.check_expr(high);
+            }
+            Expr::InList { expr, list, .. } => {
+                self.check_expr(expr);
+                for item in list {
+                    self.check_expr(item);
+                }
+            }
+            Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+                self.check_expr(expr);
+                self.check_expr(pattern);
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    self.check_expr(op);
+                }
+                for cw in conditions {
+                    self.check_expr(&cw.condition);
+                    self.check_expr(&cw.result);
+                }
+                if let Some(el) = else_result {
+                    self.check_expr(el);
+                }
+            }
+            Expr::Function(func) => {
+                if let FunctionArguments::List(arg_list) = &func.args {
+                    for arg in &arg_list.args {
+                        match arg {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                            | FunctionArg::Named {
+                                arg: FunctionArgExpr::Expr(e),
+                                ..
+                            }
+                            | FunctionArg::ExprNamed {
+                                arg: FunctionArgExpr::Expr(e),
+                                ..
+                            } => self.check_expr(e),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(filter) = &func.filter {
+                    self.check_expr(filter);
+                }
+                if let Some(WindowType::WindowSpec(WindowSpec {
+                    partition_by,
+                    order_by,
+                    ..
+                })) = &func.over
+                {
+                    for e in partition_by {
+                        self.check_expr(e);
+                    }
+                    for ob in order_by {
+                        self.check_expr(&ob.expr);
+                    }
+                }
+            }
+            Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                self.check_expr(expr);
+                if let Some(f) = substring_from {
+                    self.check_expr(f);
+                }
+                if let Some(t) = substring_for {
+                    self.check_expr(t);
+                }
+            }
+            Expr::Trim {
+                expr,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
+                self.check_expr(expr);
+                if let Some(w) = trim_what {
+                    self.check_expr(w);
+                }
+                if let Some(chars) = trim_characters {
+                    for c in chars {
+                        self.check_expr(c);
+                    }
+                }
+            }
+            Expr::Position { expr, r#in } => {
+                self.check_expr(expr);
+                self.check_expr(r#in);
+            }
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                self.check_expr(left);
+                self.check_expr(right);
+            }
+            Expr::Tuple(exprs) | Expr::Array(sqlparser::ast::Array { elem: exprs, .. }) => {
+                for e in exprs {
+                    self.check_expr(e);
+                }
+            }
+            Expr::JsonAccess { value, .. } => {
+                self.check_expr(value);
+            }
+            // Skip nested subqueries / literals / wildcards so outer scope doesn't false-positive.
+            _ => {}
+        }
+    }
+}
+
+fn validate_statement_columns(
+    stmt: &Statement,
+    scope: &QueryScope<'_>,
+    schemas: &[SchemaInfo],
+) -> Vec<(String, String)> {
+    if scope.has_unresolvable_source
+        || scope.bound_tables.is_empty()
+        || scope
+            .bound_tables
+            .iter()
+            .any(|b| b.table.columns.is_empty())
+    {
+        return Vec::new();
+    }
+
+    let mut ctx = ColumnCheckCtx {
+        bound_tables: &scope.bound_tables,
+        schemas,
+        select_aliases: HashSet::new(),
+        allow_aliases: false,
+        issues: Vec::new(),
+    };
+
+    match stmt {
+        Statement::Query(query) => {
+            if query.with.is_some() {
+                return Vec::new();
+            }
+            if let SetExpr::Select(select) = query.body.as_ref() {
+                // Skip if any FROM item is a subquery/derived table
+                if select.from.iter().any(|twj| {
+                    !matches!(twj.relation, TableFactor::Table { .. })
+                        || twj
+                            .joins
+                            .iter()
+                            .any(|j| !matches!(j.relation, TableFactor::Table { .. }))
+                }) {
+                    return Vec::new();
+                }
+
+                for item in &select.projection {
+                    match item {
+                        SelectItem::UnnamedExpr(e) => ctx.check_expr(e),
+                        SelectItem::ExprWithAlias { expr, alias } => {
+                            ctx.check_expr(expr);
+                            ctx.select_aliases.insert(alias.value.to_ascii_lowercase());
+                        }
+                        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {}
+                    }
+                }
+                for twj in &select.from {
+                    for join in &twj.joins {
+                        match &join.join_operator {
+                            sqlparser::ast::JoinOperator::Join(jc)
+                            | sqlparser::ast::JoinOperator::Inner(jc)
+                            | sqlparser::ast::JoinOperator::Left(jc)
+                            | sqlparser::ast::JoinOperator::LeftOuter(jc)
+                            | sqlparser::ast::JoinOperator::Right(jc)
+                            | sqlparser::ast::JoinOperator::RightOuter(jc)
+                            | sqlparser::ast::JoinOperator::FullOuter(jc)
+                            | sqlparser::ast::JoinOperator::Semi(jc)
+                            | sqlparser::ast::JoinOperator::LeftSemi(jc)
+                            | sqlparser::ast::JoinOperator::RightSemi(jc)
+                            | sqlparser::ast::JoinOperator::Anti(jc)
+                            | sqlparser::ast::JoinOperator::LeftAnti(jc)
+                            | sqlparser::ast::JoinOperator::RightAnti(jc) => {
+                                if let sqlparser::ast::JoinConstraint::On(e) = jc {
+                                    ctx.check_expr(e);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(sel) = &select.selection {
+                    ctx.check_expr(sel);
+                }
+                ctx.allow_aliases = true;
+                if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+                    for e in exprs {
+                        ctx.check_expr(e);
+                    }
+                }
+                if let Some(having) = &select.having {
+                    ctx.check_expr(having);
+                }
+                if let Some(order_by) = &query.order_by {
+                    if let sqlparser::ast::OrderByKind::Expressions(exprs) = &order_by.kind {
+                        for ob in exprs {
+                            ctx.check_expr(&ob.expr);
+                        }
+                    }
+                }
+            } else if matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
+                return Vec::new();
+            }
+        }
+        Statement::Update {
+            assignments,
+            selection,
+            ..
+        } => {
+            for assign in assignments {
+                match &assign.target {
+                    AssignmentTarget::ColumnName(obj_name) => {
+                        let idents: Vec<sqlparser::ast::Ident> = obj_name
+                            .0
+                            .iter()
+                            .filter_map(|p| p.as_ident().cloned())
+                            .collect();
+                        ctx.check_compound(&idents);
+                    }
+                    AssignmentTarget::Tuple(objs) => {
+                        for obj_name in objs {
+                            let idents: Vec<sqlparser::ast::Ident> = obj_name
+                                .0
+                                .iter()
+                                .filter_map(|p| p.as_ident().cloned())
+                                .collect();
+                            ctx.check_compound(&idents);
+                        }
+                    }
+                }
+                ctx.check_expr(&assign.value);
+            }
+            if let Some(sel) = selection {
+                ctx.check_expr(sel);
+            }
+        }
+        Statement::Delete(del) => {
+            if let Some(sel) = &del.selection {
+                ctx.check_expr(sel);
+            }
+        }
+        Statement::Insert(ins) => {
+            for col in &ins.columns {
+                ctx.check_ident(&col.value);
+            }
+            if let Some(source) = &ins.source {
+                if let SetExpr::Values(vals) = source.body.as_ref() {
+                    for row in &vals.rows {
+                        for expr in row {
+                            ctx.check_expr(expr);
+                        }
+                    }
+                }
+                let _: &Query = source;
+            }
+        }
+        _ => {}
+    }
+
+    ctx.issues
+}
+
+/// Produce inline SQL diagnostics scoped to `active_schema` (if set) within
+/// the current database's loaded `schemas`. Missing tables and missing columns
+/// are reported as `DiagSeverity::Error`.
+pub fn diagnose_sql_in_schema(
+    sql: &str,
+    engine: EngineKind,
+    schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
+) -> Vec<SqlDiagnostic> {
     let mut diags = Vec::new();
     let dialect = dialect_for(engine);
     let ranges = statement_ranges_for(sql, engine);
-
-    let known_tables: HashMap<String, &TableInfo> = schemas
-        .iter()
-        .flat_map(|s| s.tables.iter())
-        .flat_map(|t| {
-            vec![
-                (t.name.to_ascii_lowercase(), t),
-                (t.qualified_name().to_ascii_lowercase(), t),
-            ]
-        })
-        .collect();
+    let normalized_active = active_schema.map(str::trim).filter(|s| !s.is_empty());
 
     for range in ranges {
         let stmt_slice = &sql[range.clone()];
@@ -2025,10 +2581,10 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
 
         // 1. Syntax check with sqlparser (skipping valid engine-specific procedural blocks
         //    such as PostgreSQL `DO $$ ... $$` that sqlparser-rs does not parse).
-        if let Err(err) = Parser::parse_sql(dialect.as_ref(), trimmed) {
-            match check_dialect_procedural_statement(trimmed, engine) {
+        let parsed_stmts = match Parser::parse_sql(dialect.as_ref(), trimmed) {
+            Ok(stmts) => stmts,
+            Err(err) => match check_dialect_procedural_statement(trimmed, engine) {
                 ProceduralCheck::Valid => {
-                    // Valid engine-specific block (e.g. PostgreSQL DO $$ ... $$); skip false-positive diagnostics.
                     continue;
                 }
                 ProceduralCheck::SyntaxError(custom_msg) => {
@@ -2066,8 +2622,8 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
                     });
                     continue;
                 }
-            }
-        }
+            },
+        };
 
         // 2. Safety warnings
         let analysis = analyze_sql(trimmed, engine);
@@ -2084,21 +2640,69 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
             });
         }
 
-        // 3. Unknown table reference check (only when schemas are loaded)
-        if !known_tables.is_empty() {
-            let scope = extract_scope(trimmed, schemas);
+        // 3. Schema-scoped table and column existence checks (only when schemas are loaded)
+        if !schemas.is_empty() {
+            let scope = extract_scope(trimmed, schemas, normalized_active);
             let cte_set: HashSet<String> =
                 scope.ctes.iter().map(|c| c.to_ascii_lowercase()).collect();
-            for (raw_ref, rel_start, rel_end) in scope.raw_table_refs {
+            for (raw_ref, rel_start, rel_end) in &scope.raw_table_refs {
                 let lower = raw_ref.to_ascii_lowercase();
-                let bare = lower.rsplit('.').next().unwrap_or(&lower);
-                if !known_tables.contains_key(&lower)
-                    && !known_tables.contains_key(bare)
-                    && !cte_set.contains(bare)
-                    && !lower.starts_with("pg_")
-                    && !lower.starts_with("information_schema.")
-                    && !lower.starts_with("sqlite_")
+                if is_system_catalog_ref(&lower) {
+                    continue;
+                }
+                let (schema_hint, table_name) = match raw_ref.split_once('.') {
+                    Some((sh, tbl)) => (Some(sh), tbl),
+                    None => (None, raw_ref.as_str()),
+                };
+                if schema_hint.is_none() && cte_set.contains(&table_name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if find_table_in_schema(schemas, normalized_active, schema_hint, table_name)
+                    .is_some()
                 {
+                    continue;
+                }
+
+                let message = if let Some(sh) = schema_hint {
+                    if !schemas.iter().any(|s| s.name.eq_ignore_ascii_case(sh)) {
+                        format!("Schema '{sh}' does not exist in current database")
+                    } else {
+                        format!("Table or view '{table_name}' does not exist in schema '{sh}'")
+                    }
+                } else if let Some(active) = normalized_active {
+                    if let Some(other) = schemas.iter().find(|s| {
+                        s.tables
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case(table_name))
+                    }) {
+                        format!(
+                            "Table or view '{table_name}' does not exist in schema '{active}' (exists in '{}')",
+                            other.name
+                        )
+                    } else {
+                        format!("Table or view '{table_name}' does not exist in schema '{active}'")
+                    }
+                } else {
+                    format!("Table or view '{raw_ref}' does not exist")
+                };
+
+                let (sl, sc) = byte_to_line_col(sql, stmt_abs_start + rel_start);
+                let (el, ec) = byte_to_line_col(sql, stmt_abs_start + rel_end);
+                diags.push(SqlDiagnostic {
+                    start_line: sl,
+                    start_col: sc,
+                    end_line: el,
+                    end_col: ec.max(sc + 1),
+                    severity: DiagSeverity::Error,
+                    message,
+                });
+            }
+
+            // 4. Column / field existence check
+            let mut used_spans = HashSet::new();
+            for stmt in &parsed_stmts {
+                for (tok_name, message) in validate_statement_columns(stmt, &scope, schemas) {
+                    let (rel_start, rel_end) = find_ident_span(trimmed, &tok_name, &mut used_spans);
                     let (sl, sc) = byte_to_line_col(sql, stmt_abs_start + rel_start);
                     let (el, ec) = byte_to_line_col(sql, stmt_abs_start + rel_end);
                     diags.push(SqlDiagnostic {
@@ -2106,8 +2710,8 @@ pub fn diagnose_sql(sql: &str, engine: EngineKind, schemas: &[SchemaInfo]) -> Ve
                         start_col: sc,
                         end_line: el,
                         end_col: ec.max(sc + 1),
-                        severity: DiagSeverity::Warning,
-                        message: format!("Unknown table or view '{raw_ref}'"),
+                        severity: DiagSeverity::Error,
+                        message,
                     });
                 }
             }
@@ -3016,7 +3620,7 @@ pub fn resolve_definition_at_offset(
 
     let word = &sql[start..end];
     let active_stmt = statement_at_offset(sql, clamped);
-    let scope = extract_scope(active_stmt, schemas);
+    let scope = extract_scope(active_stmt, schemas, None);
 
     // 1. Qualified `alias.column` or `schema.table`
     if start > 0 && bytes[start - 1] == b'.' {
@@ -4578,5 +5182,192 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
         let hover_kw = hover_sql_with_extensions("SELECT 1 QUALIFY_CUSTOM", 14, &[], &extra)
             .expect("hover for plugin keyword");
         assert!(hover_kw.markdown.contains("QUALIFY_CUSTOM"));
+    }
+
+    #[test]
+    fn schema_scoped_autocomplete_hover_and_does_not_exist_errors() {
+        let schemas = vec![
+            SchemaInfo {
+                name: "public".into(),
+                tables: vec![TableInfo {
+                    schema: "public".into(),
+                    name: "users".into(),
+                    kind: TableKind::Table,
+                    columns: vec![
+                        ColumnInfo {
+                            name: "id".into(),
+                            data_type: "bigint".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        },
+                        ColumnInfo {
+                            name: "email".into(),
+                            data_type: "text".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                }]
+                .into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+            SchemaInfo {
+                name: "billing".into(),
+                tables: vec![TableInfo {
+                    schema: "billing".into(),
+                    name: "invoices".into(),
+                    kind: TableKind::Table,
+                    columns: vec![
+                        ColumnInfo {
+                            name: "invoice_id".into(),
+                            data_type: "bigint".into(),
+                            nullable: false,
+                            is_primary_key: true,
+                            default_value: None,
+                            comment: None,
+                        },
+                        ColumnInfo {
+                            name: "amount".into(),
+                            data_type: "numeric".into(),
+                            nullable: false,
+                            is_primary_key: false,
+                            default_value: None,
+                            comment: None,
+                        },
+                    ],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                }]
+                .into(),
+                routines: vec![].into(),
+                sequences: vec![].into(),
+            },
+        ];
+        let extra = ExtraDialectSymbols::default();
+
+        // 1. Unqualified FROM completion in `public` suggests `users`, NOT `invoices`
+        let sql_from = "SELECT * FROM ";
+        let res = complete_sql_in_schema(
+            sql_from,
+            sql_from.len(),
+            &schemas,
+            Some("public"),
+            EngineKind::Postgres,
+            &extra,
+        );
+        let labels: Vec<&str> = res.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"users"));
+        assert!(!labels.contains(&"invoices"), "got unexpected {labels:?}");
+        // Schema names remain available for explicit qualification
+        assert!(labels.contains(&"billing"));
+
+        // 2. Explicit `billing.` completion still works when active schema is `public`
+        let sql_qual = "SELECT * FROM billing.";
+        let qual_res = complete_sql_in_schema(
+            sql_qual,
+            sql_qual.len(),
+            &schemas,
+            Some("public"),
+            EngineKind::Postgres,
+            &extra,
+        );
+        assert!(qual_res.items.iter().any(|i| i.label == "invoices"));
+
+        // 3. Unqualified table from another schema is an Error ("does not exist in schema 'public'")
+        let bad_tbl = diagnose_sql_in_schema(
+            "SELECT * FROM invoices;",
+            EngineKind::Postgres,
+            &schemas,
+            Some("public"),
+        );
+        assert_eq!(bad_tbl.len(), 1);
+        assert_eq!(bad_tbl[0].severity, DiagSeverity::Error);
+        assert!(
+            bad_tbl[0]
+                .message
+                .contains("does not exist in schema 'public'")
+        );
+        assert!(bad_tbl[0].message.contains("billing"));
+
+        // 4. Explicit schema-qualified table in current database passes with no errors
+        let ok_qual = diagnose_sql_in_schema(
+            "SELECT invoice_id, amount FROM billing.invoices;",
+            EngineKind::Postgres,
+            &schemas,
+            Some("public"),
+        );
+        assert!(ok_qual.is_empty(), "unexpected diags: {ok_qual:?}");
+
+        // 5. Missing schema produces error
+        let bad_schema = diagnose_sql_in_schema(
+            "SELECT * FROM ghost_schema.users;",
+            EngineKind::Postgres,
+            &schemas,
+            Some("public"),
+        );
+        assert!(
+            bad_schema
+                .iter()
+                .any(|d| d.severity == DiagSeverity::Error && d.message.contains("ghost_schema"))
+        );
+
+        // 6. Missing column (qualified and unqualified) produces Error
+        let bad_col = diagnose_sql_in_schema(
+            "SELECT u.id, u.nonexistent, missing_col FROM users u;",
+            EngineKind::Postgres,
+            &schemas,
+            Some("public"),
+        );
+        assert_eq!(bad_col.len(), 2, "got {bad_col:?}");
+        assert!(bad_col.iter().all(|d| d.severity == DiagSeverity::Error));
+        assert!(bad_col.iter().any(|d| d.message.contains("nonexistent")));
+        assert!(bad_col.iter().any(|d| d.message.contains("missing_col")));
+
+        // 7. Valid aliases, ORDER BY alias, constants, and CTEs produce zero errors
+        let valid_queries = [
+            "SELECT id, email AS user_email FROM users ORDER BY user_email;",
+            "SELECT id FROM users WHERE email IS NOT NULL AND id > 0 AND TRUE;",
+            "WITH recent AS (SELECT id FROM users) SELECT * FROM recent;",
+            "SELECT * FROM (SELECT id FROM users) sub;",
+        ];
+        for q in valid_queries {
+            let diags = diagnose_sql_in_schema(q, EngineKind::Postgres, &schemas, Some("public"));
+            assert!(diags.is_empty(), "false positive for `{q}`: {diags:?}");
+        }
+
+        // 8. Hover respects active_schema
+        assert!(
+            hover_sql_in_schema(
+                "SELECT * FROM invoices;",
+                16,
+                &schemas,
+                Some("public"),
+                &extra
+            )
+            .is_none()
+        );
+        assert!(
+            hover_sql_in_schema(
+                "SELECT * FROM invoices;",
+                16,
+                &schemas,
+                Some("billing"),
+                &extra
+            )
+            .is_some()
+        );
     }
 }

@@ -341,8 +341,7 @@ impl OpenGripWorkspace {
                     ws.multi_cursor_ranges.clear();
                     ws.multi_cursor_needle.clear();
                 }
-                ws.refresh_tab_diagnostics(tab_id, cx);
-                ws.persist_single_console(tab_id, cx);
+                ws.handle_tab_editor_change(tab_id, cx);
             }
         });
         let table_sub = cx.subscribe_in(
@@ -383,19 +382,106 @@ impl OpenGripWorkspace {
         self._subscriptions.push(order_sub);
     }
 
+    pub(super) fn handle_tab_editor_change(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(idx) = self.tab_idx_by_id(tab_id) else {
+            return;
+        };
+        if self.tabs[idx].kind == TabKind::Scratch {
+            let content = self.tabs[idx].editor_state.read(cx).value().to_string();
+            let auto_detect = self.tabs[idx].scratch_auto_detect;
+            let current_lang = self.tabs[idx].scratch_language;
+            if auto_detect {
+                let detected = detect_scratch_language(&content);
+                if detected != current_lang {
+                    let sql_lsp = self.sql_lsp.clone();
+                    self.tabs[idx].apply_scratch_language(detected, true, sql_lsp, cx);
+                    self.maybe_rename_default_scratch_file(idx, detected, cx);
+                }
+            }
+            if let Some(path) = self.tabs[idx].file_path.clone() {
+                let _ = write_script(&path, &content);
+            }
+            if self.tabs[idx].scratch_language == ScratchLanguage::Sql {
+                self.refresh_tab_diagnostics(tab_id, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.refresh_tab_diagnostics(tab_id, cx);
+        self.persist_single_console(tab_id, cx);
+    }
+
+    fn maybe_rename_default_scratch_file(
+        &mut self,
+        idx: usize,
+        new_lang: ScratchLanguage,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(old_path) = self.tabs[idx].file_path.clone() else {
+            return;
+        };
+        let is_default_name = old_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.starts_with("scratch_"));
+        if !is_default_name || old_path.parent() != Some(self.scratches_dir.as_path()) {
+            return;
+        }
+        if let Ok(new_path) = rename_scratch_extension(&old_path, new_lang.extension()) {
+            if new_path != old_path {
+                if let Some(name) = new_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                {
+                    self.tabs[idx].title = name;
+                }
+                self.tabs[idx].file_path = Some(new_path);
+                self.reload_scratches();
+            }
+        }
+    }
+
     pub(super) fn refresh_tab_diagnostics(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
         let Some(idx) = self.tab_idx_by_id(tab_id) else {
             return;
         };
+        if self.tabs[idx].kind == TabKind::Scratch
+            && self.tabs[idx].scratch_language != ScratchLanguage::Sql
+        {
+            self.tabs[idx].editor_state.update(cx, |ed, _| {
+                let empty_rope = gpui_kit::component::input::Rope::from("");
+                if let Some(set) = ed.diagnostics_mut() {
+                    set.reset(&empty_rope);
+                }
+            });
+            return;
+        }
         let engine = self
             .connection_by_id(self.tabs[idx].connection_id)
             .map(|c| c.config.engine())
             .unwrap_or(EngineKind::Sqlite);
         let schemas = self.schemas.clone();
+        let active_schema = self.active_schema.clone();
         self.tabs[idx].editor_state.update(cx, |ed, cx| {
-            sync_editor_diagnostics(ed, engine, &schemas);
+            sync_editor_diagnostics(ed, engine, &schemas, active_schema.as_deref());
             sync_editor_fold_regions(ed, engine, cx);
         });
+    }
+
+    pub(super) fn refresh_active_connection_tab_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let conn_id = self.active_connection_id;
+        let ids: Vec<Uuid> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                (t.kind == TabKind::Console && t.connection_id == conn_id)
+                    || (t.kind == TabKind::Scratch && t.scratch_language == ScratchLanguage::Sql)
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.refresh_tab_diagnostics(id, cx);
+        }
     }
 
     pub(super) fn format_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -403,8 +489,32 @@ impl OpenGripWorkspace {
             let ed = self.active_tab().editor_state.read(cx);
             (ed.value().to_string(), ed.cursor_position())
         };
-        let formatted = format_sql(&raw);
         let tab_id = self.active_tab().id;
+        if self.active_tab().kind == TabKind::Scratch {
+            let lang = self.active_tab().scratch_language;
+            match format_scratch_content(&raw, lang) {
+                Ok(formatted) => {
+                    self.active_tab().editor_state.update(cx, |ed, cx| {
+                        ed.replace_all(formatted.clone(), window, cx);
+                        ed.unfold_at(prev_pos, cx);
+                        ed.set_cursor_position(prev_pos, window, cx);
+                    });
+                    if let Some(path) = self.active_tab().file_path.clone() {
+                        let _ = write_script(&path, &formatted);
+                    }
+                    if lang == ScratchLanguage::Sql {
+                        self.refresh_tab_diagnostics(tab_id, cx);
+                    }
+                    self.status_notice = Some(format!("Formatted {}", lang.label()));
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Format failed: {err}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let formatted = format_sql(&raw);
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.replace_all(formatted, window, cx);
             ed.unfold_at(prev_pos, cx);
@@ -1136,18 +1246,471 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    pub(super) fn reload_scratches(&mut self) {
+        self.saved_scratches = list_scratches(&self.scratches_dir).unwrap_or_default();
+    }
+
+    pub(super) fn filtered_scratch_picker_choices(&self, cx: &App) -> Vec<ScratchLanguageChoice> {
+        let query = self
+            .scratch_picker_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let mut out = Vec::new();
+        if query.is_empty()
+            || "auto-detect".contains(&query)
+            || "auto detect".contains(&query)
+            || "detect".contains(&query)
+        {
+            out.push(ScratchLanguageChoice::AutoDetect);
+        }
+        for &lang in ScratchLanguage::ALL {
+            if query.is_empty()
+                || lang.label().to_ascii_lowercase().contains(&query)
+                || lang.extension().to_ascii_lowercase().contains(&query)
+            {
+                out.push(ScratchLanguageChoice::Fixed(lang));
+            }
+        }
+        out
+    }
+
+    pub(super) fn open_new_scratch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.show_scratch_picker = true;
+        self.scratch_picker_selected_idx = 0;
+        self.scratch_picker_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_scratch_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_scratch_picker = false;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_scratch_picker_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let choices = self.filtered_scratch_picker_choices(cx);
+        let idx = self
+            .scratch_picker_selected_idx
+            .min(choices.len().saturating_sub(1));
+        if let Some(&choice) = choices.get(idx) {
+            self.create_scratch_tab(choice, window, cx);
+        }
+    }
+
+    pub(super) fn create_scratch_tab(
+        &mut self,
+        choice: ScratchLanguageChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_scratch_picker = false;
+        let (lang, auto_detect) = match choice {
+            ScratchLanguageChoice::AutoDetect => (ScratchLanguage::PlainText, true),
+            ScratchLanguageChoice::Fixed(l) => (l, false),
+        };
+        let _ = std::fs::create_dir_all(&self.scratches_dir);
+        let path = next_scratch_path(&self.scratches_dir, lang.extension());
+        let _ = write_script(&path, "");
+        let title = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("scratch.{}", lang.extension()));
+        let conn_id = self.active_connection_id;
+        let tab = QueryTab::new_scratch(
+            title.clone(),
+            conn_id,
+            lang,
+            auto_detect,
+            "",
+            Some(path),
+            self.sql_lsp.clone(),
+            window,
+            cx,
+        );
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.tabs[new_idx].editor_state.update(cx, |ed, cx| {
+            ed.focus(window, cx);
+        });
+        self.reload_scratches();
+        self.status_notice = Some(if auto_detect {
+            format!("Created {title} (Auto-detect)")
+        } else {
+            format!("Created {title} ({})", lang.label())
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_scratch_file_tab(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.kind == TabKind::Scratch && t.file_path.as_ref() == Some(&path))
+        {
+            self.select_tab(existing_idx, window, cx);
+            return;
+        }
+        match read_script(&path) {
+            Ok(contents) => {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                let (lang, auto_detect) = match ScratchLanguage::from_extension(ext) {
+                    Some(l) if l != ScratchLanguage::PlainText => (l, false),
+                    _ => {
+                        let detected = detect_scratch_language(&contents);
+                        (detected, detected == ScratchLanguage::PlainText)
+                    }
+                };
+                let title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("scratch.{}", lang.extension()));
+                let tab = QueryTab::new_scratch(
+                    title.clone(),
+                    self.active_connection_id,
+                    lang,
+                    auto_detect,
+                    contents,
+                    Some(path),
+                    self.sql_lsp.clone(),
+                    window,
+                    cx,
+                );
+                let tab_id = tab.id;
+                self.tabs.push(tab);
+                let new_idx = self.tabs.len() - 1;
+                self.active_tab_idx = new_idx;
+                self.subscribe_tab_events(new_idx, window, cx);
+                if lang == ScratchLanguage::Sql {
+                    self.refresh_tab_diagnostics(tab_id, cx);
+                }
+                self.status_notice = Some(format!("Opened scratch {title}"));
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed to open scratch: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn set_active_scratch_language(
+        &mut self,
+        choice: ScratchLanguageChoice,
+        cx: &mut Context<Self>,
+    ) {
+        self.scratch_lang_dropdown_pos = None;
+        let idx = self.active_tab_idx;
+        if idx >= self.tabs.len() || self.tabs[idx].kind != TabKind::Scratch {
+            return;
+        }
+        let tab_id = self.tabs[idx].id;
+        let (target_lang, auto_detect) = match choice {
+            ScratchLanguageChoice::AutoDetect => {
+                let text = self.tabs[idx].editor_state.read(cx).value().to_string();
+                (detect_scratch_language(&text), true)
+            }
+            ScratchLanguageChoice::Fixed(l) => (l, false),
+        };
+        let sql_lsp = self.sql_lsp.clone();
+        self.tabs[idx].apply_scratch_language(target_lang, auto_detect, sql_lsp, cx);
+        self.maybe_rename_default_scratch_file(idx, target_lang, cx);
+        if target_lang == ScratchLanguage::Sql {
+            self.refresh_tab_diagnostics(tab_id, cx);
+        }
+        self.status_notice = Some(if auto_detect {
+            format!("Scratch mode: Auto · {}", target_lang.label())
+        } else {
+            format!("Scratch language: {}", target_lang.label())
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_scratch_picker_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = DataGripTokens::for_theme(cx);
+        let choices = self.filtered_scratch_picker_choices(cx);
+        let selected_idx = self
+            .scratch_picker_selected_idx
+            .min(choices.len().saturating_sub(1));
+
+        let mut list = v_flex()
+            .id("scratch-picker-list")
+            .w_full()
+            .max_h(px(360.))
+            .p_1p5()
+            .gap_0p5()
+            .overflow_y_scroll();
+
+        if choices.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No matching scratch file types."),
+            );
+        } else {
+            for (idx, choice) in choices.into_iter().enumerate() {
+                let is_sel = idx == selected_idx;
+                let (title, subtitle, badge) = match choice {
+                    ScratchLanguageChoice::AutoDetect => (
+                        "Auto-detect".to_string(),
+                        "Detect file type automatically as you type or paste".to_string(),
+                        "AUTO".to_string(),
+                    ),
+                    ScratchLanguageChoice::Fixed(lang) => (
+                        lang.label().to_string(),
+                        format!("Syntax highlight & format as .{}", lang.extension()),
+                        format!(".{}", lang.extension()),
+                    ),
+                };
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("scratch-choice-{idx}")))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .when(is_sel, |el| el.bg(tokens.selection_bg))
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.create_scratch_tab(choice, window, cx);
+                        }))
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(badge),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("scratch-picker-backdrop")
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(80.))
+            .bg(hsla(0., 0., 0., 0.32))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, window, cx| {
+                    ws.close_scratch_picker(window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("scratch-picker-card")
+                    .w(px(460.))
+                    .rounded_lg()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .bg(cx.theme().sidebar)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("New Scratch File"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.shortcut(ShortcutId::NewScratchFile)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(Input::new(&self.scratch_picker_input).small()),
+                    )
+                    .child(list),
+            )
+    }
+
+    pub(super) fn render_scratch_lang_dropdown(
+        &self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_tab = self.active_tab();
+        let is_auto = active_tab.scratch_auto_detect;
+        let current_lang = active_tab.scratch_language;
+
+        let mut menu = v_flex()
+            .id("scratch-lang-dropdown")
+            .w(px(190.))
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .id("scratch-lang-opt-auto")
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(is_auto, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.set_active_scratch_language(ScratchLanguageChoice::AutoDetect, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_auto {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(cx.theme().foreground)
+                            .child("Auto-detect"),
+                    )
+                    .when(is_auto, |el| {
+                        el.child(div().text_xs().text_color(cx.theme().primary).child("✓"))
+                    }),
+            )
+            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border));
+
+        for &lang in ScratchLanguage::ALL {
+            let selected = !is_auto && current_lang == lang;
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "scratch-lang-opt-{}",
+                        lang.extension()
+                    )))
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(cx.theme().sidebar_accent))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.set_active_scratch_language(ScratchLanguageChoice::Fixed(lang), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(lang.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(if selected {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(if selected {
+                                "✓".to_string()
+                            } else {
+                                format!(".{}", lang.extension())
+                            }),
+                    ),
+            );
+        }
+
+        div()
+            .id("scratch-lang-dropdown-anchor")
+            .absolute()
+            .left(pos.x)
+            .top(pos.y + px(4.))
+            .child(menu)
+    }
+
     pub(super) fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
         }
+        let is_scratch = self.tabs[idx].kind == TabKind::Scratch;
         let tab_conn = self.tabs[idx].connection_id;
-        let conn_tab_count = self
-            .tabs
-            .iter()
-            .filter(|t| t.connection_id == tab_conn)
-            .count();
-        if conn_tab_count <= 1 {
-            return;
+        if !is_scratch {
+            let conn_tab_count = self
+                .tabs
+                .iter()
+                .filter(|t| t.connection_id == tab_conn && t.kind != TabKind::Scratch)
+                .count();
+            if conn_tab_count <= 1 {
+                return;
+            }
         }
         if let Some(cancel) = self.tabs[idx].active_cancel.take() {
             cancel.cancel();
@@ -1163,15 +1726,20 @@ impl OpenGripWorkspace {
             .tabs
             .iter()
             .position(|t| t.connection_id == self.active_connection_id)
+            .or_else(|| (!self.tabs.is_empty()).then_some(0))
         {
             self.active_tab_idx = next_idx;
-            let next_id = self.tabs[next_idx].id;
-            self.active_tab_by_conn
-                .insert(self.active_connection_id, next_id);
+            if self.tabs[next_idx].kind != TabKind::Scratch {
+                let next_id = self.tabs[next_idx].id;
+                self.active_tab_by_conn
+                    .insert(self.active_connection_id, next_id);
+            }
         } else if self.active_tab_idx >= self.tabs.len() {
             self.active_tab_idx = self.tabs.len().saturating_sub(1);
         }
-        self.persist_consoles_for_connection(tab_conn, cx);
+        if !is_scratch {
+            self.persist_consoles_for_connection(tab_conn, cx);
+        }
         cx.notify();
     }
 
@@ -1986,8 +2554,11 @@ impl OpenGripWorkspace {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.connection_id == active_conn_id)
+            .filter(|(_, t)| t.connection_id == active_conn_id || t.kind == TabKind::Scratch)
             .collect();
+        let is_scratch_active = active_tab.kind == TabKind::Scratch;
+        let is_sql_scratch =
+            is_scratch_active && active_tab.scratch_language == ScratchLanguage::Sql;
         let can_close = conn_tabs.len() > 1;
 
         let supports_tx = active_entry
@@ -2070,6 +2641,16 @@ impl OpenGripWorkspace {
                         .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
                         .child(if tab.kind == TabKind::TableViewer {
                             render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
+                                .into_any_element()
+                        } else if tab.kind == TabKind::Scratch {
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(cx.theme().secondary)
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().warning_foreground)
+                                .child(tab.scratch_language.extension().to_ascii_uppercase())
                                 .into_any_element()
                         } else {
                             render_ui_icon(UiIcon::SqlFile, 12., cx.theme().info).into_any_element()
@@ -2216,8 +2797,113 @@ impl OpenGripWorkspace {
                     .border_color(cx.theme().border)
                     .child(tab_strip),
             )
-            // 2. DataGrip 30px Console Action Strip (Run, Stop, Explain, Tx, DB/Schema, Refactor)
-            .child(
+            // 2. DataGrip 30px Console / Scratch Action Strip
+            .child(if is_scratch_active && !is_sql_scratch {
+                let lang_label = if active_tab.scratch_auto_detect {
+                    format!("Auto · {} ▾", active_tab.scratch_language.label())
+                } else {
+                    format!("{} ▾", active_tab.scratch_language.label())
+                };
+                h_flex()
+                    .w_full()
+                    .h(px(30.))
+                    .px_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id("scratch-lang-picker-btn")
+                                    .h(px(22.))
+                                    .px_2()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if self.scratch_lang_dropdown_pos.is_some() {
+                                        tokens.rail_active_bg
+                                    } else {
+                                        cx.theme().secondary
+                                    })
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                            if ws.scratch_lang_dropdown_pos.is_some() {
+                                                ws.scratch_lang_dropdown_pos = None;
+                                            } else {
+                                                ws.scratch_lang_dropdown_pos = Some(ev.position);
+                                            }
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lang_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        active_tab
+                                            .file_path
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| active_tab.title.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                jb_icon_btn(
+                                    "format-scratch-btn",
+                                    UiIcon::Format,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Format Scratch File",
+                                    Some(self.shortcut(ShortcutId::FormatSql)),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.format_active_sql(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "save-scratch-btn",
+                                    UiIcon::Save,
+                                    13.,
+                                    false,
+                                    None,
+                                    "Save Scratch File",
+                                    Some(self.shortcut(ShortcutId::SaveScript)),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, window, cx| {
+                                        ws.save_active_tab_script(window, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
                 h_flex()
                     .w_full()
                     .h(px(30.))
@@ -2231,6 +2917,44 @@ impl OpenGripWorkspace {
                         h_flex()
                             .gap_0p5()
                             .items_center()
+                            .when(is_sql_scratch, |row| {
+                                let lang_label = if active_tab.scratch_auto_detect {
+                                    "Auto · SQL ▾"
+                                } else {
+                                    "SQL ▾"
+                                };
+                                row.child(
+                                    h_flex()
+                                        .id("scratch-lang-picker-btn-sql")
+                                        .h(px(22.))
+                                        .px_2()
+                                        .mr_1()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                                if ws.scratch_lang_dropdown_pos.is_some() {
+                                                    ws.scratch_lang_dropdown_pos = None;
+                                                } else {
+                                                    ws.scratch_lang_dropdown_pos =
+                                                        Some(ev.position);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(lang_label),
+                                )
+                            })
                             .child(
                                 jb_icon_btn(
                                     "run-smart",
@@ -2627,8 +3351,9 @@ impl OpenGripWorkspace {
                                     },
                                 )),
                             ),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            })
             .when(!active_tab.safety_warnings.is_empty(), |this| {
                 let warning_text = active_tab
                     .safety_warnings

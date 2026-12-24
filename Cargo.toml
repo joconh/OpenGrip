@@ -20,7 +20,18 @@ base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 duckdb = { version = "1", features = ["bundled"] }
-gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
+gpui-kit = { version = "0.12", features = [
+    "tree-sitter-sql",
+    "tree-sitter-html",
+    "tree-sitter-yaml",
+    "tree-sitter-toml",
+    "tree-sitter-markdown",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-python",
+    "tree-sitter-bash",
+    "tree-sitter-rust",
+] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "native-tokio"] }

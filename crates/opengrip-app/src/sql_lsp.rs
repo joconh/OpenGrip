@@ -12,14 +12,15 @@ use lsp_types::{
 };
 use opengrip_core::{EngineKind, SchemaInfo};
 use opengrip_sql::{
-    CompletionKind, DiagSeverity, ExtraDialectSymbols, LiveTemplate, complete_sql_with_extensions,
-    detect_sql_fold_regions, diagnose_sql, hover_sql_with_extensions, statement_ranges_for,
+    CompletionKind, DiagSeverity, ExtraDialectSymbols, LiveTemplate, complete_sql_in_schema,
+    detect_sql_fold_regions, diagnose_sql_in_schema, hover_sql_in_schema, statement_ranges_for,
 };
 use opengrip_storage::OpenGripPlugin;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 pub type SharedSchemas = Arc<RwLock<Vec<SchemaInfo>>>;
+pub type SharedActiveSchema = Arc<RwLock<Option<String>>>;
 pub type SharedEngine = Arc<RwLock<EngineKind>>;
 pub type SharedPlugins = Arc<RwLock<Vec<OpenGripPlugin>>>;
 pub type SharedLiveTemplates = Arc<RwLock<Vec<LiveTemplate>>>;
@@ -27,6 +28,7 @@ pub type SharedLiveTemplates = Arc<RwLock<Vec<LiveTemplate>>>;
 #[derive(Clone)]
 pub struct SqlLspProvider {
     schemas: SharedSchemas,
+    active_schema: SharedActiveSchema,
     engine: SharedEngine,
     plugins: SharedPlugins,
     live_templates: SharedLiveTemplates,
@@ -37,6 +39,7 @@ impl SqlLspProvider {
     pub fn new(schemas: SharedSchemas, engine: SharedEngine) -> Self {
         Self::with_plugins_and_templates(
             schemas,
+            Arc::new(RwLock::new(None)),
             engine,
             Arc::new(RwLock::new(Vec::new())),
             Arc::new(RwLock::new(Vec::new())),
@@ -51,6 +54,7 @@ impl SqlLspProvider {
     ) -> Self {
         Self::with_plugins_and_templates(
             schemas,
+            Arc::new(RwLock::new(None)),
             engine,
             plugins,
             Arc::new(RwLock::new(Vec::new())),
@@ -59,12 +63,14 @@ impl SqlLspProvider {
 
     pub fn with_plugins_and_templates(
         schemas: SharedSchemas,
+        active_schema: SharedActiveSchema,
         engine: SharedEngine,
         plugins: SharedPlugins,
         live_templates: SharedLiveTemplates,
     ) -> Self {
         Self {
             schemas,
+            active_schema,
             engine,
             plugins,
             live_templates,
@@ -177,6 +183,11 @@ impl CompletionProvider for SqlLspProvider {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let active_schema = self
+            .active_schema
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or(None);
         let engine = self
             .engine
             .read()
@@ -191,7 +202,14 @@ impl CompletionProvider for SqlLspProvider {
             extra.live_templates = tpls.clone();
         }
         let sql = text.to_string();
-        let result = complete_sql_with_extensions(&sql, offset, &schemas, engine, &extra);
+        let result = complete_sql_in_schema(
+            &sql,
+            offset,
+            &schemas,
+            active_schema.as_deref(),
+            engine,
+            &extra,
+        );
 
         let start_pos = text.offset_to_position(result.replace_start);
         let end_pos = text.offset_to_position(offset.min(sql.len()));
@@ -226,6 +244,11 @@ impl HoverProvider for SqlLspProvider {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let active_schema = self
+            .active_schema
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or(None);
         let engine = self
             .engine
             .read()
@@ -240,13 +263,14 @@ impl HoverProvider for SqlLspProvider {
             extra.live_templates = tpls.clone();
         }
         let sql = text.to_string();
-        let hover = hover_sql_with_extensions(&sql, offset, &schemas, &extra).map(|h| Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: h.markdown,
-            }),
-            range: None,
-        });
+        let hover = hover_sql_in_schema(&sql, offset, &schemas, active_schema.as_deref(), &extra)
+            .map(|h| Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: h.markdown,
+                }),
+                range: None,
+            });
         Task::ready(Ok(hover))
     }
 }
@@ -454,14 +478,15 @@ impl DocumentRangeSemanticTokensProvider for SqlLspProvider {
     }
 }
 
-/// Update inline diagnostics (syntax errors, safety warnings, unknown tables) on a SQL `EditorState`.
+/// Update inline diagnostics (syntax errors, safety warnings, missing tables/columns) on a SQL `EditorState`.
 pub fn sync_editor_diagnostics(
     editor: &mut EditorState,
     engine: EngineKind,
     schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
 ) {
     let sql = editor.value().to_string();
-    let diags = diagnose_sql(&sql, engine, schemas);
+    let diags = diagnose_sql_in_schema(&sql, engine, schemas, active_schema);
     let rope = Rope::from(sql.as_str());
 
     if let Some(set) = editor.diagnostics_mut() {
@@ -806,7 +831,12 @@ mod tests {
                 .default_value("DELETE FROM users;");
 
             // 1. Sync diagnostics on a warning query (DELETE without WHERE)
-            sync_editor_diagnostics(&mut ed, EngineKind::Postgres, &sample_schemas());
+            sync_editor_diagnostics(
+                &mut ed,
+                EngineKind::Postgres,
+                &sample_schemas(),
+                Some("public"),
+            );
             let warn_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert!(
                 warn_count > 0,
@@ -865,7 +895,7 @@ mod tests {
         // Sync diagnostics with a syntax error and then clean SQL
         ed_entity.update_in(cx, |ed, window, cx| {
             ed.set_value("SELECT * FROM (;;", window, cx);
-            sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas());
+            sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas(), Some("public"));
             let err_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert!(err_count > 0, "syntax error should produce diagnostic");
 
@@ -874,7 +904,7 @@ mod tests {
                 window,
                 cx,
             );
-            sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas());
+            sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas(), Some("public"));
             let clean_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert_eq!(clean_count, 0, "valid SQL should clear diagnostics");
         });
