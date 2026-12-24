@@ -16,8 +16,8 @@ pub use ddl::{
 };
 pub use er::{ErDiagram, ErEdge, ErLayeredLayout, ErLayoutNode, ErNode, ErOrthogonalEdge};
 pub use explain::{
-    ExplainComparison, PlanNode, QueryPlan, build_explain_sql, compare_explain_plans,
-    parse_explain_result,
+    ExplainComparison, PlanNode, QueryPlan, build_explain_analyze_sql, build_explain_sql,
+    compare_explain_plans, parse_explain_result,
 };
 pub use formatter::format_sql;
 pub use intel::{
@@ -28,10 +28,14 @@ pub use intel::{
     find_usages_in_sources, hover_sql, hover_sql_in_schema, hover_sql_with_extensions,
     resolve_definition_at_offset,
 };
-pub use params::{QueryParam, bind_query_params, extract_query_params, unique_param_names};
+pub use params::{
+    QueryParam, bind_query_params, bind_query_params_batch, extract_query_params,
+    unique_param_names,
+};
 pub use readonly::is_read_only_sql;
 pub use refactor::{
-    expand_select_star, extract_subquery_to_cte, qualify_columns, rename_sql_identifier,
+    QuickFixAction, expand_select_star, extract_subquery_to_cte, qualify_columns,
+    quick_fix_actions, rename_sql_identifier,
 };
 pub use tsql::{is_read_only_tsql, is_single_dml_without_output};
 
@@ -301,12 +305,12 @@ pub(crate) fn statement_ranges(sql: &str) -> Vec<Range<usize>> {
             continue;
         }
 
-        if b == b'$' {
-            if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
-                dollar_tag = Some(bytes[i..i + tag_len].to_vec());
-                i += tag_len;
-                continue;
-            }
+        if b == b'$'
+            && let Some(tag_len) = match_dollar_tag(&bytes[i..])
+        {
+            dollar_tag = Some(bytes[i..i + tag_len].to_vec());
+            i += tag_len;
+            continue;
         }
 
         if b == b'\'' {
@@ -441,11 +445,9 @@ pub fn wrap_paginated_select(
     match engine {
         EngineKind::MsSql => paginate_tsql(query, inner, limit, offset),
         EngineKind::Oracle => Some(format!(
-            "SELECT * FROM (\n{inner}\n) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
+            "{inner}\nOFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"
         )),
-        _ => Some(format!(
-            "SELECT * FROM (\n{inner}\n) AS _og_page LIMIT {limit} OFFSET {offset}"
-        )),
+        _ => Some(format!("{inner}\nLIMIT {limit} OFFSET {offset}")),
     }
 }
 
@@ -513,6 +515,15 @@ pub fn statement_range_at_offset(sql: &str, cursor_byte: usize) -> Option<std::o
     range_at_offset(sql, cursor_byte, statement_ranges(sql))
 }
 
+/// [`statement_range_at_offset`] following the rules of `engine`.
+pub fn statement_range_at_offset_for(
+    sql: &str,
+    cursor_byte: usize,
+    engine: EngineKind,
+) -> Option<std::ops::Range<usize>> {
+    range_at_offset(sql, cursor_byte, statement_ranges_for(sql, engine))
+}
+
 fn range_at_offset(
     sql: &str,
     cursor_byte: usize,
@@ -533,16 +544,17 @@ fn range_at_offset(
     }
     let clamped = cursor_byte.min(sql.len());
     for range in &ranges {
-        if clamped >= range.start && clamped <= range.end {
-            if let Some(r) = trim_range(range.clone()) {
-                return Some(r);
-            }
-        }
-    }
-    if let Some(prev) = ranges.iter().rev().find(|r| r.end <= clamped) {
-        if let Some(r) = trim_range(prev.clone()) {
+        if clamped >= range.start
+            && clamped <= range.end
+            && let Some(r) = trim_range(range.clone())
+        {
             return Some(r);
         }
+    }
+    if let Some(prev) = ranges.iter().rev().find(|r| r.end <= clamped)
+        && let Some(r) = trim_range(prev.clone())
+    {
+        return Some(r);
     }
     trim_range(ranges[0].clone())
 }
@@ -931,10 +943,23 @@ $$
                 wrap_paginated_select("WITH c AS (SELECT 1 AS n) SELECT * FROM c;", eng, 100, 1)
                     .unwrap();
             assert!(
-                wrapped.contains("AS _og_page LIMIT 101 OFFSET 100"),
+                wrapped.contains("LIMIT 101 OFFSET 100") && !wrapped.contains("_og_page"),
                 "{eng:?}: {wrapped}"
             );
         }
+
+        // Joins with duplicate column names append LIMIT/OFFSET directly (no subquery wrap error).
+        let dup_cols = wrap_paginated_select(
+            "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id;",
+            EngineKind::Postgres,
+            50,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            dup_cols,
+            "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id\nLIMIT 51 OFFSET 100"
+        );
     }
 
     #[test]
@@ -1018,13 +1043,13 @@ $$
                 for offset in 0..=sql.len() + 2 {
                     let s = statement_at_offset_for(sql, offset, engine);
                     assert!(s.len() <= sql.len());
-                    if engine == EngineKind::Postgres {
-                        if let Some(r) = statement_range_at_offset(sql, offset) {
-                            assert!(r.start < r.end && r.end <= sql.len());
-                            assert!(sql.is_char_boundary(r.start));
-                            assert!(sql.is_char_boundary(r.end));
-                            assert_eq!(statement_at_offset(sql, offset), &sql[r]);
-                        }
+                    if engine == EngineKind::Postgres
+                        && let Some(r) = statement_range_at_offset(sql, offset)
+                    {
+                        assert!(r.start < r.end && r.end <= sql.len());
+                        assert!(sql.is_char_boundary(r.start));
+                        assert!(sql.is_char_boundary(r.end));
+                        assert_eq!(statement_at_offset(sql, offset), &sql[r]);
                     }
                 }
             }

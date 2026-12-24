@@ -1,4 +1,4 @@
-use crate::changeset::{qualified_table, quote_ident, quote_ident_for, sql_literal};
+use crate::changeset::{qualified_table, quote_ident_for, sql_literal};
 use crate::{CellValue, EngineKind, QueryResult};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -731,7 +731,11 @@ impl QueryResult {
             return String::new();
         }
         let qtable = qualified_table(schema, table, engine);
-        let cols: Vec<String> = self.columns.iter().map(|c| quote_ident(&c.name)).collect();
+        let cols: Vec<String> = self
+            .columns
+            .iter()
+            .map(|c| quote_ident_for(&c.name, engine))
+            .collect();
         let col_list = cols.join(", ");
         let mut out = String::new();
         for row in &self.rows {
@@ -762,7 +766,11 @@ impl QueryResult {
     ) -> Option<String> {
         let row = self.rows.get(row_ix)?;
         let qtable = qualified_table(schema, table, engine);
-        let cols: Vec<String> = self.columns.iter().map(|c| quote_ident(&c.name)).collect();
+        let cols: Vec<String> = self
+            .columns
+            .iter()
+            .map(|c| quote_ident_for(&c.name, engine))
+            .collect();
         let vals: Vec<String> = row.iter().map(|v| sql_literal(v, engine)).collect();
         Some(format!(
             "INSERT INTO {qtable} ({}) VALUES ({});",
@@ -878,7 +886,7 @@ pub fn csv_to_insert_statements(
 ) -> Result<Vec<String>, String> {
     let (headers, rows) = parse_csv(csv_text)?;
     let qtable = qualified_table(schema, table, engine);
-    let cols_sql: Vec<String> = headers.iter().map(|h| quote_ident(h)).collect();
+    let cols_sql: Vec<String> = headers.iter().map(|h| quote_ident_for(h, engine)).collect();
     let col_list = cols_sql.join(", ");
 
     let mut stmts = Vec::with_capacity(rows.len());
@@ -898,7 +906,9 @@ pub fn csv_to_insert_statements(
                     CellValue::Null
                 } else if let Ok(i) = raw.parse::<i64>() {
                     CellValue::Int(i)
-                } else if let Ok(f) = raw.parse::<f64>() {
+                } else if let Ok(f) = raw.parse::<f64>()
+                    && f.is_finite()
+                {
                     CellValue::Float(f)
                 } else {
                     CellValue::Text(Arc::from(raw.as_str()))
@@ -1559,6 +1569,20 @@ mod tests {
         assert_eq!(
             stmts[1],
             "INSERT INTO \"public\".\"products\" (\"id\", \"note\", \"price\") VALUES (2, NULL, NULL);"
+        );
+
+        let mysql_stmts =
+            csv_to_insert_statements("app", "products", EngineKind::MySql, csv_crlf).unwrap();
+        assert_eq!(
+            mysql_stmts[0],
+            "INSERT INTO `app`.`products` (`id`, `note`, `price`) VALUES (1, 'line1\nline2', 19.95);"
+        );
+        let mssql_stmts =
+            csv_to_insert_statements("dbo", "products", EngineKind::MsSql, "id,name\n1,NaN")
+                .unwrap();
+        assert_eq!(
+            mssql_stmts[0],
+            "INSERT INTO [dbo].[products] ([id], [name]) VALUES (1, N'NaN');"
         );
 
         // Lone CR line endings & blank LF lines skipped

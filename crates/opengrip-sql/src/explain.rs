@@ -76,7 +76,8 @@ impl QueryPlan {
     }
 }
 
-/// Build the engine-specific `EXPLAIN` query for a given SQL statement.
+/// Build a safe, non-executing engine-specific `EXPLAIN` query for a given SQL statement.
+/// Use [`build_explain_analyze_sql`] when the user explicitly opts in to executing the statement.
 pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
     let trimmed = sql.trim().trim_end_matches(';');
     let upper = trimmed.to_uppercase();
@@ -84,9 +85,9 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
         return format!("{trimmed};");
     }
     match engine {
-        EngineKind::Postgres => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed};"),
+        EngineKind::Postgres => format!("EXPLAIN (FORMAT JSON) {trimmed};"),
         EngineKind::Sqlite | EngineKind::LibSql => format!("EXPLAIN QUERY PLAN {trimmed};"),
-        EngineKind::MySql => format!("EXPLAIN {trimmed};"),
+        EngineKind::MySql => format!("EXPLAIN FORMAT=JSON {trimmed};"),
         EngineKind::DuckDb => format!("EXPLAIN {trimmed};"),
         EngineKind::ClickHouse => format!("EXPLAIN {trimmed}"),
         EngineKind::Oracle => format!("EXPLAIN PLAN FOR {trimmed}"),
@@ -96,12 +97,113 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
     }
 }
 
+/// Build an executing `EXPLAIN ANALYZE` query where supported (explicit user opt-in).
+pub fn build_explain_analyze_sql(sql: &str, engine: EngineKind) -> String {
+    let trimmed = sql.trim().trim_end_matches(';');
+    let upper = trimmed.to_uppercase();
+    if upper.starts_with("EXPLAIN") {
+        return format!("{trimmed};");
+    }
+    match engine {
+        EngineKind::Postgres => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed};"),
+        EngineKind::MySql => format!("EXPLAIN ANALYZE {trimmed};"),
+        EngineKind::DuckDb => format!("EXPLAIN ANALYZE {trimmed};"),
+        _ => build_explain_sql(sql, engine),
+    }
+}
+
 /// Parse the `QueryResult` of an `EXPLAIN` statement into a structured `QueryPlan`.
 pub fn parse_explain_result(sql: &str, engine: EngineKind, result: &QueryResult) -> QueryPlan {
     match engine {
         EngineKind::Postgres => parse_postgres_json_plan(sql, result),
+        EngineKind::MySql => parse_mysql_json_plan(sql, result),
         EngineKind::Sqlite | EngineKind::LibSql => parse_sqlite_query_plan(sql, engine, result),
         _ => parse_generic_explain_plan(sql, engine, result),
+    }
+}
+
+fn parse_mysql_json_plan(sql: &str, result: &QueryResult) -> QueryPlan {
+    let raw_text = result
+        .rows
+        .iter()
+        .filter_map(|r| r.first())
+        .map(|c| c.display_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+        return parse_generic_explain_plan(sql, EngineKind::MySql, result);
+    };
+    let Some(qb) = val.get("query_block") else {
+        return parse_generic_explain_plan(sql, EngineKind::MySql, result);
+    };
+    let mut nodes = Vec::new();
+    collect_mysql_json_nodes(qb, &mut nodes);
+    if nodes.is_empty() {
+        return parse_generic_explain_plan(sql, EngineKind::MySql, result);
+    }
+    let total_cost = qb
+        .get("cost_info")
+        .and_then(|c| c.get("query_cost"))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| v.as_f64())
+        });
+    QueryPlan {
+        engine: EngineKind::MySql,
+        sql: sql.to_string(),
+        total_time_ms: total_cost,
+        roots: nodes,
+        raw_text,
+    }
+}
+
+fn collect_mysql_json_nodes(v: &serde_json::Value, out: &mut Vec<PlanNode>) {
+    if let Some(tbl) = v.get("table") {
+        let name = tbl
+            .get("table_name")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let access = tbl
+            .get("access_type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("scan");
+        let rows = tbl.get("rows_examined_per_scan").and_then(|x| x.as_f64());
+        let is_full = access.eq_ignore_ascii_case("ALL");
+        let key = tbl.get("key").and_then(|x| x.as_str());
+        let detail = key.map(|k| format!("key: {k}"));
+        out.push(PlanNode {
+            node_type: format!("MySQL {access}"),
+            relation: name,
+            actual_time_ms: None,
+            startup_cost: None,
+            total_cost: tbl
+                .get("cost_info")
+                .and_then(|c| c.get("read_cost"))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| v.as_f64())
+                }),
+            plan_rows: rows,
+            actual_rows: None,
+            shared_hit_blocks: None,
+            shared_read_blocks: None,
+            detail,
+            is_bottleneck: is_full,
+            children: Vec::new(),
+        });
+    }
+    if let Some(nested) = v.get("nested_loop").and_then(|x| x.as_array()) {
+        for item in nested {
+            collect_mysql_json_nodes(item, out);
+        }
+    }
+    if let Some(ord) = v.get("ordering_operation") {
+        collect_mysql_json_nodes(ord, out);
+    }
+    if let Some(grp) = v.get("grouping_operation") {
+        collect_mysql_json_nodes(grp, out);
     }
 }
 
@@ -486,13 +588,10 @@ mod tests {
     #[test]
     fn build_explain_sql_covers_all_twelve_engines_and_idempotency() {
         let cases = [
-            (
-                EngineKind::Postgres,
-                "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1;",
-            ),
+            (EngineKind::Postgres, "EXPLAIN (FORMAT JSON) SELECT 1;"),
             (EngineKind::Sqlite, "EXPLAIN QUERY PLAN SELECT 1;"),
             (EngineKind::LibSql, "EXPLAIN QUERY PLAN SELECT 1;"),
-            (EngineKind::MySql, "EXPLAIN SELECT 1;"),
+            (EngineKind::MySql, "EXPLAIN FORMAT=JSON SELECT 1;"),
             (EngineKind::DuckDb, "EXPLAIN SELECT 1;"),
             (EngineKind::ClickHouse, "EXPLAIN SELECT 1"),
             (EngineKind::Oracle, "EXPLAIN PLAN FOR SELECT 1"),
@@ -513,6 +612,61 @@ mod tests {
         assert_eq!(
             build_explain_sql("  explain select * from t; ", EngineKind::Postgres),
             "explain select * from t;"
+        );
+        // Explicit opt-in EXPLAIN ANALYZE
+        assert_eq!(
+            build_explain_analyze_sql("SELECT 1;", EngineKind::Postgres),
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1;"
+        );
+        assert_eq!(
+            build_explain_analyze_sql("SELECT 1;", EngineKind::MySql),
+            "EXPLAIN ANALYZE SELECT 1;"
+        );
+    }
+
+    #[test]
+    fn parses_mysql_json_plan_and_flags_full_table_scan() {
+        let mysql_json = r#"{
+            "query_block": {
+                "cost_info": { "query_cost": "14.25" },
+                "nested_loop": [
+                    {
+                        "table": {
+                            "table_name": "users",
+                            "access_type": "ALL",
+                            "rows_examined_per_scan": 1200,
+                            "cost_info": { "read_cost": "10.50" }
+                        }
+                    },
+                    {
+                        "table": {
+                            "table_name": "orders",
+                            "access_type": "ref",
+                            "key": "idx_orders_user_id",
+                            "rows_examined_per_scan": 3
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let res = QueryResult {
+            columns: vec![],
+            rows: vec![vec![CellValue::Text(Arc::from(mysql_json))]],
+            rows_affected: None,
+            elapsed_ms: 2,
+            truncated: false,
+            messages: Vec::new(),
+        };
+        let plan = parse_explain_result("SELECT * FROM users JOIN orders", EngineKind::MySql, &res);
+        assert_eq!(plan.engine, EngineKind::MySql);
+        assert_eq!(plan.total_time_ms, Some(14.25));
+        assert_eq!(plan.roots.len(), 2);
+        assert!(plan.roots[0].is_bottleneck);
+        assert_eq!(plan.roots[0].relation.as_deref(), Some("users"));
+        assert!(!plan.roots[1].is_bottleneck);
+        assert_eq!(
+            plan.roots[1].detail.as_deref(),
+            Some("key: idx_orders_user_id")
         );
     }
 

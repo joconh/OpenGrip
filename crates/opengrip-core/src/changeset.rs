@@ -165,7 +165,7 @@ pub enum ColumnInputKind {
 fn parse_paren_length(lower: &str) -> Option<usize> {
     let start = lower.find('(')?;
     let rest = &lower[start + 1..];
-    let end = rest.find(|c| c == ')' || c == ',')?;
+    let end = rest.find([')', ','])?;
     rest[..end].trim().parse::<usize>().ok().filter(|&n| n > 0)
 }
 
@@ -362,6 +362,18 @@ pub fn validate_and_parse_cell_input(
             Ok(parse_cell_input(raw, original))
         }
     }
+}
+
+/// Return `(year, month, day, "HH:MM:SS")` for the current local wall-clock date/time.
+pub fn current_local_date_time() -> (i32, u32, u32, String) {
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    (
+        now.year(),
+        now.month(),
+        now.day(),
+        now.format("%H:%M:%S").to_string(),
+    )
 }
 
 /// Return `(month_name, first_weekday_mon0, days_in_month)` for rendering a calendar picker.

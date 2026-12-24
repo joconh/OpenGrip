@@ -71,6 +71,24 @@ pub trait DatabaseDriver: Send + Sync {
         false
     }
 
+    /// Whether `execute_transaction` provides true ACID atomic rollback on this engine.
+    fn supports_atomic_transactions(&self) -> bool {
+        self.supports_transactions()
+    }
+
+    /// Execute multiple statements and return one `QueryResult` per statement (multi-result-set API).
+    async fn execute_batch_results(
+        &self,
+        statements: &[String],
+        max_rows: usize,
+    ) -> Result<Vec<QueryResult>, DbError> {
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in statements {
+            results.push(self.execute_query(stmt, max_rows).await?);
+        }
+        Ok(results)
+    }
+
     /// Start an explicit session transaction (used in Manual transaction mode).
     async fn begin_transaction(&self) -> Result<(), DbError> {
         Err(DbError::QueryFailed(format!(
@@ -302,9 +320,16 @@ mod tests {
         let driver = StubDriver;
 
         assert!(!driver.supports_transactions());
+        assert!(!driver.supports_atomic_transactions());
         assert_eq!(driver.current_database(), None);
         assert!(driver.cancel_handle().is_none());
         assert!(driver.subscribe_server_messages().is_none());
+
+        let batch = block_on(
+            driver.execute_batch_results(&["SELECT 1".to_string(), "SELECT 2".to_string()], 10),
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 2);
 
         let begin_err = block_on(driver.begin_transaction()).unwrap_err();
         assert!(matches!(begin_err, DbError::QueryFailed(ref m) if m.contains("SQLite")));

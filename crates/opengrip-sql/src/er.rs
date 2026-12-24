@@ -99,6 +99,54 @@ impl ErDiagram {
         Self { nodes, edges }
     }
 
+    /// Return a subgraph containing `table_name` and all tables reachable within `hops` FK edges
+    /// (treating FK relationships as undirected so both parents and children are included).
+    pub fn focus_neighbors(&self, table_name: &str, hops: usize) -> Self {
+        use std::collections::{HashSet, VecDeque};
+        let Some(seed) = self.nodes.iter().find(|n| {
+            n.table.qualified_name().eq_ignore_ascii_case(table_name)
+                || n.table.name.eq_ignore_ascii_case(table_name)
+        }) else {
+            return Self {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+        };
+        let seed_key = seed.table.qualified_name().to_ascii_lowercase();
+        let mut visited = HashSet::from([seed_key.clone()]);
+        let mut queue = VecDeque::from([(seed_key, 0usize)]);
+        while let Some((cur, dist)) = queue.pop_front() {
+            if dist >= hops {
+                continue;
+            }
+            for e in &self.edges {
+                let from_k = e.from_table.to_ascii_lowercase();
+                let to_k = e.to_table.to_ascii_lowercase();
+                if from_k == cur && visited.insert(to_k.clone()) {
+                    queue.push_back((to_k, dist + 1));
+                } else if to_k == cur && visited.insert(from_k.clone()) {
+                    queue.push_back((from_k, dist + 1));
+                }
+            }
+        }
+        let nodes: Vec<ErNode> = self
+            .nodes
+            .iter()
+            .filter(|n| visited.contains(&n.table.qualified_name().to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        let edges: Vec<ErEdge> = self
+            .edges
+            .iter()
+            .filter(|e| {
+                visited.contains(&e.from_table.to_ascii_lowercase())
+                    && visited.contains(&e.to_table.to_ascii_lowercase())
+            })
+            .cloned()
+            .collect();
+        Self { nodes, edges }
+    }
+
     /// Export the ER diagram as a Mermaid `erDiagram` block.
     pub fn to_mermaid(&self) -> String {
         let mut out = String::from("erDiagram\n");
@@ -352,10 +400,10 @@ impl ErDiagram {
             in_degree.insert(nid.as_str(), 0);
         }
         for edge in &self.edges {
-            if edge.from_table != edge.to_table {
-                if let Some(deg) = in_degree.get_mut(edge.from_table.as_str()) {
-                    *deg += 1;
-                }
+            if edge.from_table != edge.to_table
+                && let Some(deg) = in_degree.get_mut(edge.from_table.as_str())
+            {
+                *deg += 1;
             }
         }
 
@@ -883,5 +931,48 @@ mod tests {
         assert_eq!(layout.nodes.len(), 1500);
         assert_eq!(layout.edges.len(), 1499);
         assert!(layout.canvas_width > 600.0 && layout.canvas_height > 400.0);
+    }
+
+    #[test]
+    fn focus_neighbors_filters_by_hop_distance() {
+        let schemas = vec![SchemaInfo {
+            name: "public".into(),
+            tables: vec![
+                mk_table("public", "users", 2, vec![]),
+                mk_table(
+                    "public",
+                    "orders",
+                    3,
+                    vec![ForeignKeyInfo {
+                        column: "user_id".into(),
+                        target_schema: "public".into(),
+                        target_table: "users".into(),
+                        target_column: "id".into(),
+                    }],
+                ),
+                mk_table(
+                    "public",
+                    "order_items",
+                    3,
+                    vec![ForeignKeyInfo {
+                        column: "order_id".into(),
+                        target_schema: "public".into(),
+                        target_table: "orders".into(),
+                        target_column: "id".into(),
+                    }],
+                ),
+                mk_table("public", "unrelated", 1, vec![]),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let diagram = ErDiagram::from_schemas(&schemas);
+        let one_hop = diagram.focus_neighbors("users", 1);
+        assert_eq!(one_hop.nodes.len(), 2); // users + orders
+        assert_eq!(one_hop.edges.len(), 1);
+        let two_hop = diagram.focus_neighbors("users", 2);
+        assert_eq!(two_hop.nodes.len(), 3); // users + orders + order_items
+        assert_eq!(two_hop.edges.len(), 2);
     }
 }

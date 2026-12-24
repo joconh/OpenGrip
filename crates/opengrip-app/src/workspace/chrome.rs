@@ -673,20 +673,7 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn has_transient_menu(&self) -> bool {
-        self.editor_context_menu.is_some()
-            || self.tab_context_menu.is_some()
-            || self.result_tab_context_menu.is_some()
-            || self.history_context_menu.is_some()
-            || self.conn_context_menu.is_some()
-            || self.folder_context_menu.is_some()
-            || self.sidebar_empty_context_menu.is_some()
-            || self.new_explorer_menu_pos.is_some()
-            || self.table_context_menu.is_some()
-            || self.copy_format_menu_pos.is_some()
-            || self.database_dropdown_pos.is_some()
-            || self.connection_dropdown_pos.is_some()
-            || self.schema_dropdown_pos.is_some()
-            || self.scratch_lang_dropdown_pos.is_some()
+        self.active_popover.is_some()
     }
 
     pub(super) fn close_all_modals(&mut self) {
@@ -722,9 +709,7 @@ impl OpenGripWorkspace {
         self.manage_target_conn_id = None;
         self.new_folder_parent = None;
         self.new_folder_error = None;
-        self.folder_context_menu = None;
-        self.sidebar_empty_context_menu = None;
-        self.new_explorer_menu_pos = None;
+        self.active_popover = None;
         self.designer_alter_target = None;
         self.designer_alter_ops.clear();
         self.confirm_delete_connections.clear();
@@ -736,19 +721,8 @@ impl OpenGripWorkspace {
         self.connect_engine_dropdown_open = false;
         self.ollama_dropdown_open_settings = false;
         self.ollama_dropdown_open_sidebar = false;
-        self.conn_context_menu = None;
-        self.table_context_menu = None;
-        self.editor_context_menu = None;
-        self.tab_context_menu = None;
-        self.history_context_menu = None;
-        self.database_dropdown_pos = None;
-        self.connection_dropdown_pos = None;
-        self.schema_dropdown_pos = None;
-        self.scratch_lang_dropdown_pos = None;
-        self.copy_format_menu_pos = None;
         self.renaming_tab_id = None;
         self.renaming_result_id = None;
-        self.result_tab_context_menu = None;
         self.date_picker_open = false;
         self.inline_edit_active = false;
     }
@@ -864,12 +838,32 @@ impl OpenGripWorkspace {
         let query = self.palette_input.read(cx).value().to_string();
         let configs: Vec<ConnectionConfig> =
             self.connections.iter().map(|c| c.config.clone()).collect();
-        self.palette_items = build_palette_items_for_tab(
+        let open_tabs: Vec<(Uuid, String, String)> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let cname = self
+                    .connection_by_id(t.connection_id)
+                    .map(|c| c.config.name.clone())
+                    .unwrap_or_else(|| "Open tab".to_string());
+                (t.id, t.title.clone(), format!("Open tab · {cname}"))
+            })
+            .collect();
+        let custom_themes: Vec<(String, String)> = self
+            .custom_themes
+            .iter()
+            .map(|t| (t.id.clone(), t.name.clone()))
+            .collect();
+        self.palette_items = build_palette_items_for_tab_ext(
             &query,
             self.palette_tab,
             &configs,
             &self.schemas,
             &self.saved_scripts,
+            &self.saved_scratches,
+            &open_tabs,
+            &custom_themes,
+            &self.recent_palette_titles,
             self.keymap_preset_enum(),
             Platform::current(),
             &self.custom_keybindings,
@@ -939,6 +933,9 @@ impl OpenGripWorkspace {
         let Some(item) = self.palette_items.get(self.palette_selected).cloned() else {
             return;
         };
+        self.recent_palette_titles.retain(|t| t != &item.title);
+        self.recent_palette_titles.insert(0, item.title);
+        self.recent_palette_titles.truncate(12);
         self.close_palette(window, cx);
         self.execute_palette_action(item.action, window, cx);
     }
@@ -955,6 +952,49 @@ impl OpenGripWorkspace {
             PaletteAction::OpenScript(path) => self.open_script_tab(path, window, cx),
             PaletteAction::NewScratchFile => self.open_new_scratch_picker(window, cx),
             PaletteAction::NewTab => self.new_console_tab(window, cx),
+            PaletteAction::NextTab => self.cycle_active_tab(1, window, cx),
+            PaletteAction::PrevTab => self.cycle_active_tab(-1, window, cx),
+            PaletteAction::ReopenClosedTab => self.reopen_last_closed_tab(window, cx),
+            PaletteAction::TogglePinTab => {
+                let tid = self.active_tab().id;
+                self.toggle_pin_editor_tab(tid, cx);
+            }
+            PaletteAction::ToggleResultsPane => {
+                self.show_results_pane = !self.show_results_pane;
+                let _ = self.store.set_setting(
+                    SHOW_RESULTS_PANE_KEY,
+                    if self.show_results_pane {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+                cx.notify();
+            }
+            PaletteAction::OpenRoutineDdl { schema, name, kind } => {
+                self.open_object_ddl_modal(schema, name, kind, window, cx);
+            }
+            PaletteAction::OpenSequenceDdl { schema, name } => {
+                self.open_object_ddl_modal(schema, name, "SEQUENCE".to_string(), window, cx);
+            }
+            PaletteAction::OpenScratch(path) => {
+                self.open_scratch_file_tab(path, window, cx);
+            }
+            PaletteAction::SwitchTab(tid) => {
+                if let Some(idx) = self.tab_idx_by_id(tid) {
+                    self.select_tab(idx, window, cx);
+                }
+            }
+            PaletteAction::ApplyCustomTheme(theme_id) => {
+                if let Some(def) = self
+                    .custom_themes
+                    .iter()
+                    .find(|t| t.id == theme_id)
+                    .cloned()
+                {
+                    self.apply_custom_theme(def, window, cx);
+                }
+            }
             PaletteAction::RunScript => self.run_active_tab_full_script(cx),
             PaletteAction::ExplainQuery => self.explain_active_query(cx),
             PaletteAction::FormatSql => self.format_active_sql(window, cx),
@@ -988,9 +1028,6 @@ impl OpenGripWorkspace {
             PaletteAction::ToggleChartView => {
                 self.show_chart_view = !self.show_chart_view;
                 cx.notify();
-            }
-            PaletteAction::ToggleVimMode => {
-                self.toggle_vim_mode(cx);
             }
             PaletteAction::OpenSessionMonitor => {
                 self.open_sessions_modal(cx);
@@ -1080,6 +1117,7 @@ impl OpenGripWorkspace {
         preset.apply(Some(window), cx);
         Theme::global_mut(cx).mono_font_size = px(self.editor_font_size);
         let _ = self.store.set_setting(THEME_SETTING_KEY, preset.id());
+        let _ = self.store.set_setting(ACTIVE_CUSTOM_THEME_KEY, "");
         self.status_notice = Some(format!("Theme switched to {}", preset.label()));
         cx.notify();
     }
@@ -1147,17 +1185,23 @@ impl OpenGripWorkspace {
                             .items_center()
                             .rounded_md()
                             .cursor_pointer()
-                            .when(self.connection_dropdown_pos.is_some(), |el| {
-                                el.bg(cx.theme().sidebar_accent)
-                            })
+                            .when(
+                                matches!(
+                                    self.active_popover,
+                                    Some(ActivePopover::ConnectionDropdown(_))
+                                ),
+                                |el| el.bg(cx.theme().sidebar_accent),
+                            )
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(|ws, ev: &ClickEvent, _, cx| {
-                                if ws.connection_dropdown_pos.is_some() {
-                                    ws.connection_dropdown_pos = None;
+                                if matches!(
+                                    ws.active_popover,
+                                    Some(ActivePopover::ConnectionDropdown(_))
+                                ) {
+                                    ws.active_popover = None;
                                 } else {
-                                    ws.database_dropdown_pos = None;
-                                    ws.schema_dropdown_pos = None;
-                                    ws.connection_dropdown_pos = Some(ev.position());
+                                    ws.active_popover =
+                                        Some(ActivePopover::ConnectionDropdown(ev.position()));
                                 }
                                 cx.notify();
                             }))
@@ -1271,7 +1315,7 @@ impl OpenGripWorkspace {
                             false,
                             None,
                             "ER Diagram",
-                            None,
+                            Some(self.shortcut(ShortcutId::OpenErDiagram)),
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| {
@@ -1288,7 +1332,7 @@ impl OpenGripWorkspace {
                             false,
                             None,
                             "Schema Diff",
-                            None,
+                            Some(self.shortcut(ShortcutId::OpenSchemaDiff)),
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| ws.open_schema_diff_modal(cx))),
@@ -1301,7 +1345,7 @@ impl OpenGripWorkspace {
                             false,
                             None,
                             "Data Compare",
-                            None,
+                            Some(self.shortcut(ShortcutId::OpenDataCompare)),
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| ws.open_data_compare_modal(cx))),
@@ -1322,7 +1366,7 @@ impl OpenGripWorkspace {
                             } else {
                                 "Dock Results Right"
                             },
-                            None,
+                            Some(self.shortcut(ShortcutId::ToggleResultsLayout)),
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| ws.toggle_results_layout(cx))),
@@ -2235,23 +2279,6 @@ impl OpenGripWorkspace {
                                                     .label("DataGrip")
                                                     .on_click(cx.listener(|ws, _, _, cx| {
                                                         ws.set_keymap_preset("datagrip", cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("settings-vim-toggle")
-                                                    .xsmall()
-                                                    .with_variant(if self.vim_mode {
-                                                        ButtonVariant::Primary
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    })
-                                                    .label(if self.vim_mode {
-                                                        "Vim: ON"
-                                                    } else {
-                                                        "Vim: OFF"
-                                                    })
-                                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                                        ws.toggle_vim_mode(cx);
                                                     })),
                                             ),
                                     ),
@@ -3607,7 +3634,7 @@ impl OpenGripWorkspace {
         let agg_stats = {
             let tbl = tab.table_state.read(cx);
             let del = tbl.delegate();
-            CellSelectionStats::compute(del.current_result(), del.selection())
+            CellSelectionStats::compute(&del.display_result(), del.selection())
                 .map(|s| s.format_bar())
         };
         let mut crumb = conn_name;
@@ -3676,32 +3703,6 @@ impl OpenGripWorkspace {
                                 .child(stats),
                         )
                         .child(div().w(px(1.)).h(px(10.)).bg(cx.theme().border))
-                    })
-                    .when(self.vim_mode, |row| {
-                        row.child(
-                            div()
-                                .id("status-vim-pill")
-                                .px_1p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(if self.vim_insert {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().warning
-                                })
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(cx.theme().primary_foreground)
-                                .on_click(cx.listener(|ws, _, _, cx| {
-                                    ws.vim_insert = !ws.vim_insert;
-                                    cx.notify();
-                                }))
-                                .child(if self.vim_insert {
-                                    "VIM INSERT"
-                                } else {
-                                    "VIM NORMAL"
-                                }),
-                        )
                     })
                     .child(
                         div()
@@ -3877,7 +3878,7 @@ impl OpenGripWorkspace {
             description,
         });
         self.custom_live_templates
-            .sort_by(|a, b| a.trigger.to_lowercase().cmp(&b.trigger.to_lowercase()));
+            .sort_by_key(|a| a.trigger.to_lowercase());
         self.live_tpl_error = None;
         self.sync_live_templates_to_store_and_lsp();
 
@@ -3909,7 +3910,8 @@ impl OpenGripWorkspace {
         let warnings_text = self.prod_confirm_warnings.join(" · ");
 
         let tokens = DataGripTokens::for_theme(cx);
-        let card = v_flex()
+
+        v_flex()
             .id("prod-confirm-card")
             .size_full()
             .justify_between()
@@ -3990,9 +3992,7 @@ impl OpenGripWorkspace {
                                 })),
                         )
                     }),
-            );
-
-        card
+            )
     }
 
     // =========================================================================
@@ -4008,6 +4008,7 @@ impl OpenGripWorkspace {
         def.apply(Some(window), cx);
         Theme::global_mut(cx).mono_font_size = px(self.editor_font_size);
         self.active_custom_theme_id = Some(def.id.clone());
+        let _ = self.store.set_setting(ACTIVE_CUSTOM_THEME_KEY, &def.id);
         self.status_notice = Some(format!("Applied custom theme '{}'", def.name));
         cx.notify();
     }

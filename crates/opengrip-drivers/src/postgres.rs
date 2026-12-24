@@ -508,10 +508,10 @@ fn expand_tilde_path(path: &Path) -> PathBuf {
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             return PathBuf::from(home);
         }
-    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(home).join(rest);
-        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
     }
     path.to_path_buf()
 }
@@ -1101,12 +1101,12 @@ impl DatabaseDriver for PostgresDriver {
         let client = self.active_client();
         let upper = kind.to_ascii_uppercase();
         let ddl: Option<String> = match upper.as_str() {
-            "VIEW" | "MATERIALIZED VIEW" => client
+            "VIEW" => client
                 .query_opt(
                     "SELECT pg_get_viewdef(c.oid, true)
                      FROM pg_class c
                      JOIN pg_namespace n ON n.oid = c.relnamespace
-                     WHERE n.nspname = $1 AND c.relname = $2",
+                     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'v'",
                     &[&schema, &name],
                 )
                 .await
@@ -1114,8 +1114,29 @@ impl DatabaseDriver for PostgresDriver {
                 .flatten()
                 .map(|r| {
                     let body: String = r.get(0);
+                    let trimmed = body.trim_end().trim_end_matches(';');
                     format!(
-                        "CREATE OR REPLACE VIEW {}.{} AS\n{body}",
+                        "CREATE OR REPLACE VIEW {}.{} AS\n{trimmed};",
+                        quote_ident(schema),
+                        quote_ident(name)
+                    )
+                }),
+            "MATERIALIZED VIEW" => client
+                .query_opt(
+                    "SELECT pg_get_viewdef(c.oid, true)
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'",
+                    &[&schema, &name],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| {
+                    let body: String = r.get(0);
+                    let trimmed = body.trim_end().trim_end_matches(';');
+                    format!(
+                        "CREATE MATERIALIZED VIEW {}.{} AS\n{trimmed};",
                         quote_ident(schema),
                         quote_ident(name)
                     )
@@ -1530,10 +1551,10 @@ impl OrWarn for Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
 }
 
 fn map_pg_err(err: tokio_postgres::Error) -> DbError {
-    if let Some(code) = err.code() {
-        if code.code() == "57014" {
-            return DbError::Cancelled;
-        }
+    if let Some(code) = err.code()
+        && code.code() == "57014"
+    {
+        return DbError::Cancelled;
     }
     DbError::QueryFailed(format_pg_error(&err))
 }
@@ -1690,13 +1711,7 @@ mod tests {
             .find(|s| s.name == "og_schema_test")
             .expect("schema missing");
 
-        let kind_of = |n: &str| {
-            schema
-                .tables
-                .iter()
-                .find(|t| t.name == n)
-                .map(|t| t.kind.clone())
-        };
+        let kind_of = |n: &str| schema.tables.iter().find(|t| t.name == n).map(|t| t.kind);
         assert!(matches!(kind_of("t"), Some(TableKind::Table)));
         assert!(matches!(kind_of("v"), Some(TableKind::View)));
         assert!(matches!(kind_of("m"), Some(TableKind::MaterializedView)));

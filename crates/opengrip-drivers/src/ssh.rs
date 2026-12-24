@@ -5,17 +5,80 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-struct TunnelHandler;
+struct TunnelHandler {
+    host: String,
+    port: u16,
+    known_hosts_path: Option<std::path::PathBuf>,
+    key_error: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl Handler for TunnelHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKey,
+        server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        // TODO(v0.3): verify host keys against ~/.ssh/known_hosts with interactive TOFU prompt.
-        Ok(true)
+        let check = match &self.known_hosts_path {
+            Some(path) => russh::keys::known_hosts::check_known_hosts_path(
+                &self.host,
+                self.port,
+                server_public_key,
+                path,
+            ),
+            None => russh::keys::known_hosts::check_known_hosts(
+                &self.host,
+                self.port,
+                server_public_key,
+            ),
+        };
+        match check {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                // Trust-on-first-use (TOFU): persist new host key to known_hosts.
+                let learn = match &self.known_hosts_path {
+                    Some(path) => russh::keys::known_hosts::learn_known_hosts_path(
+                        &self.host,
+                        self.port,
+                        server_public_key,
+                        path,
+                    ),
+                    None => russh::keys::known_hosts::learn_known_hosts(
+                        &self.host,
+                        self.port,
+                        server_public_key,
+                    ),
+                };
+                if let Err(err) = learn {
+                    tracing::warn!(
+                        "Failed to record SSH host key for {}:{}: {err}",
+                        self.host,
+                        self.port
+                    );
+                }
+                Ok(true)
+            }
+            Err(russh::keys::Error::KeyChanged { line }) => {
+                let msg = format!(
+                    "SSH host key changed for {}:{} (known_hosts line {line}). Connection refused to protect against MITM.",
+                    self.host, self.port
+                );
+                if let Ok(mut slot) = self.key_error.lock() {
+                    *slot = Some(msg);
+                }
+                Ok(false)
+            }
+            Err(err) => {
+                let msg = format!(
+                    "SSH host key verification failed for {}:{}: {err}",
+                    self.host, self.port
+                );
+                if let Ok(mut slot) = self.key_error.lock() {
+                    *slot = Some(msg);
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -32,13 +95,37 @@ impl SshTunnel {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<Self, DbError> {
-        let mut cfg = Config::default();
-        cfg.keepalive_interval = Some(std::time::Duration::from_secs(30));
+        Self::start_with_known_hosts(ssh, remote_host, remote_port, None).await
+    }
 
-        let mut session =
-            client::connect(Arc::new(cfg), (ssh.host.as_str(), ssh.port), TunnelHandler)
-                .await
-                .map_err(|e| DbError::ConnectionFailed(format!("SSH connect failed: {e}")))?;
+    pub async fn start_with_known_hosts(
+        ssh: &SshTunnelConfig,
+        remote_host: &str,
+        remote_port: u16,
+        known_hosts_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, DbError> {
+        let cfg = Config {
+            keepalive_interval: Some(std::time::Duration::from_secs(30)),
+            ..Config::default()
+        };
+
+        let key_error = Arc::new(std::sync::Mutex::new(None));
+        let handler = TunnelHandler {
+            host: ssh.host.clone(),
+            port: ssh.port,
+            known_hosts_path,
+            key_error: Arc::clone(&key_error),
+        };
+
+        let mut session = client::connect(Arc::new(cfg), (ssh.host.as_str(), ssh.port), handler)
+            .await
+            .map_err(|e| {
+                if let Some(msg) = key_error.lock().ok().and_then(|g| g.clone()) {
+                    DbError::ConnectionFailed(msg)
+                } else {
+                    DbError::ConnectionFailed(format!("SSH connect failed: {e}"))
+                }
+            })?;
 
         authenticate_session(&mut session, ssh).await?;
 
@@ -201,10 +288,9 @@ async fn authenticate_via_agent(
         if let Ok(res) = session
             .authenticate_publickey_with(user, key, hash_alg, &mut agent)
             .await
+            && res.success()
         {
-            if res.success() {
-                return Ok(());
-            }
+            return Ok(());
         }
     }
 
@@ -225,10 +311,10 @@ async fn authenticate_via_agent(
 
 fn expand_tilde(path: &std::path::Path) -> std::path::PathBuf {
     let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return std::path::PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return std::path::PathBuf::from(home).join(rest);
     }
     path.to_path_buf()
 }
@@ -402,19 +488,32 @@ mod tests {
         let (echo_port, echo_task) = spawn_echo_server().await;
         let (ssh_port, ssh_task) = spawn_ssh_server(pub_key).await;
 
+        let known_hosts = tmp.path().join("known_hosts");
+
         // 1. Password auth rejected
         let bad_pw = SshTunnelConfig::password("127.0.0.1", ssh_port, "ops", "wrong");
-        let err = SshTunnel::start(&bad_pw, "127.0.0.1", echo_port)
-            .await
-            .err()
-            .unwrap();
+        let err = SshTunnel::start_with_known_hosts(
+            &bad_pw,
+            "127.0.0.1",
+            echo_port,
+            Some(known_hosts.clone()),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(err.to_string().contains("rejected username/password"));
 
         // 2. Password auth accepted + bidirectional TCP echo + shutdown on Drop
         let good_pw = SshTunnelConfig::password("127.0.0.1", ssh_port, "ops", "secret");
-        let tunnel = SshTunnel::start(&good_pw, "127.0.0.1", echo_port)
-            .await
-            .unwrap();
+        let tunnel = SshTunnel::start_with_known_hosts(
+            &good_pw,
+            "127.0.0.1",
+            echo_port,
+            Some(known_hosts.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(known_hosts.exists());
         let local_port = tunnel.local_port();
         {
             let mut client = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
@@ -429,9 +528,14 @@ mod tests {
 
         // 3. KeyFile auth accepted + bidirectional echo
         let key_cfg = SshTunnelConfig::key_file("127.0.0.1", ssh_port, "ops", &key_path, "");
-        let key_tunnel = SshTunnel::start(&key_cfg, "127.0.0.1", echo_port)
-            .await
-            .unwrap();
+        let key_tunnel = SshTunnel::start_with_known_hosts(
+            &key_cfg,
+            "127.0.0.1",
+            echo_port,
+            Some(known_hosts.clone()),
+        )
+        .await
+        .unwrap();
         {
             let mut client = TcpStream::connect(("127.0.0.1", key_tunnel.local_port()))
                 .await
@@ -451,11 +555,36 @@ mod tests {
             tmp.path().join("does_not_exist"),
             "",
         );
-        let err = SshTunnel::start(&missing_key, "127.0.0.1", echo_port)
-            .await
-            .err()
-            .unwrap();
+        let err = SshTunnel::start_with_known_hosts(
+            &missing_key,
+            "127.0.0.1",
+            echo_port,
+            Some(known_hosts.clone()),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(err.to_string().contains("Failed to load SSH key"));
+
+        // 5. Changed host key is rejected (MITM protection)
+        let mismatch_kh = tmp.path().join("known_hosts_mismatch");
+        let wrong_host_key = test_ed25519_key([0x99; 32]).public_key().clone();
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "127.0.0.1",
+            ssh_port,
+            &wrong_host_key,
+            &mismatch_kh,
+        )
+        .unwrap();
+        let err =
+            SshTunnel::start_with_known_hosts(&good_pw, "127.0.0.1", echo_port, Some(mismatch_kh))
+                .await
+                .err()
+                .unwrap();
+        assert!(
+            err.to_string().contains("host key changed"),
+            "unexpected error: {err}"
+        );
 
         echo_task.abort();
         ssh_task.abort();

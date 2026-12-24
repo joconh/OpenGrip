@@ -58,6 +58,7 @@ pub struct RunningQueryInfo {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum OutputContent {
     Query {
         result: QueryResult,
@@ -198,10 +199,13 @@ pub struct QueryTab {
     pub id: Uuid,
     pub title: String,
     pub kind: TabKind,
+    pub pinned: bool,
+    pub is_dirty: bool,
     pub scratch_language: ScratchLanguage,
     pub scratch_auto_detect: bool,
     pub file_path: Option<PathBuf>,
     pub connection_id: Uuid,
+    pub bound_schema: Option<String>,
     pub table_info: Option<TableInfo>,
     pub changeset: Option<ChangeSet>,
     pub selected_cell: Option<(usize, usize)>,
@@ -221,13 +225,37 @@ pub struct QueryTab {
     pub live_messages: Vec<String>,
     pub last_error: Option<String>,
     pub safety_warnings: Vec<SafetyWarning>,
+    cached_split_statements: std::cell::RefCell<(u64, EngineKind, Vec<String>)>,
 }
 
 impl QueryTab {
+    pub fn split_statements_cached(&self, sql: &str, engine: EngineKind) -> Vec<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sql.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Ok(cache) = self.cached_split_statements.try_borrow()
+            && cache.0 == hash
+            && cache.1 == engine
+        {
+            return cache.2.clone();
+        }
+        let stmts: Vec<String> = opengrip_sql::split_statements_for(sql, engine)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if let Ok(mut cache) = self.cached_split_statements.try_borrow_mut() {
+            *cache = (hash, engine, stmts.clone());
+        }
+        stmts
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         title: impl Into<String>,
         kind: TabKind,
         connection_id: Uuid,
+        engine: EngineKind,
         initial_sql: impl Into<String>,
         file_path: Option<PathBuf>,
         table_info: Option<TableInfo>,
@@ -244,7 +272,7 @@ impl QueryTab {
             ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
             ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
             ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
-            sync_editor_fold_regions(&mut ed, EngineKind::Postgres, cx);
+            sync_editor_fold_regions(&mut ed, engine, cx);
             ed
         });
         let table_state = cx.new(|cx| {
@@ -268,10 +296,13 @@ impl QueryTab {
             id: Uuid::new_v4(),
             title: title.into(),
             kind,
+            pinned: false,
+            is_dirty: false,
             scratch_language: ScratchLanguage::Sql,
             scratch_auto_detect: false,
             file_path,
             connection_id,
+            bound_schema: None,
             table_info,
             changeset,
             selected_cell: None,
@@ -289,6 +320,7 @@ impl QueryTab {
             live_messages: Vec::new(),
             last_error: None,
             safety_warnings: Vec::new(),
+            cached_split_statements: std::cell::RefCell::new((0, engine, Vec::new())),
         }
     }
 
@@ -296,6 +328,7 @@ impl QueryTab {
     pub fn new_scratch(
         title: impl Into<String>,
         connection_id: Uuid,
+        engine: EngineKind,
         language: ScratchLanguage,
         auto_detect: bool,
         initial_content: impl Into<String>,
@@ -314,7 +347,7 @@ impl QueryTab {
                 ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
                 ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
                 ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
-                sync_editor_fold_regions(&mut ed, EngineKind::Postgres, cx);
+                sync_editor_fold_regions(&mut ed, engine, cx);
             } else if language == ScratchLanguage::Csv {
                 ed.lsp_mut().semantic_tokens_provider = Some(Rc::new(CsvSemanticTokensProvider));
             }
@@ -337,10 +370,13 @@ impl QueryTab {
             id: Uuid::new_v4(),
             title: title.into(),
             kind: TabKind::Scratch,
+            pinned: false,
+            is_dirty: false,
             scratch_language: language,
             scratch_auto_detect: auto_detect,
             file_path,
             connection_id,
+            bound_schema: None,
             table_info: None,
             changeset: None,
             selected_cell: None,
@@ -358,6 +394,7 @@ impl QueryTab {
             live_messages: Vec::new(),
             last_error: None,
             safety_warnings: Vec::new(),
+            cached_split_statements: std::cell::RefCell::new((0, engine, Vec::new())),
         }
     }
 
@@ -365,6 +402,7 @@ impl QueryTab {
         &mut self,
         language: ScratchLanguage,
         auto_detect: bool,
+        engine: EngineKind,
         sql_lsp: Rc<SqlLspProvider>,
         cx: &mut App,
     ) {
@@ -378,7 +416,7 @@ impl QueryTab {
                     ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
                     ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
                     ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
-                    sync_editor_fold_regions(ed, EngineKind::Postgres, cx);
+                    sync_editor_fold_regions(ed, engine, cx);
                 } else {
                     ed.lsp_mut().completion_provider = None;
                     ed.lsp_mut().hover_provider = None;
@@ -810,6 +848,7 @@ mod tests {
                 "Console 1",
                 TabKind::Console,
                 conn_id,
+                EngineKind::Postgres,
                 "SELECT * FROM users;",
                 None,
                 None,
@@ -988,6 +1027,7 @@ mod tests {
                 "users",
                 TabKind::TableViewer,
                 conn_id,
+                EngineKind::Postgres,
                 "",
                 None,
                 Some(users_tbl.clone()),

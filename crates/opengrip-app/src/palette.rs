@@ -93,6 +93,11 @@ pub enum PaletteAction {
     OpenScript(PathBuf),
     NewScratchFile,
     NewTab,
+    NextTab,
+    PrevTab,
+    ReopenClosedTab,
+    TogglePinTab,
+    ToggleResultsPane,
     RunScript,
     ExplainQuery,
     FormatSql,
@@ -113,7 +118,6 @@ pub enum PaletteAction {
     ToggleResultsLayout,
     ToggleTranspose,
     ToggleChartView,
-    ToggleVimMode,
     OpenSessionMonitor,
     OpenAiAssistant,
     InspectTableDdl,
@@ -135,7 +139,19 @@ pub enum PaletteAction {
     ImportCsv,
     OpenSettings,
     SetTheme(ThemePreset),
+    ApplyCustomTheme(String),
     ToggleTheme,
+    OpenRoutineDdl {
+        schema: String,
+        name: String,
+        kind: String,
+    },
+    OpenSequenceDdl {
+        schema: String,
+        name: String,
+    },
+    OpenScratch(PathBuf),
+    SwitchTab(Uuid),
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +183,7 @@ pub fn build_palette_items(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_palette_items_for_tab(
     query: &str,
@@ -174,6 +191,37 @@ pub fn build_palette_items_for_tab(
     connections: &[ConnectionConfig],
     schemas: &[SchemaInfo],
     scripts: &[SavedScript],
+    preset: KeymapPreset,
+    platform: Platform,
+    overrides: &CustomKeybindings,
+) -> Vec<PaletteItem> {
+    build_palette_items_for_tab_ext(
+        query,
+        tab,
+        connections,
+        schemas,
+        scripts,
+        &[],
+        &[],
+        &[],
+        &[],
+        preset,
+        platform,
+        overrides,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_palette_items_for_tab_ext(
+    query: &str,
+    tab: PaletteTab,
+    connections: &[ConnectionConfig],
+    schemas: &[SchemaInfo],
+    scripts: &[SavedScript],
+    scratches: &[SavedScript],
+    open_tabs: &[(Uuid, String, String)],
+    custom_themes: &[(String, String)],
+    recent_titles: &[String],
     preset: KeymapPreset,
     platform: Platform,
     overrides: &CustomKeybindings,
@@ -189,6 +237,41 @@ pub fn build_palette_items_for_tab(
             subtitle: "Open a new query editor tab".to_string(),
             shortcut: sc(ShortcutId::NewTab),
             action: PaletteAction::NewTab,
+        });
+        candidates.push(PaletteItem {
+            category: "ACTION",
+            title: "Next Tab".to_string(),
+            subtitle: "Switch to the next editor tab".to_string(),
+            shortcut: sc(ShortcutId::NextTab),
+            action: PaletteAction::NextTab,
+        });
+        candidates.push(PaletteItem {
+            category: "ACTION",
+            title: "Previous Tab".to_string(),
+            subtitle: "Switch to the previous editor tab".to_string(),
+            shortcut: sc(ShortcutId::PrevTab),
+            action: PaletteAction::PrevTab,
+        });
+        candidates.push(PaletteItem {
+            category: "ACTION",
+            title: "Reopen Closed Tab".to_string(),
+            subtitle: "Restore the most recently closed console or scratch tab".to_string(),
+            shortcut: sc(ShortcutId::ReopenClosedTab),
+            action: PaletteAction::ReopenClosedTab,
+        });
+        candidates.push(PaletteItem {
+            category: "ACTION",
+            title: "Pin / Unpin Active Tab".to_string(),
+            subtitle: "Keep active tab pinned left and protected from bulk close".to_string(),
+            shortcut: sc(ShortcutId::TogglePinTab),
+            action: PaletteAction::TogglePinTab,
+        });
+        candidates.push(PaletteItem {
+            category: "ACTION",
+            title: "Toggle Results Pane Visibility".to_string(),
+            subtitle: "Maximize SQL editor by hiding or restoring the results pane".to_string(),
+            shortcut: sc(ShortcutId::ToggleResultsPane),
+            action: PaletteAction::ToggleResultsPane,
         });
         candidates.push(PaletteItem {
             category: "ACTION",
@@ -375,13 +458,6 @@ pub fn build_palette_items_for_tab(
             action: PaletteAction::OpenAiAssistant,
         });
         candidates.push(PaletteItem {
-            category: "EDITOR",
-            title: "Toggle Vim Mode Indicator".to_string(),
-            subtitle: "Enable/disable Vim modal status indicator in editor & settings".to_string(),
-            shortcut: sc(ShortcutId::ToggleVimMode),
-            action: PaletteAction::ToggleVimMode,
-        });
-        candidates.push(PaletteItem {
             category: "ACTION",
             title: "Format SQL Query".to_string(),
             subtitle: "Uppercase keywords and align SQL clauses".to_string(),
@@ -537,6 +613,28 @@ pub fn build_palette_items_for_tab(
                 action: PaletteAction::SetTheme(theme_preset),
             });
         }
+        for (theme_id, theme_name) in custom_themes {
+            candidates.push(PaletteItem {
+                category: "THEME",
+                title: format!("Custom Theme: {theme_name}"),
+                subtitle: "Apply custom JSON theme".to_string(),
+                shortcut: None,
+                action: PaletteAction::ApplyCustomTheme(theme_id.clone()),
+            });
+        }
+    }
+
+    // Open Tabs
+    if matches!(tab, PaletteTab::All | PaletteTab::Objects) {
+        for (tid, title, subtitle) in open_tabs {
+            candidates.push(PaletteItem {
+                category: "TAB",
+                title: title.clone(),
+                subtitle: subtitle.clone(),
+                shortcut: None,
+                action: PaletteAction::SwitchTab(*tid),
+            });
+        }
     }
 
     // Connections
@@ -575,6 +673,39 @@ pub fn build_palette_items_for_tab(
                     action: PaletteAction::PreviewTable(table.clone()),
                 });
             }
+            for routine in &schema.routines {
+                candidates.push(PaletteItem {
+                    category: "FUNC",
+                    title: if schema.name.is_empty() {
+                        routine.name.clone()
+                    } else {
+                        format!("{}.{}", schema.name, routine.name)
+                    },
+                    subtitle: routine.kind.clone(),
+                    shortcut: None,
+                    action: PaletteAction::OpenRoutineDdl {
+                        schema: schema.name.clone(),
+                        name: routine.name.clone(),
+                        kind: routine.kind.clone(),
+                    },
+                });
+            }
+            for seq in &schema.sequences {
+                candidates.push(PaletteItem {
+                    category: "SEQ",
+                    title: if schema.name.is_empty() {
+                        seq.name.clone()
+                    } else {
+                        format!("{}.{}", schema.name, seq.name)
+                    },
+                    subtitle: "Sequence".to_string(),
+                    shortcut: None,
+                    action: PaletteAction::OpenSequenceDdl {
+                        schema: schema.name.clone(),
+                        name: seq.name.clone(),
+                    },
+                });
+            }
         }
 
         for script in scripts {
@@ -586,12 +717,77 @@ pub fn build_palette_items_for_tab(
                 action: PaletteAction::OpenScript(script.path.clone()),
             });
         }
+
+        for scratch in scratches {
+            candidates.push(PaletteItem {
+                category: "SCRATCH",
+                title: scratch.name.clone(),
+                subtitle: scratch.path.display().to_string(),
+                shortcut: None,
+                action: PaletteAction::OpenScratch(scratch.path.clone()),
+            });
+        }
     }
+
+    let mru_boost = |title: &str| -> i32 {
+        recent_titles
+            .iter()
+            .position(|r| r == title)
+            .map(|idx| (18 - idx as i32).max(7))
+            .unwrap_or(0)
+    };
 
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return match tab {
-            PaletteTab::All => candidates.into_iter().take(60).collect(),
+            PaletteTab::All => {
+                // Balance empty-query All tab across recent, actions, connections, and objects
+                let mut out = Vec::with_capacity(60);
+                let mut used = std::collections::HashSet::new();
+                for rtitle in recent_titles {
+                    if let Some(found) = candidates.iter().find(|i| &i.title == rtitle)
+                        && used.insert(found.title.clone())
+                    {
+                        out.push(found.clone());
+                    }
+                }
+                let mut action_n = 0usize;
+                let mut conn_n = 0usize;
+                let mut obj_n = 0usize;
+                for item in candidates {
+                    if used.contains(&item.title) {
+                        continue;
+                    }
+                    let take = match item.category {
+                        "CONN" if conn_n < 16 => {
+                            conn_n += 1;
+                            true
+                        }
+                        "TBL" | "TABLE" | "VIEW" | "MVIEW" | "SCRIPT" | "SCRATCH" | "TAB"
+                        | "FUNC" | "SEQ"
+                            if obj_n < 20 =>
+                        {
+                            obj_n += 1;
+                            true
+                        }
+                        "CONN" | "TBL" | "TABLE" | "VIEW" | "MVIEW" | "SCRIPT" | "SCRATCH"
+                        | "TAB" | "FUNC" | "SEQ" => false,
+                        _ if action_n < 24 => {
+                            action_n += 1;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if take {
+                        used.insert(item.title.clone());
+                        out.push(item);
+                    }
+                    if out.len() >= 60 {
+                        break;
+                    }
+                }
+                out
+            }
             PaletteTab::Actions | PaletteTab::Connections | PaletteTab::Objects => candidates,
         };
     }
@@ -606,7 +802,7 @@ pub fn build_palette_items_for_tab(
                 .into_iter()
                 .flatten()
                 .max()?;
-            Some((best, item))
+            Some((best + mru_boost(&item.title), item))
         })
         .collect();
 
@@ -768,5 +964,66 @@ mod tests {
         assert_eq!(PaletteTab::Objects.next(), PaletteTab::All);
         assert_eq!(PaletteTab::All.prev(), PaletteTab::Objects);
         assert_eq!(PaletteTab::Objects.prev(), PaletteTab::Connections);
+    }
+
+    #[test]
+    fn palette_balances_all_tab_indexes_extended_objects_and_boosts_mru() {
+        let schemas = sample_schemas();
+        let scripts = vec![SavedScript {
+            name: "daily_kpis.sql".into(),
+            path: PathBuf::from("/tmp/daily_kpis.sql"),
+        }];
+        let scratches = vec![SavedScript {
+            name: "scratch_1.json".into(),
+            path: PathBuf::from("/tmp/scratch_1.json"),
+        }];
+        let tab_id = Uuid::new_v4();
+        let open_tabs = vec![(tab_id, "console-9.sql".into(), "Open tab".into())];
+        let custom_themes = vec![("nord".into(), "Nord Frost".into())];
+        let conns = vec![ConnectionConfig::sqlite_file("Prod", "/tmp/prod.db")];
+        let recent = vec!["console-9.sql".to_string(), "Prod".to_string()];
+        let overrides = CustomKeybindings::new();
+
+        // Empty query on All balances recent items, actions, connections, and objects
+        let all = build_palette_items_for_tab_ext(
+            "",
+            PaletteTab::All,
+            &conns,
+            &schemas,
+            &scripts,
+            &scratches,
+            &open_tabs,
+            &custom_themes,
+            &recent,
+            KeymapPreset::Native,
+            Platform::MacOs,
+            &overrides,
+        );
+        assert_eq!(all[0].title, "console-9.sql");
+        assert_eq!(all[1].title, "Prod");
+        assert!(all.iter().any(|i| i.category == "CONN"));
+        assert!(all.iter().any(|i| i.title == "public.users"));
+        assert!(all.iter().any(|i| i.title == "scratch_1.json"));
+
+        // Filtered query indexes custom themes and applies MRU boost
+        let theme_hits = build_palette_items_for_tab_ext(
+            "Nord",
+            PaletteTab::All,
+            &conns,
+            &schemas,
+            &scripts,
+            &scratches,
+            &open_tabs,
+            &custom_themes,
+            &recent,
+            KeymapPreset::Native,
+            Platform::MacOs,
+            &overrides,
+        );
+        assert!(
+            theme_hits
+                .iter()
+                .any(|i| i.title == "Custom Theme: Nord Frost")
+        );
     }
 }

@@ -97,10 +97,9 @@ pub(super) fn rewrite_folder_path_on_rename(
     let new = normalize_folder_path(Some(new_path))?;
     if cur == old {
         Some(new)
-    } else if let Some(suffix) = cur.strip_prefix(&format!("{old}/")) {
-        Some(format!("{new}/{suffix}"))
     } else {
-        None
+        cur.strip_prefix(&format!("{old}/"))
+            .map(|suffix| format!("{new}/{suffix}"))
     }
 }
 
@@ -131,6 +130,14 @@ pub(super) fn next_duplicate_folder_name(
     Some(new_root)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ConnectSshAuthMode {
+    #[default]
+    KeyFile,
+    Password,
+    Agent,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ConnectionFormValues {
     pub(super) name: String,
@@ -154,8 +161,10 @@ pub(super) struct ConnectionFormValues {
     pub(super) use_ssh: bool,
     pub(super) ssh_host: String,
     pub(super) ssh_user: String,
-    pub(super) ssh_use_agent: bool,
+    pub(super) ssh_auth_mode: ConnectSshAuthMode,
     pub(super) ssh_key: String,
+    pub(super) ssh_passphrase: String,
+    pub(super) ssh_password: String,
 }
 
 pub(super) fn build_connection_config_from_values(
@@ -383,16 +392,18 @@ pub(super) fn build_connection_config_from_values(
             None => (ssh_host_raw, 22),
         };
 
-        let auth = if values.ssh_use_agent {
-            SshAuth::Agent
-        } else {
-            let key_path = values.ssh_key.trim().to_string();
-            if key_path.is_empty() {
-                return Err("Provide an SSH key path or enable ssh-agent.".into());
-            }
-            SshAuth::KeyFile {
-                path: PathBuf::from(key_path),
-                passphrase: String::new(),
+        let auth = match values.ssh_auth_mode {
+            ConnectSshAuthMode::Agent => SshAuth::Agent,
+            ConnectSshAuthMode::Password => SshAuth::Password(values.ssh_password),
+            ConnectSshAuthMode::KeyFile => {
+                let key_path = values.ssh_key.trim().to_string();
+                if key_path.is_empty() {
+                    return Err("Provide an SSH key path or choose Password / ssh-agent.".into());
+                }
+                SshAuth::KeyFile {
+                    path: PathBuf::from(key_path),
+                    passphrase: values.ssh_passphrase,
+                }
             }
         };
 
@@ -634,9 +645,7 @@ impl OpenGripWorkspace {
         self.active_tab().editor_state.update(cx, |ed, cx| {
             ed.refresh(cx);
         });
-        self.schema_dropdown_pos = None;
-        self.database_dropdown_pos = None;
-        self.connection_dropdown_pos = None;
+        self.active_popover = None;
         self.expanded_tables.clear();
         self.selected_table = None;
 
@@ -999,11 +1008,10 @@ impl OpenGripWorkspace {
         }
 
         if is_active {
-            self.schema_dropdown_pos = None;
+            self.active_popover = None;
             self.is_loading_schema = false;
             self.is_switching_database = false;
             self.switching_database_name = None;
-            self.database_dropdown_pos = None;
         }
 
         self.record_audit_log(
@@ -1067,10 +1075,10 @@ impl OpenGripWorkspace {
         let (rx, abort) = runtime::spawn_db_abortable(async move {
             let driver = opengrip_drivers::connect(&cfg).await?;
             driver.test_connection().await?;
-            if let Some(ref db) = desired_db {
-                if driver.current_database().as_deref() != Some(db.as_str()) {
-                    let _ = driver.switch_database(db).await;
-                }
+            if let Some(ref db) = desired_db
+                && driver.current_database().as_deref() != Some(db.as_str())
+            {
+                let _ = driver.switch_database(db).await;
             }
             Ok::<_, opengrip_core::DbError>(driver)
         });
@@ -1100,12 +1108,9 @@ impl OpenGripWorkspace {
                         );
                         let driver_db = driver.current_database();
                         let engine = driver.engine();
-                        let mut restored_cache: Option<(
-                            Vec<String>,
-                            Option<String>,
-                            Vec<SchemaInfo>,
-                            Option<String>,
-                        )> = None;
+                        type RestoredCache =
+                            (Vec<String>, Option<String>, Vec<SchemaInfo>, Option<String>);
+                        let mut restored_cache: Option<RestoredCache> = None;
                         if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == id) {
                             slot.driver = Some(driver);
                             slot.in_transaction = false;
@@ -1229,10 +1234,10 @@ impl OpenGripWorkspace {
         let _ = self.store.clear_connection_metadata_cache(id);
         self.connections.retain(|c| c.config.id != id);
         for tab in &mut self.tabs {
-            if tab.connection_id == id {
-                if let Some(cancel) = tab.active_cancel.take() {
-                    cancel.cancel();
-                }
+            if tab.connection_id == id
+                && let Some(cancel) = tab.active_cancel.take()
+            {
+                cancel.cancel();
             }
         }
         self.tabs.retain(|t| t.connection_id != id);
@@ -1433,17 +1438,17 @@ impl OpenGripWorkspace {
             }
         }
 
-        if self.editing_connection_id.is_none() {
-            if let Some(suggested) = parsed.suggested_name {
-                let current_name = self.connect_name_input.read(cx).value().to_string();
-                if self.is_default_or_auto_connect_name(&current_name) {
-                    if current_name.as_str() != suggested.as_str() {
-                        self.connect_name_input.update(cx, |inp, cx| {
-                            inp.set_value(suggested.clone(), window, cx);
-                        });
-                    }
-                    self.connect_last_auto_name = Some(suggested);
+        if self.editing_connection_id.is_none()
+            && let Some(suggested) = parsed.suggested_name
+        {
+            let current_name = self.connect_name_input.read(cx).value().to_string();
+            if self.is_default_or_auto_connect_name(&current_name) {
+                if current_name.as_str() != suggested.as_str() {
+                    self.connect_name_input.update(cx, |inp, cx| {
+                        inp.set_value(suggested.clone(), window, cx);
+                    });
                 }
+                self.connect_last_auto_name = Some(suggested);
             }
         }
 
@@ -1743,6 +1748,7 @@ impl OpenGripWorkspace {
             file_name,
             TabKind::Console,
             duck_id,
+            EngineKind::DuckDb,
             sql.clone(),
             None,
             None,
@@ -1834,7 +1840,13 @@ impl OpenGripWorkspace {
             inp.set_value("", window, cx);
         });
         self.connect_use_ssh = false;
-        self.connect_ssh_use_agent = false;
+        self.connect_ssh_auth_mode = ConnectSshAuthMode::KeyFile;
+        self.connect_ssh_passphrase_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.connect_ssh_password_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
         self.connect_use_aws_iam = false;
         self.connect_aws_region_input.update(cx, |inp, cx| {
             inp.set_value("us-east-1", window, cx);
@@ -2014,22 +2026,34 @@ impl OpenGripWorkspace {
             });
             match ssh.auth {
                 SshAuth::Agent => {
-                    self.connect_ssh_use_agent = true;
+                    self.connect_ssh_auth_mode = ConnectSshAuthMode::Agent;
                 }
-                SshAuth::KeyFile { path, .. } => {
-                    self.connect_ssh_use_agent = false;
+                SshAuth::KeyFile { path, passphrase } => {
+                    self.connect_ssh_auth_mode = ConnectSshAuthMode::KeyFile;
                     self.connect_ssh_key_input.update(cx, |inp, cx| {
                         inp.set_value(path.display().to_string(), window, cx);
                     });
+                    self.connect_ssh_passphrase_input.update(cx, |inp, cx| {
+                        inp.set_value(passphrase, window, cx);
+                    });
                 }
-                SshAuth::Password(_) => {
-                    self.connect_ssh_use_agent = false;
+                SshAuth::Password(pw) => {
+                    self.connect_ssh_auth_mode = ConnectSshAuthMode::Password;
+                    self.connect_ssh_password_input.update(cx, |inp, cx| {
+                        inp.set_value(pw, window, cx);
+                    });
                 }
             }
         } else {
             self.connect_use_ssh = false;
-            self.connect_ssh_use_agent = false;
+            self.connect_ssh_auth_mode = ConnectSshAuthMode::KeyFile;
             self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+            self.connect_ssh_passphrase_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+            self.connect_ssh_password_input.update(cx, |inp, cx| {
                 inp.set_value("", window, cx);
             });
         }
@@ -2151,22 +2175,34 @@ impl OpenGripWorkspace {
             });
             match ssh.auth {
                 SshAuth::Agent => {
-                    self.connect_ssh_use_agent = true;
+                    self.connect_ssh_auth_mode = ConnectSshAuthMode::Agent;
                 }
-                SshAuth::KeyFile { path, .. } => {
-                    self.connect_ssh_use_agent = false;
+                SshAuth::KeyFile { path, passphrase } => {
+                    self.connect_ssh_auth_mode = ConnectSshAuthMode::KeyFile;
                     self.connect_ssh_key_input.update(cx, |inp, cx| {
                         inp.set_value(path.display().to_string(), window, cx);
                     });
+                    self.connect_ssh_passphrase_input.update(cx, |inp, cx| {
+                        inp.set_value(passphrase, window, cx);
+                    });
                 }
-                SshAuth::Password(_) => {
-                    self.connect_ssh_use_agent = false;
+                SshAuth::Password(pw) => {
+                    self.connect_ssh_auth_mode = ConnectSshAuthMode::Password;
+                    self.connect_ssh_password_input.update(cx, |inp, cx| {
+                        inp.set_value(pw, window, cx);
+                    });
                 }
             }
         } else {
             self.connect_use_ssh = false;
-            self.connect_ssh_use_agent = false;
+            self.connect_ssh_auth_mode = ConnectSshAuthMode::KeyFile;
             self.connect_ssh_host_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+            self.connect_ssh_passphrase_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+            self.connect_ssh_password_input.update(cx, |inp, cx| {
                 inp.set_value("", window, cx);
             });
         }
@@ -2304,8 +2340,14 @@ impl OpenGripWorkspace {
             use_ssh: self.connect_use_ssh,
             ssh_host: self.connect_ssh_host_input.read(cx).value().to_string(),
             ssh_user: self.connect_ssh_user_input.read(cx).value().to_string(),
-            ssh_use_agent: self.connect_ssh_use_agent,
+            ssh_auth_mode: self.connect_ssh_auth_mode,
             ssh_key: self.connect_ssh_key_input.read(cx).value().to_string(),
+            ssh_passphrase: self
+                .connect_ssh_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+            ssh_password: self.connect_ssh_password_input.read(cx).value().to_string(),
         };
         build_connection_config_from_values(values)
     }
@@ -2523,10 +2565,8 @@ impl OpenGripWorkspace {
                             None,
                             None,
                         );
-                        if persist {
-                            if let Err(err) = ws.store.save_connection(&cfg) {
-                                tracing::warn!("Failed to persist connection: {err}");
-                            }
+                        if persist && let Err(err) = ws.store.save_connection(&cfg) {
+                            tracing::warn!("Failed to persist connection: {err}");
                         }
                         let target_id = cfg.id;
                         let name = cfg.name.clone();
@@ -2666,20 +2706,17 @@ impl OpenGripWorkspace {
             ConnectFormEngine::Sqlite => "SQLite File Path",
         };
 
-        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
-            rgb(0xffffff)
-        } else {
-            rgb(0x2b2d30)
-        };
         let mut engine_menu = v_flex()
             .id("connect-engine-menu")
             .absolute()
             .top(px(34.))
             .left_0()
             .w(px(230.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
             .py_1()
             .rounded_md()
-            .bg(menu_solid_bg)
+            .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().border)
             .shadow_lg()
@@ -3665,52 +3702,148 @@ impl OpenGripWorkspace {
                                                 ),
                                         )
                                         .child(
-                                            Button::new("toggle-ssh-agent")
-                                                .small()
-                                                .ghost()
-                                                .label(if self.connect_ssh_use_agent {
-                                                    "☑ ssh-agent"
-                                                } else {
-                                                    "☐ ssh-agent"
-                                                })
-                                                .on_click(cx.listener(|ws, _, _, cx| {
-                                                    ws.connect_ssh_use_agent =
-                                                        !ws.connect_ssh_use_agent;
-                                                    cx.notify();
-                                                })),
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("ssh-auth-key")
+                                                        .xsmall()
+                                                        .with_variant(
+                                                            if self.connect_ssh_auth_mode
+                                                                == ConnectSshAuthMode::KeyFile
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            },
+                                                        )
+                                                        .label("Key File")
+                                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                                            ws.connect_ssh_auth_mode =
+                                                                ConnectSshAuthMode::KeyFile;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("ssh-auth-password")
+                                                        .xsmall()
+                                                        .with_variant(
+                                                            if self.connect_ssh_auth_mode
+                                                                == ConnectSshAuthMode::Password
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            },
+                                                        )
+                                                        .label("Password")
+                                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                                            ws.connect_ssh_auth_mode =
+                                                                ConnectSshAuthMode::Password;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("ssh-auth-agent")
+                                                        .xsmall()
+                                                        .with_variant(
+                                                            if self.connect_ssh_auth_mode
+                                                                == ConnectSshAuthMode::Agent
+                                                            {
+                                                                ButtonVariant::Primary
+                                                            } else {
+                                                                ButtonVariant::Secondary
+                                                            },
+                                                        )
+                                                        .label("ssh-agent")
+                                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                                            ws.connect_ssh_auth_mode =
+                                                                ConnectSshAuthMode::Agent;
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         ),
                                 )
-                                .when(!self.connect_ssh_use_agent, |box_el| {
-                                    box_el.child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap_2()
-                                            .items_end()
+                                .when(
+                                    self.connect_ssh_auth_mode == ConnectSshAuthMode::KeyFile,
+                                    |box_el| {
+                                        box_el
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .items_end()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    )
+                                                                    .child("SSH Private Key Path"),
+                                                            )
+                                                            .child(
+                                                                Input::new(
+                                                                    &self.connect_ssh_key_input,
+                                                                )
+                                                                .small(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new("browse-ssh-key")
+                                                            .small()
+                                                            .label("Browse Key...")
+                                                            .on_click(cx.listener(
+                                                                |ws, _, window, cx| {
+                                                                    ws.browse_ssh_key_file(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
                                             .child(
                                                 v_flex()
-                                                    .flex_1()
+                                                    .w_full()
                                                     .gap_1()
                                                     .child(
                                                         div()
                                                             .text_xs()
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child("SSH Private Key Path"),
+                                                            .child("Key Passphrase (optional)"),
                                                     )
                                                     .child(
-                                                        Input::new(&self.connect_ssh_key_input)
-                                                            .small(),
+                                                        Input::new(
+                                                            &self.connect_ssh_passphrase_input,
+                                                        )
+                                                        .small(),
                                                     ),
                                             )
-                                            .child(
-                                                Button::new("browse-ssh-key")
-                                                    .small()
-                                                    .label("Browse Key...")
-                                                    .on_click(cx.listener(|ws, _, window, cx| {
-                                                        ws.browse_ssh_key_file(window, cx);
-                                                    })),
-                                            ),
-                                    )
-                                }),
+                                    },
+                                )
+                                .when(
+                                    self.connect_ssh_auth_mode == ConnectSshAuthMode::Password,
+                                    |box_el| {
+                                        box_el.child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("SSH Password"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.connect_ssh_password_input)
+                                                        .small(),
+                                                ),
+                                        )
+                                    },
+                                ),
                         )
                     }),
             );
@@ -3956,10 +4089,10 @@ impl OpenGripWorkspace {
             if entry.is_demo {
                 continue;
             }
-            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
-                if norm == target || norm.starts_with(&prefix) {
-                    affected_ids.push(entry.config.id);
-                }
+            if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref())
+                && (norm == target || norm.starts_with(&prefix))
+            {
+                affected_ids.push(entry.config.id);
             }
         }
         let moved_count = affected_ids.len();
@@ -4032,10 +4165,9 @@ impl OpenGripWorkspace {
             if let Some(norm) = normalize_folder_path(entry.config.folder.as_deref()) {
                 let new_folder = if norm == src {
                     Some(new_root.clone())
-                } else if let Some(suffix) = norm.strip_prefix(&src_prefix) {
-                    Some(format!("{new_root}/{suffix}"))
                 } else {
-                    None
+                    norm.strip_prefix(&src_prefix)
+                        .map(|suffix| format!("{new_root}/{suffix}"))
                 };
                 if let Some(nf) = new_folder {
                     let mut cfg = entry.config.redacted_for_storage();
@@ -4243,10 +4375,10 @@ impl OpenGripWorkspace {
             if let Some(sel) = self
                 .selected_explorer_node
                 .as_deref()
-                .and_then(|s| s.strip_prefix("folder:"))
+                .and_then(|s| s.strip_prefix("conn-folder:"))
                 && let Some(rewritten) = rewrite_folder_path_on_rename(sel, &old_path, &new_path)
             {
-                self.selected_explorer_node = Some(format!("folder:{rewritten}"));
+                self.selected_explorer_node = Some(format!("conn-folder:{rewritten}"));
             }
             if let Some(copied) = self.copied_folder_path.as_deref()
                 && let Some(rewritten) = rewrite_folder_path_on_rename(copied, &old_path, &new_path)
@@ -4428,12 +4560,19 @@ impl OpenGripWorkspace {
     pub(super) fn render_connection_dropdown(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = DataGripTokens::for_theme(cx);
         let menu_w = px(280.);
-        let menu_left = (pos.x - px(40.)).max(px(12.));
-        let menu_top = (pos.y + px(14.)).max(px(40.));
+        let origin = clamp_popover_origin(
+            point(pos.x - px(40.), pos.y + px(14.)),
+            menu_w,
+            px(380.),
+            viewport,
+        );
+        let menu_left = origin.x;
+        let menu_top = origin.y;
 
         let visible_conns: Vec<&ConnectionEntry> = self
             .connections
@@ -4496,7 +4635,7 @@ impl OpenGripWorkspace {
                     .when(is_active, |el| el.bg(cx.theme().sidebar_accent))
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.connection_dropdown_pos = None;
+                        ws.active_popover = None;
                         if ws.active_connection_id != conn_id {
                             ws.switch_connection(conn_id, window, cx);
                         } else {
@@ -4574,7 +4713,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.connection_dropdown_pos = None;
+                        ws.active_popover = None;
                         ws.open_new_connection_modal(window, cx);
                     }))
                     .child(
@@ -4593,14 +4732,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.connection_dropdown_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.connection_dropdown_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -4729,10 +4868,15 @@ impl OpenGripWorkspace {
                     console.title
                 );
             }
+            let engine = self
+                .connection_by_id(console.connection_id)
+                .map(|c| c.config.engine())
+                .unwrap_or(EngineKind::Postgres);
             let mut tab = QueryTab::new(
                 console.title.clone(),
                 TabKind::Console,
                 console.connection_id,
+                engine,
                 console.sql,
                 console.file_path,
                 None,
@@ -5414,12 +5558,13 @@ impl OpenGripWorkspace {
                                 if let Some(drv) = fresh_driver {
                                     slot.driver = Some(drv);
                                 }
-                                if save_in_keychain && !slot.is_demo {
-                                    if let Err(err) = ws.store.save_connection(&slot.config) {
-                                        tracing::warn!(
-                                            "Failed to save updated password to keychain: {err}"
-                                        );
-                                    }
+                                if save_in_keychain
+                                    && !slot.is_demo
+                                    && let Err(err) = ws.store.save_connection(&slot.config)
+                                {
+                                    tracing::warn!(
+                                        "Failed to save updated password to keychain: {err}"
+                                    );
                                 }
                             }
                             ws.close_native_dialog(
@@ -5500,10 +5645,10 @@ impl OpenGripWorkspace {
                 opengrip_drivers::connect(&connect_cfg).await?
             };
             driver.test_connection().await?;
-            if let Some(ref db) = desired_db {
-                if driver.current_database().as_deref() != Some(db.as_str()) {
-                    let _ = driver.switch_database(db).await;
-                }
+            if let Some(ref db) = desired_db
+                && driver.current_database().as_deref() != Some(db.as_str())
+            {
+                let _ = driver.switch_database(db).await;
             }
             let refreshed = if needs_refresh {
                 let schemas = driver.load_schema().await?;
@@ -5632,21 +5777,18 @@ impl OpenGripWorkspace {
             PasswordRetryAction::ConnectSaved { conn_id } => {
                 let driver_db = driver.current_database();
                 let engine = driver.engine();
-                let mut restored_cache: Option<(
-                    Vec<String>,
-                    Option<String>,
-                    Vec<SchemaInfo>,
-                    Option<String>,
-                )> = None;
+                type RestoredCache = (Vec<String>, Option<String>, Vec<SchemaInfo>, Option<String>);
+                let mut restored_cache: Option<RestoredCache> = None;
                 if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
                     slot.config.set_credential_password(new_password.clone());
                     if slot.config.enterprise_auth.auth_type == AuthType::NoAuth {
                         slot.config.enterprise_auth.auth_type = AuthType::UserAndPassword;
                     }
-                    if save_in_keychain && !slot.is_demo {
-                        if let Err(err) = self.store.save_connection(&slot.config) {
-                            tracing::warn!("Failed to persist updated password: {err}");
-                        }
+                    if save_in_keychain
+                        && !slot.is_demo
+                        && let Err(err) = self.store.save_connection(&slot.config)
+                    {
+                        tracing::warn!("Failed to persist updated password: {err}");
                     }
                     slot.driver = Some(driver);
                     slot.in_transaction = false;
@@ -5731,10 +5873,11 @@ impl OpenGripWorkspace {
                     if slot.config.enterprise_auth.auth_type == AuthType::NoAuth {
                         slot.config.enterprise_auth.auth_type = AuthType::UserAndPassword;
                     }
-                    if save_in_keychain && !slot.is_demo {
-                        if let Err(err) = self.store.save_connection(&slot.config) {
-                            tracing::warn!("Failed to persist updated password: {err}");
-                        }
+                    if save_in_keychain
+                        && !slot.is_demo
+                        && let Err(err) = self.store.save_connection(&slot.config)
+                    {
+                        tracing::warn!("Failed to persist updated password: {err}");
                     }
                     slot.driver = Some(driver);
                     slot.in_transaction = false;
@@ -5787,10 +5930,8 @@ impl OpenGripWorkspace {
             PasswordRetryAction::SubmitConnectModal { persist } => {
                 self.sync_connect_modal_password_field(&new_password, window, cx);
                 let should_persist = persist || save_in_keychain;
-                if should_persist {
-                    if let Err(err) = self.store.save_connection(&config) {
-                        tracing::warn!("Failed to persist connection: {err}");
-                    }
+                if should_persist && let Err(err) = self.store.save_connection(&config) {
+                    tracing::warn!("Failed to persist connection: {err}");
                 }
                 let target_id = config.id;
                 if let Some(slot) = self
@@ -6228,16 +6369,16 @@ impl OpenGripWorkspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnectionFormValues, ExternalPathKind, build_connection_config_from_values,
-        classify_external_path, collect_all_folder_prefixes, next_duplicate_folder_name,
-        validate_new_folder_name,
+        ConnectSshAuthMode, ConnectionFormValues, ExternalPathKind,
+        build_connection_config_from_values, classify_external_path, collect_all_folder_prefixes,
+        next_duplicate_folder_name, validate_new_folder_name,
     };
     use crate::workspace::{ConnectFormEngine, OpenGripWorkspace};
     use opengrip_core::{
         AuthType, ConnectionTarget, EngineKind, EnvironmentTag, OracleConnectionType, SshAuth,
         SslMode,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::prelude::v1::test;
     use std::time::{Duration, Instant};
     use uuid::Uuid;
@@ -6265,8 +6406,10 @@ mod tests {
             use_ssh: false,
             ssh_host: String::new(),
             ssh_user: String::new(),
-            ssh_use_agent: false,
+            ssh_auth_mode: ConnectSshAuthMode::KeyFile,
             ssh_key: String::new(),
+            ssh_passphrase: String::new(),
+            ssh_password: String::new(),
         }
     }
 
@@ -6387,7 +6530,7 @@ mod tests {
         values.use_ssh = true;
         values.ssh_host = "bastion.example.com:2222".to_string();
         values.ssh_user = "ops".to_string();
-        values.ssh_use_agent = false;
+        values.ssh_auth_mode = ConnectSshAuthMode::KeyFile;
         values.ssh_key = "/keys/id_ed25519".to_string();
 
         let cfg = build_connection_config_from_values(values).expect("valid config");
@@ -6420,7 +6563,7 @@ mod tests {
         mysql_vals.use_ssh = true;
         mysql_vals.ssh_host = "bastion.internal".to_string();
         mysql_vals.ssh_user = "ubuntu".to_string();
-        mysql_vals.ssh_use_agent = true;
+        mysql_vals.ssh_auth_mode = ConnectSshAuthMode::Agent;
         let mysql_cfg = build_connection_config_from_values(mysql_vals).expect("valid mysql");
         assert!(matches!(
             mysql_cfg.target,
@@ -6520,7 +6663,7 @@ mod tests {
         bad_port.use_ssh = true;
         bad_port.ssh_host = "bastion:notaport".to_string();
         bad_port.ssh_user = "ops".to_string();
-        bad_port.ssh_use_agent = true;
+        bad_port.ssh_auth_mode = ConnectSshAuthMode::Agent;
         assert!(
             build_connection_config_from_values(bad_port)
                 .unwrap_err()
@@ -6532,7 +6675,7 @@ mod tests {
         no_key.use_ssh = true;
         no_key.ssh_host = "bastion".to_string();
         no_key.ssh_user = "ops".to_string();
-        no_key.ssh_use_agent = false;
+        no_key.ssh_auth_mode = ConnectSshAuthMode::KeyFile;
         no_key.ssh_key = "  ".to_string();
         assert!(
             build_connection_config_from_values(no_key)
@@ -6636,5 +6779,43 @@ mod tests {
             let secs: f32 = formatted.trim_end_matches('s').parse().unwrap();
             assert!(secs >= 1.2);
         }
+    }
+
+    #[test]
+    fn build_connection_config_supports_ssh_password_and_key_passphrase() {
+        let mut pw_form = base_form(
+            ConnectFormEngine::Postgres,
+            "postgres://alice@db.internal:5432/app",
+        );
+        pw_form.use_ssh = true;
+        pw_form.ssh_host = "bastion.internal:2222".to_string();
+        pw_form.ssh_user = "ops".to_string();
+        pw_form.ssh_auth_mode = ConnectSshAuthMode::Password;
+        pw_form.ssh_password = "ssh-secret".to_string();
+        let cfg = build_connection_config_from_values(pw_form).expect("ssh password config");
+        let ssh = cfg.ssh_tunnel.expect("ssh tunnel present");
+        assert_eq!(ssh.port, 2222);
+        assert_eq!(ssh.auth, SshAuth::Password("ssh-secret".to_string()));
+
+        let mut key_form = base_form(
+            ConnectFormEngine::Postgres,
+            "postgres://alice@db.internal:5432/app",
+        );
+        key_form.use_ssh = true;
+        key_form.ssh_host = "bastion.internal".to_string();
+        key_form.ssh_user = "ops".to_string();
+        key_form.ssh_auth_mode = ConnectSshAuthMode::KeyFile;
+        key_form.ssh_key = "/tmp/id_ed25519".to_string();
+        key_form.ssh_passphrase = "pass".to_string();
+        let cfg = build_connection_config_from_values(key_form).expect("ssh key passphrase config");
+        let ssh = cfg.ssh_tunnel.expect("ssh tunnel present");
+        assert_eq!(ssh.port, 22);
+        assert_eq!(
+            ssh.auth,
+            SshAuth::KeyFile {
+                path: PathBuf::from("/tmp/id_ed25519"),
+                passphrase: "pass".to_string(),
+            }
+        );
     }
 }

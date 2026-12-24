@@ -157,10 +157,10 @@ impl WorkspaceStore {
         secrets: Arc<dyn SecretStore>,
     ) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open workspace DB at {}", db_path.display()))?;
@@ -689,13 +689,13 @@ impl WorkspaceStore {
             ConnectionTarget::Sqlite { .. } | ConnectionTarget::DuckDb { .. } => {}
         }
 
-        if let Some(ref mut ssh) = cfg.ssh_tunnel {
-            if let Some(secret) = self.secrets.get_secret(&ssh_secret_account(cfg.id))? {
-                match &mut ssh.auth {
-                    SshAuth::KeyFile { passphrase, .. } => *passphrase = secret,
-                    SshAuth::Password(p) => *p = secret,
-                    SshAuth::Agent => {}
-                }
+        if let Some(ref mut ssh) = cfg.ssh_tunnel
+            && let Some(secret) = self.secrets.get_secret(&ssh_secret_account(cfg.id))?
+        {
+            match &mut ssh.auth {
+                SshAuth::KeyFile { passphrase, .. } => *passphrase = secret,
+                SshAuth::Password(p) => *p = secret,
+                SshAuth::Agent => {}
             }
         }
 

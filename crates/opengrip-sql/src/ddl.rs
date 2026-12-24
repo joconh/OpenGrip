@@ -100,6 +100,18 @@ pub fn generate_add_column_sql(
 pub enum DiffChange {
     CreateTable(String),
     DropTable(String),
+    CreateView(String),
+    DropView(String),
+    CreateIndex {
+        table: String,
+        index: String,
+    },
+    DropIndex {
+        table: String,
+        index: String,
+    },
+    CreateSequence(String),
+    DropSequence(String),
     AddColumn {
         table: String,
         column: String,
@@ -115,6 +127,16 @@ pub enum DiffChange {
         from_type: String,
         to_type: String,
     },
+    AlterColumnNullability {
+        table: String,
+        column: String,
+        nullable: bool,
+    },
+    AlterColumnDefault {
+        table: String,
+        column: String,
+        default_value: Option<String>,
+    },
 }
 
 impl DiffChange {
@@ -122,6 +144,14 @@ impl DiffChange {
         match self {
             Self::CreateTable(t) => format!("+ CREATE TABLE {t}"),
             Self::DropTable(t) => format!("- DROP TABLE {t} (commented for safety)"),
+            Self::CreateView(v) => format!("+ CREATE VIEW {v}"),
+            Self::DropView(v) => format!("- DROP VIEW {v} (commented)"),
+            Self::CreateIndex { table, index } => format!("+ CREATE INDEX {index} ON {table}"),
+            Self::DropIndex { table, index } => {
+                format!("- DROP INDEX {index} ON {table} (commented)")
+            }
+            Self::CreateSequence(s) => format!("+ CREATE SEQUENCE {s}"),
+            Self::DropSequence(s) => format!("- DROP SEQUENCE {s} (commented)"),
             Self::AddColumn {
                 table,
                 column,
@@ -136,19 +166,80 @@ impl DiffChange {
                 from_type,
                 to_type,
             } => format!("~ ALTER TABLE {table}.{column}: {from_type} -> {to_type}"),
+            Self::AlterColumnNullability {
+                table,
+                column,
+                nullable,
+            } => format!(
+                "~ ALTER TABLE {table}.{column}: {}",
+                if *nullable {
+                    "DROP NOT NULL"
+                } else {
+                    "SET NOT NULL"
+                }
+            ),
+            Self::AlterColumnDefault {
+                table,
+                column,
+                default_value,
+            } => format!(
+                "~ ALTER TABLE {table}.{column}: DEFAULT {}",
+                default_value.as_deref().unwrap_or("DROP")
+            ),
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SchemaDiff {
     pub changes: Vec<DiffChange>,
+    pub change_sqls: Vec<String>,
+    pub engine: EngineKind,
     pub migration_sql: String,
+}
+
+impl Default for SchemaDiff {
+    fn default() -> Self {
+        Self {
+            changes: Vec::new(),
+            change_sqls: Vec::new(),
+            engine: EngineKind::Postgres,
+            migration_sql: String::new(),
+        }
+    }
 }
 
 impl SchemaDiff {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
+    }
+
+    /// Render the migration SQL excluding any change indices present in `excluded`.
+    pub fn render_migration_sql(&self, excluded: &std::collections::HashSet<usize>) -> String {
+        let blocks: Vec<&str> = self
+            .change_sqls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !excluded.contains(i))
+            .map(|(_, sql)| sql.as_str())
+            .collect();
+        if blocks.is_empty() {
+            return if self.change_sqls.is_empty() {
+                "-- Schemas are identical — no migration needed.\n".to_string()
+            } else {
+                "-- All schema changes excluded.\n".to_string()
+            };
+        }
+        let (begin_kw, commit_kw) = if self.engine == EngineKind::MsSql {
+            ("BEGIN TRANSACTION;", "COMMIT TRANSACTION;")
+        } else {
+            ("BEGIN;", "COMMIT;")
+        };
+        format!(
+            "-- OpenGrip Schema Migration ({})\n{begin_kw}\n\n{}\n\n{commit_kw}\n",
+            self.engine.display_name(),
+            blocks.join("\n\n")
+        )
     }
 }
 
@@ -250,6 +341,68 @@ pub fn diff_schemas(
                         };
                         sql_blocks.push(stmt);
                     }
+                    if existing.nullable != col.nullable {
+                        changes.push(DiffChange::AlterColumnNullability {
+                            table: desired_tbl.qualified_name(),
+                            column: col.name.clone(),
+                            nullable: col.nullable,
+                        });
+                        let qtable =
+                            qualified_table(&current_tbl.schema, &current_tbl.name, engine);
+                        let qcol = quote_ident_for(&col.name, engine);
+                        let stmt = match engine {
+                            EngineKind::Postgres => format!(
+                                "ALTER TABLE {qtable} ALTER COLUMN {qcol} {};",
+                                if col.nullable {
+                                    "DROP NOT NULL"
+                                } else {
+                                    "SET NOT NULL"
+                                }
+                            ),
+                            EngineKind::MySql => format!(
+                                "ALTER TABLE {qtable} MODIFY COLUMN {qcol} {} {};",
+                                col.data_type,
+                                if col.nullable { "NULL" } else { "NOT NULL" }
+                            ),
+                            EngineKind::MsSql => format!(
+                                "ALTER TABLE {qtable} ALTER COLUMN {qcol} {} {};",
+                                col.data_type,
+                                if col.nullable { "NULL" } else { "NOT NULL" }
+                            ),
+                            _ => format!(
+                                "-- Review nullability change on {qtable}.{qcol}: nullable={}",
+                                col.nullable
+                            ),
+                        };
+                        sql_blocks.push(stmt);
+                    }
+                    let old_def = existing.default_value.as_deref().map(str::trim);
+                    let new_def = col.default_value.as_deref().map(str::trim);
+                    if old_def != new_def {
+                        changes.push(DiffChange::AlterColumnDefault {
+                            table: desired_tbl.qualified_name(),
+                            column: col.name.clone(),
+                            default_value: new_def.map(str::to_string),
+                        });
+                        let qtable =
+                            qualified_table(&current_tbl.schema, &current_tbl.name, engine);
+                        let qcol = quote_ident_for(&col.name, engine);
+                        let stmt = match (engine, new_def) {
+                            (EngineKind::Postgres, Some(d)) => {
+                                format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} SET DEFAULT {d};")
+                            }
+                            (EngineKind::Postgres, None) => {
+                                format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} DROP DEFAULT;")
+                            }
+                            (_, Some(d)) => {
+                                format!("-- Review default change on {qtable}.{qcol}: DEFAULT {d}")
+                            }
+                            (_, None) => {
+                                format!("-- Review default removal on {qtable}.{qcol}")
+                            }
+                        };
+                        sql_blocks.push(stmt);
+                    }
                 }
             }
         }
@@ -280,20 +433,154 @@ pub fn diff_schemas(
         }
     }
 
-    let migration_sql = if sql_blocks.is_empty() {
-        "-- Schemas are identical — no migration needed.\n".to_string()
-    } else {
-        format!(
-            "-- OpenGrip Schema Migration ({})\nBEGIN;\n\n{}\n\nCOMMIT;\n",
-            engine.display_name(),
-            sql_blocks.join("\n\n")
-        )
-    };
-
-    SchemaDiff {
-        changes,
-        migration_sql,
+    // 4. Views & Materialized Views diff (keyed by qualified name)
+    let desired_views: BTreeMap<String, &TableInfo> = desired
+        .iter()
+        .flat_map(|s| s.tables.iter())
+        .filter(|t| t.kind != TableKind::Table)
+        .map(|t| (t.qualified_name().to_lowercase(), t))
+        .collect();
+    let current_views: BTreeMap<String, &TableInfo> = current
+        .iter()
+        .flat_map(|s| s.tables.iter())
+        .filter(|t| t.kind != TableKind::Table)
+        .map(|t| (t.qualified_name().to_lowercase(), t))
+        .collect();
+    for (key, v) in &desired_views {
+        if !current_views.contains_key(key) {
+            changes.push(DiffChange::CreateView(v.qualified_name()));
+            let qview = qualified_table(&v.schema, &v.name, engine);
+            let kind_kw = if v.kind == TableKind::MaterializedView {
+                "MATERIALIZED VIEW"
+            } else {
+                "VIEW"
+            };
+            sql_blocks.push(format!(
+                "-- Review view definition\nCREATE {kind_kw} {qview} AS SELECT 1;"
+            ));
+        }
     }
+    for (key, v) in &current_views {
+        if !desired_views.contains_key(key) {
+            changes.push(DiffChange::DropView(v.qualified_name()));
+            let qview = qualified_table(&v.schema, &v.name, engine);
+            sql_blocks.push(format!(
+                "-- Destructive: uncomment to drop removed view\n-- DROP VIEW {qview};"
+            ));
+        }
+    }
+
+    // 5. Indexes diff on shared tables
+    for (key, desired_tbl) in &desired_map {
+        let Some(current_tbl) = current_map.get(key) else {
+            continue;
+        };
+        let des_ix: BTreeMap<String, _> = desired_tbl
+            .indexes
+            .iter()
+            .map(|ix| (ix.name.to_lowercase(), ix))
+            .collect();
+        let cur_ix: BTreeMap<String, _> = current_tbl
+            .indexes
+            .iter()
+            .map(|ix| (ix.name.to_lowercase(), ix))
+            .collect();
+        let qtable = qualified_table(&current_tbl.schema, &current_tbl.name, engine);
+        for (ix_key, ix) in &des_ix {
+            if !cur_ix.contains_key(ix_key) {
+                changes.push(DiffChange::CreateIndex {
+                    table: desired_tbl.qualified_name(),
+                    index: ix.name.clone(),
+                });
+                let uniq = if ix.is_unique { "UNIQUE " } else { "" };
+                let cols: Vec<String> = ix
+                    .columns
+                    .iter()
+                    .map(|c| quote_ident_for(c, engine))
+                    .collect();
+                let qix = quote_ident_for(&ix.name, engine);
+                sql_blocks.push(format!(
+                    "CREATE {uniq}INDEX {qix} ON {qtable} ({});",
+                    cols.join(", ")
+                ));
+            }
+        }
+        for (ix_key, ix) in &cur_ix {
+            if !des_ix.contains_key(ix_key) {
+                changes.push(DiffChange::DropIndex {
+                    table: current_tbl.qualified_name(),
+                    index: ix.name.clone(),
+                });
+                let qix = quote_ident_for(&ix.name, engine);
+                sql_blocks.push(format!(
+                    "-- Destructive: uncomment to drop removed index\n-- DROP INDEX {qix};"
+                ));
+            }
+        }
+    }
+
+    // 6. Sequences diff
+    let desired_seqs: BTreeMap<String, (String, String)> = desired
+        .iter()
+        .flat_map(|s| {
+            s.sequences.iter().map(move |seq| {
+                let q = if s.name.is_empty() {
+                    seq.name.clone()
+                } else {
+                    format!("{}.{}", s.name, seq.name)
+                };
+                (q.to_lowercase(), (s.name.clone(), seq.name.clone()))
+            })
+        })
+        .collect();
+    let current_seqs: BTreeMap<String, (String, String)> = current
+        .iter()
+        .flat_map(|s| {
+            s.sequences.iter().map(move |seq| {
+                let q = if s.name.is_empty() {
+                    seq.name.clone()
+                } else {
+                    format!("{}.{}", s.name, seq.name)
+                };
+                (q.to_lowercase(), (s.name.clone(), seq.name.clone()))
+            })
+        })
+        .collect();
+    for (key, (sch, name)) in &desired_seqs {
+        if !current_seqs.contains_key(key) {
+            let label = if sch.is_empty() {
+                name.clone()
+            } else {
+                format!("{sch}.{name}")
+            };
+            changes.push(DiffChange::CreateSequence(label));
+            let qseq = qualified_table(sch, name, engine);
+            sql_blocks.push(format!("CREATE SEQUENCE {qseq};"));
+        }
+    }
+    for (key, (sch, name)) in &current_seqs {
+        if !desired_seqs.contains_key(key) {
+            let label = if sch.is_empty() {
+                name.clone()
+            } else {
+                format!("{sch}.{name}")
+            };
+            changes.push(DiffChange::DropSequence(label));
+            let qseq = qualified_table(sch, name, engine);
+            sql_blocks.push(format!(
+                "-- Destructive: uncomment to drop removed sequence\n-- DROP SEQUENCE {qseq};"
+            ));
+        }
+    }
+
+    let mut diff = SchemaDiff {
+        changes,
+        change_sqls: sql_blocks,
+        engine,
+        migration_sql: String::new(),
+    };
+    diff.migration_sql = diff.render_migration_sql(&std::collections::HashSet::new());
+    diff
 }
 
 /// High-level table modification operation for the Visual `ALTER TABLE` Designer.
@@ -755,7 +1042,12 @@ mod tests {
             routines: vec![].into(),
             sequences: vec![].into(),
         }];
-        // Identical (extra view in desired should be skipped)
+        // Identical schemas yield empty diff
+        let identical = diff_schemas(&s1, &s1, EngineKind::Postgres);
+        assert!(identical.is_empty());
+        assert!(identical.migration_sql.contains("identical"));
+
+        // Extra view in desired emits CreateView
         let s1_with_view = vec![SchemaInfo {
             name: "app".into(),
             tables: vec![
@@ -766,9 +1058,13 @@ mod tests {
             routines: vec![].into(),
             sequences: vec![].into(),
         }];
-        let identical = diff_schemas(&s1_with_view, &s1, EngineKind::Postgres);
-        assert!(identical.is_empty());
-        assert!(identical.migration_sql.contains("identical"));
+        let view_diff = diff_schemas(&s1_with_view, &s1, EngineKind::Postgres);
+        assert!(
+            view_diff
+                .changes
+                .iter()
+                .any(|c| matches!(c, DiffChange::CreateView(v) if v == "app.v_extra"))
+        );
 
         // DropTable, DropColumn, AlterColumnType across MySql, MsSql, Sqlite
         let desired = vec![SchemaInfo {
@@ -1028,5 +1324,168 @@ mod tests {
         // ClickHouse
         let ch = generate_alter_table_sql("analytics", "events", &ops, EngineKind::ClickHouse);
         assert!(ch[3].contains("MODIFY COLUMN `score` NUMERIC(10,2);"));
+    }
+
+    #[test]
+    fn schema_diff_render_migration_sql_respects_excluded_and_mssql_tx() {
+        let desired = vec![SchemaInfo {
+            name: "dbo".into(),
+            tables: vec![
+                TableInfo {
+                    schema: "dbo".into(),
+                    name: "a".into(),
+                    kind: TableKind::Table,
+                    row_estimate: None,
+                    comment: None,
+                    columns: vec![ColumnInfo {
+                        name: "id".into(),
+                        data_type: "INT".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        default_value: None,
+                        comment: None,
+                    }],
+                    foreign_keys: Vec::new(),
+                    indexes: Vec::new(),
+                    triggers: Vec::new(),
+                },
+                TableInfo {
+                    schema: "dbo".into(),
+                    name: "b".into(),
+                    kind: TableKind::Table,
+                    row_estimate: None,
+                    comment: None,
+                    columns: vec![ColumnInfo {
+                        name: "id".into(),
+                        data_type: "INT".into(),
+                        nullable: false,
+                        is_primary_key: true,
+                        default_value: None,
+                        comment: None,
+                    }],
+                    foreign_keys: Vec::new(),
+                    indexes: Vec::new(),
+                    triggers: Vec::new(),
+                },
+            ]
+            .into(),
+            routines: Vec::new().into(),
+            sequences: Vec::new().into(),
+        }];
+        let diff = diff_schemas(&desired, &[], EngineKind::MsSql);
+        assert_eq!(diff.changes.len(), 2);
+        assert_eq!(diff.change_sqls.len(), 2);
+        assert!(diff.migration_sql.contains("BEGIN TRANSACTION;"));
+        assert!(diff.migration_sql.contains("COMMIT TRANSACTION;"));
+
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(0);
+        let filtered = diff.render_migration_sql(&excluded);
+        assert!(!filtered.contains("[a]"));
+        assert!(filtered.contains("[b]"));
+
+        excluded.insert(1);
+        assert!(
+            diff.render_migration_sql(&excluded)
+                .contains("All schema changes excluded")
+        );
+    }
+
+    #[test]
+    fn diff_schemas_tracks_views_indexes_and_sequences() {
+        use opengrip_core::{IndexInfo, SequenceInfo};
+        let mk_tbl = |indexes: Vec<IndexInfo>| TableInfo {
+            schema: "public".into(),
+            name: "users".into(),
+            kind: TableKind::Table,
+            row_estimate: None,
+            comment: None,
+            columns: vec![ColumnInfo {
+                name: "email".into(),
+                data_type: "text".into(),
+                nullable: false,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+            }],
+            foreign_keys: Vec::new(),
+            indexes,
+            triggers: Vec::new(),
+        };
+        let desired = vec![SchemaInfo {
+            name: "public".into(),
+            tables: vec![
+                mk_tbl(vec![IndexInfo {
+                    name: "idx_users_email".into(),
+                    columns: vec!["email".into()],
+                    is_unique: true,
+                    is_primary: false,
+                }]),
+                TableInfo {
+                    schema: "public".into(),
+                    name: "active_users".into(),
+                    kind: TableKind::View,
+                    row_estimate: None,
+                    comment: None,
+                    columns: Vec::new(),
+                    foreign_keys: Vec::new(),
+                    indexes: Vec::new(),
+                    triggers: Vec::new(),
+                },
+            ]
+            .into(),
+            routines: Vec::new().into(),
+            sequences: vec![SequenceInfo {
+                name: "users_seq".into(),
+            }]
+            .into(),
+        }];
+        let mut current_tbl = mk_tbl(Vec::new());
+        current_tbl.columns[0].nullable = true;
+        current_tbl.columns[0].default_value = Some("''".into());
+        let current = vec![SchemaInfo {
+            name: "public".into(),
+            tables: vec![current_tbl].into(),
+            routines: Vec::new().into(),
+            sequences: Vec::new().into(),
+        }];
+        let diff = diff_schemas(&desired, &current, EngineKind::Postgres);
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| matches!(c, DiffChange::CreateView(v) if v == "public.active_users"))
+        );
+        assert!(diff.changes.iter().any(
+            |c| matches!(c, DiffChange::CreateIndex { index, .. } if index == "idx_users_email")
+        ));
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| matches!(c, DiffChange::CreateSequence(s) if s == "public.users_seq"))
+        );
+        assert!(diff.changes.iter().any(|c| matches!(
+            c,
+            DiffChange::AlterColumnNullability {
+                nullable: false,
+                ..
+            }
+        )));
+        assert!(diff.changes.iter().any(|c| matches!(
+            c,
+            DiffChange::AlterColumnDefault {
+                default_value: None,
+                ..
+            }
+        )));
+        assert!(
+            diff.migration_sql
+                .contains("CREATE UNIQUE INDEX \"idx_users_email\"")
+        );
+        assert!(
+            diff.migration_sql
+                .contains("CREATE SEQUENCE \"public\".\"users_seq\";")
+        );
+        assert!(diff.migration_sql.contains("SET NOT NULL;"));
+        assert!(diff.migration_sql.contains("DROP DEFAULT;"));
     }
 }

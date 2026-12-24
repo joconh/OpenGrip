@@ -762,18 +762,17 @@ impl DatabaseDriver for RedisDriver {
         {
             for line in info.lines() {
                 let trimmed = line.trim();
-                if let Some((db_name, stats)) = trimmed.split_once(':') {
-                    if let Some(num_str) = db_name.strip_prefix("db") {
-                        if let Ok(idx) = num_str.parse::<u32>() {
-                            let has_keys = stats
-                                .split(',')
-                                .find_map(|kv| kv.strip_prefix("keys="))
-                                .and_then(|n| n.parse::<u64>().ok())
-                                .is_some_and(|n| n > 0);
-                            if has_keys && !indexed.iter().any(|(i, _)| *i == idx) {
-                                indexed.push((idx, db_name.to_string()));
-                            }
-                        }
+                if let Some((db_name, stats)) = trimmed.split_once(':')
+                    && let Some(num_str) = db_name.strip_prefix("db")
+                    && let Ok(idx) = num_str.parse::<u32>()
+                {
+                    let has_keys = stats
+                        .split(',')
+                        .find_map(|kv| kv.strip_prefix("keys="))
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .is_some_and(|n| n > 0);
+                    if has_keys && !indexed.iter().any(|(i, _)| *i == idx) {
+                        indexed.push((idx, db_name.to_string()));
                     }
                 }
             }
@@ -874,19 +873,19 @@ impl DatabaseDriver for RedisDriver {
                 "HASH" => {
                     let count = next_len(&mut probe_iter);
                     let mut cols = Vec::new();
-                    if let Some(RespValue::Array(parts)) = probe_iter.next() {
-                        if let Some(RespValue::Array(flat)) = parts.get(1) {
-                            // HSCAN replies [field, value, field, value, ...].
-                            for f in flat.iter().step_by(2).take(50) {
-                                cols.push(ColumnInfo {
-                                    name: f.as_display(),
-                                    data_type: "FIELD".into(),
-                                    nullable: true,
-                                    is_primary_key: false,
-                                    default_value: None,
-                                    comment: None,
-                                });
-                            }
+                    if let Some(RespValue::Array(parts)) = probe_iter.next()
+                        && let Some(RespValue::Array(flat)) = parts.get(1)
+                    {
+                        // HSCAN replies [field, value, field, value, ...].
+                        for f in flat.iter().step_by(2).take(50) {
+                            cols.push(ColumnInfo {
+                                name: f.as_display(),
+                                data_type: "FIELD".into(),
+                                nullable: true,
+                                is_primary_key: false,
+                                default_value: None,
+                                comment: None,
+                            });
                         }
                     }
                     (cols, count)
@@ -1008,10 +1007,11 @@ impl DatabaseDriver for RedisDriver {
             return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
         }
         let cmd_upper = args[0].to_ascii_uppercase();
-        if cmd_upper == "SELECT" && args.len() == 2 {
-            if let Ok(idx) = args[1].parse::<u8>() {
-                self.db_index.store(idx, Ordering::SeqCst);
-            }
+        if cmd_upper == "SELECT"
+            && args.len() == 2
+            && let Ok(idx) = args[1].parse::<u8>()
+        {
+            self.db_index.store(idx, Ordering::SeqCst);
         }
 
         let resp = self.send_command(&args).await?;

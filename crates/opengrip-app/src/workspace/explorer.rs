@@ -118,6 +118,40 @@ fn is_schema_hidden_for(
     }
 }
 
+fn explorer_view_matches_filter(view: &TableInfo, filter: &str) -> bool {
+    filter.is_empty()
+        || view.name.to_ascii_lowercase().contains(filter)
+        || view
+            .columns
+            .iter()
+            .any(|c| c.name.to_ascii_lowercase().contains(filter))
+}
+
+fn conn_matches_explorer_filter(conn_name: &str, is_active: bool, filter: &str) -> bool {
+    filter.is_empty() || is_active || conn_name.to_ascii_lowercase().contains(filter)
+}
+
+fn folder_matches_explorer_filter(
+    node: &ConnFolderNode,
+    folder_name: &str,
+    conn_names: &[&str],
+    active_conn_idx: Option<usize>,
+    filter: &str,
+) -> bool {
+    if filter.is_empty() || folder_name.to_ascii_lowercase().contains(filter) {
+        return true;
+    }
+    if node.connection_indices.iter().any(|&idx| {
+        let name = conn_names.get(idx).copied().unwrap_or("");
+        conn_matches_explorer_filter(name, Some(idx) == active_conn_idx, filter)
+    }) {
+        return true;
+    }
+    node.subfolders.iter().any(|(sub_name, child)| {
+        folder_matches_explorer_filter(child, sub_name, conn_names, active_conn_idx, filter)
+    })
+}
+
 fn is_database_hidden_for(db_name: &str, hidden_databases: Option<&HashSet<String>>) -> bool {
     let key = db_name.to_ascii_lowercase();
     hidden_databases.is_some_and(|h| h.contains(&key))
@@ -208,9 +242,7 @@ pub(super) fn collect_explorer_items_for_folder(
                         .tables
                         .iter()
                         .filter(|t| t.kind != TableKind::Table)
-                        .filter(|t| {
-                            !filtering || t.name.to_ascii_lowercase().contains(schema_filter)
-                        })
+                        .filter(|t| !filtering || explorer_view_matches_filter(t, schema_filter))
                         .collect();
                     let routines: Vec<_> = schema
                         .routines
@@ -486,9 +518,7 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn switch_active_database(&mut self, database: String, cx: &mut Context<Self>) {
-        self.database_dropdown_pos = None;
-        self.connection_dropdown_pos = None;
-        self.schema_dropdown_pos = None;
+        self.active_popover = None;
         if self
             .active_database
             .as_deref()
@@ -903,16 +933,14 @@ impl OpenGripWorkspace {
             .filter(|s| !self.is_schema_hidden(conn_id, &s.name))
             .cloned()
             .collect();
-        if let Some(ref active) = self.active_schema {
-            if let Some(pos) = ordered
+        if let Some(ref active) = self.active_schema
+            && let Some(pos) = ordered
                 .iter()
                 .position(|s| s.name.eq_ignore_ascii_case(active))
-            {
-                if pos > 0 {
-                    let chosen = ordered.remove(pos);
-                    ordered.insert(0, chosen);
-                }
-            }
+            && pos > 0
+        {
+            let chosen = ordered.remove(pos);
+            ordered.insert(0, chosen);
         }
         if let Ok(mut guard) = self.shared_schemas.write() {
             *guard = ordered;
@@ -1042,7 +1070,7 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn select_active_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
-        self.schema_dropdown_pos = None;
+        self.active_popover = None;
         self.active_schema = schema.clone();
         self.sync_shared_schemas();
 
@@ -1193,10 +1221,12 @@ impl OpenGripWorkspace {
                 ed.set_value(sql.clone(), window, cx);
             });
         } else {
+            let engine = self.active_engine();
             let mut tab = QueryTab::new(
                 title,
                 TabKind::TableViewer,
                 self.active_connection_id,
+                engine,
                 sql.clone(),
                 None,
                 Some(table.clone()),
@@ -1249,8 +1279,11 @@ impl OpenGripWorkspace {
         &self,
         conn_id: Uuid,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let clamped_bulk = clamp_popover_origin(pos, px(235.), px(280.), viewport);
+        let clamped_single = clamp_popover_origin(pos, px(225.), px(340.), viewport);
         let Some(entry) = self.connection_by_id(conn_id) else {
             return div().id("conn-ctx-empty");
         };
@@ -1267,8 +1300,8 @@ impl OpenGripWorkspace {
             let mut bulk_menu = v_flex()
                 .id("conn-ctx-card")
                 .absolute()
-                .left(pos.x)
-                .top(pos.y)
+                .left(clamped_bulk.x)
+                .top(clamped_bulk.y)
                 .w(px(235.))
                 .py_1()
                 .rounded_md()
@@ -1300,7 +1333,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.move_connections_to_folder(&ids_root, None, cx);
                         }))
                         .child(
@@ -1324,7 +1357,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.move_connections_to_folder(&ids_f, Some(target_f.clone()), cx);
                         }))
                         .child(
@@ -1369,14 +1402,14 @@ impl OpenGripWorkspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|ws, _, _, cx| {
-                        ws.conn_context_menu = None;
+                        ws.active_popover = None;
                         cx.notify();
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|ws, _, _, cx| {
-                        ws.conn_context_menu = None;
+                        ws.active_popover = None;
                         cx.notify();
                     }),
                 )
@@ -1390,8 +1423,8 @@ impl OpenGripWorkspace {
         let mut menu = v_flex()
             .id("conn-ctx-card")
             .absolute()
-            .left(pos.x)
-            .top(pos.y)
+            .left(clamped_single.x)
+            .top(clamped_single.y)
             .w(px(210.))
             .py_1()
             .rounded_md()
@@ -1426,7 +1459,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.refresh_connection_metadata(conn_id, window, cx);
                         }))
                         .child(
@@ -1453,7 +1486,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.reconnect_connection(conn_id, window, cx);
                         }))
                         .child(div().text_xs().text_color(cx.theme().foreground).child(
@@ -1475,7 +1508,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.disconnect_connection(conn_id, cx);
                         }))
                         .child(
@@ -1497,7 +1530,7 @@ impl OpenGripWorkspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.conn_context_menu = None;
+                                ws.active_popover = None;
                                 ws.open_change_active_password_prompt(conn_id, window, cx);
                             }))
                             .child(
@@ -1521,7 +1554,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.connect_existing_entry(conn_id, window, cx);
                         }))
                         .child(
@@ -1542,7 +1575,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.refresh_connection_metadata(conn_id, window, cx);
                         }))
                         .child(
@@ -1573,7 +1606,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.conn_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_manage_databases_modal(conn_id, window, cx);
                     }))
                     .child(
@@ -1594,7 +1627,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.conn_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_manage_schemas_modal(conn_id, window, cx);
                     }))
                     .child(
@@ -1620,7 +1653,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.open_edit_connection_modal(conn_id, window, cx);
                         }))
                         .child(
@@ -1641,7 +1674,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.open_new_connection_from_template(
                                 entry_cfg_for_dup.clone(),
                                 true,
@@ -1673,7 +1706,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.conn_context_menu = None;
+                            ws.active_popover = None;
                             ws.copy_connection_template(conn_id, cx);
                         }))
                         .child(
@@ -1703,7 +1736,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.conn_context_menu = None;
+                        ws.active_popover = None;
                         ws.paste_connection_template(window, cx);
                     }))
                     .child(
@@ -1755,14 +1788,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.conn_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.conn_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -1776,19 +1809,35 @@ impl OpenGripWorkspace {
             let mut scripts_list = v_flex().w_full().gap_0p5();
             if self.saved_scripts.is_empty() {
                 scripts_list = scripts_list.child(
-                    div()
+                    v_flex()
+                        .w_full()
                         .px_2()
                         .py_3()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "No .sql files in folder. Press {} to save a script.",
-                            self.shortcut(ShortcutId::SaveScript)
-                        )),
+                        .gap_1p5()
+                        .items_start()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "No .sql files in folder. Press {} to save a script.",
+                                    self.shortcut(ShortcutId::SaveScript)
+                                )),
+                        )
+                        .child(
+                            Button::new("files-empty-choose-dir")
+                                .ghost()
+                                .xsmall()
+                                .label("Choose Folder…")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.choose_scripts_folder(window, cx);
+                                })),
+                        ),
                 );
             } else {
                 for script in &self.saved_scripts {
                     let path = script.path.clone();
+                    let path_ctx = script.path.clone();
                     let is_open = self.active_tab().file_path.as_ref() == Some(&path);
                     scripts_list = scripts_list.child(
                         h_flex()
@@ -1805,6 +1854,18 @@ impl OpenGripWorkspace {
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.open_script_tab(path.clone(), window, cx);
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                    ws.active_popover = Some(ActivePopover::ScriptContext {
+                                        path: path_ctx.clone(),
+                                        is_scratch: false,
+                                        pos: ev.position,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                             .child(render_ui_icon(UiIcon::SqlFile, 13., cx.theme().info))
                             .child(
                                 div()
@@ -1937,19 +1998,35 @@ impl OpenGripWorkspace {
                             let mut scratch_list = v_flex().w_full().gap_0p5();
                             if self.saved_scratches.is_empty() {
                                 scratch_list = scratch_list.child(
-                                    div()
+                                    v_flex()
+                                        .w_full()
                                         .px_2()
                                         .py_2()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "No scratch files yet. Press {} to create one.",
-                                            self.shortcut(ShortcutId::NewScratchFile)
-                                        )),
+                                        .gap_1p5()
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!(
+                                                    "No scratch files yet. Press {} to create one.",
+                                                    self.shortcut(ShortcutId::NewScratchFile)
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("scratch-empty-new")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("+ New Scratch")
+                                                .on_click(cx.listener(|ws, _, window, cx| {
+                                                    ws.open_new_scratch_picker(window, cx);
+                                                })),
+                                        ),
                                 );
                             } else {
                                 for scratch in &self.saved_scratches {
                                     let path = scratch.path.clone();
+                                    let path_ctx = scratch.path.clone();
                                     let is_open =
                                         self.active_tab().file_path.as_ref() == Some(&path);
                                     let ext = path
@@ -1976,6 +2053,21 @@ impl OpenGripWorkspace {
                                             .on_click(cx.listener(move |ws, _, window, cx| {
                                                 ws.open_scratch_file_tab(path.clone(), window, cx);
                                             }))
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    move |ws, ev: &MouseDownEvent, _, cx| {
+                                                        ws.active_popover =
+                                                            Some(ActivePopover::ScriptContext {
+                                                                path: path_ctx.clone(),
+                                                                is_scratch: true,
+                                                                pos: ev.position,
+                                                            });
+                                                        cx.stop_propagation();
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -2102,7 +2194,8 @@ impl OpenGripWorkspace {
             .to_ascii_lowercase();
         let mut schema_tree = v_flex().w_full().gap_0p5();
         if self.schemas.is_empty() {
-            let empty_msg = if self.active_driver().is_none() {
+            let is_offline = self.active_driver().is_none();
+            let empty_msg = if is_offline {
                 format!(
                     "Offline — right-click → Connect or press {} to refresh.",
                     self.shortcut(ShortcutId::RefreshSchema)
@@ -2110,13 +2203,33 @@ impl OpenGripWorkspace {
             } else {
                 "No database objects found.".to_string()
             };
+            let active_id = self.active_connection_id;
             schema_tree = schema_tree.child(
-                div()
+                v_flex()
+                    .w_full()
                     .px_2()
                     .py_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(empty_msg),
+                    .gap_1p5()
+                    .items_start()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(empty_msg),
+                    )
+                    .child(
+                        Button::new("schema-empty-cta")
+                            .secondary()
+                            .xsmall()
+                            .label(if is_offline { "Connect" } else { "Refresh" })
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                if is_offline {
+                                    ws.switch_connection(active_id, window, cx);
+                                } else {
+                                    ws.refresh_schema(cx);
+                                }
+                            })),
+                    ),
             );
         } else {
             // Show all visible (non-hidden) schemas in the explorer tree.
@@ -2158,9 +2271,7 @@ impl OpenGripWorkspace {
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| t.kind != TableKind::Table)
-                    .filter(|(_, t)| {
-                        !filtering || t.name.to_ascii_lowercase().contains(&schema_filter)
-                    })
+                    .filter(|(_, t)| !filtering || explorer_view_matches_filter(t, &schema_filter))
                     .collect();
                 let routines: Vec<_> = schema
                     .routines
@@ -2187,6 +2298,8 @@ impl OpenGripWorkspace {
                     self.selected_explorer_node.as_deref() == Some(schema_key.as_str());
                 let schema_key_row = schema_key.clone();
                 let schema_key_chev_sel = schema_key.clone();
+                let schema_name_ctx = schema.name.clone();
+                let schema_key_ctx = schema_key.clone();
                 let mut schema_block = v_flex().w_full().gap_0p5().child(
                     h_flex()
                         .id(SharedString::from(format!("schema-hdr-{}", schema.name)))
@@ -2204,6 +2317,21 @@ impl OpenGripWorkspace {
                             ws.selected_explorer_node = Some(schema_key_row.clone());
                             cx.notify();
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                ws.selected_explorer_node = Some(schema_key_ctx.clone());
+                                ws.active_popover = Some(ActivePopover::SchemaNodeContext {
+                                    kind: ExplorerNodeMenuKind::Schema,
+                                    schema: schema_name_ctx.clone(),
+                                    name: schema_name_ctx.clone(),
+                                    table_name: None,
+                                    pos: ev.position,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             h_flex()
                                 .gap_1()
@@ -2516,15 +2644,35 @@ impl OpenGripWorkspace {
                                         .gap_1()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().list_hover))
-                                        .on_click(cx.listener(move |ws, _, window, cx| {
-                                            ws.open_object_ddl_modal(
-                                                r_schema.clone(),
-                                                r_name.clone(),
-                                                r_kind.clone(),
-                                                window,
-                                                cx,
-                                            );
+                                        .on_click(cx.listener({
+                                            let r_schema = r_schema.clone();
+                                            let r_name = r_name.clone();
+                                            let r_kind = r_kind.clone();
+                                            move |ws, _, window, cx| {
+                                                ws.open_object_ddl_modal(
+                                                    r_schema.clone(),
+                                                    r_name.clone(),
+                                                    r_kind.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                                ws.active_popover =
+                                                    Some(ActivePopover::SchemaNodeContext {
+                                                        kind: ExplorerNodeMenuKind::Routine,
+                                                        schema: r_schema.clone(),
+                                                        name: r_name.clone(),
+                                                        table_name: None,
+                                                        pos: ev.position,
+                                                    });
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
                                         .child(
                                             h_flex()
                                                 .gap_1()
@@ -2651,15 +2799,34 @@ impl OpenGripWorkspace {
                                         .items_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().list_hover))
-                                        .on_click(cx.listener(move |ws, _, window, cx| {
-                                            ws.open_object_ddl_modal(
-                                                seq_schema.clone(),
-                                                seq_name.clone(),
-                                                "SEQUENCE".to_string(),
-                                                window,
-                                                cx,
-                                            );
+                                        .on_click(cx.listener({
+                                            let seq_schema = seq_schema.clone();
+                                            let seq_name = seq_name.clone();
+                                            move |ws, _, window, cx| {
+                                                ws.open_object_ddl_modal(
+                                                    seq_schema.clone(),
+                                                    seq_name.clone(),
+                                                    "SEQUENCE".to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                                ws.active_popover =
+                                                    Some(ActivePopover::SchemaNodeContext {
+                                                        kind: ExplorerNodeMenuKind::Sequence,
+                                                        schema: seq_schema.clone(),
+                                                        name: seq_name.clone(),
+                                                        table_name: None,
+                                                        pos: ev.position,
+                                                    });
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
                                         .child(render_object_icon(
                                             SchemaObjectIcon::Sequence,
                                             11.,
@@ -2716,6 +2883,8 @@ impl OpenGripWorkspace {
                 let db_key_toggle = db_key.clone();
                 let db_key_row = db_key.clone();
                 let db_key_chev_sel = db_key.clone();
+                let db_name_ctx = db_name.clone();
+                let db_key_ctx = db_key.clone();
 
                 let mut db_block = v_flex().w_full().gap_0p5().child(
                     h_flex()
@@ -2734,6 +2903,21 @@ impl OpenGripWorkspace {
                             ws.selected_explorer_node = Some(db_key_row.clone());
                             cx.notify();
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                ws.selected_explorer_node = Some(db_key_ctx.clone());
+                                ws.active_popover = Some(ActivePopover::SchemaNodeContext {
+                                    kind: ExplorerNodeMenuKind::Database,
+                                    schema: String::new(),
+                                    name: db_name_ctx.clone(),
+                                    table_name: None,
+                                    pos: ev.position,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             h_flex()
                                 .gap_1p5()
@@ -2849,10 +3033,8 @@ impl OpenGripWorkspace {
                                 )
                             }),
                     );
-                } else if db_expanded {
-                    if let Some(tree) = active_tree_opt.take() {
-                        db_block = db_block.child(div().w_full().pl_2().child(tree));
-                    }
+                } else if db_expanded && let Some(tree) = active_tree_opt.take() {
+                    db_block = db_block.child(div().w_full().pl_2().child(tree));
                 }
                 db_tree = db_tree.child(db_block);
             }
@@ -2877,6 +3059,7 @@ impl OpenGripWorkspace {
             &root_folder,
             "",
             filtering,
+            &schema_filter,
             &tokens,
             &mut active_subtree_opt,
             &mut unified_tree,
@@ -2906,10 +3089,7 @@ impl OpenGripWorkspace {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                        ws.conn_context_menu = None;
-                        ws.folder_context_menu = None;
-                        ws.new_explorer_menu_pos = None;
-                        ws.sidebar_empty_context_menu = Some(ev.position);
+                        ws.active_popover = Some(ActivePopover::SidebarEmptyContext(ev.position));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -2978,7 +3158,10 @@ impl OpenGripWorkspace {
                                     "new-connection-btn",
                                     UiIcon::Plus,
                                     13.,
-                                    self.new_explorer_menu_pos.is_some(),
+                                    matches!(
+                                        self.active_popover,
+                                        Some(ActivePopover::NewExplorerMenu(_))
+                                    ),
                                     None,
                                     "New Connection or Folder",
                                     Some(self.shortcut(ShortcutId::ToggleConnect)),
@@ -2986,13 +3169,14 @@ impl OpenGripWorkspace {
                                 )
                                 .on_click(cx.listener(
                                     |ws, ev: &ClickEvent, _, cx| {
-                                        if ws.new_explorer_menu_pos.is_some() {
-                                            ws.new_explorer_menu_pos = None;
+                                        if matches!(
+                                            ws.active_popover,
+                                            Some(ActivePopover::NewExplorerMenu(_))
+                                        ) {
+                                            ws.active_popover = None;
                                         } else {
-                                            ws.conn_context_menu = None;
-                                            ws.folder_context_menu = None;
-                                            ws.sidebar_empty_context_menu = None;
-                                            ws.new_explorer_menu_pos = Some(ev.position());
+                                            ws.active_popover =
+                                                Some(ActivePopover::NewExplorerMenu(ev.position()));
                                         }
                                         cx.notify();
                                     },
@@ -3062,6 +3246,7 @@ impl OpenGripWorkspace {
             .child(
                 v_flex()
                     .id("schema-scroll")
+                    .track_scroll(&self.explorer_scroll_handle)
                     .flex_1()
                     .w_full()
                     .px_1p5()
@@ -3075,12 +3260,14 @@ impl OpenGripWorkspace {
         &self,
         table: &TableInfo,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let engine = self.active_engine();
         let qname = table.qualified_name();
         let quoted_tbl = qualified_table(&table.schema, &table.name, engine);
         let is_table = table.kind == TableKind::Table;
+        let clamped_tbl = clamp_popover_origin(pos, px(240.), px(460.), viewport);
 
         let tbl_open = table.clone();
         let tbl_alter = table.clone();
@@ -3141,9 +3328,11 @@ impl OpenGripWorkspace {
         let mut menu = v_flex()
             .id("table-ctx-card")
             .absolute()
-            .left(pos.x)
-            .top(pos.y)
-            .w(px(230.))
+            .left(clamped_tbl.x)
+            .top(clamped_tbl.y)
+            .w(px(240.))
+            .max_h((viewport.height - px(16.)).max(px(160.)))
+            .overflow_y_scroll()
             .py_1()
             .rounded_md()
             .bg(cx.theme().popover)
@@ -3173,7 +3362,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         ws.preview_table(&tbl_open, window, cx);
                     }))
                     .child(
@@ -3196,7 +3385,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.table_context_menu = None;
+                            ws.active_popover = None;
                             ws.open_alter_table_designer(&tbl_alter, window, cx);
                         }))
                         .child(
@@ -3217,7 +3406,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.table_context_menu = None;
+                            ws.active_popover = None;
                             ws.close_all_modals();
                             ws.copy_table_source = Some(tbl_copy_conn.clone());
                             ws.copy_table_status = None;
@@ -3243,7 +3432,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         ws.export_table_from_explorer(tbl_export.clone(), window, cx);
                     }))
                     .child(
@@ -3265,7 +3454,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_sql_in_new_tab(
                             select_title.clone(),
                             select_sql.clone(),
@@ -3293,7 +3482,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_sql_in_new_tab(
                             insert_title.clone(),
                             insert_sql.clone(),
@@ -3323,7 +3512,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         cx.write_to_clipboard(ClipboardItem::new_string(qname_copy.clone()));
                         ws.status_notice = Some(format!("Copied `{qname_copy}`"));
                         cx.notify();
@@ -3346,7 +3535,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_ddl_modal(tbl_ddl.clone(), window, cx);
                     }))
                     .child(
@@ -3367,7 +3556,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.table_context_menu = None;
+                        ws.active_popover = None;
                         let ddl = generate_table_ddl(&tbl_copy_ddl, engine);
                         cx.write_to_clipboard(ClipboardItem::new_string(ddl));
                         ws.status_notice =
@@ -3396,7 +3585,7 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.table_context_menu = None;
+                            ws.active_popover = None;
                             ws.preview_table(&tbl_import, window, cx);
                             ws.import_csv_into_active_table(window, cx);
                         }))
@@ -3410,27 +3599,159 @@ impl OpenGripWorkspace {
         }
 
         menu = menu
-            .child(div().my_0p5().w_full().h(px(1.)).bg(cx.theme().border))
+            .child(popover_divider(cx))
             .child(
-                h_flex()
-                    .id("tbl-ctx-refresh")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(|ws, _, _, cx| {
-                        ws.table_context_menu = None;
-                        ws.refresh_schema(cx);
-                    }))
+                popover_item(
+                    "tbl-ctx-count-rows",
+                    Some(UiIcon::Chart),
+                    "Count Rows (COUNT(*))",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click({
+                    let sql = format!("SELECT COUNT(*) AS row_count FROM {quoted_tbl};");
+                    let title = format!("count_{}.sql", table.name);
+                    cx.listener(move |ws, _, window, cx| {
+                        ws.active_popover = None;
+                        ws.open_sql_in_new_tab(&title, sql.clone(), window, cx);
+                        ws.run_active_tab_smart(cx);
+                    })
+                }),
+            )
+            .child(
+                popover_item(
+                    "tbl-ctx-gen-update",
+                    Some(UiIcon::Edit),
+                    "Generate UPDATE in Console",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click({
+                    let sets = table
+                        .columns
+                        .iter()
+                        .filter(|c| !c.is_primary_key)
+                        .take(12)
+                        .map(|c| format!("{} = ?", quote_ident_for(&c.name, engine)))
+                        .collect::<Vec<_>>()
+                        .join(",\n    ");
+                    let where_pk = table
+                        .columns
+                        .iter()
+                        .find(|c| c.is_primary_key)
+                        .or_else(|| table.columns.first())
+                        .map(|c| format!("{} = ?", quote_ident_for(&c.name, engine)))
+                        .unwrap_or_else(|| "id = ?".to_string());
+                    let sets = if sets.is_empty() {
+                        "col = ?".to_string()
+                    } else {
+                        sets
+                    };
+                    let sql = format!("UPDATE {quoted_tbl}\nSET {sets}\nWHERE {where_pk};\n");
+                    let title = format!("update_{}.sql", table.name);
+                    cx.listener(move |ws, _, window, cx| {
+                        ws.active_popover = None;
+                        ws.open_sql_in_new_tab(&title, sql.clone(), window, cx);
+                    })
+                }),
+            )
+            .child(
+                popover_item(
+                    "tbl-ctx-gen-delete",
+                    Some(UiIcon::Trash),
+                    "Generate DELETE in Console",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click({
+                    let where_pk = table
+                        .columns
+                        .iter()
+                        .find(|c| c.is_primary_key)
+                        .or_else(|| table.columns.first())
+                        .map(|c| format!("{} = ?", quote_ident_for(&c.name, engine)))
+                        .unwrap_or_else(|| "id = ?".to_string());
+                    let sql = format!("DELETE FROM {quoted_tbl}\nWHERE {where_pk};\n");
+                    let title = format!("delete_{}.sql", table.name);
+                    cx.listener(move |ws, _, window, cx| {
+                        ws.active_popover = None;
+                        ws.open_sql_in_new_tab(&title, sql.clone(), window, cx);
+                    })
+                }),
+            )
+            .when(is_table, |m| {
+                let rename_sql = format!(
+                    "ALTER TABLE {quoted_tbl} RENAME TO {};\n",
+                    quote_ident_for(&format!("{}_new", table.name), engine)
+                );
+                let trunc_sql = format!("TRUNCATE TABLE {quoted_tbl};\n");
+                let drop_sql = format!("DROP TABLE {quoted_tbl};\n");
+                let rename_title = format!("rename_{}.sql", table.name);
+                let maint_title = format!("ddl_{}.sql", table.name);
+                m.child(popover_divider(cx))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("↻ Refresh Schema"),
-                    ),
+                        popover_item(
+                            "tbl-ctx-rename",
+                            Some(UiIcon::Edit),
+                            "Rename Table… (SQL)",
+                            None,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.open_sql_in_new_tab(&rename_title, rename_sql.clone(), window, cx);
+                        })),
+                    )
+                    .child(
+                        popover_item(
+                            "tbl-ctx-truncate",
+                            Some(UiIcon::Minus),
+                            "Truncate Table… (SQL)",
+                            None,
+                            true,
+                            cx,
+                        )
+                        .on_click({
+                            let t = maint_title.clone();
+                            cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab(&t, trunc_sql.clone(), window, cx);
+                            })
+                        }),
+                    )
+                    .child(
+                        popover_item(
+                            "tbl-ctx-drop",
+                            Some(UiIcon::Trash),
+                            "Drop Table… (SQL)",
+                            None,
+                            true,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.open_sql_in_new_tab(&maint_title, drop_sql.clone(), window, cx);
+                        })),
+                    )
+            })
+            .child(popover_divider(cx))
+            .child(
+                popover_item(
+                    "tbl-ctx-refresh",
+                    Some(UiIcon::Refresh),
+                    "Refresh Schema",
+                    Some(self.shortcut(ShortcutId::RefreshSchema)),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.refresh_schema(cx);
+                })),
             );
 
         div()
@@ -3438,13 +3759,13 @@ impl OpenGripWorkspace {
             .absolute()
             .inset_0()
             .on_click(cx.listener(|ws, _, _, cx| {
-                ws.table_context_menu = None;
+                ws.active_popover = None;
                 cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.table_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -3967,8 +4288,10 @@ impl OpenGripWorkspace {
         &self,
         folder_path: String,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let clamped_folder = clamp_popover_origin(pos, px(210.), px(280.), viewport);
         let f_new_conn = folder_path.clone();
         let f_sub = folder_path.clone();
         let f_rename = folder_path.clone();
@@ -4012,7 +4335,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_new_connection_modal_in_folder(
                             Some(f_new_conn.clone()),
                             window,
@@ -4036,7 +4359,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_new_folder_modal(Some(f_sub.clone()), window, cx);
                     }))
                     .child(
@@ -4057,7 +4380,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_rename_folder_modal(f_rename.clone(), window, cx);
                     }))
                     .child(
@@ -4084,7 +4407,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.copy_folder_template(&f_copy, cx);
                     }))
                     .child(
@@ -4104,7 +4427,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.duplicate_connection_folder(&f_dup, dup_parent.as_deref(), cx);
                     }))
                     .child(
@@ -4126,7 +4449,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.duplicate_connection_folder(
                             &src_copied,
                             Some(f_paste_folder.as_str()),
@@ -4152,7 +4475,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         if let Some(mut tmpl) = ws.copied_connection_template.clone() {
                             tmpl.folder = Some(f_paste_conn.clone());
                             ws.open_new_connection_from_template(tmpl, true, window, cx);
@@ -4179,7 +4502,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.folder_context_menu = None;
+                        ws.active_popover = None;
                         ws.delete_connection_folder(&f_del, cx);
                     }))
                     .child(
@@ -4198,25 +4521,33 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.folder_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.folder_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
-            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+            .child(
+                div()
+                    .absolute()
+                    .left(clamped_folder.x)
+                    .top(clamped_folder.y)
+                    .child(menu),
+            )
     }
 
     pub(super) fn render_sidebar_empty_context_menu(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let clamped_empty = clamp_popover_origin(pos, px(200.), px(180.), viewport);
         let copied_folder = self.copied_folder_path.clone();
         let has_copied_conn = self.copied_connection_template.is_some();
 
@@ -4241,7 +4572,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.sidebar_empty_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_new_connection_modal(window, cx);
                     }))
                     .child(
@@ -4267,7 +4598,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.sidebar_empty_context_menu = None;
+                        ws.active_popover = None;
                         ws.open_new_folder_modal(None, window, cx);
                     }))
                     .child(
@@ -4292,7 +4623,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.sidebar_empty_context_menu = None;
+                        ws.active_popover = None;
                         ws.paste_connection_template(window, cx);
                     }))
                     .child(
@@ -4314,7 +4645,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.sidebar_empty_context_menu = None;
+                        ws.active_popover = None;
                         ws.duplicate_connection_folder(&src_copied, None, cx);
                     }))
                     .child(
@@ -4334,25 +4665,34 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.sidebar_empty_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.sidebar_empty_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
-            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+            .child(
+                div()
+                    .absolute()
+                    .left(clamped_empty.x)
+                    .top(clamped_empty.y)
+                    .child(menu),
+            )
     }
 
     pub(super) fn render_new_explorer_menu(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let clamped_new =
+            clamp_popover_origin(point(pos.x, pos.y + px(8.)), px(195.), px(110.), viewport);
         let menu = v_flex()
             .id("new-explorer-dropdown")
             .w(px(195.))
@@ -4374,7 +4714,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.new_explorer_menu_pos = None;
+                        ws.active_popover = None;
                         ws.open_new_connection_modal(window, cx);
                     }))
                     .child(
@@ -4400,7 +4740,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.new_explorer_menu_pos = None;
+                        ws.active_popover = None;
                         ws.open_new_folder_modal(None, window, cx);
                     }))
                     .child(
@@ -4419,11 +4759,316 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.new_explorer_menu_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
-            .child(div().absolute().left(pos.x).top(pos.y + px(8.)).child(menu))
+            .child(
+                div()
+                    .absolute()
+                    .left(clamped_new.x)
+                    .top(clamped_new.y)
+                    .child(menu),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_schema_node_context_menu(
+        &self,
+        kind: ExplorerNodeMenuKind,
+        schema: &str,
+        name: &str,
+        table_name: Option<&str>,
+        pos: Point<Pixels>,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let engine = self.active_engine();
+        let schema_s = schema.to_string();
+        let name_s = name.to_string();
+        let qualified = if schema.is_empty() {
+            name.to_string()
+        } else {
+            format!("{schema}.{name}")
+        };
+        let q_copy = qualified.clone();
+        let kind_label = match kind {
+            ExplorerNodeMenuKind::Database => "DATABASE",
+            ExplorerNodeMenuKind::Schema => "SCHEMA",
+            ExplorerNodeMenuKind::Column => "COLUMN",
+            ExplorerNodeMenuKind::Index => "INDEX",
+            ExplorerNodeMenuKind::Trigger => "TRIGGER",
+            ExplorerNodeMenuKind::Routine => "ROUTINE",
+            ExplorerNodeMenuKind::Sequence => "SEQUENCE",
+        };
+        let mut menu = popover_card(
+            "schema-node-ctx-card",
+            pos,
+            px(225.),
+            px(220.),
+            viewport,
+            cx,
+        )
+        .child(popover_section_header(format!("{kind_label} · {name}"), cx));
+
+        match kind {
+            ExplorerNodeMenuKind::Database => {
+                let db_name = name_s.clone();
+                menu = menu.child(
+                    popover_item(
+                        "snode-db-open-console",
+                        Some(UiIcon::SqlFile),
+                        "New SQL Console",
+                        None,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.active_popover = None;
+                        ws.switch_active_database(db_name.clone(), cx);
+                        ws.new_console_tab(window, cx);
+                    })),
+                );
+            }
+            ExplorerNodeMenuKind::Schema => {
+                let sch = name_s.clone();
+                menu = menu
+                    .child(
+                        popover_item(
+                            "snode-sch-console",
+                            Some(UiIcon::SqlFile),
+                            "New Console in Schema",
+                            None,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.select_active_schema(Some(sch.clone()), cx);
+                            ws.new_console_tab(window, cx);
+                        })),
+                    )
+                    .child(
+                        popover_item(
+                            "snode-sch-new-table",
+                            Some(UiIcon::Plus),
+                            "New Table…",
+                            Some(self.shortcut(ShortcutId::OpenTableDesigner)),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            ws.active_popover = None;
+                            ws.close_all_modals();
+                            ws.show_table_designer_modal = true;
+                            cx.notify();
+                        })),
+                    );
+            }
+            ExplorerNodeMenuKind::Routine
+            | ExplorerNodeMenuKind::Trigger
+            | ExplorerNodeMenuKind::Index
+            | ExplorerNodeMenuKind::Sequence => {
+                let (sc, nm) = (schema_s.clone(), name_s.clone());
+                menu = menu.child(
+                    popover_item(
+                        "snode-obj-ddl",
+                        Some(UiIcon::SqlFile),
+                        "View DDL…",
+                        None,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.active_popover = None;
+                        ws.open_object_ddl_modal(
+                            sc.clone(),
+                            nm.clone(),
+                            kind_label.to_string(),
+                            window,
+                            cx,
+                        );
+                    })),
+                );
+            }
+            ExplorerNodeMenuKind::Column => {
+                if let Some(tbl) = table_name {
+                    let qual_col = format!("{}.{name}", qualified_table(schema, tbl, engine));
+                    let filter_sql = format!(
+                        "{}\n",
+                        limited_select("*", &qualified_table(schema, tbl, engine), 100, engine,)
+                    );
+                    let title = format!("filter_{tbl}_{name}.sql");
+                    menu = menu
+                        .child(
+                            popover_item(
+                                "snode-col-copy-qual",
+                                Some(UiIcon::Copy),
+                                "Copy Qualified Column",
+                                None,
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |ws, _, _, cx| {
+                                    ws.active_popover = None;
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        qual_col.clone(),
+                                    ));
+                                    ws.status_notice = Some(format!("Copied {qual_col}"));
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            popover_item(
+                                "snode-col-query",
+                                Some(UiIcon::Play),
+                                "Query Table in Console",
+                                None,
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |ws, _, window, cx| {
+                                    ws.active_popover = None;
+                                    ws.open_sql_in_new_tab(&title, filter_sql.clone(), window, cx);
+                                },
+                            )),
+                        );
+                }
+            }
+        }
+
+        menu = menu.child(popover_divider(cx)).child(
+            popover_item(
+                "snode-copy-name",
+                Some(UiIcon::Copy),
+                "Copy Name",
+                None,
+                false,
+                cx,
+            )
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                ws.active_popover = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(q_copy.clone()));
+                ws.status_notice = Some(format!("Copied {q_copy}"));
+                cx.notify();
+            })),
+        );
+
+        div()
+            .id("schema-node-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
+    pub(super) fn render_script_context_menu(
+        &self,
+        path: &std::path::Path,
+        is_scratch: bool,
+        pos: Point<Pixels>,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p_open = path.to_path_buf();
+        let p_copy = path.display().to_string();
+        let p_del = path.to_path_buf();
+        let menu = popover_card("script-ctx-card", pos, px(215.), px(160.), viewport, cx)
+            .child(
+                popover_item(
+                    "scr-ctx-open",
+                    Some(UiIcon::SqlFile),
+                    "Open in Editor",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    if is_scratch {
+                        ws.open_scratch_file_tab(p_open.clone(), window, cx);
+                    } else {
+                        ws.open_script_tab(p_open.clone(), window, cx);
+                    }
+                })),
+            )
+            .child(
+                popover_item(
+                    "scr-ctx-copy-path",
+                    Some(UiIcon::Copy),
+                    "Copy File Path",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone()));
+                    ws.status_notice = Some("Copied file path to clipboard".to_string());
+                    cx.notify();
+                })),
+            )
+            .child(popover_divider(cx))
+            .child(
+                popover_item(
+                    "scr-ctx-delete",
+                    Some(UiIcon::Trash),
+                    "Delete File",
+                    None,
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    if std::fs::remove_file(&p_del).is_ok() {
+                        ws.status_notice = Some(format!("Deleted {}", p_del.display()));
+                        if is_scratch {
+                            ws.reload_scratches();
+                        } else {
+                            ws.reload_scripts(cx);
+                        }
+                    } else {
+                        ws.status_notice = Some(format!("Failed to delete {}", p_del.display()));
+                    }
+                    cx.notify();
+                })),
+            );
+
+        div()
+            .id("script-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4538,11 +5183,11 @@ impl OpenGripWorkspace {
             return;
         }
         if is_expanded {
-            if let Some(next) = items.get(idx + 1) {
-                if next.1.as_deref() == Some(key.as_str()) {
-                    self.selected_explorer_node = Some(next.0.clone());
-                    cx.notify();
-                }
+            if let Some(next) = items.get(idx + 1)
+                && next.1.as_deref() == Some(key.as_str())
+            {
+                self.selected_explorer_node = Some(next.0.clone());
+                cx.notify();
             }
             return;
         }
@@ -4639,27 +5284,47 @@ impl OpenGripWorkspace {
                 }
                 cx.notify();
             }
-            ExplorerNavAction::Database(db_name, is_active_db) => {
-                if !is_active_db {
-                    self.switch_active_database(db_name, cx);
-                }
+            ExplorerNavAction::Database(db_name, is_active_db) if !is_active_db => {
+                self.switch_active_database(db_name, cx);
             }
             _ => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_conn_folder_contents(
         &self,
         node: &ConnFolderNode,
         parent_path: &str,
         filtering: bool,
+        schema_filter: &str,
         tokens: &DataGripTokens,
         active_subtree_opt: &mut Option<Div>,
         out: &mut Div,
         cx: &mut Context<Self>,
     ) {
+        let conn_names: Vec<&str> = self
+            .connections
+            .iter()
+            .map(|c| c.config.name.as_str())
+            .collect();
+        let active_idx = self
+            .connections
+            .iter()
+            .position(|c| c.config.id == self.active_connection_id);
         // 1. Render nested real folders first (alphabetically)
         for (folder_name, child_node) in &node.subfolders {
+            if filtering
+                && !folder_matches_explorer_filter(
+                    child_node,
+                    folder_name,
+                    &conn_names,
+                    active_idx,
+                    schema_filter,
+                )
+            {
+                continue;
+            }
             let full_path = if parent_path.is_empty() {
                 folder_name.clone()
             } else {
@@ -4696,10 +5361,10 @@ impl OpenGripWorkspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                            ws.conn_context_menu = None;
-                            ws.sidebar_empty_context_menu = None;
-                            ws.new_explorer_menu_pos = None;
-                            ws.folder_context_menu = Some((ctx_folder_path.clone(), ev.position));
+                            ws.active_popover = Some(ActivePopover::FolderContext(
+                                ctx_folder_path.clone(),
+                                ev.position,
+                            ));
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -4801,6 +5466,7 @@ impl OpenGripWorkspace {
                     child_node,
                     &full_path,
                     filtering,
+                    schema_filter,
                     tokens,
                     active_subtree_opt,
                     &mut children_box,
@@ -4821,6 +5487,9 @@ impl OpenGripWorkspace {
             let is_demo = entry.is_demo;
             let engine = entry.config.engine();
             let conn_name = entry.config.name.clone();
+            if filtering && !conn_matches_explorer_filter(&conn_name, is_active, schema_filter) {
+                continue;
+            }
             let collapsed_key = format!("conn-collapsed:{id}");
             let is_expanded =
                 is_active && (filtering || !self.expanded_tables.contains(&collapsed_key));
@@ -4935,7 +5604,7 @@ impl OpenGripWorkspace {
                                 ws.selection_anchor_conn_id = Some(id);
                             }
                         }
-                        ws.conn_context_menu = Some((id, ev.position));
+                        ws.active_popover = Some(ActivePopover::ConnectionContext(id, ev.position));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -5056,7 +5725,58 @@ impl OpenGripWorkspace {
                     ),
                 );
             } else if is_expanded {
-                if let Some(sub) = active_subtree_opt.take() {
+                let subtree: Option<AnyElement> = if let Some(sub) = active_subtree_opt.take() {
+                    Some(sub.into_any_element())
+                } else if is_connected {
+                    // Multi-connection expansion: render cached schema tree for non-active connected DBs
+                    let db_key = entry.cached_active_database.as_deref().unwrap_or("");
+                    let cache_map = entry.schema_cache(&self.store);
+                    cache_map
+                        .get(db_key)
+                        .or_else(|| cache_map.get(""))
+                        .filter(|s| !s.is_empty())
+                        .map(|schemas| {
+                            let mut compact = v_flex().w_full().gap_0p5();
+                            for sch in schemas.iter().take(20) {
+                                let tbl_count = sch
+                                    .tables
+                                    .iter()
+                                    .filter(|t| t.kind == TableKind::Table)
+                                    .count();
+                                compact = compact.child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(21.))
+                                        .px_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .child(render_object_icon(
+                                            SchemaObjectIcon::Schema,
+                                            12.,
+                                            cx.theme().info,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(sch.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("({tbl_count})")),
+                                        ),
+                                );
+                            }
+                            compact.into_any_element()
+                        })
+                } else {
+                    None
+                };
+                if let Some(sub) = subtree {
                     conn_node = conn_node.child(
                         div().w_full().pl_2().child(
                             div()
@@ -5169,8 +5889,10 @@ impl OpenGripWorkspace {
                         ws.selected_table = Some(table_for_ctx.qualified_name());
                         ws.selected_explorer_node =
                             Some(format!("tbl:{}", table_for_ctx.qualified_name()));
-                        ws.conn_context_menu = None;
-                        ws.table_context_menu = Some((table_for_ctx.clone(), ev.position));
+                        ws.active_popover = Some(ActivePopover::TableContext(
+                            table_for_ctx.clone(),
+                            ev.position,
+                        ));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -5297,12 +6019,33 @@ impl OpenGripWorkspace {
                 let mut cols_list = v_flex().w_full().pl_3().gap_0p5();
                 for col in &table.columns {
                     let is_fk = table.foreign_key_for_column(&col.name).is_some();
+                    let col_schema = table.schema.clone();
+                    let col_tbl = table.name.clone();
+                    let col_name = col.name.clone();
                     cols_list = cols_list.child(
                         h_flex()
+                            .id(SharedString::from(format!("col-{qname}-{}", col.name)))
                             .w_full()
+                            .px_1()
+                            .rounded_sm()
                             .justify_between()
                             .items_center()
                             .gap_1()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                    ws.active_popover = Some(ActivePopover::SchemaNodeContext {
+                                        kind: ExplorerNodeMenuKind::Column,
+                                        schema: col_schema.clone(),
+                                        name: col_name.clone(),
+                                        table_name: Some(col_tbl.clone()),
+                                        pos: ev.position,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -5561,15 +6304,34 @@ impl OpenGripWorkspace {
                                 .gap_1()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_click(cx.listener(move |ws, _, window, cx| {
-                                    ws.open_object_ddl_modal(
-                                        ix_schema.clone(),
-                                        ix_name.clone(),
-                                        "INDEX".to_string(),
-                                        window,
-                                        cx,
-                                    );
+                                .on_click(cx.listener({
+                                    let ix_schema = ix_schema.clone();
+                                    let ix_name = ix_name.clone();
+                                    move |ws, _, window, cx| {
+                                        ws.open_object_ddl_modal(
+                                            ix_schema.clone(),
+                                            ix_name.clone(),
+                                            "INDEX".to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                        ws.active_popover =
+                                            Some(ActivePopover::SchemaNodeContext {
+                                                kind: ExplorerNodeMenuKind::Index,
+                                                schema: ix_schema.clone(),
+                                                name: ix_name.clone(),
+                                                table_name: None,
+                                                pos: ev.position,
+                                            });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(
                                     h_flex()
                                         .gap_1()
@@ -5699,15 +6461,34 @@ impl OpenGripWorkspace {
                                 .gap_1()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_click(cx.listener(move |ws, _, window, cx| {
-                                    ws.open_object_ddl_modal(
-                                        trg_schema.clone(),
-                                        trg_name.clone(),
-                                        "TRIGGER".to_string(),
-                                        window,
-                                        cx,
-                                    );
+                                .on_click(cx.listener({
+                                    let trg_schema = trg_schema.clone();
+                                    let trg_name = trg_name.clone();
+                                    move |ws, _, window, cx| {
+                                        ws.open_object_ddl_modal(
+                                            trg_schema.clone(),
+                                            trg_name.clone(),
+                                            "TRIGGER".to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                        ws.active_popover =
+                                            Some(ActivePopover::SchemaNodeContext {
+                                                kind: ExplorerNodeMenuKind::Trigger,
+                                                schema: trg_schema.clone(),
+                                                name: trg_name.clone(),
+                                                table_name: None,
+                                                pos: ev.position,
+                                            });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(
                                     h_flex()
                                         .gap_1()
@@ -5749,11 +6530,14 @@ impl OpenGripWorkspace {
     pub(super) fn render_schema_dropdown(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_w = px(250.);
-        let menu_left = pos.x.max(px(12.));
-        let menu_top = (pos.y + px(14.)).max(px(44.));
+        let origin =
+            clamp_popover_origin(point(pos.x, pos.y + px(14.)), menu_w, px(360.), viewport);
+        let menu_left = origin.x;
+        let menu_top = origin.y.max(px(44.));
 
         let all_selected = self.active_schema.is_none();
         let mut menu = v_flex()
@@ -5920,14 +6704,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.schema_dropdown_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.schema_dropdown_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -5937,11 +6721,14 @@ impl OpenGripWorkspace {
     pub(super) fn render_database_dropdown(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_w = px(250.);
-        let menu_left = pos.x.max(px(12.));
-        let menu_top = (pos.y + px(14.)).max(px(44.));
+        let origin =
+            clamp_popover_origin(point(pos.x, pos.y + px(14.)), menu_w, px(360.), viewport);
+        let menu_left = origin.x;
+        let menu_top = origin.y.max(px(44.));
 
         let visible_dbs: Vec<&String> = self
             .databases
@@ -6034,14 +6821,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.database_dropdown_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.database_dropdown_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -6053,7 +6840,8 @@ impl OpenGripWorkspace {
 mod tests {
     use super::{
         ExplorerNavContext, TableVirtualRun, build_conn_folder_tree,
-        collect_explorer_items_for_folder, conn_folder_collapsed_key,
+        collect_explorer_items_for_folder, conn_folder_collapsed_key, conn_matches_explorer_filter,
+        explorer_view_matches_filter, folder_matches_explorer_filter,
         resolve_table_for_select_in_schemas, split_table_virtual_runs,
     };
     use crate::workspace::{ExplorerNavAction, OpenGripWorkspace};
@@ -6397,5 +7185,55 @@ mod tests {
         assert!(keys.contains(&"folder:public:views"));
         assert!(keys.contains(&"folder:public:routines"));
         assert!(keys.contains(&"folder:public:sequences"));
+    }
+
+    #[test]
+    fn explorer_filter_matches_connection_names_folders_and_view_columns() {
+        let view = TableInfo {
+            schema: "public".into(),
+            name: "active_orders".into(),
+            kind: TableKind::View,
+            columns: vec![ColumnInfo {
+                name: "customer_email".into(),
+                data_type: "text".into(),
+                nullable: true,
+                is_primary_key: false,
+                default_value: None,
+                comment: None,
+            }],
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            triggers: Vec::new(),
+            row_estimate: None,
+            comment: None,
+        };
+        assert!(explorer_view_matches_filter(&view, "active"));
+        assert!(explorer_view_matches_filter(&view, "email"));
+        assert!(!explorer_view_matches_filter(&view, "invoice"));
+
+        assert!(conn_matches_explorer_filter(
+            "Prod Analytics",
+            false,
+            "prod"
+        ));
+        assert!(conn_matches_explorer_filter("Local", true, "missing"));
+        assert!(!conn_matches_explorer_filter("Staging", false, "prod"));
+
+        let tree = build_conn_folder_tree(
+            &["Cloud/AWS".to_string(), "Empty".to_string()],
+            [(0, false, Some("Cloud/AWS")), (1, false, None)],
+            false,
+        );
+        let names = ["Prod DB", "Staging DB"];
+        let cloud = tree.subfolders.get("Cloud").unwrap();
+        assert!(folder_matches_explorer_filter(
+            cloud, "Cloud", &names, None, "prod"
+        ));
+        assert!(folder_matches_explorer_filter(
+            cloud, "Cloud", &names, None, "aws"
+        ));
+        assert!(!folder_matches_explorer_filter(
+            cloud, "Cloud", &names, None, "staging"
+        ));
     }
 }

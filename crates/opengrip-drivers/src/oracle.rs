@@ -361,13 +361,12 @@ impl DatabaseDriver for OracleDriver {
                         guard.query("SELECT username FROM all_users ORDER BY username", &[])
                     {
                         for row_res in cursor.flatten() {
-                            if let Ok(uname) = row_res.get::<String>(0) {
-                                if !is_oracle_builtin_schema(&uname)
-                                    || uname.eq_ignore_ascii_case(&owner)
+                            if let Ok(uname) = row_res.get::<String>(0)
+                                && (!is_oracle_builtin_schema(&uname)
+                                    || uname.eq_ignore_ascii_case(&owner))
                                 {
                                     schema_names.insert(uname, ());
                                 }
-                            }
                         }
                     }
                     false
@@ -793,10 +792,8 @@ impl DatabaseDriver for OracleDriver {
             return Ok(QueryResult::empty(0));
         }
 
-        if self.read_only {
-            if !is_read_only_sql(trimmed, EngineKind::Oracle) {
-                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
-            }
+        if self.read_only && !is_read_only_sql(trimmed, EngineKind::Oracle) {
+            return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
         }
 
         let cleaned = normalize_oracle_sql(trimmed);
@@ -984,17 +981,15 @@ impl DatabaseDriver for OracleDriver {
                 .query(sql, &[])
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
             let mut out = Vec::new();
-            for row_res in cursor {
-                if let Ok(row) = row_res {
-                    out.push(SessionInfo {
-                        pid: row.get::<String>(0).unwrap_or_default(),
-                        user: row.get::<String>(1).unwrap_or_default(),
-                        database: row.get::<String>(2).unwrap_or_default(),
-                        state: row.get::<String>(3).unwrap_or_default(),
-                        duration: row.get::<String>(4).unwrap_or_default(),
-                        query: row.get::<String>(5).unwrap_or_default(),
-                    });
-                }
+            for row in cursor.flatten() {
+                out.push(SessionInfo {
+                    pid: row.get::<String>(0).unwrap_or_default(),
+                    user: row.get::<String>(1).unwrap_or_default(),
+                    database: row.get::<String>(2).unwrap_or_default(),
+                    state: row.get::<String>(3).unwrap_or_default(),
+                    duration: row.get::<String>(4).unwrap_or_default(),
+                    query: row.get::<String>(5).unwrap_or_default(),
+                });
             }
             Ok(out)
         })
@@ -1115,25 +1110,25 @@ fn decode_oracle_cell(row: &OracleRow, idx: usize) -> CellValue {
         .map(|c| c.data_type().to_ascii_uppercase())
         .unwrap_or_default();
 
-    if col_type.contains("DATE") || col_type.contains("TIMESTAMP") {
-        if let Ok(opt) = row.get::<Option<oracledb::OracleTimestamp>>(idx) {
-            return match opt {
-                Some(ts) => CellValue::Timestamp(Arc::from(ts.to_string())),
-                None => CellValue::Null,
-            };
-        }
+    if (col_type.contains("DATE") || col_type.contains("TIMESTAMP"))
+        && let Ok(opt) = row.get::<Option<oracledb::OracleTimestamp>>(idx)
+    {
+        return match opt {
+            Some(ts) => CellValue::Timestamp(Arc::from(ts.to_string())),
+            None => CellValue::Null,
+        };
     }
 
-    if col_type.contains("BOOL") {
-        if let Ok(opt) = row.get::<Option<bool>>(idx) {
-            return opt.map(CellValue::Bool).unwrap_or(CellValue::Null);
-        }
+    if col_type.contains("BOOL")
+        && let Ok(opt) = row.get::<Option<bool>>(idx)
+    {
+        return opt.map(CellValue::Bool).unwrap_or(CellValue::Null);
     }
 
-    if col_type.contains("BINARY_FLOAT") || col_type.contains("BINARY_DOUBLE") {
-        if let Ok(opt) = row.get::<Option<f64>>(idx) {
-            return opt.map(CellValue::Float).unwrap_or(CellValue::Null);
-        }
+    if (col_type.contains("BINARY_FLOAT") || col_type.contains("BINARY_DOUBLE"))
+        && let Ok(opt) = row.get::<Option<f64>>(idx)
+    {
+        return opt.map(CellValue::Float).unwrap_or(CellValue::Null);
     }
 
     if col_type.contains("NUMBER") || col_type.contains("INT") {
@@ -1148,22 +1143,22 @@ fn decode_oracle_cell(row: &OracleRow, idx: usize) -> CellValue {
         }
     }
 
-    if col_type.contains("JSON") {
-        if let Ok(opt) = row.get::<Option<oracledb::JsonValue>>(idx) {
-            return match opt {
-                Some(jv) => CellValue::Json(Arc::from(format!("{jv:?}"))),
-                None => CellValue::Null,
-            };
-        }
+    if col_type.contains("JSON")
+        && let Ok(opt) = row.get::<Option<oracledb::JsonValue>>(idx)
+    {
+        return match opt {
+            Some(jv) => CellValue::Json(Arc::from(format!("{jv:?}"))),
+            None => CellValue::Null,
+        };
     }
 
-    if col_type.contains("RAW") || col_type.contains("BLOB") {
-        if let Ok(opt) = row.get::<Option<Vec<u8>>>(idx) {
-            return match opt {
-                Some(bytes) => CellValue::Bytes(Arc::from(bytes)),
-                None => CellValue::Null,
-            };
-        }
+    if (col_type.contains("RAW") || col_type.contains("BLOB"))
+        && let Ok(opt) = row.get::<Option<Vec<u8>>>(idx)
+    {
+        return match opt {
+            Some(bytes) => CellValue::Bytes(Arc::from(bytes)),
+            None => CellValue::Null,
+        };
     }
 
     if let Ok(opt) = row.get::<Option<String>>(idx) {

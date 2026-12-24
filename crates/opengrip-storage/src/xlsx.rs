@@ -117,17 +117,17 @@ fn xml_unescape(s: &str) -> String {
                 "quot" => out.push('"'),
                 "apos" => out.push('\''),
                 e if e.starts_with("#x") || e.starts_with("#X") => {
-                    if let Ok(code) = u32::from_str_radix(&e[2..], 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
+                    if let Ok(code) = u32::from_str_radix(&e[2..], 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
                     }
                 }
                 e if e.starts_with('#') => {
-                    if let Ok(code) = e[1..].parse::<u32>() {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
+                    if let Ok(code) = e[1..].parse::<u32>()
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
                     }
                 }
                 _ => {

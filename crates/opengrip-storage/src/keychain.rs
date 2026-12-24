@@ -288,10 +288,10 @@ impl SecretStore for LocalEncryptedVault {
         if guard.is_none() {
             *guard = Some(self.load_map_unlocked().unwrap_or_default());
         }
-        if let Some(map) = guard.as_mut() {
-            if map.remove(account).is_some() {
-                self.persist_map_unlocked(map)?;
-            }
+        if let Some(map) = guard.as_mut()
+            && map.remove(account).is_some()
+        {
+            self.persist_map_unlocked(map)?;
         }
         Ok(())
     }

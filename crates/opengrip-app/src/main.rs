@@ -1,10 +1,13 @@
 mod ai;
 mod assets;
 mod charts;
+mod find_replace;
 mod fuzzy;
+mod grid_power;
 mod keymap;
 mod m1_helpers;
 mod palette;
+mod popover_menu;
 mod results_table;
 mod runtime;
 mod scratch;

@@ -57,10 +57,10 @@ pub fn load_plugins(dir: &Path) -> Vec<OpenGripPlugin> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(p) = serde_json::from_str::<OpenGripPlugin>(&raw) {
-                plugins.push(p);
-            }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(p) = serde_json::from_str::<OpenGripPlugin>(&raw)
+        {
+            plugins.push(p);
         }
     }
     plugins.sort_by(|a, b| a.name.cmp(&b.name));

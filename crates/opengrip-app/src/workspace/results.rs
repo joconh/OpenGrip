@@ -2,20 +2,20 @@ use super::*;
 
 pub(super) fn parse_date_picker_seed(value: &str) -> (Option<(i32, u32)>, Option<String>) {
     let trimmed = value.trim();
-    let date_part = trimmed.split(|c| c == ' ' || c == 'T').next().unwrap_or("");
+    let date_part = trimmed.split([' ', 'T']).next().unwrap_or("");
     let parts: Vec<&str> = date_part.split('-').collect();
     let mut year_month = None;
-    if parts.len() == 3 {
-        if let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>()) {
-            if (1900..=2200).contains(&y) && (1..=12).contains(&m) {
-                year_month = Some((y, m));
-            }
-        }
+    if parts.len() == 3
+        && let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>())
+        && (1900..=2200).contains(&y)
+        && (1..=12).contains(&m)
+    {
+        year_month = Some((y, m));
     }
     let mut time_out = None;
-    if let Some(time_part) = trimmed.split(|c| c == ' ' || c == 'T').nth(1) {
+    if let Some(time_part) = trimmed.split([' ', 'T']).nth(1) {
         let clean = time_part
-            .split(|c| c == '+' || c == '-' || c == 'Z' || c == '.')
+            .split(['+', '-', 'Z', '.'])
             .next()
             .unwrap_or("00:00:00");
         if clean.len() >= 5 {
@@ -52,6 +52,9 @@ pub(super) fn format_inspector_cell(val: &CellValue) -> String {
             .and_then(|v| serde_json::to_string_pretty(&v))
             .unwrap_or_else(|_| raw.to_string()),
         CellValue::Bytes(bytes) => {
+            let fmt_tag = crate::grid_power::detect_image_format(bytes)
+                .map(|f| format!(" · detected {f} image"))
+                .unwrap_or_default();
             let hex: String = bytes
                 .chunks(16)
                 .enumerate()
@@ -61,7 +64,7 @@ pub(super) fn format_inspector_cell(val: &CellValue) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("-- {} bytes (hex)\n{hex}", bytes.len())
+            format!("-- {} bytes (hex{fmt_tag})\n{hex}", bytes.len())
         }
         _ => val.display_text(),
     }
@@ -126,22 +129,22 @@ pub(super) fn build_unlimited_export_sql(
     order_clause: &str,
     source_sql: Option<&str>,
 ) -> Option<String> {
-    if kind == TabKind::TableViewer {
-        if let Some(tbl) = table_info {
-            let mut sql = format!(
-                "SELECT * FROM {}",
-                qualified_table(&tbl.schema, &tbl.name, engine)
-            );
-            let where_trimmed = where_clause.trim();
-            if !where_trimmed.is_empty() {
-                sql.push_str(&format!(" WHERE {where_trimmed}"));
-            }
-            let order_trimmed = order_clause.trim();
-            if !order_trimmed.is_empty() {
-                sql.push_str(&format!(" ORDER BY {order_trimmed}"));
-            }
-            return Some(sql);
+    if kind == TabKind::TableViewer
+        && let Some(tbl) = table_info
+    {
+        let mut sql = format!(
+            "SELECT * FROM {}",
+            qualified_table(&tbl.schema, &tbl.name, engine)
+        );
+        let where_trimmed = where_clause.trim();
+        if !where_trimmed.is_empty() {
+            sql.push_str(&format!(" WHERE {where_trimmed}"));
         }
+        let order_trimmed = order_clause.trim();
+        if !order_trimmed.is_empty() {
+            sql.push_str(&format!(" ORDER BY {order_trimmed}"));
+        }
+        return Some(sql);
     }
     source_sql
         .map(|s| s.trim().to_string())
@@ -195,7 +198,7 @@ impl OpenGripWorkspace {
                 find_table_in_schemas(&self.schemas, &fk.target_schema, &fk.target_table).cloned()
             {
                 self.open_sql_in_new_tab(
-                    &format!("fk_{}.sql", target_tbl.name),
+                    format!("fk_{}.sql", target_tbl.name),
                     sql.clone(),
                     window,
                     cx,
@@ -209,7 +212,7 @@ impl OpenGripWorkspace {
                 ));
             } else {
                 self.open_sql_in_new_tab(
-                    &format!("fk_{}.sql", fk.target_table),
+                    format!("fk_{}.sql", fk.target_table),
                     sql.clone(),
                     window,
                     cx,
@@ -237,7 +240,7 @@ impl OpenGripWorkspace {
         let sql = format!("{}\n", limited_select("*", &source, 500, engine));
         self.record_audit_log(SqlAuditCategory::FkNavigation, sql.clone(), 0, None, None);
         self.open_sql_in_new_tab(
-            &format!("refs_{}.sql", rev.source_table),
+            format!("refs_{}.sql", rev.source_table),
             sql.clone(),
             window,
             cx,
@@ -256,7 +259,7 @@ impl OpenGripWorkspace {
         let (_, table_name) = self.active_export_table_meta();
         let result = {
             let tbl = self.active_tab().table_state.read(cx);
-            tbl.delegate().current_result().clone()
+            tbl.delegate().display_result().into_owned()
         };
         let dir = self.scripts_dir.clone();
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{table_name}.xlsx")));
@@ -483,6 +486,9 @@ impl OpenGripWorkspace {
         self.cell_edit_error = None;
         self.date_picker_open = false;
         self.active_tab().sync_overlays_to_table(cx);
+        if self.show_inspector {
+            self.load_selected_cell_into_inspector(window, cx);
+        }
         self.inline_edit_active = false;
         self.results_focus_handle.focus(window, cx);
         self.status_notice = Some(format!(
@@ -540,18 +546,27 @@ impl OpenGripWorkspace {
         let Some(idx) = self.tab_idx_by_id(tab_id) else {
             return;
         };
+        let (has_cols, data_row, col_opt) = {
+            let tbl = self.tabs[idx].table_state.read(cx);
+            let del = tbl.delegate();
+            let has_cols = !del.current_result().columns.is_empty();
+            let data_row = del.visual_to_data_row(row_ix);
+            let col_opt = if visual_col_ix == 0 {
+                del.visual_to_data_col(1).or(Some(0))
+            } else {
+                del.visual_to_data_col(visual_col_ix)
+            };
+            (has_cols, data_row, col_opt)
+        };
+        let Some(data_row) = data_row else {
+            return;
+        };
         if visual_col_ix == 0 {
             // Clicked the `#` row-number gutter: track the row for row-level actions (e.g. Delete Row)
             // without opening the cell inspector.
-            let has_cols = !self.tabs[idx]
-                .table_state
-                .read(cx)
-                .delegate()
-                .current_result()
-                .columns
-                .is_empty();
             if has_cols {
-                self.tabs[idx].selected_cell = Some((row_ix, 0));
+                let first_col = col_opt.unwrap_or(0);
+                self.tabs[idx].selected_cell = Some((data_row, first_col));
                 if idx == self.active_tab_idx && self.show_inspector {
                     self.load_selected_cell_into_inspector(window, cx);
                 }
@@ -559,15 +574,10 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         }
-        let Some(col_ix) = self.tabs[idx]
-            .table_state
-            .read(cx)
-            .delegate()
-            .visual_to_data_col(visual_col_ix)
-        else {
+        let Some(col_ix) = col_opt else {
             return;
         };
-        self.tabs[idx].selected_cell = Some((row_ix, col_ix));
+        self.tabs[idx].selected_cell = Some((data_row, col_ix));
         if idx == self.active_tab_idx {
             if open_drawer {
                 self.open_inspector_focused(window, cx);
@@ -861,7 +871,7 @@ impl OpenGripWorkspace {
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
-        if !entry.in_transaction || entry.uncommitted_changes == 0 {
+        if !entry.in_transaction {
             return;
         }
         let Some(driver) = entry.driver else {
@@ -910,7 +920,7 @@ impl OpenGripWorkspace {
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
-        if !entry.in_transaction || entry.uncommitted_changes == 0 {
+        if !entry.in_transaction {
             return;
         }
         let Some(driver) = entry.driver else {
@@ -986,10 +996,19 @@ impl OpenGripWorkspace {
         cx.notify();
 
         let rx = runtime::spawn_db(async move {
-            if manual_mode && !already_in_tx {
-                driver.begin_transaction().await?;
+            if manual_mode {
+                if !already_in_tx {
+                    driver.begin_transaction().await?;
+                }
+                let mut total_affected = 0u64;
+                for stmt in &stmts {
+                    let res = driver.execute_query(stmt, 1).await?;
+                    total_affected += res.rows_affected.unwrap_or(0);
+                }
+                Ok(total_affected)
+            } else {
+                driver.execute_transaction(&stmts).await
             }
-            driver.execute_transaction(&stmts).await
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1010,14 +1029,13 @@ impl OpenGripWorkspace {
                             succeeded: true,
                             error_message: None,
                         });
-                        if manual_mode {
-                            if let Some(slot) =
+                        if manual_mode
+                            && let Some(slot) =
                                 ws.connections.iter_mut().find(|c| c.config.id == conn_id)
                             {
                                 slot.in_transaction = true;
                                 slot.uncommitted_changes += stmt_count;
                             }
-                        }
                         if let Some(idx) = ws.tab_idx_by_id(tab_id) {
                             if let Some(cs) = ws.tabs[idx].changeset.as_mut() {
                                 cs.clear();
@@ -1375,10 +1393,10 @@ impl OpenGripWorkspace {
             if let Some(ref c) = driver_cancel {
                 c.cancel();
             }
-            if let Ok(mut guard) = abort_slot.lock() {
-                if let Some(tx) = guard.take() {
-                    let _ = tx.send(());
-                }
+            if let Ok(mut guard) = abort_slot.lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(());
             }
         });
 
@@ -1395,7 +1413,6 @@ impl OpenGripWorkspace {
                 started_at: Instant::now(),
             });
         }
-        self.bottom_tab = BottomTab::History;
         self.status_notice = Some(format!("Loading page {}...", target_page + 1));
         self.spawn_running_timer_ticker(tab_id, None, cx);
         cx.notify();
@@ -1424,18 +1441,17 @@ impl OpenGripWorkspace {
                             let has_next = qres.truncated;
                             let count = qres.rows.len();
                             let elapsed = qres.elapsed_ms;
-                            if let Some(slot) = tab.results.iter_mut().find(|r| r.id == result_id) {
-                                if let OutputContent::Query {
+                            if let Some(slot) = tab.results.iter_mut().find(|r| r.id == result_id)
+                                && let OutputContent::Query {
                                     ref mut result,
                                     ref mut page_index,
                                     ref mut has_next_page,
                                     ..
                                 } = slot.content
-                                {
-                                    *result = qres;
-                                    *page_index = target_page;
-                                    *has_next_page = has_next;
-                                }
+                            {
+                                *result = qres;
+                                *page_index = target_page;
+                                *has_next_page = has_next;
                             }
                             if let Some(cs) = tab.changeset.as_mut() {
                                 cs.clear();
@@ -1513,7 +1529,7 @@ impl OpenGripWorkspace {
         let (payload, desc) = {
             let table = self.active_tab().table_state.read(cx);
             let del = table.delegate();
-            let res = del.current_result();
+            let res = del.display_result();
             if res.rows.is_empty() || res.columns.is_empty() {
                 return;
             }
@@ -1556,7 +1572,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn set_copy_format(&mut self, fmt: DataExtractorFormat, cx: &mut Context<Self>) {
         self.copy_format = fmt;
-        self.copy_format_menu_pos = None;
+        self.active_popover = None;
         let _ = self.store.set_setting(COPY_FORMAT_SETTING_KEY, fmt.id());
         self.status_notice = Some(format!("Copy format set to {}", fmt.label()));
         cx.notify();
@@ -1635,8 +1651,8 @@ impl OpenGripWorkspace {
         let (_, table_name) = self.active_export_table_meta();
         let preview = if let Some(ref ptpl) = self.export_active_plugin_tpl {
             let table = self.active_tab().table_state.read(cx);
-            let res = table.delegate().current_result();
-            let mut capped = res.clone();
+            let res = table.delegate().display_result();
+            let mut capped = res.into_owned();
             capped.rows.truncate(25);
             render_plugin_template(ptpl, &table_name, &capped)
         } else if self.export_use_custom_template {
@@ -1653,7 +1669,7 @@ impl OpenGripWorkspace {
             } else {
                 None
             };
-            del.current_result()
+            del.display_result()
                 .render_custom_template(sel, &hdr, &row, &ftr, Some(25))
         } else {
             let opts = self.build_export_options(
@@ -1669,7 +1685,7 @@ impl OpenGripWorkspace {
             } else {
                 None
             };
-            del.current_result().extract_formatted(sel, &opts)
+            del.display_result().extract_formatted(sel, &opts)
         };
         let lang = if self.export_use_custom_template {
             "text"
@@ -1685,7 +1701,7 @@ impl OpenGripWorkspace {
     pub(super) fn build_full_export_payload(&self, cx: &App) -> (String, usize) {
         let table = self.active_tab().table_state.read(cx);
         let del = table.delegate();
-        let res = del.current_result();
+        let res = del.display_result();
         let sel = if self.export_selected_only && !del.selection().is_empty() {
             Some(del.selection())
         } else {
@@ -1698,7 +1714,7 @@ impl OpenGripWorkspace {
         if let Some(ref ptpl) = self.export_active_plugin_tpl {
             let (_, table_name) = self.active_export_table_meta();
             return (
-                render_plugin_template(ptpl, &table_name, res),
+                render_plugin_template(ptpl, &table_name, &res),
                 res.rows.len(),
             );
         }
@@ -2355,21 +2371,15 @@ impl OpenGripWorkspace {
                                                 .ghost()
                                                 .label(if is_dt { "Now" } else { "Today" })
                                                 .on_click(cx.listener(move |ws, _, window, cx| {
+                                                    let (y, m, d, t) =
+                                                        opengrip_core::current_local_date_time();
+                                                    ws.date_picker_year = y;
+                                                    ws.date_picker_month = m;
+                                                    ws.date_picker_time = t.clone();
                                                     let val = if is_dt {
-                                                        format!(
-                                                            "{:04}-{:02}-{:02} {}",
-                                                            ws.date_picker_year,
-                                                            ws.date_picker_month,
-                                                            6,
-                                                            ws.date_picker_time
-                                                        )
+                                                        format!("{y:04}-{m:02}-{d:02} {t}")
                                                     } else {
-                                                        format!(
-                                                            "{:04}-{:02}-{:02}",
-                                                            ws.date_picker_year,
-                                                            ws.date_picker_month,
-                                                            6
-                                                        )
+                                                        format!("{y:04}-{m:02}-{d:02}")
                                                     };
                                                     ws.apply_picked_date_value(
                                                         val, true, window, cx,
@@ -2844,16 +2854,15 @@ impl OpenGripWorkspace {
             return;
         };
         let new_label = self.result_rename_input.read(cx).value().trim().to_string();
-        if !new_label.is_empty() {
-            if let Some(res) = self
+        if !new_label.is_empty()
+            && let Some(res) = self
                 .active_tab_mut()
                 .results
                 .iter_mut()
                 .find(|r| r.id == result_id)
-            {
-                res.label = new_label.clone();
-                self.status_notice = Some(format!("Renamed result tab to '{new_label}'"));
-            }
+        {
+            res.label = new_label.clone();
+            self.status_notice = Some(format!("Renamed result tab to '{new_label}'"));
         }
         cx.notify();
     }
@@ -2909,7 +2918,13 @@ impl OpenGripWorkspace {
             "No results yet".to_string()
         };
 
-        let mut bottom_tabs = h_flex().h_full().items_center().overflow_hidden();
+        let mut bottom_tabs = h_flex()
+            .id("result-tabs-scroll")
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .overflow_x_scroll();
         if tab.results.is_empty() {
             let sel = self.bottom_tab == BottomTab::Output;
             bottom_tabs = bottom_tabs.child(
@@ -2965,6 +2980,7 @@ impl OpenGripWorkspace {
                         h_flex()
                             .id(SharedString::from(format!("res-tab-{item_id}")))
                             .h_full()
+                            .flex_shrink_0()
                             .px_2p5()
                             .gap_1p5()
                             .items_center()
@@ -2995,7 +3011,11 @@ impl OpenGripWorkspace {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                                    ws.result_tab_context_menu = Some((item_id, ridx, ev.position));
+                                    ws.active_popover = Some(ActivePopover::ResultTabContext(
+                                        item_id,
+                                        ridx,
+                                        ev.position,
+                                    ));
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
@@ -3105,9 +3125,45 @@ impl OpenGripWorkspace {
 
         bottom_tabs = bottom_tabs
             .child(jb_hairline_v(cx))
+            .when(tab.results.len() > 1, |row| {
+                row.child(
+                    div().px_0p5().flex_shrink_0().child(
+                        jb_icon_btn(
+                            "res-tab-overflow-btn",
+                            UiIcon::ChevronDown,
+                            12.,
+                            matches!(
+                                self.active_popover,
+                                Some(ActivePopover::ResultTabOverflowMenu(_))
+                            ),
+                            None,
+                            "All Result Tabs",
+                            None,
+                            cx,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                                if matches!(
+                                    ws.active_popover,
+                                    Some(ActivePopover::ResultTabOverflowMenu(_))
+                                ) {
+                                    ws.active_popover = None;
+                                } else {
+                                    ws.active_popover =
+                                        Some(ActivePopover::ResultTabOverflowMenu(ev.position));
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+                )
+            })
             .child(
                 h_flex()
                     .id("tab-history")
+                    .flex_shrink_0()
                     .h_full()
                     .px_2p5()
                     .gap_1()
@@ -3707,27 +3763,156 @@ impl OpenGripWorkspace {
                                     .into_any_element()
                             }
                         }
-                    } else {
-                        div()
+                    } else if tab.is_running {
+                        let elapsed = tab
+                            .running_query
+                            .as_ref()
+                            .map(|rq| format!("{:.1}s", rq.started_at.elapsed().as_secs_f32()))
+                            .unwrap_or_else(|| "0.0s".to_string());
+                        let sql_preview = tab
+                            .running_query
+                            .as_ref()
+                            .map(|rq| {
+                                let single = rq
+                                    .sql
+                                    .lines()
+                                    .map(str::trim)
+                                    .filter(|l| !l.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                if single.len() > 140 {
+                                    let mut end = 140;
+                                    while !single.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    format!("{}…", &single[..end])
+                                } else {
+                                    single
+                                }
+                            })
+                            .unwrap_or_default();
+                        v_flex()
                             .size_full()
-                            .flex()
                             .items_center()
                             .justify_center()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Press {} to run statement · {} to run script · {} to EXPLAIN",
-                                self.shortcut(ShortcutId::RunQuery),
-                                self.shortcut(ShortcutId::RunScript),
-                                self.shortcut(ShortcutId::ExplainQuery)
+                            .gap_3()
+                            .p_6()
+                            .child(jb_loader_pill(
+                                "results-running-pill",
+                                format!("Executing query… {elapsed}"),
+                                cx,
                             ))
+                            .when(!sql_preview.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .max_w(px(560.))
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(sql_preview),
+                                )
+                            })
+                            .child(
+                                Button::new("results-running-cancel-btn")
+                                    .danger()
+                                    .small()
+                                    .label("Stop / Cancel Query")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.cancel_active_query(cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .p_6()
+                            .child(render_ui_icon(
+                                UiIcon::Play,
+                                28.,
+                                cx.theme().muted_foreground.opacity(0.6),
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child("No query results yet"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Press {} to run statement · {} to run script · {} to EXPLAIN",
+                                        self.shortcut(ShortcutId::RunQuery),
+                                        self.shortcut(ShortcutId::RunScript),
+                                        self.shortcut(ShortcutId::ExplainQuery)
+                                    )),
+                            )
+                            .child(
+                                Button::new("empty-results-run-btn")
+                                    .primary()
+                                    .small()
+                                    .label(format!(
+                                        "▶ Run Statement ({})",
+                                        self.shortcut(ShortcutId::RunQuery)
+                                    ))
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.run_active_tab_smart(cx);
+                                    })),
+                            )
                             .into_any_element()
                     };
 
                     h_flex()
                         .size_full()
                         .overflow_hidden()
-                        .child(div().flex_1().h_full().overflow_hidden().child(main_grid))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .h_full()
+                                .overflow_hidden()
+                                .when(tab.is_running, |col| {
+                                    let elapsed = tab
+                                        .running_query
+                                        .as_ref()
+                                        .map(|rq| {
+                                            format!("{:.1}s", rq.started_at.elapsed().as_secs_f32())
+                                        })
+                                        .unwrap_or_else(|| "0.0s".to_string());
+                                    col.child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_1()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .bg(cx.theme().sidebar_accent.opacity(0.45))
+                                            .border_b_1()
+                                            .border_color(cx.theme().border)
+                                            .child(jb_loader_pill(
+                                                "results-stale-running-pill",
+                                                format!("Executing query… {elapsed}"),
+                                                cx,
+                                            ))
+                                            .child(
+                                                Button::new("results-stale-cancel-btn")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("Stop")
+                                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                                        ws.cancel_active_query(cx);
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .child(div().flex_1().w_full().overflow_hidden().child(main_grid)),
+                        )
                         .when(self.show_inspector, |row| {
                             row.child(self.render_cell_inspector(cx))
                         })
@@ -3752,7 +3937,7 @@ impl OpenGripWorkspace {
             let del = tbl.delegate();
             let sel = del.selection();
             let stats =
-                CellSelectionStats::compute(del.current_result(), sel).map(|s| s.format_bar());
+                CellSelectionStats::compute(&del.display_result(), sel).map(|s| s.format_bar());
             (
                 sel.cell_count(),
                 sel.summary(),
@@ -3795,7 +3980,7 @@ impl OpenGripWorkspace {
                                         false,
                                         None,
                                         "Insert New Row",
-                                        None,
+                                        Some(self.shortcut(ShortcutId::OpenInsertRow)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -3980,10 +4165,17 @@ impl OpenGripWorkspace {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                                if ws.copy_format_menu_pos.is_some() {
-                                                    ws.copy_format_menu_pos = None;
+                                                if ws.active_popover.is_some()
+                                                    && matches!(
+                                                        ws.active_popover,
+                                                        Some(ActivePopover::CopyFormatMenu(_))
+                                                    )
+                                                {
+                                                    ws.active_popover = None;
                                                 } else {
-                                                    ws.copy_format_menu_pos = Some(ev.position);
+                                                    ws.active_popover = Some(
+                                                        ActivePopover::CopyFormatMenu(ev.position),
+                                                    );
                                                 }
                                                 cx.stop_propagation();
                                                 cx.notify();
@@ -3999,7 +4191,7 @@ impl OpenGripWorkspace {
                                         false,
                                         None,
                                         "Export / Download Results",
-                                        None,
+                                        Some(self.shortcut(ShortcutId::OpenExportDialog)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -4016,7 +4208,7 @@ impl OpenGripWorkspace {
                                         self.show_chart_view,
                                         None,
                                         "Toggle GPU Charts View",
-                                        None,
+                                        Some(self.shortcut(ShortcutId::ToggleChartView)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -4133,13 +4325,59 @@ impl OpenGripWorkspace {
                             .when(is_output_query && has_rows, |row| {
                                 row.child(
                                     jb_icon_btn(
+                                        "res-search-btn",
+                                        UiIcon::Search,
+                                        13.,
+                                        self.show_grid_search_bar,
+                                        None,
+                                        "Search in Loaded Results",
+                                        Some(self.shortcut(ShortcutId::OpenFindReplace)),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |ws, _, window, cx| {
+                                            ws.show_grid_search_bar = !ws.show_grid_search_bar;
+                                            if ws.show_grid_search_bar {
+                                                ws.grid_search_input
+                                                    .read(cx)
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Button::new("res-cols-picker-btn")
+                                        .xsmall()
+                                        .when(self.show_column_picker, |b| b.primary())
+                                        .when(!self.show_column_picker, |b| b.ghost())
+                                        .label("Columns")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.show_column_picker = !ws.show_column_picker;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("res-card-view-btn")
+                                        .xsmall()
+                                        .when(self.single_record_view, |b| b.primary())
+                                        .when(!self.single_record_view, |b| b.ghost())
+                                        .label("Record")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.single_record_view = !ws.single_record_view;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    jb_icon_btn(
                                         "res-transpose-btn",
                                         UiIcon::Transpose,
                                         13.,
                                         is_transposed,
                                         None,
                                         "Transpose Grid (Rows ↔ Columns)",
-                                        None,
+                                        Some(self.shortcut(ShortcutId::ToggleTranspose)),
                                         cx,
                                     )
                                     .on_click(cx.listener(
@@ -4172,7 +4410,7 @@ impl OpenGripWorkspace {
                                     self.show_inspector,
                                     None,
                                     "Toggle Cell Inspector",
-                                    None,
+                                    Some(self.shortcut(ShortcutId::ToggleInspector)),
                                     cx,
                                 )
                                 .on_click(cx.listener(
@@ -4188,6 +4426,14 @@ impl OpenGripWorkspace {
                             ),
                     ),
             )
+            .when(
+                is_output_query && self.show_grid_search_bar && has_rows,
+                |v| v.child(self.render_grid_search_bar(cx)),
+            )
+            .when(
+                is_output_query && self.show_column_picker && has_rows,
+                |v| v.child(self.render_column_picker_bar(cx)),
+            )
             .when(is_output_query && (is_table_tab || editable), |v| {
                 v.child(self.render_table_filter_bar(cx))
             })
@@ -4198,7 +4444,13 @@ impl OpenGripWorkspace {
             .when(is_output_query && has_pending, |v| {
                 v.child(self.render_pending_changes_bar(cx))
             })
-            .child(div().flex_1().w_full().overflow_hidden().child(body))
+            .child(div().flex_1().w_full().overflow_hidden().child(
+                if is_output_query && self.single_record_view && has_rows {
+                    self.render_single_record_view(cx)
+                } else {
+                    body
+                },
+            ))
             .when_some(
                 sel_stats_bar.filter(|_| is_output_query),
                 |v, stats_text| {
@@ -4231,6 +4483,459 @@ impl OpenGripWorkspace {
                     )
                 },
             )
+    }
+
+    fn render_grid_search_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.grid_search_input.read(cx).value().to_string();
+        let tab = self.active_tab();
+        let res = tab.table_state.read(cx).delegate().display_result();
+        let opts = crate::find_replace::FindOptions::default();
+        let hits = crate::grid_power::find_grid_matches(&res, &query, &opts).unwrap_or_default();
+        let label = if query.is_empty() {
+            String::new()
+        } else if hits.is_empty() {
+            "0 / 0".to_string()
+        } else {
+            let cur = self.grid_search_active_idx.unwrap_or(0).min(hits.len() - 1) + 1;
+            let row_cnt = crate::grid_power::matching_grid_rows(&hits).len();
+            format!("{cur} / {} ({row_cnt} rows)", hits.len())
+        };
+
+        h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .w(px(220.))
+                    .child(Input::new(&self.grid_search_input).xsmall()),
+            )
+            .child(
+                div()
+                    .min_w(px(90.))
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                Button::new("grid-find-prev")
+                    .ghost()
+                    .xsmall()
+                    .label("↑")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.step_grid_search(false, cx);
+                    })),
+            )
+            .child(
+                Button::new("grid-find-next")
+                    .ghost()
+                    .xsmall()
+                    .label("↓")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.step_grid_search(true, cx);
+                    })),
+            )
+            .child(
+                Button::new("grid-find-filter")
+                    .xsmall()
+                    .when(self.grid_search_filter_rows, |b| b.primary())
+                    .when(!self.grid_search_filter_rows, |b| b.ghost())
+                    .label("Highlight")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.grid_search_filter_rows = !ws.grid_search_filter_rows;
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("grid-find-close")
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.show_grid_search_bar = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("grid-copy-in-list")
+                    .ghost()
+                    .xsmall()
+                    .label("IN()")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        let engine = ws.active_engine();
+                        let tab = ws.active_tab();
+                        let del = tab.table_state.read(cx).delegate();
+                        let res = del.display_result();
+                        let (rows, cols) = del.selection().sorted_rows_and_cols();
+                        let target_rows = if rows.is_empty() {
+                            (0..res.rows.len()).collect::<Vec<_>>()
+                        } else {
+                            rows
+                        };
+                        let col = cols.first().copied().unwrap_or(0);
+                        let txt =
+                            crate::grid_power::format_in_list(&res, &target_rows, col, engine);
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        ws.status_notice = Some("Copied SQL IN (...) list".into());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("grid-copy-html")
+                    .ghost()
+                    .xsmall()
+                    .label("HTML")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        let del = ws.active_tab().table_state.read(cx).delegate();
+                        let res = del.display_result();
+                        let (rows, cols) = del.selection().sorted_rows_and_cols();
+                        let rr = if rows.is_empty() {
+                            (0..res.rows.len()).collect::<Vec<_>>()
+                        } else {
+                            rows
+                        };
+                        let cc = if cols.is_empty() {
+                            (0..res.columns.len()).collect::<Vec<_>>()
+                        } else {
+                            cols
+                        };
+                        let txt = crate::grid_power::format_html_table(&res, &rr, &cc);
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        ws.status_notice = Some("Copied HTML table".into());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("grid-copy-xml")
+                    .ghost()
+                    .xsmall()
+                    .label("XML")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        let del = ws.active_tab().table_state.read(cx).delegate();
+                        let res = del.display_result();
+                        let (rows, cols) = del.selection().sorted_rows_and_cols();
+                        let rr = if rows.is_empty() {
+                            (0..res.rows.len()).collect::<Vec<_>>()
+                        } else {
+                            rows
+                        };
+                        let cc = if cols.is_empty() {
+                            (0..res.columns.len()).collect::<Vec<_>>()
+                        } else {
+                            cols
+                        };
+                        let txt = crate::grid_power::format_xml_rows(&res, &rr, &cc);
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        ws.status_notice = Some("Copied XML rows".into());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("grid-copy-ascii")
+                    .ghost()
+                    .xsmall()
+                    .label("ASCII")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        let del = ws.active_tab().table_state.read(cx).delegate();
+                        let res = del.display_result();
+                        let (rows, cols) = del.selection().sorted_rows_and_cols();
+                        let rr = if rows.is_empty() {
+                            (0..res.rows.len()).collect::<Vec<_>>()
+                        } else {
+                            rows
+                        };
+                        let cc = if cols.is_empty() {
+                            (0..res.columns.len()).collect::<Vec<_>>()
+                        } else {
+                            cols
+                        };
+                        let txt = crate::grid_power::format_ascii_table(&res, &rr, &cc);
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        ws.status_notice = Some("Copied ASCII table".into());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("grid-paste-tsv")
+                    .ghost()
+                    .xsmall()
+                    .label("Paste")
+                    .on_click(cx.listener(|ws, _, cx_win, cx| {
+                        let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                            return;
+                        };
+                        let matrix = crate::grid_power::parse_clipboard_grid_paste(&clip);
+                        let count = matrix.iter().map(Vec::len).sum::<usize>();
+                        let Some((anchor_r, anchor_c)) = ws.active_tab().selected_cell else {
+                            ws.status_notice =
+                                Some("Select a cell before pasting into grid".into());
+                            cx.notify();
+                            return;
+                        };
+                        let tab_idx = ws.active_tab_idx;
+                        let mut staged = 0usize;
+                        for (dr, row_vals) in matrix.iter().enumerate() {
+                            for (dc, raw) in row_vals.iter().enumerate() {
+                                let r = anchor_r + dr;
+                                let c = anchor_c + dc;
+                                let edit_meta = ws.tabs[tab_idx].active_result().and_then(|res| {
+                                    if r < res.rows.len() && c < res.columns.len() {
+                                        ws.tabs[tab_idx].extract_pk_values(r).map(|pk| {
+                                            (
+                                                res.columns[c].name.clone(),
+                                                res.rows[r][c].clone(),
+                                                pk,
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some((col_name, orig, pk)) = edit_meta
+                                    && let Some(cs) = ws.tabs[tab_idx].changeset.as_mut()
+                                {
+                                    let new_val = if raw.trim().eq_ignore_ascii_case("NULL") {
+                                        CellValue::Null
+                                    } else {
+                                        CellValue::Text(std::sync::Arc::from(raw.as_str()))
+                                    };
+                                    cs.set_cell_edit(opengrip_core::CellEdit {
+                                        row_ix: r,
+                                        col_ix: c,
+                                        column: col_name,
+                                        old_value: orig,
+                                        new_value: new_val,
+                                        pk_values: pk,
+                                    });
+                                    staged += 1;
+                                }
+                            }
+                        }
+                        ws.tabs[tab_idx].sync_overlays_to_table(cx);
+                        ws.status_notice = Some(format!(
+                            "Pasted {staged}/{count} cell(s) into pending changes"
+                        ));
+                        let _ = cx_win;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn step_grid_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self.grid_search_input.read(cx).value().to_string();
+        let hits = {
+            let tab = self.active_tab();
+            let res = tab.table_state.read(cx).delegate().display_result();
+            crate::grid_power::find_grid_matches(
+                &res,
+                &query,
+                &crate::find_replace::FindOptions::default(),
+            )
+            .unwrap_or_default()
+        };
+        let Some(next) =
+            crate::find_replace::step_match_index(self.grid_search_active_idx, hits.len(), forward)
+        else {
+            return;
+        };
+        self.grid_search_active_idx = Some(next);
+        let hit = hits[next];
+        let tab_idx = self.active_tab_idx;
+        let data_row = self.tabs[tab_idx]
+            .table_state
+            .read(cx)
+            .delegate()
+            .visual_to_data_row(hit.row)
+            .unwrap_or(hit.row);
+        self.tabs[tab_idx].selected_cell = Some((data_row, hit.col));
+        self.tabs[tab_idx].table_state.update(cx, |t, cx| {
+            t.delegate_mut().select_single_cell(hit.row, hit.col);
+            t.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn render_column_picker_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.active_tab();
+        let cols: Vec<(usize, String, bool)> = {
+            let del = tab.table_state.read(cx).delegate();
+            del.current_result()
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| (idx, c.name.clone(), !del.is_col_hidden(idx)))
+                .collect()
+        };
+
+        let mut chips = h_flex()
+            .id("col-picker-chips")
+            .flex_1()
+            .gap_1()
+            .items_center()
+            .overflow_x_scroll();
+        for (col_idx, name, visible) in cols {
+            chips = chips.child(
+                Button::new(SharedString::from(format!("col-pick-{col_idx}")))
+                    .xsmall()
+                    .when(visible, |b| b.secondary())
+                    .when(!visible, |b| b.ghost())
+                    .label(if visible { format!("✓ {name}") } else { name })
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.active_tab().table_state.update(cx, |t, cx| {
+                            t.delegate_mut().toggle_col_visibility(col_idx);
+                            t.refresh(cx);
+                        });
+                        cx.notify();
+                    })),
+            );
+        }
+
+        h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("COLUMNS"),
+            )
+            .child(chips)
+            .child(
+                Button::new("col-picker-reset")
+                    .ghost()
+                    .xsmall()
+                    .label("Show All")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.active_tab().table_state.update(cx, |t, cx| {
+                            t.delegate_mut().show_all_cols();
+                            t.refresh(cx);
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("col-picker-close")
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.show_column_picker = false;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_single_record_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.active_tab();
+        let res = tab.table_state.read(cx).delegate().display_result();
+        let total = res.rows.len();
+        let row_idx = tab
+            .selected_cell
+            .map(|(r, _)| r)
+            .unwrap_or(0)
+            .min(total.saturating_sub(1));
+        let mut fields = v_flex()
+            .id("single-record-fields")
+            .flex_1()
+            .w_full()
+            .p_3()
+            .gap_1p5()
+            .overflow_y_scroll();
+        if let Some(row) = res.rows.get(row_idx) {
+            for (cidx, col) in res.columns.iter().enumerate() {
+                let val = row
+                    .get(cidx)
+                    .map(CellValue::display_text)
+                    .unwrap_or_else(|| "NULL".to_string());
+                fields = fields.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_3()
+                        .rounded_sm()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .items_start()
+                        .child(
+                            div()
+                                .w(px(180.))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().info)
+                                .truncate()
+                                .child(col.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().foreground)
+                                .child(val),
+                        ),
+                );
+            }
+        }
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("rec-prev")
+                            .secondary()
+                            .xsmall()
+                            .label("◀ Prev")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                let next = row_idx.saturating_sub(1);
+                                ws.active_tab_mut().selected_cell = Some((next, 0));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(format!("Row {} / {total}", row_idx + 1)),
+                    )
+                    .child(
+                        Button::new("rec-next")
+                            .secondary()
+                            .xsmall()
+                            .label("Next ▶")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                let next = (row_idx + 1).min(total.saturating_sub(1));
+                                ws.active_tab_mut().selected_cell = Some((next, 0));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(fields)
+            .into_any_element()
     }
 
     pub(super) fn render_calendar_date_picker(
@@ -4415,16 +5120,14 @@ impl OpenGripWorkspace {
 
     pub(super) fn render_inline_cell_editor_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let spec = self.selected_cell_column_spec();
-        let (col_label, data_type, nullable, kind) = spec
-            .map(|(n, dt, nu, k)| (n, dt, nu, k))
-            .unwrap_or_else(|| {
-                (
-                    "Cell".to_string(),
-                    "text".to_string(),
-                    true,
-                    ColumnInputKind::Text { max_len: None },
-                )
-            });
+        let (col_label, data_type, nullable, kind) = spec.unwrap_or_else(|| {
+            (
+                "Cell".to_string(),
+                "text".to_string(),
+                true,
+                ColumnInputKind::Text { max_len: None },
+            )
+        });
         let row_prefix = self
             .active_tab()
             .selected_cell
@@ -4621,14 +5324,92 @@ impl OpenGripWorkspace {
             })
     }
 
+    pub(super) fn render_result_tab_overflow_menu(
+        &self,
+        pos: Point<Pixels>,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tab = self.active_tab();
+        let items: Vec<(usize, Uuid, String, bool)> = tab
+            .results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let lbl = match r.query_result() {
+                    Some(q) if !q.columns.is_empty() => format!("{} ({})", r.label, q.rows.len()),
+                    _ => r.label.clone(),
+                };
+                (i, r.id, lbl, r.pinned)
+            })
+            .collect();
+        let est_h = px((items.len() as f32 * 28.0 + 24.0).clamp(80.0, 380.0));
+        let mut menu = popover_card("res-tab-overflow-menu", pos, px(240.), est_h, viewport, cx)
+            .child(popover_section_header("RESULT TABS", cx));
+        for (ridx, rid, label, pinned) in items {
+            let icon = if pinned {
+                Some(UiIcon::PinFilled)
+            } else {
+                Some(UiIcon::Chart)
+            };
+            menu = menu.child(
+                popover_item(
+                    SharedString::from(format!("res-ov-{rid}")),
+                    icon,
+                    label,
+                    None,
+                    false,
+                    cx,
+                )
+                .when(ridx == tab.active_result_idx, |r| {
+                    r.bg(cx.theme().sidebar_accent)
+                })
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.bottom_tab = BottomTab::Output;
+                    ws.active_tab_mut().active_result_idx = ridx;
+                    ws.active_tab_mut().sync_editable_table_from_active_result();
+                    ws.active_tab().sync_active_result_to_table(cx);
+                    cx.notify();
+                })),
+            );
+        }
+        div()
+            .id("res-tab-overflow-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
     pub(super) fn render_copy_format_menu(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_w = px(230.);
-        let menu_left = (pos.x - menu_w + px(40.)).max(px(12.));
-        let menu_top = (pos.y + px(12.)).min(px(500.));
+        let origin = clamp_popover_origin(
+            point(pos.x - menu_w + px(40.), pos.y + px(12.)),
+            menu_w,
+            px(380.),
+            viewport,
+        );
+        let menu_left = origin.x;
+        let menu_top = origin.y;
 
         let mut menu = v_flex()
             .id("copy-fmt-menu-card")
@@ -4724,14 +5505,14 @@ impl OpenGripWorkspace {
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.copy_format_menu_pos = None;
+                            ws.active_popover = None;
                             let (_, table_name) = ws.active_export_table_meta();
                             let rendered = {
                                 let tbl = ws.active_tab().table_state.read(cx);
                                 render_plugin_template(
                                     &ptpl,
                                     &table_name,
-                                    tbl.delegate().current_result(),
+                                    &tbl.delegate().display_result(),
                                 )
                             };
                             cx.write_to_clipboard(ClipboardItem::new_string(rendered));
@@ -4792,7 +5573,7 @@ impl OpenGripWorkspace {
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(|ws, _, _, cx| {
-                        ws.copy_format_menu_pos = None;
+                        ws.active_popover = None;
                         ws.select_all_grid_cells(cx);
                     }))
                     .child(
@@ -4816,14 +5597,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.copy_format_menu_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.copy_format_menu_pos = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -4834,7 +5615,7 @@ impl OpenGripWorkspace {
         let (total_rows, total_cols, sel_count, sel_summary) = {
             let tbl = self.active_tab().table_state.read(cx);
             let del = tbl.delegate();
-            let res = del.current_result();
+            let res = del.display_result();
             let sel = del.selection();
             (
                 res.rows.len(),

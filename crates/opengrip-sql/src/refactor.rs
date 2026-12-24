@@ -1,5 +1,55 @@
 use opengrip_core::{SchemaInfo, TableInfo};
 
+/// Contextual quick fix / intention offered at the cursor (`⌥↵` in the SQL editor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickFixAction {
+    pub title: String,
+    pub replacement_sql: String,
+}
+
+/// Return applicable contextual quick fixes for a single SQL statement.
+pub fn quick_fix_actions(sql: &str, schemas: &[SchemaInfo]) -> Vec<QuickFixAction> {
+    let mut actions = Vec::new();
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return actions;
+    }
+
+    if let Some(expanded) = expand_select_star(sql, schemas) {
+        actions.push(QuickFixAction {
+            title: "Expand SELECT * to explicit columns".to_string(),
+            replacement_sql: expanded,
+        });
+    }
+    if let Some(qualified) = qualify_columns(sql, schemas) {
+        actions.push(QuickFixAction {
+            title: "Qualify all column references".to_string(),
+            replacement_sql: qualified,
+        });
+    }
+    if let Some(cte) = extract_subquery_to_cte(sql, "extracted_cte") {
+        actions.push(QuickFixAction {
+            title: "Extract subquery to CTE".to_string(),
+            replacement_sql: cte,
+        });
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if (upper.starts_with("UPDATE ") || upper.starts_with("DELETE "))
+        && !upper.contains(" WHERE ")
+        && !upper.contains("\nWHERE ")
+    {
+        let base = trimmed.trim_end_matches(';').trim_end();
+        let has_semi = trimmed.ends_with(';');
+        let suffix = if has_semi { ";" } else { "" };
+        actions.push(QuickFixAction {
+            title: "Add safe WHERE clause".to_string(),
+            replacement_sql: format!("{base}\nWHERE 1 = 0{suffix}"),
+        });
+    }
+
+    actions
+}
+
 /// Expand `SELECT *` or `SELECT alias.*` into an explicit column list using loaded `schemas`.
 pub fn expand_select_star(sql: &str, schemas: &[SchemaInfo]) -> Option<String> {
     let tables_in_query = extract_table_aliases(sql, schemas);
@@ -315,10 +365,10 @@ fn find_table<'a>(
     table_name: &str,
 ) -> Option<&'a TableInfo> {
     for schema in schemas {
-        if let Some(sh) = schema_hint {
-            if !schema.name.eq_ignore_ascii_case(sh) {
-                continue;
-            }
+        if let Some(sh) = schema_hint
+            && !schema.name.eq_ignore_ascii_case(sh)
+        {
+            continue;
         }
         if let Some(tbl) = schema
             .tables
@@ -634,5 +684,25 @@ mod tests {
 
         // No FROM -> None
         assert_eq!(extract_subquery_to_cte("SELECT 1;", "c"), None);
+    }
+
+    #[test]
+    fn quick_fix_actions_surfaces_expand_qualify_cte_and_safe_where() {
+        let schemas = multi_table_schemas();
+
+        let sel_star = quick_fix_actions("SELECT * FROM users;", &schemas);
+        assert!(sel_star.iter().any(|a| a.title.contains("Expand SELECT *")));
+
+        let unqual = quick_fix_actions("SELECT email FROM users u;", &schemas);
+        assert!(unqual.iter().any(
+            |a| a.title.contains("Qualify all column") && a.replacement_sql.contains("u.email")
+        ));
+
+        let unsafe_del = quick_fix_actions("DELETE FROM users;", &schemas);
+        let where_fix = unsafe_del
+            .iter()
+            .find(|a| a.title.contains("WHERE"))
+            .expect("should propose WHERE fix");
+        assert!(where_fix.replacement_sql.contains("WHERE 1 = 0;"));
     }
 }

@@ -154,8 +154,8 @@ impl DatabaseDriver for DuckDbDriver {
                 "SELECT schema_name, table_name, index_name, is_unique, is_primary
                  FROM duckdb_indexes()
                  ORDER BY schema_name, table_name, index_name",
-            ) {
-                if let Ok(rows) = idx_stmt.query_map([], |row| {
+            )
+                && let Ok(rows) = idx_stmt.query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -176,15 +176,14 @@ impl DatabaseDriver for DuckDbDriver {
                             });
                     }
                 }
-            }
 
             let mut seqs_by_schema: BTreeMap<String, Vec<SequenceInfo>> = BTreeMap::new();
             if let Ok(mut seq_stmt) = guard.prepare(
                 "SELECT schema_name, sequence_name
                  FROM duckdb_sequences()
                  ORDER BY schema_name, sequence_name",
-            ) {
-                if let Ok(rows) = seq_stmt.query_map([], |row| {
+            )
+                && let Ok(rows) = seq_stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 }) {
                     for (schema, name) in rows.flatten() {
@@ -194,7 +193,6 @@ impl DatabaseDriver for DuckDbDriver {
                             .push(SequenceInfo { name });
                     }
                 }
-            }
 
             let mut schemas: BTreeMap<String, Vec<TableInfo>> = BTreeMap::new();
             for (schema, name, table_type) in tbl_entries {

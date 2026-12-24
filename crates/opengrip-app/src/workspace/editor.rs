@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const MAX_AUDIT_LOG_ENTRIES: usize = 500;
+pub(super) const MAX_AUDIT_LOG_ENTRIES: usize = 2000;
 
 pub(super) fn push_audit_entry(audit_log: &mut Vec<SqlAuditEntry>, entry: SqlAuditEntry) {
     audit_log.insert(0, entry);
@@ -10,10 +10,10 @@ pub(super) fn push_audit_entry(audit_log: &mut Vec<SqlAuditEntry>, entry: SqlAud
 }
 
 pub(super) fn parse_terminal_log_tag(msg: &str) -> (Option<&str>, &str) {
-    if msg.starts_with('[') {
-        if let Some(close) = msg.find(']') {
-            return (Some(&msg[..=close]), msg[close + 1..].trim_start());
-        }
+    if msg.starts_with('[')
+        && let Some(close) = msg.find(']')
+    {
+        return (Some(&msg[..=close]), msg[close + 1..].trim_start());
     }
     (None, msg)
 }
@@ -302,6 +302,7 @@ pub(super) fn apply_rename_symbol_to_sql(
     old_ident: &str,
     new_ident: &str,
     scope_all: bool,
+    engine: EngineKind,
 ) -> Option<(String, String, gpui_kit::component::input::Position)> {
     let new_trimmed = new_ident.trim();
     if old_ident.is_empty() || !is_valid_sql_identifier(new_trimmed) || old_ident == new_trimmed {
@@ -310,7 +311,7 @@ pub(super) fn apply_rename_symbol_to_sql(
     let range = if scope_all {
         0..full_sql.len()
     } else {
-        statement_range_at_offset(full_sql, cursor)?
+        statement_range_at_offset_for(full_sql, cursor, engine)?
     };
     let slice = &full_sql[range.clone()];
     let renamed = rename_sql_identifier(slice, old_ident, new_trimmed);
@@ -383,6 +384,31 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn handle_tab_editor_change(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(idx) = self.tab_idx_by_id(tab_id)
+            && self.tabs[idx].kind != TabKind::Scratch
+        {
+            self.tabs[idx].is_dirty = self.tabs[idx].file_path.is_some();
+        }
+        let seq = {
+            let entry = self.editor_change_debounce_gen.entry(tab_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.editor_change_debounce_gen.get(&tab_id).copied() != Some(seq) {
+                    return;
+                }
+                ws.flush_tab_editor_change(tab_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn flush_tab_editor_change(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
         let Some(idx) = self.tab_idx_by_id(tab_id) else {
             return;
         };
@@ -394,7 +420,8 @@ impl OpenGripWorkspace {
                 let detected = detect_scratch_language(&content);
                 if detected != current_lang {
                     let sql_lsp = self.sql_lsp.clone();
-                    self.tabs[idx].apply_scratch_language(detected, true, sql_lsp, cx);
+                    let engine = self.active_engine();
+                    self.tabs[idx].apply_scratch_language(detected, true, engine, sql_lsp, cx);
                     self.maybe_rename_default_scratch_file(idx, detected, cx);
                 }
             }
@@ -407,8 +434,10 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         }
+        self.tabs[idx].is_dirty = self.tabs[idx].file_path.is_some();
         self.refresh_tab_diagnostics(tab_id, cx);
         self.persist_single_console(tab_id, cx);
+        cx.notify();
     }
 
     fn maybe_rename_default_scratch_file(
@@ -427,17 +456,17 @@ impl OpenGripWorkspace {
         if !is_default_name || old_path.parent() != Some(self.scratches_dir.as_path()) {
             return;
         }
-        if let Ok(new_path) = rename_scratch_extension(&old_path, new_lang.extension()) {
-            if new_path != old_path {
-                if let Some(name) = new_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                {
-                    self.tabs[idx].title = name;
-                }
-                self.tabs[idx].file_path = Some(new_path);
-                self.reload_scratches();
+        if let Ok(new_path) = rename_scratch_extension(&old_path, new_lang.extension())
+            && new_path != old_path
+        {
+            if let Some(name) = new_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+            {
+                self.tabs[idx].title = name;
             }
+            self.tabs[idx].file_path = Some(new_path);
+            self.reload_scratches();
         }
     }
 
@@ -533,10 +562,12 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let engine = self.active_engine();
         let tab = QueryTab::new(
             title,
             TabKind::Console,
             self.active_connection_id,
+            engine,
             sql,
             None,
             None,
@@ -1130,11 +1161,8 @@ impl OpenGripWorkspace {
             self.recent_param_values.insert(name.clone(), val.clone());
             values.insert(name.clone(), val);
         }
-        let stmts: Vec<String> = self
-            .pending_param_statements
-            .drain(..)
-            .map(|s| bind_query_params(&s, &values))
-            .collect();
+        let pending = std::mem::take(&mut self.pending_param_statements);
+        let stmts = bind_query_params_batch(&pending, &values);
         self.show_params_modal = false;
         self.param_inputs.clear();
         if !stmts.is_empty() {
@@ -1184,15 +1212,14 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(&tab_id) = self.active_tab_by_conn.get(&conn_id) {
-            if let Some(idx) = self
+        if let Some(&tab_id) = self.active_tab_by_conn.get(&conn_id)
+            && let Some(idx) = self
                 .tabs
                 .iter()
                 .position(|t| t.id == tab_id && t.connection_id == conn_id)
-            {
-                self.active_tab_idx = idx;
-                return;
-            }
+        {
+            self.active_tab_idx = idx;
+            return;
         }
         if let Some(idx) = self.tabs.iter().position(|t| t.connection_id == conn_id) {
             self.active_tab_idx = idx;
@@ -1202,10 +1229,15 @@ impl OpenGripWorkspace {
         }
 
         let title = self.next_console_title_for(conn_id);
+        let engine = self
+            .connection_by_id(conn_id)
+            .map(|c| c.config.engine())
+            .unwrap_or(EngineKind::Postgres);
         let tab = QueryTab::new(
             title,
             TabKind::Console,
             conn_id,
+            engine,
             "",
             None,
             None,
@@ -1225,10 +1257,15 @@ impl OpenGripWorkspace {
     pub(super) fn new_console_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let conn_id = self.active_connection_id;
         let title = self.next_console_title_for(conn_id);
+        let engine = self
+            .connection_by_id(conn_id)
+            .map(|c| c.config.engine())
+            .unwrap_or(EngineKind::Postgres);
         let tab = QueryTab::new(
             title,
             TabKind::Console,
             conn_id,
+            engine,
             "",
             None,
             None,
@@ -1326,9 +1363,11 @@ impl OpenGripWorkspace {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("scratch.{}", lang.extension()));
         let conn_id = self.active_connection_id;
+        let engine = self.active_engine();
         let tab = QueryTab::new_scratch(
             title.clone(),
             conn_id,
+            engine,
             lang,
             auto_detect,
             "",
@@ -1384,9 +1423,11 @@ impl OpenGripWorkspace {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("scratch.{}", lang.extension()));
+                let engine = self.active_engine();
                 let tab = QueryTab::new_scratch(
                     title.clone(),
                     self.active_connection_id,
+                    engine,
                     lang,
                     auto_detect,
                     contents,
@@ -1418,7 +1459,7 @@ impl OpenGripWorkspace {
         choice: ScratchLanguageChoice,
         cx: &mut Context<Self>,
     ) {
-        self.scratch_lang_dropdown_pos = None;
+        self.active_popover = None;
         let idx = self.active_tab_idx;
         if idx >= self.tabs.len() || self.tabs[idx].kind != TabKind::Scratch {
             return;
@@ -1432,7 +1473,8 @@ impl OpenGripWorkspace {
             ScratchLanguageChoice::Fixed(l) => (l, false),
         };
         let sql_lsp = self.sql_lsp.clone();
-        self.tabs[idx].apply_scratch_language(target_lang, auto_detect, sql_lsp, cx);
+        let engine = self.active_engine();
+        self.tabs[idx].apply_scratch_language(target_lang, auto_detect, engine, sql_lsp, cx);
         self.maybe_rename_default_scratch_file(idx, target_lang, cx);
         if target_lang == ScratchLanguage::Sql {
             self.refresh_tab_diagnostics(tab_id, cx);
@@ -1597,11 +1639,14 @@ impl OpenGripWorkspace {
     pub(super) fn render_scratch_lang_dropdown(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_tab = self.active_tab();
         let is_auto = active_tab.scratch_auto_detect;
         let current_lang = active_tab.scratch_language;
+        let origin =
+            clamp_popover_origin(point(pos.x, pos.y + px(4.)), px(190.), px(340.), viewport);
 
         let mut menu = v_flex()
             .id("scratch-lang-dropdown")
@@ -1691,8 +1736,8 @@ impl OpenGripWorkspace {
         div()
             .id("scratch-lang-dropdown-anchor")
             .absolute()
-            .left(pos.x)
-            .top(pos.y + px(4.))
+            .left(origin.x)
+            .top(origin.y)
             .child(menu)
     }
 
@@ -1716,6 +1761,24 @@ impl OpenGripWorkspace {
             cancel.cancel();
         }
         let removed_id = self.tabs[idx].id;
+        let snapshot = {
+            let t = &self.tabs[idx];
+            let sql = t.editor_state.read(cx).value().to_string();
+            (
+                t.title.clone(),
+                t.kind,
+                t.connection_id,
+                sql,
+                t.file_path.clone(),
+            )
+        };
+        if snapshot.1 != TabKind::TableViewer {
+            self.closed_tabs.push(snapshot);
+            if self.closed_tabs.len() > 20 {
+                let overflow = self.closed_tabs.len() - 20;
+                self.closed_tabs.drain(..overflow);
+            }
+        }
         self.tabs.remove(idx);
 
         if self.active_tab_by_conn.get(&tab_conn) == Some(&removed_id) {
@@ -1785,10 +1848,15 @@ impl OpenGripWorkspace {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "script.sql".to_string());
+                let engine = self
+                    .connection_by_id(conn_id)
+                    .map(|c| c.config.engine())
+                    .unwrap_or(EngineKind::Postgres);
                 let tab = QueryTab::new(
                     title,
                     TabKind::Console,
                     conn_id,
+                    engine,
                     contents,
                     Some(path.clone()),
                     None,
@@ -1813,12 +1881,212 @@ impl OpenGripWorkspace {
         }
     }
 
+    pub(super) fn cycle_active_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conn_id = self.active_connection_id;
+        let conn_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.connection_id == conn_id || t.kind == TabKind::Scratch)
+            .map(|(i, _)| i)
+            .collect();
+        if conn_indices.len() <= 1 {
+            return;
+        }
+        let pos = conn_indices
+            .iter()
+            .position(|&i| i == self.active_tab_idx)
+            .unwrap_or(0) as isize;
+        let len = conn_indices.len() as isize;
+        let next_pos = (pos + delta).rem_euclid(len) as usize;
+        self.select_tab(conn_indices[next_pos], window, cx);
+    }
+
+    pub(super) fn toggle_pin_editor_tab(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let active_id = self.tabs.get(self.active_tab_idx).map(|t| t.id);
+        let new_pinned = !self.tabs[pos].pinned;
+        self.tabs[pos].pinned = new_pinned;
+        // Keep pinned tabs grouped to the left while preserving relative order
+        let mut pinned = Vec::with_capacity(self.tabs.len());
+        let mut unpinned = Vec::with_capacity(self.tabs.len());
+        for t in self.tabs.drain(..) {
+            if t.pinned {
+                pinned.push(t);
+            } else {
+                unpinned.push(t);
+            }
+        }
+        pinned.extend(unpinned);
+        self.tabs = pinned;
+        if let Some(aid) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab_idx = new_active;
+        }
+        self.status_notice = Some(if new_pinned {
+            "Pinned tab (protected from Close Others / Close Right)".to_string()
+        } else {
+            "Unpinned tab".to_string()
+        });
+        cx.notify();
+    }
+
+    pub(super) fn move_editor_tab(&mut self, tab_id: Uuid, delta: isize, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let pinned = self.tabs[pos].pinned;
+        let target = pos as isize + delta;
+        if target < 0 || target >= self.tabs.len() as isize {
+            return;
+        }
+        let target = target as usize;
+        if self.tabs[target].pinned != pinned {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_tab_idx).map(|t| t.id);
+        self.tabs.swap(pos, target);
+        if let Some(aid) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active_tab_idx = new_active;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reopen_last_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((title, kind, conn_id, sql, file_path)) = self.closed_tabs.pop() else {
+            self.status_notice = Some("No closed tabs to reopen".to_string());
+            cx.notify();
+            return;
+        };
+        let engine = self
+            .connection_by_id(conn_id)
+            .map(|c| c.config.engine())
+            .unwrap_or_else(|| self.active_engine());
+        let tab = if kind == TabKind::Scratch {
+            let lang = file_path
+                .as_ref()
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                .and_then(ScratchLanguage::from_extension)
+                .unwrap_or(ScratchLanguage::Sql);
+            QueryTab::new_scratch(
+                title.clone(),
+                conn_id,
+                engine,
+                lang,
+                false,
+                sql,
+                file_path,
+                self.sql_lsp.clone(),
+                window,
+                cx,
+            )
+        } else {
+            QueryTab::new(
+                title.clone(),
+                kind,
+                conn_id,
+                engine,
+                sql,
+                file_path,
+                None,
+                self.sql_lsp.clone(),
+                window,
+                cx,
+            )
+        };
+        let new_id = tab.id;
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab_idx = new_idx;
+        if kind != TabKind::Scratch {
+            self.active_tab_by_conn.insert(conn_id, new_id);
+        }
+        self.subscribe_tab_events(new_idx, window, cx);
+        self.status_notice = Some(format!("Reopened tab {title}"));
+        cx.notify();
+    }
+
+    pub(super) fn render_tab_overflow_menu(
+        &self,
+        pos: Point<Pixels>,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let conn_id = self.active_connection_id;
+        let conn_tabs: Vec<(usize, Uuid, String, bool, bool)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.connection_id == conn_id || t.kind == TabKind::Scratch)
+            .map(|(i, t)| (i, t.id, t.title.clone(), t.pinned, t.is_dirty))
+            .collect();
+        let est_h = px((conn_tabs.len() as f32 * 28.0 + 24.0).clamp(80.0, 380.0));
+        let mut menu = popover_card("tab-overflow-menu", pos, px(240.), est_h, viewport, cx)
+            .child(popover_section_header("OPEN TABS", cx));
+        for (idx, tid, title, pinned, dirty) in conn_tabs {
+            let label = if dirty { format!("● {title}") } else { title };
+            let icon = if pinned {
+                Some(UiIcon::PinFilled)
+            } else {
+                Some(UiIcon::SqlFile)
+            };
+            menu = menu.child(
+                popover_item(
+                    SharedString::from(format!("tab-ov-{tid}")),
+                    icon,
+                    label,
+                    None,
+                    false,
+                    cx,
+                )
+                .when(idx == self.active_tab_idx, |r| {
+                    r.bg(cx.theme().sidebar_accent)
+                })
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.select_tab(idx, window, cx);
+                })),
+            );
+        }
+        div()
+            .id("tab-overflow-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
+    }
+
     pub(super) fn save_active_tab_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab_id = self.active_tab().id;
         let contents = self.active_tab().editor_state.read(cx).value().to_string();
         if let Some(existing_path) = self.active_tab().file_path.clone() {
             match write_script(&existing_path, &contents) {
                 Ok(()) => {
+                    self.active_tab_mut().is_dirty = false;
                     self.status_notice = Some(format!("Saved {}", existing_path.display()));
                     self.reload_scripts(cx);
                 }
@@ -1850,6 +2118,7 @@ impl OpenGripWorkspace {
                             .unwrap_or_else(|| "script.sql".to_string());
                         ws.tabs[idx].title = name;
                         ws.tabs[idx].file_path = Some(path.clone());
+                        ws.tabs[idx].is_dirty = false;
                         ws.persist_single_console(tab_id, cx);
                     }
                     ws.status_notice = Some(format!("Saved {}", path.display()));
@@ -1930,23 +2199,23 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) {
         // Production safety guard: require typing connection name for destructive statements on PROD
-        if let Some(entry) = self.active_entry() {
-            if entry.config.environment == EnvironmentTag::Production {
-                let engine = entry.config.engine();
-                let mut warnings = Vec::new();
-                for s in &statements {
-                    for w in analyze_sql(s, engine).warnings {
-                        warnings.push(w.message());
-                    }
+        if let Some(entry) = self.active_entry()
+            && entry.config.environment == EnvironmentTag::Production
+        {
+            let engine = entry.config.engine();
+            let mut warnings = Vec::new();
+            for s in &statements {
+                for w in analyze_sql(s, engine).warnings {
+                    warnings.push(w.message());
                 }
-                if !warnings.is_empty() {
-                    self.close_all_modals();
-                    self.prod_confirm_statements = statements;
-                    self.prod_confirm_warnings = warnings;
-                    self.show_prod_confirm_modal = true;
-                    cx.notify();
-                    return;
-                }
+            }
+            if !warnings.is_empty() {
+                self.close_all_modals();
+                self.prod_confirm_statements = statements;
+                self.prod_confirm_warnings = warnings;
+                self.show_prod_confirm_modal = true;
+                cx.notify();
+                return;
             }
         }
         self.execute_statements_checked_params(statements, cx);
@@ -2013,10 +2282,10 @@ impl OpenGripWorkspace {
             let (rx, abort) = runtime::spawn_db_abortable(async move {
                 let driver = opengrip_drivers::connect(&cfg).await?;
                 driver.test_connection().await?;
-                if let Some(ref db) = desired_db {
-                    if driver.current_database().as_deref() != Some(db.as_str()) {
-                        let _ = driver.switch_database(db).await;
-                    }
+                if let Some(ref db) = desired_db
+                    && driver.current_database().as_deref() != Some(db.as_str())
+                {
+                    let _ = driver.switch_database(db).await;
                 }
                 Ok::<_, opengrip_core::DbError>(driver)
             });
@@ -2117,10 +2386,10 @@ impl OpenGripWorkspace {
             if let Some(ref c) = driver_cancel {
                 c.cancel();
             }
-            if let Ok(mut guard) = abort_slot.lock() {
-                if let Some(tx) = guard.take() {
-                    let _ = tx.send(());
-                }
+            if let Ok(mut guard) = abort_slot.lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(());
             }
         });
 
@@ -2140,8 +2409,6 @@ impl OpenGripWorkspace {
                 started_at: Instant::now(),
             });
         }
-        // Open History tab immediately so the user sees the running query & Stop button.
-        self.bottom_tab = BottomTab::History;
         self.status_notice = Some(if stmt_count > 1 {
             format!("Running {stmt_count} statements...")
         } else {
@@ -2156,11 +2423,7 @@ impl OpenGripWorkspace {
             let mut ended_tx = false;
             let mut was_cancelled = false;
 
-            for (idx, (sql, is_write)) in statements
-                .into_iter()
-                .zip(stmt_is_write.into_iter())
-                .enumerate()
-            {
+            for (idx, (sql, is_write)) in statements.into_iter().zip(stmt_is_write).enumerate() {
                 let upper = sql.trim().to_ascii_uppercase();
                 let is_commit_cmd = upper.starts_with("COMMIT");
                 let is_rollback_cmd = upper.starts_with("ROLLBACK");
@@ -2302,8 +2565,7 @@ impl OpenGripWorkspace {
                     match res {
                         Ok(qres) => {
                             total_ms += qres.elapsed_ms;
-                            let row_count =
-                                qres.rows_affected.or_else(|| Some(qres.rows.len() as u64));
+                            let row_count = qres.rows_affected.or(Some(qres.rows.len() as u64));
                             let _ = ws.store.record_history(&NewHistoryEntry {
                                 connection_id: conn_id,
                                 connection_name: conn_name.clone(),
@@ -2531,12 +2793,12 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn cancel_query_for_tab(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
-        if let Some(idx) = self.tab_idx_by_id(tab_id) {
-            if let Some(cancel) = self.tabs[idx].active_cancel.take() {
-                cancel.cancel();
-                self.status_notice = Some("Stopping query...".to_string());
-                cx.notify();
-            }
+        if let Some(idx) = self.tab_idx_by_id(tab_id)
+            && let Some(cancel) = self.tabs[idx].active_cancel.take()
+        {
+            cancel.cancel();
+            self.status_notice = Some("Stopping query...".to_string());
+            cx.notify();
         }
     }
 
@@ -2565,6 +2827,7 @@ impl OpenGripWorkspace {
             .and_then(|e| e.driver.as_ref())
             .is_some_and(|d| d.supports_transactions());
         let auto_commit = active_entry.is_none_or(|e| e.auto_commit);
+        let in_open_tx = active_entry.is_some_and(|e| e.in_transaction);
         let uncommitted_count = active_entry
             .filter(|e| e.in_transaction)
             .map(|e| e.uncommitted_changes)
@@ -2584,11 +2847,19 @@ impl OpenGripWorkspace {
             .clone()
             .unwrap_or_else(|| "All Schemas".to_string());
 
-        let mut tab_strip = h_flex().h_full().items_center().overflow_hidden();
+        let mut tab_strip = h_flex()
+            .id("editor-tab-strip-scroll")
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .overflow_x_scroll();
         for (idx, tab) in conn_tabs {
             let tab_id = tab.id;
             let is_active = idx == self.active_tab_idx;
             let is_renaming = self.renaming_tab_id == Some(tab_id);
+            let is_pinned = tab.pinned;
+            let is_dirty = tab.is_dirty;
             let env_tag = self
                 .connection_by_id(tab.connection_id)
                 .map(|c| c.config.environment)
@@ -2601,6 +2872,7 @@ impl OpenGripWorkspace {
                     h_flex()
                         .id(SharedString::from(format!("editor-tab-{}", tab.id)))
                         .h_full()
+                        .flex_shrink_0()
                         .px_2p5()
                         .gap_1p5()
                         .items_center()
@@ -2631,13 +2903,26 @@ impl OpenGripWorkspace {
                             }
                         }))
                         .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |ws, _, _, cx| {
+                                if !is_pinned {
+                                    ws.close_tab(idx, cx);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                                ws.tab_context_menu = Some((tab_id, ev.position));
+                                ws.active_popover =
+                                    Some(ActivePopover::TabContext(tab_id, ev.position));
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
                         )
+                        .when(is_pinned, |el| {
+                            el.child(render_ui_icon(UiIcon::PinFilled, 10., cx.theme().primary))
+                        })
                         .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(dot_color))
                         .child(if tab.kind == TabKind::TableViewer {
                             render_object_icon(SchemaObjectIcon::Table, 12., cx.theme().primary)
@@ -2679,6 +2964,15 @@ impl OpenGripWorkspace {
                                 .child(tab.title.clone())
                                 .into_any_element()
                         })
+                        .when(is_dirty, |el| {
+                            el.child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(cx.theme().warning),
+                            )
+                        })
                         .when(pending_n > 0, |el| {
                             el.child(
                                 div()
@@ -2690,7 +2984,7 @@ impl OpenGripWorkspace {
                                     .child(format!("{pending_n}")),
                             )
                         })
-                        .when(can_close, |el| {
+                        .when(can_close && !is_pinned, |el| {
                             el.child(
                                 div()
                                     .id(SharedString::from(format!("close-tab-{}", tab.id)))
@@ -2708,33 +3002,66 @@ impl OpenGripWorkspace {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("×"),
+                                    .child(render_ui_icon(
+                                        UiIcon::Close,
+                                        11.,
+                                        cx.theme().muted_foreground,
+                                    )),
                             )
                         }),
                 )
                 .child(jb_tab_divider(cx));
         }
 
-        tab_strip = tab_strip.child(
-            div().pl_1().child(
-                jb_icon_btn(
-                    "add-console-tab",
-                    UiIcon::Plus,
-                    13.,
-                    false,
-                    None,
-                    "New SQL Console",
-                    Some(self.shortcut(ShortcutId::NewTab)),
-                    cx,
-                )
-                .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
-            ),
-        );
+        tab_strip = tab_strip
+            .child(
+                div().pl_1().flex_shrink_0().child(
+                    jb_icon_btn(
+                        "add-console-tab",
+                        UiIcon::Plus,
+                        13.,
+                        false,
+                        None,
+                        "New SQL Console",
+                        Some(self.shortcut(ShortcutId::NewTab)),
+                        cx,
+                    )
+                    .on_click(cx.listener(|ws, _, window, cx| ws.new_console_tab(window, cx))),
+                ),
+            )
+            .child(
+                div().px_0p5().flex_shrink_0().child(
+                    jb_icon_btn(
+                        "tab-overflow-btn",
+                        UiIcon::ChevronDown,
+                        12.,
+                        matches!(self.active_popover, Some(ActivePopover::TabOverflowMenu(_))),
+                        None,
+                        "All Open Tabs",
+                        None,
+                        cx,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                            if matches!(ws.active_popover, Some(ActivePopover::TabOverflowMenu(_)))
+                            {
+                                ws.active_popover = None;
+                            } else {
+                                ws.active_popover =
+                                    Some(ActivePopover::TabOverflowMenu(ev.position));
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            );
 
         let active_sql_text = active_tab.editor_state.read(cx).value().to_string();
-        let all_stmts = split_statements_for(&active_sql_text, self.active_engine());
+        let all_stmts = active_tab.split_statements_cached(&active_sql_text, self.active_engine());
         let stmt_count = all_stmts.len();
-        let quick_stmts: Vec<String> = all_stmts.into_iter().take(6).map(str::to_string).collect();
+        let quick_stmts = all_stmts;
         let split_tab_editor = self.split_editor_tab_id.and_then(|sid| {
             self.tabs
                 .iter()
@@ -2742,12 +3069,18 @@ impl OpenGripWorkspace {
                 .map(|t| (t.title.clone(), t.editor_state.clone()))
         });
 
-        let mut stmt_run_strip = h_flex().gap_0p5().items_center();
+        let mut stmt_run_strip = h_flex()
+            .id("stmt-run-strip")
+            .max_w(px(240.))
+            .gap_0p5()
+            .items_center()
+            .overflow_x_scroll();
         if quick_stmts.len() > 1 {
             for (sidx, stmt_sql) in quick_stmts.into_iter().enumerate() {
                 stmt_run_strip = stmt_run_strip.child(
                     h_flex()
                         .id(SharedString::from(format!("run-stmt-pill-{sidx}")))
+                        .flex_shrink_0()
                         .h(px(20.))
                         .px_1p5()
                         .rounded_sm()
@@ -2776,7 +3109,11 @@ impl OpenGripWorkspace {
         if let Some(ref db) = self.active_database {
             breadcrumb_parts.push(db.clone());
         }
-        if let Some(ref sch) = self.active_schema {
+        if let Some(sch) = active_tab
+            .bound_schema
+            .as_ref()
+            .or(self.active_schema.as_ref())
+        {
             breadcrumb_parts.push(sch.clone());
         }
         breadcrumb_parts.push(active_tab.title.clone());
@@ -2825,11 +3162,16 @@ impl OpenGripWorkspace {
                                     .items_center()
                                     .rounded_sm()
                                     .cursor_pointer()
-                                    .bg(if self.scratch_lang_dropdown_pos.is_some() {
-                                        tokens.rail_active_bg
-                                    } else {
-                                        cx.theme().secondary
-                                    })
+                                    .bg(
+                                        if matches!(
+                                            self.active_popover,
+                                            Some(ActivePopover::ScratchLangDropdown(_))
+                                        ) {
+                                            tokens.rail_active_bg
+                                        } else {
+                                            cx.theme().secondary
+                                        },
+                                    )
                                     .border_1()
                                     .border_color(cx.theme().border)
                                     .hover(|s| s.bg(cx.theme().list_hover))
@@ -2839,10 +3181,15 @@ impl OpenGripWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                            if ws.scratch_lang_dropdown_pos.is_some() {
-                                                ws.scratch_lang_dropdown_pos = None;
+                                            if matches!(
+                                                ws.active_popover,
+                                                Some(ActivePopover::ScratchLangDropdown(_))
+                                            ) {
+                                                ws.active_popover = None;
                                             } else {
-                                                ws.scratch_lang_dropdown_pos = Some(ev.position);
+                                                ws.active_popover = Some(
+                                                    ActivePopover::ScratchLangDropdown(ev.position),
+                                                );
                                             }
                                             cx.stop_propagation();
                                             cx.notify();
@@ -2942,11 +3289,16 @@ impl OpenGripWorkspace {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                                if ws.scratch_lang_dropdown_pos.is_some() {
-                                                    ws.scratch_lang_dropdown_pos = None;
+                                                if matches!(
+                                                    ws.active_popover,
+                                                    Some(ActivePopover::ScratchLangDropdown(_))
+                                                ) {
+                                                    ws.active_popover = None;
                                                 } else {
-                                                    ws.scratch_lang_dropdown_pos =
-                                                        Some(ev.position);
+                                                    ws.active_popover =
+                                                        Some(ActivePopover::ScratchLangDropdown(
+                                                            ev.position,
+                                                        ));
                                                 }
                                                 cx.stop_propagation();
                                                 cx.notify();
@@ -3046,13 +3398,13 @@ impl OpenGripWorkspace {
                                     }))
                                     .child(if !supports_tx || auto_commit {
                                         "Tx: Auto"
-                                    } else if has_uncommitted_tx {
+                                    } else if in_open_tx {
                                         "Tx: Manual ●"
                                     } else {
                                         "Tx: Manual"
                                     }),
                             )
-                            .when(has_uncommitted_tx, |row| {
+                            .when(in_open_tx, |row| {
                                 row.child(
                                     jb_icon_btn(
                                         "tx-commit-btn",
@@ -3101,20 +3453,30 @@ impl OpenGripWorkspace {
                                         .px_1p5()
                                         .rounded_sm()
                                         .cursor_pointer()
-                                        .bg(if self.database_dropdown_pos.is_some() {
-                                            tokens.rail_active_bg
-                                        } else {
-                                            cx.theme().transparent
-                                        })
+                                        .bg(
+                                            if matches!(
+                                                self.active_popover,
+                                                Some(ActivePopover::DatabaseDropdown(_))
+                                            ) {
+                                                tokens.rail_active_bg
+                                            } else {
+                                                cx.theme().transparent
+                                            },
+                                        )
                                         .hover(|s| s.bg(cx.theme().list_hover))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                                ws.schema_dropdown_pos = None;
-                                                if ws.database_dropdown_pos.is_some() {
-                                                    ws.database_dropdown_pos = None;
+                                                if matches!(
+                                                    ws.active_popover,
+                                                    Some(ActivePopover::DatabaseDropdown(_))
+                                                ) {
+                                                    ws.active_popover = None;
                                                 } else {
-                                                    ws.database_dropdown_pos = Some(ev.position);
+                                                    ws.active_popover =
+                                                        Some(ActivePopover::DatabaseDropdown(
+                                                            ev.position,
+                                                        ));
                                                 }
                                                 cx.stop_propagation();
                                                 cx.notify();
@@ -3150,20 +3512,29 @@ impl OpenGripWorkspace {
                                         .px_1p5()
                                         .rounded_sm()
                                         .cursor_pointer()
-                                        .bg(if self.schema_dropdown_pos.is_some() {
-                                            tokens.rail_active_bg
-                                        } else {
-                                            cx.theme().transparent
-                                        })
+                                        .bg(
+                                            if matches!(
+                                                self.active_popover,
+                                                Some(ActivePopover::SchemaDropdown(_))
+                                            ) {
+                                                tokens.rail_active_bg
+                                            } else {
+                                                cx.theme().transparent
+                                            },
+                                        )
                                         .hover(|s| s.bg(cx.theme().list_hover))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                                ws.database_dropdown_pos = None;
-                                                if ws.schema_dropdown_pos.is_some() {
-                                                    ws.schema_dropdown_pos = None;
+                                                if matches!(
+                                                    ws.active_popover,
+                                                    Some(ActivePopover::SchemaDropdown(_))
+                                                ) {
+                                                    ws.active_popover = None;
                                                 } else {
-                                                    ws.schema_dropdown_pos = Some(ev.position);
+                                                    ws.active_popover = Some(
+                                                        ActivePopover::SchemaDropdown(ev.position),
+                                                    );
                                                 }
                                                 cx.stop_propagation();
                                                 cx.notify();
@@ -3354,6 +3725,12 @@ impl OpenGripWorkspace {
                     )
                     .into_any_element()
             })
+            .when(self.show_find_bar, |this| {
+                this.child(self.render_find_replace_bar(cx))
+            })
+            .when(self.show_quick_fix_menu, |this| {
+                this.child(self.render_quick_fix_bar(cx))
+            })
             .when(!active_tab.safety_warnings.is_empty(), |this| {
                 let warning_text = active_tab
                     .safety_warnings
@@ -3388,7 +3765,8 @@ impl OpenGripWorkspace {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                    ws.editor_context_menu = Some(ev.position);
+                                    ws.active_popover =
+                                        Some(ActivePopover::EditorContext(ev.position));
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
@@ -3591,10 +3969,19 @@ impl OpenGripWorkspace {
                     .child("No matching queries in history yet."),
             );
         } else {
-            for item in &self.history_entries {
+            for item in
+                self.history_entries
+                    .iter()
+                    .filter(|item| match self.history_status_filter {
+                        crate::workspace::HistoryStatusFilter::All => true,
+                        crate::workspace::HistoryStatusFilter::Succeeded => item.succeeded,
+                        crate::workspace::HistoryStatusFilter::Failed => !item.succeeded,
+                    })
+            {
                 let entry_id = item.id;
                 let entry_for_dblclick = item.clone();
                 let sql_run = item.sql.clone();
+                let sql_insert = item.sql.clone();
                 let snippet: String = item
                     .sql
                     .lines()
@@ -3646,7 +4033,8 @@ impl OpenGripWorkspace {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                                ws.history_context_menu = Some((entry_id, ev.position));
+                                ws.active_popover =
+                                    Some(ActivePopover::HistoryContext(entry_id, ev.position));
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
@@ -3683,6 +4071,31 @@ impl OpenGripWorkspace {
                                 .flex_shrink_0()
                                 .items_center()
                                 .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "hist-insert-{}",
+                                        item.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Insert")
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        let ed = ws.active_tab().editor_state.clone();
+                                        ed.update(cx, |state, cx| {
+                                            let cur = state.value().to_string();
+                                            let next = if cur.trim().is_empty() {
+                                                sql_insert.clone()
+                                            } else {
+                                                format!("{}\n\n{}", cur.trim_end(), sql_insert)
+                                            };
+                                            state.set_value(next, window, cx);
+                                        });
+                                        ws.status_notice = Some(
+                                            "Inserted history query into active console".into(),
+                                        );
+                                        cx.notify();
+                                    })),
+                                )
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "hist-run-{}",
@@ -3741,6 +4154,71 @@ impl OpenGripWorkspace {
                         div()
                             .flex_1()
                             .child(Input::new(&self.history_search_input).small()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                Button::new("hist-flt-all")
+                                    .xsmall()
+                                    .when(
+                                        self.history_status_filter
+                                            == crate::workspace::HistoryStatusFilter::All,
+                                        |b| b.primary(),
+                                    )
+                                    .when(
+                                        self.history_status_filter
+                                            != crate::workspace::HistoryStatusFilter::All,
+                                        |b| b.ghost(),
+                                    )
+                                    .label("All")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.history_status_filter =
+                                            crate::workspace::HistoryStatusFilter::All;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hist-flt-ok")
+                                    .xsmall()
+                                    .when(
+                                        self.history_status_filter
+                                            == crate::workspace::HistoryStatusFilter::Succeeded,
+                                        |b| b.primary(),
+                                    )
+                                    .when(
+                                        self.history_status_filter
+                                            != crate::workspace::HistoryStatusFilter::Succeeded,
+                                        |b| b.ghost(),
+                                    )
+                                    .label("Ok")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.history_status_filter =
+                                            crate::workspace::HistoryStatusFilter::Succeeded;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hist-flt-err")
+                                    .xsmall()
+                                    .when(
+                                        self.history_status_filter
+                                            == crate::workspace::HistoryStatusFilter::Failed,
+                                        |b| b.primary(),
+                                    )
+                                    .when(
+                                        self.history_status_filter
+                                            != crate::workspace::HistoryStatusFilter::Failed,
+                                        |b| b.ghost(),
+                                    )
+                                    .label("Errors")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.history_status_filter =
+                                            crate::workspace::HistoryStatusFilter::Failed;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         Button::new("hist-clear")
@@ -3822,6 +4300,7 @@ impl OpenGripWorkspace {
         result_id: Uuid,
         ridx: usize,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_pinned = self
@@ -3829,90 +4308,64 @@ impl OpenGripWorkspace {
             .results
             .get(ridx)
             .is_some_and(|r| r.pinned);
-        let menu =
-            v_flex()
-                .id("result-tab-ctx-menu")
-                .w(px(180.))
-                .py_1()
-                .rounded_md()
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().border)
-                .shadow_md()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex()
-                        .id("ctx-res-rename")
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.result_tab_context_menu = None;
-                            ws.start_rename_result_tab(result_id, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child("✎ Rename Result Tab…"),
-                        ),
+        let menu = popover_card("result-tab-ctx-menu", pos, px(190.), px(120.), viewport, cx)
+            .child(
+                popover_item(
+                    "ctx-res-rename",
+                    Some(UiIcon::Edit),
+                    "Rename Result Tab…",
+                    None,
+                    false,
+                    cx,
                 )
-                .child(
-                    h_flex()
-                        .id("ctx-res-pin")
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.result_tab_context_menu = None;
-                            if let Some(pinned) = ws.active_tab_mut().toggle_pin_result(ridx) {
-                                ws.status_notice = Some(if pinned {
-                                    "Pinned result tab (preserved across new runs)".into()
-                                } else {
-                                    "Unpinned result tab".into()
-                                });
-                            }
-                            cx.notify();
-                        }))
-                        .child(div().text_xs().text_color(cx.theme().foreground).child(
-                            if is_pinned {
-                                "📌 Unpin Tab"
-                            } else {
-                                "📌 Pin Tab"
-                            },
-                        )),
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.start_rename_result_tab(result_id, window, cx);
+                })),
+            )
+            .child(
+                popover_item(
+                    "ctx-res-pin",
+                    Some(if is_pinned {
+                        UiIcon::PinFilled
+                    } else {
+                        UiIcon::Pin
+                    }),
+                    if is_pinned { "Unpin Tab" } else { "Pin Tab" },
+                    None,
+                    false,
+                    cx,
                 )
-                .when(!is_pinned, |m| {
-                    m.child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
-                        .child(
-                            h_flex()
-                                .id("ctx-res-close")
-                                .w_full()
-                                .px_3()
-                                .py_1p5()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(cx.theme().list_hover))
-                                .on_click(cx.listener(move |ws, _, _, cx| {
-                                    ws.result_tab_context_menu = None;
-                                    ws.active_tab_mut().close_result_tab(ridx);
-                                    ws.active_tab().sync_active_result_to_table(cx);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().danger)
-                                        .child("× Close Tab"),
-                                ),
-                        )
-                });
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    if let Some(pinned) = ws.active_tab_mut().toggle_pin_result(ridx) {
+                        ws.status_notice = Some(if pinned {
+                            "Pinned result tab (preserved across new runs)".into()
+                        } else {
+                            "Unpinned result tab".into()
+                        });
+                    }
+                    cx.notify();
+                })),
+            )
+            .when(!is_pinned, |m| {
+                m.child(popover_divider(cx)).child(
+                    popover_item(
+                        "ctx-res-close",
+                        Some(UiIcon::Close),
+                        "Close Tab",
+                        None,
+                        true,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.active_popover = None;
+                        ws.active_tab_mut().close_result_tab(ridx);
+                        ws.active_tab().sync_active_result_to_table(cx);
+                        cx.notify();
+                    })),
+                )
+            });
 
         div()
             .id("result-tab-ctx-backdrop")
@@ -3922,18 +4375,18 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.result_tab_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.result_tab_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
-            .child(div().absolute().left(pos.x).top(pos.y).child(menu))
+            .child(menu)
     }
 
     pub(super) fn duplicate_tab(
@@ -3964,7 +4417,7 @@ impl OpenGripWorkspace {
             return;
         };
         self.tabs
-            .retain(|t| t.connection_id != conn_id || t.id == keep_tab_id);
+            .retain(|t| t.connection_id != conn_id || t.id == keep_tab_id || t.pinned);
         if let Some(new_idx) = self.tabs.iter().position(|t| t.id == keep_tab_id) {
             self.active_tab_idx = new_idx;
             self.active_tab_by_conn.insert(conn_id, keep_tab_id);
@@ -3988,7 +4441,7 @@ impl OpenGripWorkspace {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(i, t)| *i > pivot_pos && t.connection_id == conn_id)
+            .filter(|(i, t)| *i > pivot_pos && t.connection_id == conn_id && !t.pinned)
             .map(|(_, t)| t.id)
             .collect();
         if to_remove.is_empty() {
@@ -4017,153 +4470,128 @@ impl OpenGripWorkspace {
     pub(super) fn render_editor_context_menu(
         &self,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
-            rgb(0xffffff)
-        } else {
-            rgb(0x2b2d30)
-        };
-
-        fn item_row(
-            id: &'static str,
-            label: &'static str,
-            shortcut: impl Into<SharedString>,
-            cx: &App,
-        ) -> Stateful<Div> {
-            let shortcut: SharedString = shortcut.into();
-            h_flex()
-                .id(id)
-                .w_full()
-                .px_3()
-                .py_1p5()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(cx.theme().list_hover))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().foreground)
-                        .child(label),
-                )
-                .when(!shortcut.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(shortcut),
-                    )
-                })
-        }
-
-        let menu = v_flex()
-            .id("editor-ctx-card")
-            .absolute()
-            .left(pos.x)
-            .top(pos.y)
-            .w(px(235.))
-            .py_1()
-            .rounded_md()
-            .bg(menu_solid_bg)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        let menu = popover_card("editor-ctx-card", pos, px(250.), px(420.), viewport, cx)
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-run",
-                    "▶ Run Statement",
-                    self.shortcut(ShortcutId::RunQuery),
+                    Some(UiIcon::Play),
+                    "Run Statement",
+                    Some(self.shortcut(ShortcutId::RunQuery)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.run_active_tab_smart(cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-run-all",
-                    "▶▶ Run Full Script",
-                    self.shortcut(ShortcutId::RunScript),
+                    Some(UiIcon::PlayAll),
+                    "Run Full Script",
+                    Some(self.shortcut(ShortcutId::RunScript)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.run_active_tab_full_script(cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-explain",
+                    Some(UiIcon::Explain),
                     "Explain Query Plan",
-                    self.shortcut(ShortcutId::ExplainQuery),
+                    Some(self.shortcut(ShortcutId::ExplainQuery)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.explain_active_query(cx);
                 })),
             )
             .when(self.ai_enabled, |menu| {
                 menu.child(
-                    item_row("ed-ctx-ai-explain", "✦ Explain / Optimize with AI", "", cx).on_click(
-                        cx.listener(|ws, _, _, cx| {
-                            ws.editor_context_menu = None;
-                            ws.ai_explain_active_plan_or_query(cx);
-                        }),
-                    ),
+                    popover_item(
+                        "ed-ctx-ai-explain",
+                        Some(UiIcon::AiSpark),
+                        "Explain / Optimize with AI",
+                        None,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.active_popover = None;
+                        ws.ai_explain_active_plan_or_query(cx);
+                    })),
                 )
             })
-            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(popover_divider(cx))
             .child(
-                item_row("ed-ctx-cut", "Cut", self.shortcut(ShortcutId::Cut), cx).on_click(
-                    cx.listener(|ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        ws.active_tab()
-                            .editor_state
-                            .update(cx, |ed, cx| ed.focus(window, cx));
-                        window.dispatch_action(Box::new(gpui_kit::component::input::Cut), cx);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                item_row("ed-ctx-copy", "Copy", self.shortcut(ShortcutId::Copy), cx).on_click(
-                    cx.listener(|ws, _, window, cx| {
-                        ws.editor_context_menu = None;
-                        let sel = ws
-                            .active_tab()
-                            .editor_state
-                            .read(cx)
-                            .selected_text()
-                            .to_string();
-                        if !sel.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
-                        } else {
-                            let full = ws.active_tab().editor_state.read(cx).value().to_string();
-                            cx.write_to_clipboard(ClipboardItem::new_string(full));
-                        }
-                        ws.active_tab()
-                            .editor_state
-                            .update(cx, |ed, cx| ed.focus(window, cx));
-                        ws.status_notice = Some("Copied SQL to clipboard".to_string());
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                item_row(
-                    "ed-ctx-paste",
-                    "Paste",
-                    self.shortcut(ShortcutId::Paste),
+                popover_item(
+                    "ed-ctx-cut",
+                    None,
+                    "Cut",
+                    Some(self.shortcut(ShortcutId::Cut)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
+                    ws.active_tab()
+                        .editor_state
+                        .update(cx, |ed, cx| ed.focus(window, cx));
+                    window.dispatch_action(Box::new(gpui_kit::component::input::Cut), cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                popover_item(
+                    "ed-ctx-copy",
+                    Some(UiIcon::Copy),
+                    "Copy",
+                    Some(self.shortcut(ShortcutId::Copy)),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.active_popover = None;
+                    let sel = ws
+                        .active_tab()
+                        .editor_state
+                        .read(cx)
+                        .selected_text()
+                        .to_string();
+                    if !sel.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                    } else {
+                        let full = ws.active_tab().editor_state.read(cx).value().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(full));
+                    }
+                    ws.active_tab()
+                        .editor_state
+                        .update(cx, |ed, cx| ed.focus(window, cx));
+                    ws.status_notice = Some("Copied SQL to clipboard".to_string());
+                    cx.notify();
+                })),
+            )
+            .child(
+                popover_item(
+                    "ed-ctx-paste",
+                    None,
+                    "Paste",
+                    Some(self.shortcut(ShortcutId::Paste)),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.active_popover = None;
                     ws.active_tab()
                         .editor_state
                         .update(cx, |ed, cx| ed.focus(window, cx));
@@ -4172,14 +4600,16 @@ impl OpenGripWorkspace {
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-select-all",
+                    None,
                     "Select All",
-                    self.shortcut(ShortcutId::SelectAll),
+                    Some(self.shortcut(ShortcutId::SelectAll)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.active_tab()
                         .editor_state
                         .update(cx, |ed, cx| ed.focus(window, cx));
@@ -4187,145 +4617,173 @@ impl OpenGripWorkspace {
                     cx.notify();
                 })),
             )
-            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(popover_divider(cx))
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-format",
+                    Some(UiIcon::Format),
                     "Format SQL",
-                    self.shortcut(ShortcutId::FormatSql),
+                    Some(self.shortcut(ShortcutId::FormatSql)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.format_active_sql(window, cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-goto-def",
+                    Some(UiIcon::ExternalLink),
                     "Go to Definition",
-                    self.shortcut(ShortcutId::GoToDefinition),
+                    Some(self.shortcut(ShortcutId::GoToDefinition)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.go_to_definition_at_cursor(window, cx);
                 })),
             )
             .child(
-                item_row("ed-ctx-find-usages", "Find Usages", "", cx).on_click(cx.listener(
-                    |ws, _, _, cx| {
-                        ws.editor_context_menu = None;
-                        ws.find_usages_at_cursor(cx);
-                    },
-                )),
+                popover_item(
+                    "ed-ctx-find-usages",
+                    Some(UiIcon::Search),
+                    "Find Usages",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.find_usages_at_cursor(cx);
+                })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-rename",
-                    "Rename Symbol...",
-                    self.shortcut(ShortcutId::RenameSymbol),
+                    Some(UiIcon::Edit),
+                    "Rename Symbol…",
+                    Some(self.shortcut(ShortcutId::RenameSymbol)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.open_rename_symbol_modal(window, cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-next-occurrence",
+                    None,
                     "Add Next Occurrence",
-                    self.shortcut(ShortcutId::SelectNextOccurrence),
+                    Some(self.shortcut(ShortcutId::SelectNextOccurrence)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.select_next_occurrence_in_editor(window, cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-match-bracket",
+                    None,
                     "Jump to Matching Bracket",
-                    self.shortcut(ShortcutId::JumpToMatchingBracket),
+                    Some(self.shortcut(ShortcutId::JumpToMatchingBracket)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.jump_to_matching_bracket_in_editor(window, cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-fold-all",
+                    Some(UiIcon::CollapseAll),
                     "Fold All Regions",
-                    self.shortcut(ShortcutId::FoldAll),
+                    Some(self.shortcut(ShortcutId::FoldAll)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.fold_all_sql(cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-unfold-all",
+                    None,
                     "Unfold All Regions",
-                    self.shortcut(ShortcutId::UnfoldAll),
+                    Some(self.shortcut(ShortcutId::UnfoldAll)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.unfold_all_sql(cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-expand",
+                    None,
                     "Expand SELECT *",
-                    self.shortcut(ShortcutId::ExpandSelectStar),
+                    Some(self.shortcut(ShortcutId::ExpandSelectStar)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.refactor_expand_select_star(window, cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-qualify",
+                    None,
                     "Qualify Columns",
-                    self.shortcut(ShortcutId::QualifyColumns),
+                    Some(self.shortcut(ShortcutId::QualifyColumns)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.refactor_qualify_columns(window, cx);
                 })),
             )
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-cte",
+                    None,
                     "Extract Subquery to CTE",
-                    self.shortcut(ShortcutId::ExtractCte),
+                    Some(self.shortcut(ShortcutId::ExtractCte)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.refactor_extract_cte(window, cx);
                 })),
             )
-            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(popover_divider(cx))
             .child(
-                item_row(
+                popover_item(
                     "ed-ctx-save",
+                    Some(UiIcon::Save),
                     "Save SQL Script",
-                    self.shortcut(ShortcutId::SaveScript),
+                    Some(self.shortcut(ShortcutId::SaveScript)),
+                    false,
                     cx,
                 )
                 .on_click(cx.listener(|ws, _, window, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     ws.save_active_tab_script(window, cx);
                 })),
             );
@@ -4337,14 +4795,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.editor_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -4355,6 +4813,7 @@ impl OpenGripWorkspace {
         &self,
         tab_id: Uuid,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some((tab_idx, tab)) = self.tabs.iter().enumerate().find(|(_, t)| t.id == tab_id)
@@ -4362,6 +4821,7 @@ impl OpenGripWorkspace {
             return div().id("tab-ctx-empty");
         };
         let conn_id = tab.connection_id;
+        let is_pinned = tab.pinned;
         let conn_tabs: Vec<usize> = self
             .tabs
             .iter()
@@ -4369,174 +4829,144 @@ impl OpenGripWorkspace {
             .filter(|(_, t)| t.connection_id == conn_id)
             .map(|(i, _)| i)
             .collect();
-        let can_close = conn_tabs.len() > 1;
+        let can_close = conn_tabs.len() > 1 && !is_pinned;
         let has_right = conn_tabs.iter().any(|&i| i > tab_idx);
 
-        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
-            rgb(0xffffff)
-        } else {
-            rgb(0x2b2d30)
-        };
-
-        let mut menu = v_flex()
-            .id("tab-ctx-card")
-            .absolute()
-            .left(pos.x)
-            .top(pos.y)
-            .w(px(210.))
-            .py_1()
-            .rounded_md()
-            .bg(menu_solid_bg)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        let mut menu = popover_card("tab-ctx-card", pos, px(225.), px(280.), viewport, cx)
             .child(
-                h_flex()
-                    .id("tab-ctx-rename")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.tab_context_menu = None;
-                        ws.start_rename_tab(tab_id, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("✎ Rename Tab"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("2× Click"),
-                    ),
+                popover_item(
+                    "tab-ctx-pin",
+                    Some(if is_pinned {
+                        UiIcon::PinFilled
+                    } else {
+                        UiIcon::Pin
+                    }),
+                    if is_pinned { "Unpin Tab" } else { "Pin Tab" },
+                    Some(self.shortcut(ShortcutId::TogglePinTab)),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.toggle_pin_editor_tab(tab_id, cx);
+                })),
             )
             .child(
-                h_flex()
-                    .id("tab-ctx-duplicate")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.tab_context_menu = None;
-                        ws.duplicate_tab(tab_id, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("⧉ Duplicate Tab"),
-                    ),
+                popover_item(
+                    "tab-ctx-rename",
+                    Some(UiIcon::Edit),
+                    "Rename Tab",
+                    Some(SharedString::from("2× Click")),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.start_rename_tab(tab_id, window, cx);
+                })),
             )
             .child(
-                h_flex()
-                    .id("tab-ctx-new")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(|ws, _, window, cx| {
-                        ws.tab_context_menu = None;
-                        ws.new_console_tab(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("+ New SQL Console"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.shortcut(ShortcutId::NewTab)),
-                    ),
+                popover_item(
+                    "tab-ctx-duplicate",
+                    Some(UiIcon::Duplicate),
+                    "Duplicate Tab",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.duplicate_tab(tab_id, window, cx);
+                })),
+            )
+            .child(
+                popover_item(
+                    "tab-ctx-move-left",
+                    Some(UiIcon::ChevronLeft),
+                    "Move Tab Left",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.move_editor_tab(tab_id, -1, cx);
+                })),
+            )
+            .child(
+                popover_item(
+                    "tab-ctx-move-right",
+                    Some(UiIcon::ChevronRight),
+                    "Move Tab Right",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.move_editor_tab(tab_id, 1, cx);
+                })),
+            )
+            .child(
+                popover_item(
+                    "tab-ctx-new",
+                    Some(UiIcon::Plus),
+                    "New SQL Console",
+                    Some(self.shortcut(ShortcutId::NewTab)),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.new_console_tab(window, cx);
+                })),
             );
 
         if can_close {
             menu = menu
-                .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(popover_divider(cx))
                 .child(
-                    h_flex()
-                        .id("tab-ctx-close")
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.tab_context_menu = None;
-                            ws.close_tab(tab_idx, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child("✕ Close Tab"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.shortcut(ShortcutId::CloseTab)),
-                        ),
+                    popover_item(
+                        "tab-ctx-close",
+                        Some(UiIcon::Close),
+                        "Close Tab",
+                        Some(self.shortcut(ShortcutId::CloseTab)),
+                        true,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.active_popover = None;
+                        ws.close_tab(tab_idx, cx);
+                    })),
                 )
                 .child(
-                    h_flex()
-                        .id("tab-ctx-close-others")
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.tab_context_menu = None;
-                            ws.close_other_tabs(tab_id, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child("Close Other Tabs"),
-                        ),
+                    popover_item(
+                        "tab-ctx-close-others",
+                        None,
+                        "Close Other Tabs",
+                        None,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.active_popover = None;
+                        ws.close_other_tabs(tab_id, cx);
+                    })),
                 );
             if has_right {
                 menu = menu.child(
-                    h_flex()
-                        .id("tab-ctx-close-right")
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.tab_context_menu = None;
-                            ws.close_tabs_to_right(tab_id, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child("Close Tabs to the Right"),
-                        ),
+                    popover_item(
+                        "tab-ctx-close-right",
+                        None,
+                        "Close Tabs to the Right",
+                        None,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.active_popover = None;
+                        ws.close_tabs_to_right(tab_id, cx);
+                    })),
                 );
             }
         }
@@ -4548,14 +4978,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.tab_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.tab_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -4595,6 +5025,7 @@ impl OpenGripWorkspace {
         &self,
         entry_id: i64,
         pos: Point<Pixels>,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(entry) = self
@@ -4609,116 +5040,69 @@ impl OpenGripWorkspace {
         let sql_copy = entry.sql.clone();
         let entry_for_details = entry.clone();
 
-        let menu_solid_bg = if matches!(cx.theme().mode, gpui_kit::component::ThemeMode::Light) {
-            rgb(0xffffff)
-        } else {
-            rgb(0x2b2d30)
-        };
-
-        let menu = v_flex()
-            .id("hist-ctx-card")
-            .absolute()
-            .left(pos.x)
-            .top(pos.y)
-            .w(px(210.))
-            .py_1()
-            .rounded_md()
-            .bg(menu_solid_bg)
-            .border_1()
-            .border_color(cx.theme().border)
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        let menu = popover_card("hist-ctx-card", pos, px(225.), px(160.), viewport, cx)
             .child(
-                h_flex()
-                    .id("hist-ctx-open-console")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.history_context_menu = None;
-                        ws.open_sql_in_new_tab("history_query.sql", sql_open.clone(), window, cx);
-                        ws.bottom_tab = BottomTab::Output;
-                        ws.status_notice =
-                            Some("Opened history query in a new SQL console".to_string());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("↗ Open in New Console"),
-                    ),
+                popover_item(
+                    "hist-ctx-open-console",
+                    Some(UiIcon::ExternalLink),
+                    "Open in New Console",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.open_sql_in_new_tab("history_query.sql", sql_open.clone(), window, cx);
+                    ws.bottom_tab = BottomTab::Output;
+                    ws.status_notice =
+                        Some("Opened history query in a new SQL console".to_string());
+                    cx.notify();
+                })),
             )
             .child(
-                h_flex()
-                    .id("hist-ctx-details")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.history_context_menu = None;
-                        ws.open_history_detail_modal(entry_for_details.clone(), window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("ⓘ Show Details / Console Log..."),
-                    ),
+                popover_item(
+                    "hist-ctx-details",
+                    Some(UiIcon::History),
+                    "Show Details / Console Log…",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.active_popover = None;
+                    ws.open_history_detail_modal(entry_for_details.clone(), window, cx);
+                })),
             )
             .child(
-                h_flex()
-                    .id("hist-ctx-copy")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.history_context_menu = None;
-                        cx.write_to_clipboard(ClipboardItem::new_string(sql_copy.clone()));
-                        ws.status_notice = Some("Copied query SQL to clipboard".to_string());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child("⎘ Copy SQL"),
-                    ),
+                popover_item(
+                    "hist-ctx-copy",
+                    Some(UiIcon::Copy),
+                    "Copy SQL",
+                    None,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(sql_copy.clone()));
+                    ws.status_notice = Some("Copied query SQL to clipboard".to_string());
+                    cx.notify();
+                })),
             )
-            .child(div().w_full().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(popover_divider(cx))
             .child(
-                h_flex()
-                    .id("hist-ctx-delete")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.history_context_menu = None;
-                        ws.delete_history_entry(entry_id, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child("✕ Delete Entry"),
-                    ),
+                popover_item(
+                    "hist-ctx-delete",
+                    Some(UiIcon::Trash),
+                    "Delete Entry",
+                    None,
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.active_popover = None;
+                    ws.delete_history_entry(entry_id, cx);
+                })),
             );
 
         div()
@@ -4728,14 +5112,14 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    ws.history_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|ws, _, _, cx| {
-                    ws.history_context_menu = None;
+                    ws.active_popover = None;
                     cx.notify();
                 }),
             )
@@ -4926,9 +5310,329 @@ impl OpenGripWorkspace {
             )
     }
 
+    fn render_find_replace_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.find_input.read(cx).value().to_string();
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let match_res = crate::find_replace::find_matches(&sql, &query, &self.find_opts, None);
+        let (count_label, err_label) = match &match_res {
+            Ok(matches) if !query.is_empty() => {
+                if matches.is_empty() {
+                    ("0 / 0".to_string(), None)
+                } else {
+                    let cur = self.find_active_idx.unwrap_or(0).min(matches.len() - 1) + 1;
+                    (format!("{cur} / {}", matches.len()), None)
+                }
+            }
+            Ok(_) => ("".to_string(), None),
+            Err(e) => ("!".to_string(), Some(e.clone())),
+        };
+
+        v_flex()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("find-toggle-replace")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.find_show_replace { "▾" } else { "▸" })
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.find_show_replace = !ws.find_show_replace;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Input::new(&self.find_input).xsmall()),
+                    )
+                    .child(
+                        Button::new("find-opt-case")
+                            .xsmall()
+                            .when(self.find_opts.case_sensitive, |b| b.primary())
+                            .when(!self.find_opts.case_sensitive, |b| b.ghost())
+                            .label("Aa")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.find_opts.case_sensitive = !ws.find_opts.case_sensitive;
+                                ws.find_active_idx = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("find-opt-word")
+                            .xsmall()
+                            .when(self.find_opts.whole_word, |b| b.primary())
+                            .when(!self.find_opts.whole_word, |b| b.ghost())
+                            .label("W")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.find_opts.whole_word = !ws.find_opts.whole_word;
+                                ws.find_active_idx = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("find-opt-regex")
+                            .xsmall()
+                            .when(self.find_opts.regex, |b| b.primary())
+                            .when(!self.find_opts.regex, |b| b.ghost())
+                            .label(".*")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.find_opts.regex = !ws.find_opts.regex;
+                                ws.find_active_idx = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(46.))
+                            .text_size(px(11.))
+                            .text_color(if err_label.is_some() {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(count_label),
+                    )
+                    .child(
+                        Button::new("find-prev")
+                            .ghost()
+                            .xsmall()
+                            .label("↑")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.step_editor_find(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("find-next")
+                            .ghost()
+                            .xsmall()
+                            .label("↓")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.step_editor_find(true, window, cx);
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("find-close")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.show_find_bar = false;
+                                ws.find_error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(self.find_show_replace, |v| {
+                v.child(
+                    h_flex()
+                        .w_full()
+                        .pl_6()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(220.))
+                                .child(Input::new(&self.replace_input).xsmall()),
+                        )
+                        .child(
+                            Button::new("replace-one")
+                                .secondary()
+                                .xsmall()
+                                .label("Replace")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.replace_current_editor_match(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("replace-all")
+                                .secondary()
+                                .xsmall()
+                                .label("Replace All")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.replace_all_editor_matches(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(err_label, |v, msg| {
+                v.child(
+                    div()
+                        .pl_6()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().danger)
+                        .child(msg),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn step_editor_find(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let Ok(matches) = crate::find_replace::find_matches(&sql, &query, &self.find_opts, None)
+        else {
+            return;
+        };
+        let Some(next) =
+            crate::find_replace::step_match_index(self.find_active_idx, matches.len(), forward)
+        else {
+            return;
+        };
+        self.find_active_idx = Some(next);
+        let m = &matches[next];
+        let pos = offset_to_editor_position(&sql, m.start);
+        let ed = self.active_tab().editor_state.clone();
+        ed.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn replace_current_editor_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let replacement = self.replace_input.read(cx).value().to_string();
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let Ok(matches) = crate::find_replace::find_matches(&sql, &query, &self.find_opts, None)
+        else {
+            return;
+        };
+        if matches.is_empty() {
+            return;
+        }
+        let idx = self.find_active_idx.unwrap_or(0).min(matches.len() - 1);
+        let target = &matches[idx];
+        if let Ok(updated) = crate::find_replace::replace_single_match(
+            &sql,
+            &query,
+            &replacement,
+            &self.find_opts,
+            target,
+        ) {
+            let tab_id = self.active_tab().id;
+            let ed = self.active_tab().editor_state.clone();
+            ed.update(cx, |state, cx| {
+                state.set_value(updated, window, cx);
+            });
+            self.handle_tab_editor_change(tab_id, cx);
+            self.status_notice = Some("Replaced 1 match".into());
+            cx.notify();
+        }
+    }
+
+    fn replace_all_editor_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let replacement = self.replace_input.read(cx).value().to_string();
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        match crate::find_replace::replace_all_matches(
+            &sql,
+            &query,
+            &replacement,
+            &self.find_opts,
+            None,
+        ) {
+            Ok((updated, count)) => {
+                if count > 0 {
+                    let tab_id = self.active_tab().id;
+                    let ed = self.active_tab().editor_state.clone();
+                    ed.update(cx, |state, cx| {
+                        state.set_value(updated, window, cx);
+                    });
+                    self.handle_tab_editor_change(tab_id, cx);
+                }
+                self.find_active_idx = None;
+                self.status_notice = Some(format!("Replaced {count} match(es)"));
+                cx.notify();
+            }
+            Err(e) => {
+                self.find_error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_quick_fix_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let fixes = opengrip_sql::quick_fix_actions(&sql, &self.schemas);
+        let mut row = h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .bg(cx.theme().info.opacity(0.08))
+            .border_b_1()
+            .border_color(cx.theme().info.opacity(0.35))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().info)
+                    .child("Quick Fixes:"),
+            );
+        if fixes.is_empty() {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No quick fixes available for the current statement."),
+            );
+        } else {
+            for (idx, fix) in fixes.into_iter().enumerate() {
+                let replacement = fix.replacement_sql;
+                row = row.child(
+                    Button::new(SharedString::from(format!("quick-fix-{idx}")))
+                        .secondary()
+                        .xsmall()
+                        .label(fix.title)
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            let tab_id = ws.active_tab().id;
+                            let ed = ws.active_tab().editor_state.clone();
+                            ed.update(cx, |state, cx| {
+                                state.set_value(replacement.clone(), window, cx);
+                            });
+                            ws.show_quick_fix_menu = false;
+                            ws.handle_tab_editor_change(tab_id, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        row.child(div().flex_1())
+            .child(
+                Button::new("quick-fix-close")
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.show_quick_fix_menu = false;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_params_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut fields = v_flex().w_full().gap_2();
+        let mut preview_vals = HashMap::new();
         for (name, inp) in &self.param_inputs {
+            let val = inp.read(cx).value().to_string();
+            preview_vals.insert(name.clone(), val);
+            let label = if name.starts_with('$') || name.starts_with('?') {
+                name.clone()
+            } else {
+                format!(":{name}")
+            };
             fields = fields.child(
                 h_flex()
                     .w_full()
@@ -4941,13 +5645,15 @@ impl OpenGripWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().info)
                             .truncate()
-                            .child(format!(":{name}")),
+                            .child(label),
                     )
                     .child(div().flex_1().child(Input::new(inp).small())),
             );
         }
+        let preview_sql =
+            bind_query_params_batch(&self.pending_param_statements, &preview_vals).join(";\n");
 
-        let card = v_flex()
+        v_flex()
             .id("params-modal-card")
             .size_full()
             .justify_between()
@@ -4969,7 +5675,43 @@ impl OpenGripWorkspace {
                             .child("Bind parameter values (numbers, NULL, or text auto-quoted)"),
                     ),
             )
-            .child(v_flex().w_full().p_4().gap_2p5().child(fields))
+            .child(
+                v_flex()
+                    .id("params-modal-fields")
+                    .w_full()
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_2p5()
+                    .child(fields)
+                    .when(!preview_sql.trim().is_empty(), |v| {
+                        v.child(
+                            v_flex()
+                                .w_full()
+                                .mt_2()
+                                .p_2()
+                                .gap_1()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("BOUND SQL PREVIEW"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().foreground)
+                                        .child(preview_sql),
+                                ),
+                        )
+                    }),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -5000,9 +5742,7 @@ impl OpenGripWorkspace {
                                 ws.submit_query_params_and_run(cx);
                             })),
                     ),
-            );
-
-        card
+            )
     }
 
     pub(super) fn refactor_statement_at_cursor(
@@ -5015,7 +5755,8 @@ impl OpenGripWorkspace {
             let ed = self.active_tab().editor_state.read(cx);
             (ed.value().to_string(), ed.cursor())
         };
-        let Some(range) = statement_range_at_offset(&full_sql, cursor) else {
+        let engine = self.active_engine();
+        let Some(range) = statement_range_at_offset_for(&full_sql, cursor, engine) else {
             return false;
         };
         let target_stmt = &full_sql[range.clone()];
@@ -5025,13 +5766,21 @@ impl OpenGripWorkspace {
         let (updated, target_pos) =
             apply_statement_replacement(&full_sql, range, &replacement, cursor);
         let tab_id = self.active_tab().id;
+        let is_scratch = self.active_tab().kind == TabKind::Scratch;
+        let scratch_path = self.active_tab().file_path.clone();
         self.active_tab().editor_state.update(cx, |ed, cx| {
-            ed.replace_all(updated, window, cx);
+            ed.replace_all(updated.clone(), window, cx);
             ed.unfold_at(target_pos, cx);
             ed.set_cursor_position(target_pos, window, cx);
         });
         self.refresh_tab_diagnostics(tab_id, cx);
-        self.persist_single_console(tab_id, cx);
+        if is_scratch {
+            if let Some(path) = scratch_path {
+                let _ = write_script(&path, &updated);
+            }
+        } else {
+            self.persist_single_console(tab_id, cx);
+        }
         true
     }
 
@@ -5110,9 +5859,7 @@ impl OpenGripWorkspace {
                 .filter(|r| line >= r.start_line && line <= r.end_line)
                 .max_by_key(|r| r.start_line)
                 .copied();
-            let Some(range) = target else {
-                return None;
-            };
+            let range = target?;
             let next_folded = !currently_folded.contains(&range.start_line);
             if ed.set_folded(range.start_line, next_folded, cx) {
                 Some((range.start_line, next_folded))
@@ -5300,9 +6047,14 @@ impl OpenGripWorkspace {
         };
         let old_name = self.rename_symbol_original.clone();
         let scope_all = self.rename_symbol_scope_all;
-        let Some((updated, _preview, target_pos)) =
-            apply_rename_symbol_to_sql(&full_sql, cursor, &old_name, &new_name, scope_all)
-        else {
+        let Some((updated, _preview, target_pos)) = apply_rename_symbol_to_sql(
+            &full_sql,
+            cursor,
+            &old_name,
+            &new_name,
+            scope_all,
+            self.active_engine(),
+        ) else {
             self.status_notice = Some(format!("No occurrences of '{old_name}' were changed"));
             self.close_rename_symbol_modal(window, cx);
             return;
@@ -5338,6 +6090,7 @@ impl OpenGripWorkspace {
             &self.rename_symbol_original,
             &new_name,
             self.rename_symbol_scope_all,
+            self.active_engine(),
         );
         let can_apply = preview_result.is_some();
         let preview_snippet = preview_result
@@ -5560,10 +6313,15 @@ impl OpenGripWorkspace {
             self.split_editor_tab_id = Some(other.id);
         } else {
             let title = self.next_console_title_for(conn_id);
+            let engine = self
+                .connection_by_id(conn_id)
+                .map(|c| c.config.engine())
+                .unwrap_or(EngineKind::Postgres);
             let tab = QueryTab::new(
                 title,
                 TabKind::Console,
                 conn_id,
+                engine,
                 "-- Split console\n",
                 None,
                 None,
@@ -5578,20 +6336,6 @@ impl OpenGripWorkspace {
             self.persist_consoles_for_connection(conn_id, cx);
             self.split_editor_tab_id = Some(new_id);
         }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_vim_mode(&mut self, cx: &mut Context<Self>) {
-        self.vim_mode = !self.vim_mode;
-        self.vim_insert = true;
-        let _ = self
-            .store
-            .set_setting(VIM_MODE_KEY, if self.vim_mode { "true" } else { "false" });
-        self.status_notice = Some(if self.vim_mode {
-            "Vim mode enabled (click status pill to switch INSERT/NORMAL)".to_string()
-        } else {
-            "Vim mode disabled".to_string()
-        });
         cx.notify();
     }
 
@@ -6895,7 +7639,7 @@ mod tests {
         format_audit_transcript, identifier_at_offset, is_valid_sql_identifier,
         offset_to_editor_position, parse_terminal_log_tag, push_audit_entry, word_range_at_offset,
     };
-    use opengrip_core::{SqlAuditCategory, SqlAuditEntry};
+    use opengrip_core::{EngineKind, SqlAuditCategory, SqlAuditEntry};
     use std::prelude::v1::test;
 
     #[test]
@@ -7042,9 +7786,10 @@ mod tests {
     }
 
     #[test]
-    fn audit_ring_buffer_caps_at_500_newest_entries() {
+    fn audit_ring_buffer_caps_at_max_newest_entries() {
         let mut log = Vec::new();
-        for i in 0..520u64 {
+        let total = MAX_AUDIT_LOG_ENTRIES as u64 + 20;
+        for i in 0..total {
             push_audit_entry(
                 &mut log,
                 SqlAuditEntry {
@@ -7060,7 +7805,7 @@ mod tests {
             );
         }
         assert_eq!(log.len(), MAX_AUDIT_LOG_ENTRIES);
-        assert_eq!(log.first().unwrap().id, 519);
+        assert_eq!(log.first().unwrap().id, total - 1);
         assert_eq!(log.last().unwrap().id, 20);
     }
 
@@ -7075,22 +7820,28 @@ mod tests {
         let sql = "SELECT u.id, 'u' FROM users u;\nSELECT u.email FROM users u;";
         // Statement-scoped rename only rewrites the first statement
         let (stmt_updated, stmt_preview, _pos) =
-            apply_rename_symbol_to_sql(sql, 7, "u", "usr", false)
+            apply_rename_symbol_to_sql(sql, 7, "u", "usr", false, EngineKind::Postgres)
                 .expect("statement rename should succeed");
         assert!(stmt_preview.contains("SELECT usr.id, 'u' FROM users usr"));
         assert!(stmt_updated.contains("SELECT u.email FROM users u;"));
 
         // Console-scoped rename rewrites both statements while preserving the string literal 'u'
-        let (all_updated, _, _) = apply_rename_symbol_to_sql(sql, 7, "u", "usr", true)
-            .expect("console rename should succeed");
+        let (all_updated, _, _) =
+            apply_rename_symbol_to_sql(sql, 7, "u", "usr", true, EngineKind::Postgres)
+                .expect("console rename should succeed");
         assert_eq!(
             all_updated,
             "SELECT usr.id, 'u' FROM users usr;\nSELECT usr.email FROM users usr;"
         );
 
         // No-op or invalid inputs return None
-        assert!(apply_rename_symbol_to_sql(sql, 7, "u", "u", false).is_none());
-        assert!(apply_rename_symbol_to_sql(sql, 7, "u", "bad name", false).is_none());
+        assert!(
+            apply_rename_symbol_to_sql(sql, 7, "u", "u", false, EngineKind::Postgres).is_none()
+        );
+        assert!(
+            apply_rename_symbol_to_sql(sql, 7, "u", "bad name", false, EngineKind::Postgres)
+                .is_none()
+        );
     }
 
     #[test]

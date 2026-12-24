@@ -9,16 +9,25 @@ pub struct QueryParam {
     pub end: usize,
 }
 
-/// Detect bind parameters (`:name`, `$1`, `?`) in SQL while skipping single/double quoted strings,
-/// `--` line comments, `/* ... */` block comments, `$tag$...$tag$` dollar quotes, and `::type` casts.
+/// Detect bind parameters (`:name`, `@name`, `${name}`, `%(name)s`, `$1`, `?`) in SQL while skipping
+/// single/double/backtick/bracket quoted strings/identifiers, `--` line comments, `/* ... */` block
+/// comments, `$tag$...$tag$` dollar quotes, `::type` casts, `:=` assignments, `@@sysvar` globals,
+/// and PostgreSQL JSONB `?`, `?|`, `?&` operators.
 pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
+    extract_query_params_from_qmark(sql, 0).0
+}
+
+fn extract_query_params_from_qmark(sql: &str, start_qmark: usize) -> (Vec<QueryParam>, usize) {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
-    let mut qmark_index = 0usize;
+    let mut qmark_index = start_qmark;
 
     let mut in_single = false;
+    let mut in_single_escape = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut in_line_comment = false;
     let mut block_comment_depth = 0usize;
     let mut dollar_tag: Option<Vec<u8>> = None;
@@ -57,12 +66,17 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
             continue;
         }
         if in_single {
+            if in_single_escape && b == b'\\' {
+                i += 2.min(bytes.len() - i);
+                continue;
+            }
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                     i += 2;
                     continue;
                 }
                 in_single = false;
+                in_single_escape = false;
             }
             i += 1;
             continue;
@@ -78,6 +92,28 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
 
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             in_line_comment = true;
@@ -89,8 +125,20 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
             i += 2;
             continue;
         }
+        // PostgreSQL E'...' backslash-escaped string literal
+        if (b == b'e' || b == b'E')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            in_single = true;
+            in_single_escape = true;
+            i += 2;
+            continue;
+        }
         if b == b'\'' {
             in_single = true;
+            in_single_escape = false;
             i += 1;
             continue;
         }
@@ -99,9 +147,40 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
             i += 1;
             continue;
         }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
 
-        // PostgreSQL dollar quote `$tag$` vs positional `$1`
+        // PostgreSQL dollar quote `$tag$`, `${name}` template param, vs positional `$1`
         if b == b'$' {
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'{'
+                && let Some(rel_end) = bytes[i + 2..].iter().position(|&c| c == b'}')
+            {
+                let name_bytes = &bytes[i + 2..i + 2 + rel_end];
+                if !name_bytes.is_empty()
+                    && (name_bytes[0].is_ascii_alphabetic() || name_bytes[0] == b'_')
+                    && name_bytes
+                        .iter()
+                        .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    let end = i + 2 + rel_end + 1;
+                    out.push(QueryParam {
+                        name: sql[i + 2..i + 2 + rel_end].to_string(),
+                        start: i,
+                        end,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
             if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
                 let start = i;
                 i += 1;
@@ -118,6 +197,56 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
             if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
                 dollar_tag = Some(bytes[i..i + tag_len].to_vec());
                 i += tag_len;
+                continue;
+            }
+        }
+
+        // MSSQL/BigQuery/MySQL `@param` (skip `@@system_var` and PG `@>` operator)
+        if b == b'@' {
+            let prev_is_at = i > 0 && bytes[i - 1] == b'@';
+            let next_is_at = i + 1 < bytes.len() && bytes[i + 1] == b'@';
+            if !prev_is_at
+                && !next_is_at
+                && i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(QueryParam {
+                    name: sql[start + 1..i].to_string(),
+                    start,
+                    end: i,
+                });
+                continue;
+            }
+        }
+
+        // Python DB-API `%(name)s` named parameter
+        if b == b'%'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'('
+            && let Some(rel_close) = bytes[i + 2..].iter().position(|&c| c == b')')
+        {
+            let name_bytes = &bytes[i + 2..i + 2 + rel_close];
+            let after_close = i + 2 + rel_close + 1;
+            if !name_bytes.is_empty()
+                && after_close < bytes.len()
+                && bytes[after_close] == b's'
+                && (name_bytes[0].is_ascii_alphabetic() || name_bytes[0] == b'_')
+                && name_bytes
+                    .iter()
+                    .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                let end = after_close + 1;
+                out.push(QueryParam {
+                    name: sql[i + 2..i + 2 + rel_close].to_string(),
+                    start: i,
+                    end,
+                });
+                i = end;
                 continue;
             }
         }
@@ -146,8 +275,36 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
             }
         }
 
-        // Positional `?` parameter
+        // Positional `?` parameter (skip PostgreSQL JSONB `?`, `?|`, `?&` operators)
         if b == b'?' {
+            if i + 1 < bytes.len() && (bytes[i + 1] == b'|' || bytes[i + 1] == b'&') {
+                i += 2;
+                continue;
+            }
+            // Heuristic: `expr ? 'key'` (PostgreSQL JSONB key-exists) has an expression char before
+            // whitespace + `?` and a single-quoted string / array right after `?`.
+            let prev_non_ws = bytes[..i]
+                .iter()
+                .rev()
+                .find(|c| !c.is_ascii_whitespace())
+                .copied();
+            let next_non_ws = bytes[i + 1..]
+                .iter()
+                .find(|c| !c.is_ascii_whitespace())
+                .copied();
+            let looks_like_jsonb_exists = matches!(
+                prev_non_ws,
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b')' | b'"')
+            ) && next_non_ws == Some(b'\'')
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_whitespace();
+            if looks_like_jsonb_exists {
+                i += 1;
+                continue;
+            }
+
             qmark_index += 1;
             out.push(QueryParam {
                 name: format!("?{qmark_index}"),
@@ -161,7 +318,7 @@ pub fn extract_query_params(sql: &str) -> Vec<QueryParam> {
         i += 1;
     }
 
-    out
+    (out, qmark_index)
 }
 
 /// Unique parameter names in order of first appearance.
@@ -180,9 +337,30 @@ pub fn unique_param_names(sql: &str) -> Vec<String> {
 /// Finite numeric values, booleans (`true`/`false`), and `NULL` are inserted directly;
 /// all other values (including strings containing quotes or non-finite floats) are safely single-quoted.
 pub fn bind_query_params(sql: &str, values: &HashMap<String, String>) -> String {
-    let params = extract_query_params(sql);
+    bind_query_params_inner(sql, values, 0).0
+}
+
+/// Bind parameters across a batch of statements while keeping positional `?N` numbering
+/// continuous across statement boundaries (matching `unique_param_names(&stmts.join(...))`).
+pub fn bind_query_params_batch(stmts: &[String], values: &HashMap<String, String>) -> Vec<String> {
+    let mut qmark = 0usize;
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        let (bound, next_qmark) = bind_query_params_inner(s, values, qmark);
+        qmark = next_qmark;
+        out.push(bound);
+    }
+    out
+}
+
+fn bind_query_params_inner(
+    sql: &str,
+    values: &HashMap<String, String>,
+    start_qmark: usize,
+) -> (String, usize) {
+    let (params, next_qmark) = extract_query_params_from_qmark(sql, start_qmark);
     if params.is_empty() {
-        return sql.to_string();
+        return (sql.to_string(), next_qmark);
     }
     let mut out = String::with_capacity(sql.len() + 32);
     let mut last = 0usize;
@@ -193,7 +371,7 @@ pub fn bind_query_params(sql: &str, values: &HashMap<String, String>) -> String 
         last = p.end;
     }
     out.push_str(&sql[last..]);
-    out
+    (out, next_qmark)
 }
 
 fn format_param_literal(raw: &str) -> String {
@@ -311,6 +489,44 @@ mod tests {
         assert_eq!(
             bound,
             "SELECT NULL, NULL, NULL, TRUE, FALSE, -42, 3.14, -0.5, 'NaN', 'inf', '-inf', 'infinity', '''a'' OR ''1''=''1''', '''hello'''"
+        );
+    }
+
+    #[test]
+    fn skips_jsonb_ops_dialect_quotes_and_binds_batch_qmarks() {
+        let sql = "SELECT * FROM docs WHERE data ? 'k' AND data ?| array['a'] AND data ?& array['b'] AND `col:x` = 1 AND [col?y] = 2 AND note = E'it\\'s :nope'";
+        assert!(
+            extract_query_params(sql).is_empty(),
+            "unexpected params: {:?}",
+            extract_query_params(sql)
+        );
+
+        let batch = vec![
+            "SELECT * FROM a WHERE x = ?".to_string(),
+            "SELECT * FROM b WHERE y = ?".to_string(),
+        ];
+        let mut vals = HashMap::new();
+        vals.insert("?1".to_string(), "10".to_string());
+        vals.insert("?2".to_string(), "20".to_string());
+        let bound = bind_query_params_batch(&batch, &vals);
+        assert_eq!(bound[0], "SELECT * FROM a WHERE x = 10");
+        assert_eq!(bound[1], "SELECT * FROM b WHERE y = 20");
+    }
+
+    #[test]
+    fn extracts_and_binds_at_brace_and_python_params_and_skips_sysvars() {
+        let sql = "SELECT @@VERSION, * FROM events WHERE org = @org_id AND env = ${env_name} AND tag = %(tag_name)s AND payload @> '{}';";
+        let names = unique_param_names(sql);
+        assert_eq!(names, vec!["org_id", "env_name", "tag_name"]);
+
+        let mut vals = HashMap::new();
+        vals.insert("org_id".to_string(), "99".to_string());
+        vals.insert("env_name".to_string(), "prod".to_string());
+        vals.insert("tag_name".to_string(), "v2".to_string());
+        let bound = bind_query_params(sql, &vals);
+        assert_eq!(
+            bound,
+            "SELECT @@VERSION, * FROM events WHERE org = 99 AND env = 'prod' AND tag = 'v2' AND payload @> '{}';"
         );
     }
 }
