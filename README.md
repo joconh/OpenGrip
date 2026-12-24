@@ -2,7 +2,7 @@
 
 A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **GPUI** (`gpui-kit`), supporting 12 engines: **PostgreSQL**, **MySQL / MariaDB**, **Oracle**, **Microsoft SQL Server**, **Redis**, **MongoDB**, **ClickHouse**, **DuckDB**, **SQLite**, **LibSQL / Turso**, **Snowflake**, and **BigQuery**.
 
-> **Website & Downloads:** [joconh.github.io/OpenGrip](https://joconh.github.io/OpenGrip/) · **Current Version:** `v0.19.0` — see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Website & Downloads:** [joconh.github.io/OpenGrip](https://joconh.github.io/OpenGrip/) · **Current Version:** `v0.20.0` — see [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 > **macOS Installation Note:** After dragging `OpenGrip.app` into `/Applications`, clear the macOS quarantine attribute once for ad-hoc signed builds:
 > ```bash
@@ -17,7 +17,7 @@ A fast, 100% Rust native macOS database IDE (DataGrip alternative) built with **
 - `crates/opengrip-storage` — Local SQLite workspace store (saved connections, theme/app settings & searchable query history) backed by **macOS Keychain** (`security-framework`) for secrets.
 - `crates/opengrip-app` — Native Metal-accelerated macOS desktop UI built with `gpui-kit` (GPUI + `gpui-component`).
 
-## Features (`v0.19.0`)
+## Features (`v0.20.0`)
 
 Added since `v0.8.0` (details in [CHANGELOG.md](CHANGELOG.md)):
 

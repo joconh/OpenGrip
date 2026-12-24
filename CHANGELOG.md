@@ -2,6 +2,19 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.20.0] - DataGrip Parity Phases 1–6, Scratch Files, URL Autocomplete & Zero-Warning Clippy
+
+### Added
+- **Scratch Files & Schema-Scoped SQL Intel** (#11): Auto-detecting Scratch Files (`SQL`, `JSON`, `XML`, `CSV`, `Plain Text`, etc.), bidirectional URL/form autocomplete, save-connection-without-connecting, and schema-scoped SQL intelligence.
+- **Unified Viewport-Clamped Popovers & Workbench Polish**: Consolidated transient menus into `ActivePopover` with viewport clamping, 9 new SVG icons, full theme token coverage & persistence, tab pinning/dirty dots/reopen/overflow menus, running-query overlay, Explorer context menus (Database, Schema, Column), connection/folder/view-column Explorer filtering, empty-state CTAs, SSH password/passphrase auth, and balanced MRU Command Palette results.
+- **In-Editor Find & Replace, Quick Fixes & CTE Intelligence**: Added regex/literal/whole-word Find & Replace bar (`⌘F`/`⌘⌥F`), clickable statement run strip without the 6-pill cap, `@param` / `${param}` / `%(name)s` binding with live bound SQL preview, CTE dot-completion, contextual Quick Fixes (`⌥↵`), Query History status filter + Insert into Console, and 2,000-entry SQL audit buffer.
+- **Results Grid Power Features**: Added local grid search bar, Column Picker bar (`⌘F12`), Single-Record card view, TSV clipboard paste into grid, BLOB image magic-byte detection (`PNG`/`JPEG`/`WebP`/`GIF`/`SVG`), and `IN ()` / `HTML` / `XML` / `ASCII Table` copy formats.
+- **Schema Tooling, Safe EXPLAIN & AI Ranking**: Added `ErDiagram::focus_neighbors`, ER pan controls, extended `diff_schemas` (views, materialized views, indexes, sequences, nullability, defaults) with direction swap (`⇄`), safe non-executing Postgres `EXPLAIN (FORMAT JSON)` default with opt-in `build_explain_analyze_sql`, MySQL `EXPLAIN FORMAT=JSON` parser, `DatabaseDriver::supports_atomic_transactions` / `execute_batch_results`, and relevance-ranked AI schema context with FK/view annotations.
+
+### Fixed
+- **Correctness, Data Safety & Security**: Fixed sorted-grid edit/delete row mapping via `row_order`, SQL formatter compound operators/dialect quotes/params, manual transaction lockout, `F2` folder rename prefix (`conn-folder:`), live local calendar dates, `SchemaDiff` checkbox exclusions, Materialized View DDL, typed Data Compare equality, connected line charts / horizontal bar SVG, duplicate-column-safe SQL pagination, SSH `known_hosts` TOFU + MITM host-key rejection, and removed the cosmetic-only Vim mode badge.
+- **Zero-Warning Clippy Cleanup**: Resolved all workspace clippy warnings (`cargo clippy --workspace --all-targets -- -D warnings` exits 0) and `--no-default-features` warning in `opengrip-drivers`.
+
 ## [0.19.0] - Folder Rename, Multi-Select Connections, Command Palette Tabs, Editable Shortcuts & Oracle All-Schemas
 
 ### Added
