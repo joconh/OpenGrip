@@ -172,13 +172,20 @@ impl ThemePreset {
                 theme.colors.tab_bar = rgb(0x3c3f41).into();
                 theme.colors.tab = rgb(0x3c3f41).into();
                 theme.colors.tab_active = rgb(0x232527).into();
+                theme.colors.tab_foreground = rgb(0x8e9299).into();
+                theme.colors.tab_active_foreground = rgb(0xdfe1e5).into();
                 theme.colors.status_bar = rgb(0x3c3f41).into();
+                theme.colors.status_bar_border = rgb(0x4b4e51).into();
                 theme.colors.popover = rgb(0x313335).into();
+                theme.colors.secondary = rgb(0x45494a).into();
+                theme.colors.secondary_foreground = rgb(0xdfe1e5).into();
+                theme.colors.list_hover = rgb(0x45494a).into();
                 theme.colors.border = rgb(0x4b4e51).into();
                 theme.colors.sidebar_border = rgb(0x4b4e51).into();
                 theme.colors.input = rgb(0x5e6268).into();
                 theme.colors.ring = rgb(0x3574f0).into();
                 theme.colors.primary = rgb(0x3574f0).into();
+                theme.colors.primary_foreground = rgb(0xffffff).into();
                 theme.colors.info = rgb(0x6897bb).into();
                 theme.colors.warning = rgb(0xcc7832).into();
                 theme.colors.success = rgb(0x6a8759).into();
@@ -194,16 +201,25 @@ impl ThemePreset {
                 theme.colors.foreground = rgb(0xc0caf5).into();
                 theme.colors.muted_foreground = rgb(0x7a82a8).into();
                 theme.colors.sidebar = rgb(0x1a1b26).into();
+                theme.colors.sidebar_accent = rgb(0x283457).into();
                 theme.colors.title_bar = rgb(0x1a1b26).into();
                 theme.colors.tab_bar = rgb(0x1a1b26).into();
+                theme.colors.tab = rgb(0x1a1b26).into();
                 theme.colors.tab_active = rgb(0x161722).into();
+                theme.colors.tab_foreground = rgb(0x7a82a8).into();
+                theme.colors.tab_active_foreground = rgb(0xc0caf5).into();
                 theme.colors.status_bar = rgb(0x1a1b26).into();
+                theme.colors.status_bar_border = rgb(0x292e42).into();
                 theme.colors.popover = rgb(0x24283b).into();
+                theme.colors.secondary = rgb(0x292e42).into();
+                theme.colors.secondary_foreground = rgb(0xc0caf5).into();
+                theme.colors.list_hover = rgb(0x292e42).into();
                 theme.colors.border = rgb(0x363d59).into();
                 theme.colors.sidebar_border = rgb(0x292e42).into();
                 theme.colors.input = rgb(0x4a5270).into();
                 theme.colors.ring = rgb(0x7aa2f7).into();
                 theme.colors.primary = rgb(0x7aa2f7).into();
+                theme.colors.primary_foreground = rgb(0x161722).into();
                 theme.colors.info = rgb(0x7dcfff).into();
                 theme.colors.warning = rgb(0xe0af68).into();
                 theme.colors.success = rgb(0x9ece6a).into();
@@ -219,16 +235,25 @@ impl ThemePreset {
                 theme.colors.foreground = rgb(0xcdd6f4).into();
                 theme.colors.muted_foreground = rgb(0x9399b2).into();
                 theme.colors.sidebar = rgb(0x1e1e2e).into();
+                theme.colors.sidebar_accent = rgb(0x313244).into();
                 theme.colors.title_bar = rgb(0x11111b).into();
                 theme.colors.tab_bar = rgb(0x1e1e2e).into();
+                theme.colors.tab = rgb(0x1e1e2e).into();
                 theme.colors.tab_active = rgb(0x181825).into();
+                theme.colors.tab_foreground = rgb(0x9399b2).into();
+                theme.colors.tab_active_foreground = rgb(0xcdd6f4).into();
                 theme.colors.status_bar = rgb(0x11111b).into();
+                theme.colors.status_bar_border = rgb(0x313244).into();
                 theme.colors.popover = rgb(0x242438).into();
+                theme.colors.secondary = rgb(0x313244).into();
+                theme.colors.secondary_foreground = rgb(0xcdd6f4).into();
+                theme.colors.list_hover = rgb(0x313244).into();
                 theme.colors.border = rgb(0x3c3e54).into();
                 theme.colors.sidebar_border = rgb(0x313244).into();
                 theme.colors.input = rgb(0x585b70).into();
                 theme.colors.ring = rgb(0x89b4fa).into();
                 theme.colors.primary = rgb(0x89b4fa).into();
+                theme.colors.primary_foreground = rgb(0x11111b).into();
                 theme.colors.info = rgb(0x89dceb).into();
                 theme.colors.warning = rgb(0xf9e2af).into();
                 theme.colors.success = rgb(0xa6e3a1).into();
@@ -268,21 +293,14 @@ impl DataGripTokens {
     pub fn for_theme(cx: &App) -> Self {
         let theme = Theme::global(cx);
         let is_light = matches!(theme.mode, ThemeMode::Light);
+        let accent = theme.colors.sidebar_accent;
         Self {
             rail_bg: theme.colors.title_bar,
-            rail_active_bg: if is_light {
-                rgb(0xd4e2ff).into()
-            } else {
-                rgb(0x2e436e).into()
-            },
+            rail_active_bg: accent,
             tab_underline: theme.colors.primary,
             run_green: theme.colors.success,
             stop_red: theme.colors.danger,
-            gutter_bg: if is_light {
-                rgb(0xf7f8fa).into()
-            } else {
-                rgb(0x26282e).into()
-            },
+            gutter_bg: theme.colors.table_head,
             tree_guide: if is_light {
                 hsla(0., 0., 0., 0.08)
             } else {
@@ -293,36 +311,18 @@ impl DataGripTokens {
             } else {
                 hsla(0., 0., 1., 0.08)
             },
-            selection_bg: if is_light {
-                rgb(0xd4e2ff).into()
-            } else {
-                rgb(0x2e436e).into()
-            },
-            modal_border: if is_light {
-                rgb(0xd3d5db).into()
-            } else {
-                rgb(0x43454a).into()
-            },
-            error_bg: if is_light {
-                rgb(0xfef2f2).into()
-            } else {
-                rgb(0x3a2024).into()
-            },
-            error_border: if is_light {
-                rgb(0xfca5a5).into()
-            } else {
-                rgb(0xd65b65).into()
-            },
-            error_title: if is_light {
-                rgb(0xb91c1c).into()
-            } else {
-                rgb(0xff9aa2).into()
-            },
-            error_fg: if is_light {
-                rgb(0x450a0a).into()
-            } else {
-                rgb(0xf5f6f8).into()
-            },
+            selection_bg: accent,
+            modal_border: theme.colors.border,
+            error_bg: theme
+                .colors
+                .danger
+                .opacity(if is_light { 0.08 } else { 0.16 }),
+            error_border: theme
+                .colors
+                .danger
+                .opacity(if is_light { 0.45 } else { 0.65 }),
+            error_title: theme.colors.danger,
+            error_fg: theme.colors.foreground,
         }
     }
 }
@@ -376,14 +376,33 @@ impl CustomThemeDef {
         };
         Theme::change(base_mode, window, cx);
         let theme = Theme::global_mut(cx);
+        if self.light {
+            theme.colors.foreground = rgb(0x1e1f22).into();
+            theme.colors.muted_foreground = rgb(0x6c707e).into();
+            theme.colors.secondary = rgb(0xebecf0).into();
+            theme.colors.secondary_foreground = rgb(0x1e1f22).into();
+            theme.colors.list_hover = rgb(0xebecf0).into();
+            theme.colors.tab_foreground = rgb(0x6c707e).into();
+            theme.colors.tab_active_foreground = rgb(0x1e1f22).into();
+        } else {
+            theme.colors.foreground = rgb(0xdfe1e5).into();
+            theme.colors.muted_foreground = rgb(0x8e9299).into();
+            theme.colors.secondary = rgb(0x35373b).into();
+            theme.colors.secondary_foreground = rgb(0xdfe1e5).into();
+            theme.colors.list_hover = rgb(0x393b40).into();
+            theme.colors.tab_foreground = rgb(0x8e9299).into();
+            theme.colors.tab_active_foreground = rgb(0xdfe1e5).into();
+        }
         if let Some(c) = parse_hex_rgb(&self.background) {
             theme.colors.background = rgb(c).into();
             theme.colors.tab_active = rgb(c).into();
             theme.colors.table = rgb(c).into();
+            theme.colors.table_even = rgb(c).into();
         }
         if let Some(c) = parse_hex_rgb(&self.sidebar) {
             theme.colors.sidebar = rgb(c).into();
             theme.colors.tab_bar = rgb(c).into();
+            theme.colors.tab = rgb(c).into();
             theme.colors.popover = rgb(c).into();
             theme.colors.table_head = rgb(c).into();
         }
@@ -394,9 +413,14 @@ impl CustomThemeDef {
         if let Some(c) = parse_hex_rgb(&self.border) {
             theme.colors.border = rgb(c).into();
             theme.colors.sidebar_border = rgb(c).into();
+            theme.colors.status_bar_border = rgb(c).into();
+            theme.colors.input = rgb(c).into();
         }
         if let Some(c) = parse_hex_rgb(&self.primary) {
-            theme.colors.primary = rgb(c).into();
+            let p: Hsla = rgb(c).into();
+            theme.colors.primary = p;
+            theme.colors.ring = p;
+            theme.colors.sidebar_accent = p.opacity(if self.light { 0.18 } else { 0.28 });
         }
         if let Some(c) = parse_hex_rgb(&self.info) {
             theme.colors.info = rgb(c).into();
@@ -425,12 +449,10 @@ pub fn parse_hex_rgb(hex: &str) -> Option<u32> {
 }
 
 pub fn custom_themes_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("OpenGrip")
-            .join("themes")
+    if let Some(dir) = dirs::data_local_dir() {
+        dir.join("OpenGrip").join("themes")
+    } else if let Some(home) = dirs::home_dir() {
+        home.join(".config").join("opengrip").join("themes")
     } else {
         PathBuf::from(".opengrip-themes")
     }
@@ -600,7 +622,10 @@ mod tests {
             assert_eq!(Theme::global(cx).colors.primary, Hsla::from(rgb(0x112233)));
 
             let light_tokens = DataGripTokens::for_theme(cx);
-            assert_eq!(light_tokens.rail_active_bg, Hsla::from(rgb(0xd4e2ff)));
+            assert_eq!(
+                light_tokens.rail_active_bg,
+                Theme::global(cx).colors.sidebar_accent
+            );
         });
     }
 }

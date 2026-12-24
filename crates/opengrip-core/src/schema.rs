@@ -221,15 +221,14 @@ pub fn find_table_in_schemas<'a>(
     schema_name: &str,
     table_name: &str,
 ) -> Option<&'a TableInfo> {
-    if !schema_name.is_empty() {
-        if let Some(tbl) = schemas
+    if !schema_name.is_empty()
+        && let Some(tbl) = schemas
             .iter()
             .filter(|s| s.name.eq_ignore_ascii_case(schema_name))
             .flat_map(|s| s.tables.iter())
             .find(|t| t.name.eq_ignore_ascii_case(table_name))
-        {
-            return Some(tbl);
-        }
+    {
+        return Some(tbl);
     }
     schemas
         .iter()

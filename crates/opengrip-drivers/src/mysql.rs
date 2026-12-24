@@ -588,10 +588,8 @@ impl DatabaseDriver for MySqlDriver {
             return Ok(QueryResult::empty(0));
         }
 
-        if self.read_only {
-            if !is_read_only_sql(trimmed, EngineKind::MySql) {
-                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
-            }
+        if self.read_only && !is_read_only_sql(trimmed, EngineKind::MySql) {
+            return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
         }
 
         let start = Instant::now();

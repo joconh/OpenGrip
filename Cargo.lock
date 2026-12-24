@@ -6659,6 +6659,7 @@ name = "opengrip-app"
 version = "0.19.0"
 dependencies = [
  "anyhow",
+ "dirs 6.0.0",
  "gpui-kit",
  "http-body-util",
  "hyper",
@@ -6669,6 +6670,7 @@ dependencies = [
  "opengrip-drivers",
  "opengrip-sql",
  "opengrip-storage",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

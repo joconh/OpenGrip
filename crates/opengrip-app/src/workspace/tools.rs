@@ -408,10 +408,14 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) {
         if table.kind != TableKind::Table {
+            let kind = match table.kind {
+                TableKind::MaterializedView => "MATERIALIZED VIEW",
+                _ => "VIEW",
+            };
             self.open_object_ddl_modal(
                 table.schema.clone(),
                 table.name.clone(),
-                "VIEW".to_string(),
+                kind.to_string(),
                 window,
                 cx,
             );
@@ -546,6 +550,7 @@ impl OpenGripWorkspace {
         };
         self.show_schema_diff_modal = true;
         self.schema_diff_status = None;
+        self.schema_diff_excluded.clear();
         cx.notify();
     }
 
@@ -589,7 +594,8 @@ impl OpenGripWorkspace {
                 match outcome {
                     Ok(diff) => {
                         let count = diff.changes.len();
-                        let sql = diff.migration_sql.clone();
+                        ws.schema_diff_excluded.clear();
+                        let sql = diff.render_migration_sql(&ws.schema_diff_excluded);
                         ws.schema_diff_editor.update(cx, |ed, cx| {
                             ed.set_value(sql, window, cx);
                         });
@@ -868,6 +874,46 @@ impl OpenGripWorkspace {
                                     })),
                             )
                             .child(
+                                Button::new("er-pan-left")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("←")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.er_pan.0 += 60.0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("er-pan-right")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("→")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.er_pan.0 -= 60.0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("er-pan-up")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("↑")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.er_pan.1 += 60.0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("er-pan-down")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("↓")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.er_pan.1 -= 60.0;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
                                 Button::new("er-pan-reset")
                                     .ghost()
                                     .xsmall()
@@ -1121,9 +1167,15 @@ impl OpenGripWorkspace {
                             .gap_2()
                             .items_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(move |ws, _, _, cx| {
+                            .on_click(cx.listener(move |ws, _, window, cx| {
                                 if !ws.schema_diff_excluded.remove(&i) {
                                     ws.schema_diff_excluded.insert(i);
+                                }
+                                if let Some(ref diff) = ws.schema_diff_result {
+                                    let sql = diff.render_migration_sql(&ws.schema_diff_excluded);
+                                    ws.schema_diff_editor.update(cx, |ed, cx| {
+                                        ed.set_value(sql, window, cx);
+                                    });
                                 }
                                 cx.notify();
                             }))
@@ -1191,10 +1243,18 @@ impl OpenGripWorkspace {
                                     })),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("→"),
+                                Button::new("sdiff-swap")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("⇄")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        std::mem::swap(
+                                            &mut ws.diff_source_idx,
+                                            &mut ws.diff_target_idx,
+                                        );
+                                        ws.schema_diff_excluded.clear();
+                                        ws.run_schema_diff(window, cx);
+                                    })),
                             )
                             .child(
                                 Button::new("sdiff-dst")
@@ -1378,7 +1438,7 @@ impl OpenGripWorkspace {
             }
         }
 
-        let card = v_flex()
+        v_flex()
             .id("transfer-modal-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -1544,9 +1604,7 @@ impl OpenGripWorkspace {
                                 .child(msg),
                         )
                     }),
-            );
-
-        card
+            )
     }
 
     pub(super) fn open_data_compare_modal(&mut self, cx: &mut Context<Self>) {
@@ -1693,7 +1751,7 @@ impl OpenGripWorkspace {
             }
         }
 
-        let card = v_flex()
+        v_flex()
             .id("data-compare-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -1795,9 +1853,7 @@ impl OpenGripWorkspace {
                                 })),
                         )
                     }),
-            );
-
-        card
+            )
     }
 
     pub(super) fn open_db_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2020,7 +2076,7 @@ impl OpenGripWorkspace {
             );
         }
 
-        let card = v_flex()
+        v_flex()
             .id("db-search-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -2055,9 +2111,7 @@ impl OpenGripWorkspace {
                     .p_2()
                     .overflow_y_scroll()
                     .child(results_list),
-            );
-
-        card
+            )
     }
 
     pub(super) fn build_designer_ddl(&self, cx: &App) -> String {
@@ -2139,7 +2193,7 @@ impl OpenGripWorkspace {
         let ddl_for_run = ddl_preview.clone();
         let ddl_for_tab = ddl_preview.clone();
 
-        let card = v_flex()
+        v_flex()
             .id("table-designer-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -2291,29 +2345,54 @@ impl OpenGripWorkspace {
                             .secondary()
                             .small()
                             .label("Open in Console")
-                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_table_designer_modal = false;
-                                ws.open_sql_in_new_tab(
-                                    "create_table.sql",
-                                    ddl_for_tab.clone(),
-                                    window,
-                                    cx,
-                                );
+                            .on_click(cx.listener({
+                                let is_alter = self.designer_alter_target.is_some();
+                                move |ws, _, window, cx| {
+                                    ws.show_table_designer_modal = false;
+                                    ws.designer_alter_target = None;
+                                    ws.designer_alter_ops.clear();
+                                    let title = if is_alter {
+                                        "alter_table.sql"
+                                    } else {
+                                        "create_table.sql"
+                                    };
+                                    ws.open_sql_in_new_tab(title, ddl_for_tab.clone(), window, cx);
+                                }
                             })),
                     )
                     .child(
                         Button::new("des-execute")
                             .primary()
                             .small()
-                            .label("▶ Create Table")
+                            .label(if self.designer_alter_target.is_some() {
+                                "▶ Apply Changes"
+                            } else {
+                                "▶ Create Table"
+                            })
                             .on_click(cx.listener(move |ws, _, _, cx| {
+                                let engine = ws.active_engine();
+                                let stmts: Vec<String> = split_statements_for(&ddl_for_run, engine)
+                                    .into_iter()
+                                    .filter(|s| {
+                                        s.lines().any(|l| {
+                                            let t = l.trim();
+                                            !t.is_empty() && !t.starts_with("--")
+                                        })
+                                    })
+                                    .map(str::to_string)
+                                    .collect();
                                 ws.show_table_designer_modal = false;
-                                ws.execute_statements_in_active_tab(vec![ddl_for_run.clone()], cx);
+                                ws.designer_alter_target = None;
+                                ws.designer_alter_ops.clear();
+                                if stmts.is_empty() {
+                                    ws.status_notice = Some("No DDL changes to apply.".to_string());
+                                    cx.notify();
+                                } else {
+                                    ws.execute_statements_in_active_tab(stmts, cx);
+                                }
                             })),
                     ),
-            );
-
-        card
+            )
     }
 
     pub(super) fn export_full_sql_dump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2445,7 +2524,8 @@ impl OpenGripWorkspace {
                 "—"
             },
         );
-        let card = v_flex()
+
+        v_flex()
             .id("dump-modal-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -2518,9 +2598,7 @@ impl OpenGripWorkspace {
                                 .child(msg),
                         )
                     }),
-            );
-
-        card
+            )
     }
 
     pub(super) fn choose_import_wizard_file(
@@ -2633,7 +2711,7 @@ impl OpenGripWorkspace {
         });
         let can_run = self.import_wizard_data.is_some();
 
-        let card = v_flex()
+        v_flex()
             .id("import-wizard-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -2734,9 +2812,7 @@ impl OpenGripWorkspace {
                                 })),
                         )
                     }),
-            );
-
-        card
+            )
     }
 
     pub(super) fn open_sessions_modal(&mut self, cx: &mut Context<Self>) {
@@ -3074,7 +3150,7 @@ impl OpenGripWorkspace {
             }
         }
 
-        let card = v_flex()
+        v_flex()
             .id("sessions-modal-card")
             .size_full()
             .bg(cx.theme().popover)
@@ -3139,9 +3215,7 @@ impl OpenGripWorkspace {
                     .p_3()
                     .overflow_y_scroll()
                     .child(rows_col),
-            );
-
-        card
+            )
     }
 }
 

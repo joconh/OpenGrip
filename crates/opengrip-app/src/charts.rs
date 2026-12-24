@@ -184,8 +184,10 @@ pub fn render_chart_canvas(series: &ChartSeries, kind: ChartKind, cx: &App) -> A
     let card_bg = cx.theme().table;
 
     let range_min = series.min_val.min(0.0);
-    let range_max = series.max_val.max(1e-9);
+    let range_max = series.max_val.max(0.0);
     let span = (range_max - range_min).max(1e-9);
+    let all_negative = series.max_val < 0.0;
+    let zero_norm = ((0.0 - range_min) / span).clamp(0.0, 1.0) as f32;
 
     match kind {
         ChartKind::Bar => {
@@ -206,7 +208,11 @@ pub fn render_chart_canvas(series: &ChartSeries, kind: ChartKind, cx: &App) -> A
                 .pt_4()
                 .pb_2()
                 .children(series.points.iter().enumerate().map(|(ix, pt)| {
-                    let norm = ((pt.value - range_min) / span).clamp(0.03, 1.0) as f32;
+                    let norm = if all_negative {
+                        ((0.0 - pt.value) / span).clamp(0.03, 1.0) as f32
+                    } else {
+                        ((pt.value - range_min) / span).clamp(0.03, 1.0) as f32
+                    };
                     let h = (norm * max_h).max(4.0);
                     let bar_color = if ix % 3 == 0 {
                         primary
@@ -344,64 +350,88 @@ pub fn render_chart_canvas(series: &ChartSeries, kind: ChartKind, cx: &App) -> A
         ChartKind::Line | ChartKind::Scatter => {
             let max_h = 176.0f32;
             let is_line = kind == ChartKind::Line;
-            let col_w = if series.points.len() > 24 {
-                px(20.)
-            } else {
-                px(34.)
-            };
+            let norms: Vec<f32> = series
+                .points
+                .iter()
+                .map(|pt| ((pt.value - range_min) / span).clamp(0.0, 1.0) as f32)
+                .collect();
+            let line_color = if is_line { info } else { success };
+            let grid_color = border.opacity(0.35);
 
-            let plot = h_flex()
-                .items_end()
-                .gap_1()
-                .h(px(max_h + 44.0))
-                .px_3()
-                .pt_3()
-                .pb_2()
-                .children(series.points.iter().map(|pt| {
-                    let norm = ((pt.value - range_min) / span).clamp(0.0, 1.0) as f32;
-                    let bottom_offset = (norm * max_h).max(2.0);
-                    v_flex()
-                        .items_center()
-                        .justify_end()
-                        .w(col_w)
-                        .h(px(max_h + 32.0))
-                        .child(
-                            div()
-                                .text_size(px(9.))
-                                .text_color(muted)
-                                .child(fmt_val(pt.value)),
-                        )
-                        .child(
-                            v_flex()
-                                .items_center()
-                                .justify_end()
-                                .h(px(bottom_offset + 10.0))
-                                .child(
-                                    div()
-                                        .size(px(if is_line { 8. } else { 9. }))
-                                        .rounded_full()
-                                        .bg(if is_line { info } else { success }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(if is_line { 2. } else { 1. }))
-                                        .h(px(bottom_offset))
-                                        .bg(if is_line {
-                                            info.opacity(0.45)
-                                        } else {
-                                            border.opacity(0.25)
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.))
-                                .text_color(fg)
-                                .truncate()
-                                .max_w(col_w + px(6.))
-                                .child(truncate_label(&pt.label, 7)),
-                        )
-                }));
+            let line_norms = norms.clone();
+            let chart_canvas = canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, _state, window, _cx| {
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    if w <= 4.0 || h <= 4.0 || line_norms.is_empty() {
+                        return;
+                    }
+                    let pad_x = 18.0f32;
+                    let pad_y = 14.0f32;
+                    let plot_w = (w - pad_x * 2.0).max(1.0);
+                    let plot_h = (h - pad_y * 2.0).max(1.0);
+
+                    // Horizontal zero baseline when range crosses zero
+                    let zero_y = bounds.origin.y + px(pad_y + plot_h * (1.0 - zero_norm));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(pad_x), zero_y),
+                            size(px(plot_w), px(1.0)),
+                        ),
+                        grid_color,
+                    ));
+
+                    let n = line_norms.len();
+                    let pts: Vec<Point<Pixels>> = line_norms
+                        .iter()
+                        .enumerate()
+                        .map(|(i, norm)| {
+                            let frac_x = if n == 1 {
+                                0.5
+                            } else {
+                                i as f32 / (n - 1) as f32
+                            };
+                            let px_x = bounds.origin.x + px(pad_x + frac_x * plot_w);
+                            let px_y = bounds.origin.y + px(pad_y + (1.0 - *norm) * plot_h);
+                            point(px_x, px_y)
+                        })
+                        .collect();
+
+                    if is_line && pts.len() >= 2 {
+                        let mut pb = PathBuilder::stroke(px(2.0));
+                        pb.move_to(pts[0]);
+                        for pt in &pts[1..] {
+                            pb.line_to(*pt);
+                        }
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, line_color);
+                        }
+                    }
+
+                    let dot_r = if is_line { 3.5f32 } else { 4.5f32 };
+                    for pt in pts {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(pt.x - px(dot_r), pt.y - px(dot_r)),
+                                size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                            ),
+                            line_color,
+                        ));
+                    }
+                },
+            )
+            .size_full();
+
+            let x_labels = h_flex().w_full().justify_between().px_3().pb_1().children(
+                series.points.iter().map(|pt| {
+                    div()
+                        .text_size(px(9.))
+                        .text_color(fg)
+                        .truncate()
+                        .child(truncate_label(&pt.label, 8))
+                }),
+            );
 
             v_flex()
                 .size_full()
@@ -417,13 +447,15 @@ pub fn render_chart_canvas(series: &ChartSeries, kind: ChartKind, cx: &App) -> A
                     fmt_val(series.max_val)
                 )))
                 .child(
-                    div()
+                    v_flex()
                         .flex_1()
+                        .min_h(px(max_h + 24.0))
                         .border_1()
                         .border_color(border)
                         .rounded_md()
                         .overflow_hidden()
-                        .child(plot),
+                        .child(div().flex_1().w_full().child(chart_canvas))
+                        .child(x_labels),
                 )
                 .into_any_element()
         }
@@ -442,8 +474,9 @@ pub fn build_chart_svg(series: &ChartSeries, kind: ChartKind) -> String {
     let plot_h = height - pad_t - pad_b;
 
     let min_v = series.min_val.min(0.0);
-    let max_v = series.max_val.max(1e-9);
+    let max_v = series.max_val.max(0.0);
     let span = (max_v - min_v).max(1e-9);
+    let zero_frac = ((0.0 - min_v) / span).clamp(0.0, 1.0);
 
     let mut svg = String::new();
     svg.push_str(&format!(
@@ -478,13 +511,15 @@ pub fn build_chart_svg(series: &ChartSeries, kind: ChartKind) -> String {
     let step_x = plot_w / n as f64;
 
     match kind {
-        ChartKind::Bar | ChartKind::HorizontalBar => {
+        ChartKind::Bar => {
             let bw = (step_x * 0.65).clamp(6.0, 48.0);
+            let zero_y = pad_t + plot_h * (1.0 - zero_frac);
             for (i, pt) in series.points.iter().enumerate() {
                 let norm = ((pt.value - min_v) / span).clamp(0.0, 1.0);
-                let bh = (norm * plot_h).max(2.0);
+                let val_y = pad_t + plot_h * (1.0 - norm);
+                let y = val_y.min(zero_y);
+                let bh = (val_y - zero_y).abs().max(2.0);
                 let x = pad_l + (i as f64 + 0.5) * step_x - bw / 2.0;
-                let y = pad_t + plot_h - bh;
                 svg.push_str(&format!(
                     "  <rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" rx=\"3\" fill=\"#3b82f6\"/>\n"
                 ));
@@ -493,6 +528,29 @@ pub fn build_chart_svg(series: &ChartSeries, kind: ChartKind) -> String {
                     x + bw / 2.0,
                     pad_t + plot_h + 18.0,
                     xml_esc(&truncate_label(&pt.label, 10))
+                ));
+            }
+        }
+        ChartKind::HorizontalBar => {
+            let label_pad = 120.0;
+            let h_plot_w = (width - label_pad - pad_r).max(40.0);
+            let step_y = plot_h / n as f64;
+            let bh = (step_y * 0.65).clamp(6.0, 28.0);
+            let zero_x = label_pad + h_plot_w * zero_frac;
+            for (i, pt) in series.points.iter().enumerate() {
+                let norm = ((pt.value - min_v) / span).clamp(0.0, 1.0);
+                let val_x = label_pad + h_plot_w * norm;
+                let x = val_x.min(zero_x);
+                let bw = (val_x - zero_x).abs().max(2.0);
+                let y = pad_t + (i as f64 + 0.5) * step_y - bh / 2.0;
+                svg.push_str(&format!(
+                    "  <rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{bw:.1}\" height=\"{bh:.1}\" rx=\"3\" fill=\"#3b82f6\"/>\n"
+                ));
+                svg.push_str(&format!(
+                    "  <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#cbd5e1\" font-family=\"system-ui,sans-serif\" font-size=\"10\" text-anchor=\"end\">{}</text>\n",
+                    label_pad - 8.0,
+                    y + bh / 2.0 + 3.5,
+                    xml_esc(&truncate_label(&pt.label, 16))
                 ));
             }
         }
@@ -764,8 +822,13 @@ mod tests {
             assert!(svg.contains("cat &lt;A&amp;B&gt;"));
             assert!(svg.contains(kind.label()));
             match kind {
-                ChartKind::Bar | ChartKind::HorizontalBar => {
+                ChartKind::Bar => {
                     assert!(svg.contains("<rect x="));
+                    assert!(svg.contains("Q1 &amp; &lt;1&gt;"));
+                }
+                ChartKind::HorizontalBar => {
+                    assert!(svg.contains("<rect x="));
+                    assert!(svg.contains("text-anchor=\"end\""));
                     assert!(svg.contains("Q1 &amp; &lt;1&gt;"));
                 }
                 ChartKind::Line => {

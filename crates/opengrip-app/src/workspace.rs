@@ -17,7 +17,11 @@ use crate::m1_helpers::{
     format_hex_dump, format_json_preview, format_xml_preview, minify_json_value,
 };
 use crate::palette::{
-    ExportFormat, PaletteAction, PaletteItem, PaletteTab, build_palette_items_for_tab,
+    ExportFormat, PaletteAction, PaletteItem, PaletteTab, build_palette_items_for_tab_ext,
+};
+use crate::popover_menu::{
+    ActivePopover, ExplorerNodeMenuKind, clamp_popover_origin, popover_card, popover_divider,
+    popover_item, popover_section_header,
 };
 use crate::runtime;
 use crate::scratch::{
@@ -59,13 +63,13 @@ use opengrip_core::{
 };
 use opengrip_sql::{
     AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, LiveTemplate, RowDiffKind, SafetyWarning,
-    SchemaDiff, ScriptUsage, analyze_sql, bind_query_params, build_explain_sql,
+    SchemaDiff, ScriptUsage, analyze_sql, bind_query_params_batch, build_explain_sql,
     builtin_sql_live_templates, compare_explain_plans, compare_query_results, diff_schemas,
     expand_select_star, extract_single_select_table, extract_subquery_to_cte,
     find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
     generate_table_ddl, parse_explain_result, qualify_columns, rename_sql_identifier,
     resolve_definition_at_offset, split_statements_for, statement_at_offset_for,
-    statement_range_at_offset, unique_param_names, wrap_paginated_select,
+    statement_range_at_offset_for, unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
@@ -96,6 +100,9 @@ mod tools;
 const DEFAULT_MAX_ROWS: usize = 500;
 const SCRIPTS_DIR_SETTING_KEY: &str = "scripts_dir";
 const THEME_SETTING_KEY: &str = "theme_preset";
+const ACTIVE_CUSTOM_THEME_KEY: &str = "active_custom_theme_id";
+const SHOW_SIDEBAR_KEY: &str = "show_sidebar";
+const SHOW_RESULTS_PANE_KEY: &str = "show_results_pane";
 const MAX_ROWS_SETTING_KEY: &str = "max_rows";
 const COPY_FORMAT_SETTING_KEY: &str = "copy_format";
 const EDITOR_FONT_SIZE_KEY: &str = "editor_font_size";
@@ -109,7 +116,6 @@ const HIDDEN_DATABASES_KEY: &str = "hidden_databases_by_conn";
 const RESULTS_ON_RIGHT_KEY: &str = "results_on_right";
 const KEYMAP_PRESET_KEY: &str = "keymap_preset";
 const CUSTOM_KEYBINDINGS_KEY: &str = "custom_keybindings";
-const VIM_MODE_KEY: &str = "vim_mode";
 const AI_ENABLED_KEY: &str = "ai_enabled";
 const AI_PROVIDER_KEY: &str = "ai_provider";
 const AI_ENDPOINT_KEY: &str = "ai_endpoint";
@@ -173,7 +179,6 @@ actions!(
         ToggleResultsLayout,
         ToggleChartView,
         ToggleTranspose,
-        ToggleVimMode,
         ToggleInspector,
         ToggleTheme,
         OpenTransfer,
@@ -209,6 +214,15 @@ actions!(
         NewScratchFile,
         NewTab,
         CloseTab,
+        NextTab,
+        PrevTab,
+        ReopenClosedTab,
+        TogglePinTab,
+        ToggleResultsPane,
+        OpenFindReplace,
+        OpenReplace,
+        QuickFix,
+        OpenColumnPicker,
         SaveScript,
         RefreshSchema,
         DismissOverlay,
@@ -392,10 +406,10 @@ fn rewrite_folder_path_on_move(
 ) -> Option<String> {
     let src = normalize_folder_path(Some(src_folder))?;
     let dest = normalize_folder_path(target_parent);
-    if let Some(ref d) = dest {
-        if d == &src || d.starts_with(&format!("{src}/")) {
-            return None; // Prevent dropping a folder into itself or its own descendant
-        }
+    if let Some(ref d) = dest
+        && (d == &src || d.starts_with(&format!("{src}/")))
+    {
+        return None; // Prevent dropping a folder into itself or its own descendant
     }
     let leaf = src.rsplit('/').next().unwrap_or(&src);
     let new_prefix = match dest {
@@ -408,10 +422,9 @@ fn rewrite_folder_path_on_move(
     let cur = normalize_folder_path(current_folder)?;
     if cur == src {
         Some(new_prefix)
-    } else if let Some(suffix) = cur.strip_prefix(&format!("{src}/")) {
-        Some(format!("{new_prefix}/{suffix}"))
     } else {
-        None
+        cur.strip_prefix(&format!("{src}/"))
+            .map(|suffix| format!("{new_prefix}/{suffix}"))
     }
 }
 
@@ -507,6 +520,14 @@ struct DesignerColumn {
     is_pk: bool,
     nullable: bool,
     default_val: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HistoryStatusFilter {
+    #[default]
+    All,
+    Succeeded,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,11 +820,9 @@ pub struct OpenGripWorkspace {
     shared_active_schema: SharedActiveSchema,
     shared_engine: SharedEngine,
     active_schema: Option<String>,
-    schema_dropdown_pos: Option<Point<Pixels>>,
     databases: Vec<String>,
     active_database: Option<String>,
-    database_dropdown_pos: Option<Point<Pixels>>,
-    connection_dropdown_pos: Option<Point<Pixels>>,
+    active_popover: Option<ActivePopover>,
     is_switching_database: bool,
     switching_database_name: Option<String>,
     is_loading_schema: bool,
@@ -819,7 +838,12 @@ pub struct OpenGripWorkspace {
     expanded_tables: HashSet<String>,
     selected_table: Option<String>,
     selected_explorer_node: Option<String>,
+    explorer_scroll_handle: ScrollHandle,
     schema_filter_input: Entity<InputState>,
+    editor_change_debounce_gen: HashMap<Uuid, u64>,
+    closed_tabs: Vec<(String, TabKind, Uuid, String, Option<PathBuf>)>,
+    recent_palette_titles: Vec<String>,
+    show_results_pane: bool,
 
     scripts_dir: PathBuf,
     saved_scripts: Vec<SavedScript>,
@@ -828,7 +852,6 @@ pub struct OpenGripWorkspace {
     show_scratch_picker: bool,
     scratch_picker_input: Entity<InputState>,
     scratch_picker_selected_idx: usize,
-    scratch_lang_dropdown_pos: Option<Point<Pixels>>,
 
     tabs: Vec<QueryTab>,
     active_tab_idx: usize,
@@ -839,14 +862,25 @@ pub struct OpenGripWorkspace {
     bottom_tab: BottomTab,
     history_entries: Vec<QueryHistoryEntry>,
     history_search_input: Entity<InputState>,
-    history_context_menu: Option<(i64, Point<Pixels>)>,
+    history_status_filter: HistoryStatusFilter,
+    show_find_bar: bool,
+    find_show_replace: bool,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
+    find_opts: crate::find_replace::FindOptions,
+    find_active_idx: Option<usize>,
+    find_error: Option<String>,
+    show_quick_fix_menu: bool,
+    show_grid_search_bar: bool,
+    grid_search_input: Entity<InputState>,
+    grid_search_filter_rows: bool,
+    grid_search_active_idx: Option<usize>,
+    show_column_picker: bool,
+    single_record_view: bool,
     history_detail_entry: Option<QueryHistoryEntry>,
     history_detail_editor: Entity<EditorState>,
-    editor_context_menu: Option<Point<Pixels>>,
-    tab_context_menu: Option<(Uuid, Point<Pixels>)>,
     renaming_tab_id: Option<Uuid>,
     tab_rename_input: Entity<InputState>,
-    result_tab_context_menu: Option<(Uuid, usize, Point<Pixels>)>,
     renaming_result_id: Option<Uuid>,
     result_rename_input: Entity<InputState>,
 
@@ -960,7 +994,7 @@ pub struct OpenGripWorkspace {
     connect_oracle_conn_type: OracleConnectionType,
     connect_oracle_tns_admin_input: Entity<InputState>,
     connect_use_ssh: bool,
-    connect_ssh_use_agent: bool,
+    connect_ssh_auth_mode: connections::ConnectSshAuthMode,
     connect_use_aws_iam: bool,
     connect_aws_region_input: Entity<InputState>,
     connect_aws_access_key_input: Entity<InputState>,
@@ -983,6 +1017,8 @@ pub struct OpenGripWorkspace {
     connect_ssh_host_input: Entity<InputState>,
     connect_ssh_user_input: Entity<InputState>,
     connect_ssh_key_input: Entity<InputState>,
+    connect_ssh_passphrase_input: Entity<InputState>,
+    connect_ssh_password_input: Entity<InputState>,
     connect_error: Option<String>,
     connect_test_result: Option<Result<String, String>>,
     // DataGrip-style Expired & Out-of-Date Password Prompt Modal
@@ -1007,10 +1043,6 @@ pub struct OpenGripWorkspace {
     detected_datagrip_dirs: Vec<DetectedDataGripDir>,
 
     // Right-click Context Menu & Delete Confirmation for Sidebar Connections & Tables
-    conn_context_menu: Option<(Uuid, Point<Pixels>)>,
-    folder_context_menu: Option<(String, Point<Pixels>)>,
-    sidebar_empty_context_menu: Option<Point<Pixels>>,
-    new_explorer_menu_pos: Option<Point<Pixels>>,
     connection_folders: Vec<String>,
     copied_folder_path: Option<String>,
     show_new_folder_modal: bool,
@@ -1020,14 +1052,12 @@ pub struct OpenGripWorkspace {
     new_folder_error: Option<String>,
     selected_connection_ids: HashSet<Uuid>,
     selection_anchor_conn_id: Option<Uuid>,
-    table_context_menu: Option<(TableInfo, Point<Pixels>)>,
     pending_open_export_tab: Option<Uuid>,
     confirm_delete_connections: Vec<Uuid>,
 
     // Results Copy Format Dropdown & DataGrip-style Export / Download Dialog
     copy_format: DataExtractorFormat,
     copy_include_headers: bool,
-    copy_format_menu_pos: Option<Point<Pixels>>,
     show_export_modal: bool,
     export_format: DataExtractorFormat,
     export_include_headers: bool,
@@ -1081,8 +1111,6 @@ pub struct OpenGripWorkspace {
     show_chart_view: bool,
     chart_kind: ChartKind,
     chart_y_col: Option<usize>,
-    vim_mode: bool,
-    vim_insert: bool,
     custom_themes: Vec<CustomThemeDef>,
     active_custom_theme_id: Option<String>,
     show_sessions_modal: bool,
@@ -1182,6 +1210,23 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let show_sidebar = store
+            .get_setting(SHOW_SIDEBAR_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let show_results_pane = store
+            .get_setting(SHOW_RESULTS_PANE_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let active_custom_theme_id = store
+            .get_setting(ACTIVE_CUSTOM_THEME_KEY)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
         let theme_preset = store
             .get_setting(THEME_SETTING_KEY)
             .ok()
@@ -1321,12 +1366,6 @@ impl OpenGripWorkspace {
                 cx,
             );
         }
-        let vim_mode = store
-            .get_setting(VIM_MODE_KEY)
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
         let ai_enabled = store
             .get_setting(AI_ENABLED_KEY)
             .ok()
@@ -1369,6 +1408,11 @@ impl OpenGripWorkspace {
         } else {
             Vec::new()
         };
+        if let Some(ref cid) = active_custom_theme_id
+            && let Some(def) = custom_themes.iter().find(|t| t.id == *cid)
+        {
+            def.apply(Some(window), cx);
+        }
         let saved_scripts = list_scripts(&scripts_dir).unwrap_or_default();
         let scratches_dir = if load_disk_extras {
             default_scratches_dir().unwrap_or_else(|_| scripts_dir.with_file_name("scratches"))
@@ -1459,10 +1503,16 @@ impl OpenGripWorkspace {
             if !valid_conn_ids.contains(&saved.connection_id) {
                 continue;
             }
+            let engine = connections
+                .iter()
+                .find(|c| c.config.id == saved.connection_id)
+                .map(|c| c.config.engine())
+                .unwrap_or(EngineKind::Postgres);
             let mut tab = QueryTab::new(
                 saved.title.clone(),
                 TabKind::Console,
                 saved.connection_id,
+                engine,
                 saved.sql,
                 saved.file_path,
                 None,
@@ -1489,6 +1539,7 @@ impl OpenGripWorkspace {
                 "console-1.sql",
                 TabKind::Console,
                 demo_id,
+                EngineKind::Sqlite,
                 DEMO_INITIAL_SQL,
                 None,
                 None,
@@ -1513,6 +1564,10 @@ impl OpenGripWorkspace {
         let history_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter history for this connection...")
         });
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in editor..."));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
+        let grid_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded rows..."));
         let schema_filter_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Filter tables, views, indexes..."));
         let inline_edit_input = cx.new(|cx| {
@@ -1724,6 +1779,16 @@ impl OpenGripWorkspace {
                 .placeholder("~/.ssh/id_ed25519")
                 .default_value("~/.ssh/id_ed25519")
         });
+        let connect_ssh_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Key passphrase (optional)")
+                .masked(true)
+        });
+        let connect_ssh_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SSH password")
+                .masked(true)
+        });
 
         let scratch_picker_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1762,10 +1827,12 @@ impl OpenGripWorkspace {
             &inspector_editor,
             window,
             |ws, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift, .. } = ev {
-                    if !shift && ws.show_inspector && ws.is_active_tab_editable() {
-                        ws.apply_inspector_cell_edit(false, window, cx);
-                    }
+                if let InputEvent::PressEnter { shift, .. } = ev
+                    && !shift
+                    && ws.show_inspector
+                    && ws.is_active_tab_editable()
+                {
+                    ws.apply_inspector_cell_edit(false, window, cx);
                 }
             },
         );
@@ -1773,46 +1840,56 @@ impl OpenGripWorkspace {
         let host_sub = cx.subscribe_in(
             &connect_host_input,
             window,
-            |ws, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    ws.sync_url_from_structured_fields(window, cx);
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => ws.sync_url_from_structured_fields(window, cx),
+                InputEvent::PressEnter { .. } if !ws.is_connecting => {
+                    ws.submit_new_connection(window, cx);
                 }
+                _ => {}
             },
         );
         let port_sub = cx.subscribe_in(
             &connect_port_input,
             window,
-            |ws, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    ws.sync_url_from_structured_fields(window, cx);
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => ws.sync_url_from_structured_fields(window, cx),
+                InputEvent::PressEnter { .. } if !ws.is_connecting => {
+                    ws.submit_new_connection(window, cx);
                 }
+                _ => {}
             },
         );
         let db_sub = cx.subscribe_in(
             &connect_db_input,
             window,
-            |ws, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    ws.sync_url_from_structured_fields(window, cx);
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => ws.sync_url_from_structured_fields(window, cx),
+                InputEvent::PressEnter { .. } if !ws.is_connecting => {
+                    ws.submit_new_connection(window, cx);
                 }
+                _ => {}
             },
         );
         let user_sub = cx.subscribe_in(
             &connect_user_input,
             window,
-            |ws, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    ws.sync_url_from_structured_fields(window, cx);
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => ws.sync_url_from_structured_fields(window, cx),
+                InputEvent::PressEnter { .. } if !ws.is_connecting => {
+                    ws.submit_new_connection(window, cx);
                 }
+                _ => {}
             },
         );
         let pass_sub = cx.subscribe_in(
             &connect_password_input,
             window,
-            |ws, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    ws.sync_url_from_structured_fields(window, cx);
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => ws.sync_url_from_structured_fields(window, cx),
+                InputEvent::PressEnter { .. } if !ws.is_connecting => {
+                    ws.submit_new_connection(window, cx);
                 }
+                _ => {}
             },
         );
         let uri_sub = cx.subscribe_in(
@@ -1824,6 +1901,9 @@ impl OpenGripWorkspace {
                 }
                 InputEvent::Blur => {
                     ws.sync_structured_fields_from_url(true, window, cx);
+                }
+                InputEvent::PressEnter { .. } if !ws.is_connecting => {
+                    ws.submit_new_connection(window, cx);
                 }
                 _ => {}
             },
@@ -1895,10 +1975,11 @@ impl OpenGripWorkspace {
         );
 
         let ai_prompt_sub = cx.subscribe(&ai_prompt_input, |ws, _, ev: &InputEvent, cx| {
-            if let InputEvent::PressEnter { shift, .. } = ev {
-                if !shift && !ws.ai_loading {
-                    ws.run_ai_sql_request(cx);
-                }
+            if let InputEvent::PressEnter { shift, .. } = ev
+                && !shift
+                && !ws.ai_loading
+            {
+                ws.run_ai_sql_request(cx);
             }
         });
         let tab_rename_sub = cx.subscribe(&tab_rename_input, |ws, _, ev: &InputEvent, cx| {
@@ -1963,6 +2044,7 @@ impl OpenGripWorkspace {
             "Ready — Demo SQLite active · Click ▶ on a table to filter & edit rows".to_string()
         };
 
+        let (today_y, today_m, _today_d, today_time) = opengrip_core::current_local_date_time();
         let mut workspace = Self {
             focus_handle: cx.focus_handle(),
             store,
@@ -1973,11 +2055,9 @@ impl OpenGripWorkspace {
             shared_active_schema,
             shared_engine,
             active_schema: None,
-            schema_dropdown_pos: None,
             databases: Vec::new(),
             active_database: None,
-            database_dropdown_pos: None,
-            connection_dropdown_pos: None,
+            active_popover: None,
             is_switching_database: false,
             switching_database_name: None,
             is_loading_schema: false,
@@ -1992,8 +2072,13 @@ impl OpenGripWorkspace {
             sql_lsp,
             expanded_tables: HashSet::new(),
             selected_table: None,
+            editor_change_debounce_gen: HashMap::new(),
             selected_explorer_node: None,
+            explorer_scroll_handle: ScrollHandle::new(),
             schema_filter_input,
+            closed_tabs: Vec::new(),
+            recent_palette_titles: Vec::new(),
+            show_results_pane,
             scripts_dir,
             saved_scripts,
             scratches_dir,
@@ -2001,7 +2086,6 @@ impl OpenGripWorkspace {
             show_scratch_picker: false,
             scratch_picker_input,
             scratch_picker_selected_idx: 0,
-            scratch_lang_dropdown_pos: None,
             tabs,
             active_tab_idx,
             active_tab_by_conn,
@@ -2010,14 +2094,25 @@ impl OpenGripWorkspace {
             bottom_tab: BottomTab::Output,
             history_entries,
             history_search_input,
-            history_context_menu: None,
+            history_status_filter: HistoryStatusFilter::All,
+            show_find_bar: false,
+            find_show_replace: false,
+            find_input,
+            replace_input,
+            find_opts: crate::find_replace::FindOptions::default(),
+            find_active_idx: None,
+            find_error: None,
+            show_quick_fix_menu: false,
+            show_grid_search_bar: false,
+            grid_search_input,
+            grid_search_filter_rows: false,
+            grid_search_active_idx: None,
+            show_column_picker: false,
+            single_record_view: false,
             history_detail_entry: None,
             history_detail_editor,
-            editor_context_menu: None,
-            tab_context_menu: None,
             renaming_tab_id: None,
             tab_rename_input,
-            result_tab_context_menu: None,
             renaming_result_id: None,
             result_rename_input,
             show_inspector: false,
@@ -2066,9 +2161,9 @@ impl OpenGripWorkspace {
             inline_edit_input,
             cell_edit_error: None,
             date_picker_open: false,
-            date_picker_year: 2026,
-            date_picker_month: 12,
-            date_picker_time: "00:00:00".to_string(),
+            date_picker_year: today_y,
+            date_picker_month: today_m,
+            date_picker_time: today_time,
             show_params_modal: false,
             pending_param_statements: Vec::new(),
             param_inputs: Vec::new(),
@@ -2116,7 +2211,7 @@ impl OpenGripWorkspace {
             connect_oracle_conn_type: OracleConnectionType::ServiceName,
             connect_oracle_tns_admin_input,
             connect_use_ssh: false,
-            connect_ssh_use_agent: false,
+            connect_ssh_auth_mode: connections::ConnectSshAuthMode::KeyFile,
             connect_use_aws_iam: false,
             connect_aws_region_input,
             connect_aws_access_key_input,
@@ -2141,6 +2236,8 @@ impl OpenGripWorkspace {
             connect_ssh_host_input,
             connect_ssh_user_input,
             connect_ssh_key_input,
+            connect_ssh_passphrase_input,
+            connect_ssh_password_input,
             connect_error: None,
             connect_test_result: None,
             password_prompt: None,
@@ -2160,10 +2257,6 @@ impl OpenGripWorkspace {
             show_transfer_modal: false,
             transfer_status: None,
             detected_datagrip_dirs: Vec::new(),
-            conn_context_menu: None,
-            folder_context_menu: None,
-            sidebar_empty_context_menu: None,
-            new_explorer_menu_pos: None,
             connection_folders,
             copied_folder_path: None,
             show_new_folder_modal: false,
@@ -2173,12 +2266,10 @@ impl OpenGripWorkspace {
             new_folder_error: None,
             selected_connection_ids: HashSet::new(),
             selection_anchor_conn_id: None,
-            table_context_menu: None,
             pending_open_export_tab: None,
             confirm_delete_connections: Vec::new(),
             copy_format,
             copy_include_headers: true,
-            copy_format_menu_pos: None,
             show_export_modal: false,
             export_format: copy_format,
             export_include_headers: true,
@@ -2187,7 +2278,7 @@ impl OpenGripWorkspace {
             export_all_no_limit: false,
             export_is_fetching_all: false,
             export_preview_editor,
-            show_sidebar: true,
+            show_sidebar,
             left_tool_window: LeftToolWindow::Database,
             results_on_right,
             split_editor_tab_id: None,
@@ -2250,10 +2341,8 @@ impl OpenGripWorkspace {
             show_chart_view: false,
             chart_kind: ChartKind::Bar,
             chart_y_col: None,
-            vim_mode,
-            vim_insert: true,
             custom_themes,
-            active_custom_theme_id: None,
+            active_custom_theme_id,
             show_sessions_modal: false,
             sessions_list: Vec::new(),
             sessions_loading: false,
@@ -2428,11 +2517,22 @@ impl Render for OpenGripWorkspace {
                     .get(&name)
                     .cloned()
                     .unwrap_or_default();
+                let param_display = if name.starts_with('$') || name.starts_with('?') {
+                    name.clone()
+                } else {
+                    format!(":{name}")
+                };
                 let inp = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder(format!("Value for :{name}"))
+                        .placeholder(format!("Value for {param_display}"))
                         .default_value(default_val)
                 });
+                let sub = cx.subscribe(&inp, |ws, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        ws.submit_query_params_and_run(cx);
+                    }
+                });
+                self._subscriptions.push(sub);
                 if idx == 0 {
                     inp.update(cx, |i, cx| i.focus(window, cx));
                 }
@@ -2441,6 +2541,7 @@ impl Render for OpenGripWorkspace {
         }
 
         self.sync_native_dialog_window(window, cx);
+        let viewport = window.viewport_size();
 
         v_flex()
             .relative()
@@ -2560,11 +2661,6 @@ impl Render for OpenGripWorkspace {
                     ws.set_palette_tab(ws.palette_tab.prev(), cx);
                 }
             }))
-            .on_action(cx.listener(|ws, _: &ToggleVimMode, window, cx| {
-                if !ws.has_open_modal() {
-                    ws.execute_palette_action(PaletteAction::ToggleVimMode, window, cx);
-                }
-            }))
             .on_action(cx.listener(|ws, _: &ToggleInspector, window, cx| {
                 if !ws.has_open_modal() {
                     ws.execute_palette_action(PaletteAction::ToggleInspector, window, cx);
@@ -2651,7 +2747,7 @@ impl Render for OpenGripWorkspace {
                     && let Some(folder_path) = ws
                         .selected_explorer_node
                         .as_deref()
-                        .and_then(|s| s.strip_prefix("folder:"))
+                        .and_then(|s| s.strip_prefix("conn-folder:"))
                         .map(str::to_string)
                 {
                     ws.open_rename_folder_modal(folder_path, window, cx);
@@ -2706,6 +2802,81 @@ impl Render for OpenGripWorkspace {
                     return;
                 }
                 ws.show_sidebar = !ws.show_sidebar;
+                let _ = ws.store.set_setting(
+                    SHOW_SIDEBAR_KEY,
+                    if ws.show_sidebar { "true" } else { "false" },
+                );
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &NextTab, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.cycle_active_tab(1, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &PrevTab, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.cycle_active_tab(-1, window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &ReopenClosedTab, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.reopen_last_closed_tab(window, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &TogglePinTab, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                let tab_id = ws.active_tab().id;
+                ws.toggle_pin_editor_tab(tab_id, cx);
+            }))
+            .on_action(cx.listener(|ws, _: &OpenFindReplace, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.show_find_bar = true;
+                ws.find_input.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenReplace, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.show_find_bar = true;
+                ws.find_show_replace = true;
+                ws.find_input.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &QuickFix, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.show_quick_fix_menu = !ws.show_quick_fix_menu;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &OpenColumnPicker, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.show_column_picker = !ws.show_column_picker;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleResultsPane, _, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.show_results_pane = !ws.show_results_pane;
+                let _ = ws.store.set_setting(
+                    SHOW_RESULTS_PANE_KEY,
+                    if ws.show_results_pane {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
                 cx.notify();
             }))
             .on_action(cx.listener(|ws, _: &ToggleResultsLayout, _, cx| {
@@ -2842,25 +3013,39 @@ impl Render for OpenGripWorkspace {
                     ws.inline_edit_active = false;
                     ws.results_focus_handle.focus(window, cx);
                     cx.notify();
+                } else if ws.date_picker_open {
+                    ws.date_picker_open = false;
+                    cx.notify();
+                } else if ws.active_popover.take().is_some() {
+                    cx.notify();
+                } else if ws.show_quick_fix_menu {
+                    ws.show_quick_fix_menu = false;
+                    cx.notify();
+                } else if ws.show_column_picker {
+                    ws.show_column_picker = false;
+                    cx.notify();
+                } else if ws.show_grid_search_bar {
+                    ws.show_grid_search_bar = false;
+                    cx.notify();
+                } else if ws.show_find_bar {
+                    ws.show_find_bar = false;
+                    cx.notify();
+                } else if ws.ollama_dropdown_open_sidebar {
+                    ws.ollama_dropdown_open_sidebar = false;
+                    cx.notify();
+                } else if ws.ollama_dropdown_open_settings {
+                    ws.ollama_dropdown_open_settings = false;
+                    cx.notify();
+                } else if ws.connect_engine_dropdown_open {
+                    ws.connect_engine_dropdown_open = false;
+                    cx.notify();
+                } else if ws.connect_folder_dropdown_open {
+                    ws.connect_folder_dropdown_open = false;
+                    cx.notify();
                 } else if ws.show_params_modal {
                     ws.show_params_modal = false;
                     ws.pending_param_statements.clear();
                     ws.param_inputs.clear();
-                    cx.notify();
-                } else if ws.database_dropdown_pos.is_some() {
-                    ws.database_dropdown_pos = None;
-                    cx.notify();
-                } else if ws.connection_dropdown_pos.is_some() {
-                    ws.connection_dropdown_pos = None;
-                    cx.notify();
-                } else if ws.schema_dropdown_pos.is_some() {
-                    ws.schema_dropdown_pos = None;
-                    cx.notify();
-                } else if ws.scratch_lang_dropdown_pos.is_some() {
-                    ws.scratch_lang_dropdown_pos = None;
-                    cx.notify();
-                } else if ws.copy_format_menu_pos.is_some() {
-                    ws.copy_format_menu_pos = None;
                     cx.notify();
                 } else if ws.renaming_tab_id.is_some() {
                     ws.renaming_tab_id = None;
@@ -2868,32 +3053,17 @@ impl Render for OpenGripWorkspace {
                 } else if ws.renaming_result_id.is_some() {
                     ws.renaming_result_id = None;
                     cx.notify();
-                } else if ws.result_tab_context_menu.is_some() {
-                    ws.result_tab_context_menu = None;
-                    cx.notify();
-                } else if ws.editor_context_menu.is_some() {
-                    ws.editor_context_menu = None;
-                    cx.notify();
-                } else if ws.tab_context_menu.is_some() {
-                    ws.tab_context_menu = None;
-                    cx.notify();
-                } else if ws.history_context_menu.is_some() {
-                    ws.history_context_menu = None;
-                    cx.notify();
                 } else if ws.history_detail_entry.is_some() {
                     ws.history_detail_entry = None;
                     cx.notify();
-                } else if ws.conn_context_menu.is_some() {
-                    ws.conn_context_menu = None;
+                } else if ws.password_prompt.is_some() {
+                    ws.password_prompt = None;
                     cx.notify();
-                } else if ws.folder_context_menu.is_some() {
-                    ws.folder_context_menu = None;
+                } else if ws.show_usages_modal {
+                    ws.show_usages_modal = false;
                     cx.notify();
-                } else if ws.sidebar_empty_context_menu.is_some() {
-                    ws.sidebar_empty_context_menu = None;
-                    cx.notify();
-                } else if ws.new_explorer_menu_pos.is_some() {
-                    ws.new_explorer_menu_pos = None;
+                } else if ws.show_copy_table_modal {
+                    ws.show_copy_table_modal = false;
                     cx.notify();
                 } else if ws.rename_folder_source.is_some() {
                     ws.rename_folder_source = None;
@@ -2912,9 +3082,6 @@ impl Render for OpenGripWorkspace {
                     ws.show_manage_schemas_modal = false;
                     ws.manage_target_conn_id = None;
                     cx.notify();
-                } else if ws.table_context_menu.is_some() {
-                    ws.table_context_menu = None;
-                    cx.notify();
                 } else if !ws.confirm_delete_connections.is_empty() {
                     ws.confirm_delete_connections.clear();
                     cx.notify();
@@ -2927,6 +3094,8 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_table_designer_modal {
                     ws.show_table_designer_modal = false;
+                    ws.designer_alter_target = None;
+                    ws.designer_alter_ops.clear();
                     cx.notify();
                 } else if ws.show_dump_modal {
                     ws.show_dump_modal = false;
@@ -2949,14 +3118,8 @@ impl Render for OpenGripWorkspace {
                 } else if ws.show_about_modal {
                     ws.show_about_modal = false;
                     cx.notify();
-                } else if ws.ollama_dropdown_open_settings {
-                    ws.ollama_dropdown_open_settings = false;
-                    cx.notify();
                 } else if ws.show_settings_modal {
                     ws.show_settings_modal = false;
-                    cx.notify();
-                } else if ws.connect_engine_dropdown_open {
-                    ws.connect_engine_dropdown_open = false;
                     cx.notify();
                 } else if ws.show_connect_modal {
                     ws.show_connect_modal = false;
@@ -3079,33 +3242,34 @@ impl Render for OpenGripWorkspace {
                     .child(div().flex_1().h_full().overflow_hidden().child({
                         let is_non_sql_scratch = self.active_tab().kind == TabKind::Scratch
                             && self.active_tab().scratch_language != ScratchLanguage::Sql;
-                        let editor_results: AnyElement = if is_non_sql_scratch {
-                            div()
-                                .size_full()
-                                .overflow_hidden()
-                                .child(self.render_editor_pane(cx))
-                                .into_any_element()
-                        } else if self.results_on_right {
-                            h_resizable("editor-results-split-h")
-                                .child(
-                                    resizable_panel()
-                                        .size(px(460.))
-                                        .size_range(px(240.)..px(900.))
-                                        .child(self.render_editor_pane(cx)),
-                                )
-                                .child(resizable_panel().child(self.render_results_pane(cx)))
-                                .into_any_element()
-                        } else {
-                            v_resizable("editor-results-split")
-                                .child(
-                                    resizable_panel()
-                                        .size(px(260.))
-                                        .size_range(px(110.)..px(580.))
-                                        .child(self.render_editor_pane(cx)),
-                                )
-                                .child(resizable_panel().child(self.render_results_pane(cx)))
-                                .into_any_element()
-                        };
+                        let editor_results: AnyElement =
+                            if is_non_sql_scratch || !self.show_results_pane {
+                                div()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(self.render_editor_pane(cx))
+                                    .into_any_element()
+                            } else if self.results_on_right {
+                                h_resizable("editor-results-split-h")
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(460.))
+                                            .size_range(px(240.)..px(1800.))
+                                            .child(self.render_editor_pane(cx)),
+                                    )
+                                    .child(resizable_panel().child(self.render_results_pane(cx)))
+                                    .into_any_element()
+                            } else {
+                                v_resizable("editor-results-split")
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(260.))
+                                            .size_range(px(110.)..px(1600.))
+                                            .child(self.render_editor_pane(cx)),
+                                    )
+                                    .child(resizable_panel().child(self.render_results_pane(cx)))
+                                    .into_any_element()
+                            };
 
                         let center_with_left: AnyElement = if self.show_sidebar {
                             h_resizable("main-horizontal-split")
@@ -3150,61 +3314,99 @@ impl Render for OpenGripWorkspace {
                                 .inset_0()
                                 .size_full()
                                 .occlude()
-                                .when_some(self.editor_context_menu, |d, pos| {
-                                    d.child(self.render_editor_context_menu(pos, cx))
-                                })
-                                .when_some(self.tab_context_menu, |d, (tab_id, pos)| {
-                                    d.child(self.render_tab_context_menu(tab_id, pos, cx))
-                                })
-                                .when_some(
-                                    self.result_tab_context_menu,
-                                    |d, (res_id, ridx, pos)| {
-                                        d.child(
-                                            self.render_result_tab_context_menu(
-                                                res_id, ridx, pos, cx,
-                                            ),
-                                        )
-                                    },
-                                )
-                                .when_some(self.history_context_menu, |d, (entry_id, pos)| {
-                                    d.child(self.render_history_context_menu(entry_id, pos, cx))
-                                })
-                                .when_some(self.conn_context_menu, |d, (conn_id, pos)| {
-                                    d.child(self.render_connection_context_menu(conn_id, pos, cx))
-                                })
-                                .when_some(
-                                    self.folder_context_menu.as_ref(),
-                                    |d, (folder_path, pos)| {
-                                        d.child(self.render_folder_context_menu(
-                                            folder_path.clone(),
-                                            *pos,
-                                            cx,
-                                        ))
-                                    },
-                                )
-                                .when_some(self.sidebar_empty_context_menu, |d, pos| {
-                                    d.child(self.render_sidebar_empty_context_menu(pos, cx))
-                                })
-                                .when_some(self.new_explorer_menu_pos, |d, pos| {
-                                    d.child(self.render_new_explorer_menu(pos, cx))
-                                })
-                                .when_some(self.table_context_menu.as_ref(), |d, (tbl, pos)| {
-                                    d.child(self.render_table_context_menu(tbl, *pos, cx))
-                                })
-                                .when_some(self.copy_format_menu_pos, |d, pos| {
-                                    d.child(self.render_copy_format_menu(pos, cx))
-                                })
-                                .when_some(self.database_dropdown_pos, |d, pos| {
-                                    d.child(self.render_database_dropdown(pos, cx))
-                                })
-                                .when_some(self.connection_dropdown_pos, |d, pos| {
-                                    d.child(self.render_connection_dropdown(pos, cx))
-                                })
-                                .when_some(self.schema_dropdown_pos, |d, pos| {
-                                    d.child(self.render_schema_dropdown(pos, cx))
-                                })
-                                .when_some(self.scratch_lang_dropdown_pos, |d, pos| {
-                                    d.child(self.render_scratch_lang_dropdown(pos, cx))
+                                .when_some(self.active_popover.as_ref(), |d, popover| {
+                                    let el: AnyElement = match popover {
+                                        ActivePopover::EditorContext(pos) => self
+                                            .render_editor_context_menu(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::TabContext(tab_id, pos) => self
+                                            .render_tab_context_menu(*tab_id, *pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::ResultTabContext(res_id, ridx, pos) => self
+                                            .render_result_tab_context_menu(
+                                                *res_id, *ridx, *pos, viewport, cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::HistoryContext(entry_id, pos) => self
+                                            .render_history_context_menu(
+                                                *entry_id, *pos, viewport, cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::ConnectionContext(conn_id, pos) => self
+                                            .render_connection_context_menu(
+                                                *conn_id, *pos, viewport, cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::FolderContext(folder_path, pos) => self
+                                            .render_folder_context_menu(
+                                                folder_path.clone(),
+                                                *pos,
+                                                viewport,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::SidebarEmptyContext(pos) => self
+                                            .render_sidebar_empty_context_menu(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::NewExplorerMenu(pos) => self
+                                            .render_new_explorer_menu(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::TableContext(tbl, pos) => self
+                                            .render_table_context_menu(tbl, *pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::SchemaNodeContext {
+                                            kind,
+                                            schema,
+                                            name,
+                                            table_name,
+                                            pos,
+                                        } => self
+                                            .render_schema_node_context_menu(
+                                                *kind,
+                                                schema,
+                                                name,
+                                                table_name.as_deref(),
+                                                *pos,
+                                                viewport,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::ScriptContext {
+                                            path,
+                                            is_scratch,
+                                            pos,
+                                        } => self
+                                            .render_script_context_menu(
+                                                path,
+                                                *is_scratch,
+                                                *pos,
+                                                viewport,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::CopyFormatMenu(pos) => self
+                                            .render_copy_format_menu(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::DatabaseDropdown(pos) => self
+                                            .render_database_dropdown(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::ConnectionDropdown(pos) => self
+                                            .render_connection_dropdown(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::SchemaDropdown(pos) => self
+                                            .render_schema_dropdown(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::ScratchLangDropdown(pos) => self
+                                            .render_scratch_lang_dropdown(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::TabOverflowMenu(pos) => self
+                                            .render_tab_overflow_menu(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::ResultTabOverflowMenu(pos) => self
+                                            .render_result_tab_overflow_menu(*pos, viewport, cx)
+                                            .into_any_element(),
+                                    };
+                                    d.child(el)
                                 }),
                         )
                         .with_priority(30),
@@ -4780,6 +4982,7 @@ mod headless_workspace_tests {
                 ed.set_value(r#"{"a":1,"b":2}"#, window, cx);
             });
             ws.handle_tab_editor_change(tab_id, cx);
+            ws.flush_tab_editor_change(tab_id, cx);
             assert_eq!(
                 ws.active_tab().scratch_language,
                 super::ScratchLanguage::Json

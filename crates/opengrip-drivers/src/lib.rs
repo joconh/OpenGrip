@@ -136,14 +136,12 @@ pub async fn connect(config: &ConnectionConfig) -> Result<Arc<dyn DatabaseDriver
                         user,
                         password,
                         ..
-                    } => {
-                        if password.trim().is_empty() {
-                            let token = generate_rds_iam_auth_token_now(
-                                host, *port, &region, user, None, None, None,
-                            )
-                            .map_err(DbError::ConnectionFailed)?;
-                            *password = token;
-                        }
+                    } if password.trim().is_empty() => {
+                        let token = generate_rds_iam_auth_token_now(
+                            host, *port, &region, user, None, None, None,
+                        )
+                        .map_err(DbError::ConnectionFailed)?;
+                        *password = token;
                     }
                     _ => {}
                 }
@@ -248,6 +246,7 @@ pub async fn connect_and_change_expired_password(
     config: &ConnectionConfig,
     new_password: &str,
 ) -> Result<Arc<dyn DatabaseDriver>, DbError> {
+    let _ = new_password;
     match &config.target {
         #[cfg(feature = "oracle")]
         ConnectionTarget::Oracle { .. } => {

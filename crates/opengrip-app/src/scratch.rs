@@ -130,12 +130,11 @@ pub fn detect_scratch_language(content: &str) -> ScratchLanguage {
     }
 
     // 1. JSON (strict parse or unmistakable object/array prefix)
-    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
     {
-        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-            return ScratchLanguage::Json;
-        }
+        return ScratchLanguage::Json;
     }
     if (trimmed.starts_with("{\n") || trimmed.starts_with("{\"") || trimmed.starts_with("[{"))
         && trimmed.contains(':')
@@ -477,7 +476,7 @@ impl DocumentRangeSemanticTokensProvider for CsvSemanticTokensProvider {
                             0 // Header row -> keyword
                         } else if line[start..i].trim().parse::<f64>().is_ok() {
                             2 // Number
-                        } else if col_idx % 2 == 0 {
+                        } else if col_idx.is_multiple_of(2) {
                             3 // Property
                         } else {
                             1 // String

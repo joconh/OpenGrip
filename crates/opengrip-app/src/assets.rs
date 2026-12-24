@@ -264,6 +264,46 @@ const UI_FOREIGN_KEY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
   <path d="M10.5 9.2l1.8-1.8a2.3 2.3 0 0 0-3.3-3.3L7.2 5.9"/>
 </svg>"#;
 
+const UI_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+  <path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75"/>
+</svg>"#;
+
+const UI_TRASH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3 4.5h10M6 4.5V3a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.5M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3"/>
+</svg>"#;
+
+const UI_DUPLICATE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round">
+  <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1"/>
+  <path d="M10.5 5.5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v5.5a1 1 0 0 0 1 1h1.5"/>
+  <path d="M9.25 7.75v3M7.75 9.25h3" stroke-linecap="round"/>
+</svg>"#;
+
+const UI_FOLDER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round">
+  <path d="M2.2 4.3a1 1 0 0 1 1-1h3.2l1.4 1.5h5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1v-7.5z"/>
+</svg>"#;
+
+const UI_KEY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="5.5" cy="9.5" r="2.8"/>
+  <path d="M7.6 7.4L13 2M10.8 4.2l1.8 1.8"/>
+</svg>"#;
+
+const UI_EXTERNAL_LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9.5 2.5h4v4M13.5 2.5L7.5 8.5"/>
+  <path d="M12.5 8.8v3.7a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1h3.7"/>
+</svg>"#;
+
+const UI_CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 4.25L6.25 8L10 11.75"/>
+</svg>"#;
+
+const UI_CHEVRON_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4.25 10L8 6.25L11.75 10"/>
+</svg>"#;
+
+const UI_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M3.25 8.25L6.5 11.5L12.75 4.75"/>
+</svg>"#;
+
 pub struct OpenGripAssets;
 
 impl AssetSource for OpenGripAssets {
@@ -331,6 +371,15 @@ impl AssetSource for OpenGripAssets {
             "icons/ui/chevron_right.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_RIGHT_SVG))),
             "icons/ui/chevron_down.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_DOWN_SVG))),
             "icons/ui/foreign_key.svg" => Ok(Some(Cow::Borrowed(UI_FOREIGN_KEY_SVG))),
+            "icons/ui/close.svg" => Ok(Some(Cow::Borrowed(UI_CLOSE_SVG))),
+            "icons/ui/trash.svg" => Ok(Some(Cow::Borrowed(UI_TRASH_SVG))),
+            "icons/ui/duplicate.svg" => Ok(Some(Cow::Borrowed(UI_DUPLICATE_SVG))),
+            "icons/ui/folder.svg" => Ok(Some(Cow::Borrowed(UI_FOLDER_SVG))),
+            "icons/ui/key.svg" => Ok(Some(Cow::Borrowed(UI_KEY_SVG))),
+            "icons/ui/external_link.svg" => Ok(Some(Cow::Borrowed(UI_EXTERNAL_LINK_SVG))),
+            "icons/ui/chevron_left.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_LEFT_SVG))),
+            "icons/ui/chevron_up.svg" => Ok(Some(Cow::Borrowed(UI_CHEVRON_UP_SVG))),
+            "icons/ui/check.svg" => Ok(Some(Cow::Borrowed(UI_CHECK_SVG))),
             _ => gpui_kit::assets::Assets.load(path),
         }
     }
@@ -421,7 +470,16 @@ pub enum UiIcon {
     Save,
     ChevronRight,
     ChevronDown,
+    ChevronLeft,
+    ChevronUp,
     ForeignKey,
+    Close,
+    Trash,
+    Duplicate,
+    Folder,
+    Key,
+    ExternalLink,
+    Check,
 }
 
 impl UiIcon {
@@ -464,7 +522,16 @@ impl UiIcon {
         Self::Save,
         Self::ChevronRight,
         Self::ChevronDown,
+        Self::ChevronLeft,
+        Self::ChevronUp,
         Self::ForeignKey,
+        Self::Close,
+        Self::Trash,
+        Self::Duplicate,
+        Self::Folder,
+        Self::Key,
+        Self::ExternalLink,
+        Self::Check,
     ];
 
     pub fn path(self) -> &'static str {
@@ -506,7 +573,16 @@ impl UiIcon {
             Self::Save => "icons/ui/save.svg",
             Self::ChevronRight => "icons/ui/chevron_right.svg",
             Self::ChevronDown => "icons/ui/chevron_down.svg",
+            Self::ChevronLeft => "icons/ui/chevron_left.svg",
+            Self::ChevronUp => "icons/ui/chevron_up.svg",
             Self::ForeignKey => "icons/ui/foreign_key.svg",
+            Self::Close => "icons/ui/close.svg",
+            Self::Trash => "icons/ui/trash.svg",
+            Self::Duplicate => "icons/ui/duplicate.svg",
+            Self::Folder => "icons/ui/folder.svg",
+            Self::Key => "icons/ui/key.svg",
+            Self::ExternalLink => "icons/ui/external_link.svg",
+            Self::Check => "icons/ui/check.svg",
         }
     }
 }

@@ -274,33 +274,88 @@ pub struct AiRequestConfig {
 
 /// Build a compact, schema-only context string (table + column names only; NEVER sends row data).
 pub fn build_schema_only_context(engine: EngineKind, schemas: &[SchemaInfo]) -> String {
+    build_schema_context_ranked(engine, schemas, "", None)
+}
+
+/// Build a relevance-ranked schema-only context including FK relationships and view badges
+/// so prompts referencing specific tables always keep them inside the 60-table context window.
+pub fn build_schema_context_ranked(
+    engine: EngineKind,
+    schemas: &[SchemaInfo],
+    prompt_hint: &str,
+    active_table: Option<&str>,
+) -> String {
     let mut out = format!("Database engine: {}\nSchema:\n", engine.display_name());
-    let mut table_count = 0usize;
-    for schema in schemas {
-        for table in &schema.tables {
-            if table_count >= 60 {
-                out.push_str("... (additional tables omitted)\n");
-                return out;
+    let hint_lower = prompt_hint.to_ascii_lowercase();
+    let active_lower = active_table.map(str::to_ascii_lowercase);
+    let mut all_tables: Vec<(usize, &opengrip_core::TableInfo)> = schemas
+        .iter()
+        .flat_map(|s| s.tables.iter())
+        .map(|t| {
+            let mut score = 0usize;
+            let q = t.qualified_name().to_ascii_lowercase();
+            let n = t.name.to_ascii_lowercase();
+            if active_lower.as_deref() == Some(q.as_str())
+                || active_lower.as_deref() == Some(n.as_str())
+            {
+                score += 100;
             }
-            let cols: Vec<String> = table
-                .columns
-                .iter()
-                .take(24)
-                .map(|c| {
-                    if c.is_primary_key {
-                        format!("{} {} PK", c.name, c.data_type)
-                    } else {
-                        format!("{} {}", c.name, c.data_type)
+            if !hint_lower.is_empty() {
+                if hint_lower.contains(&n) {
+                    score += 50;
+                }
+                for col in &t.columns {
+                    if col.name.len() >= 3 && hint_lower.contains(&col.name.to_ascii_lowercase()) {
+                        score += 5;
                     }
-                })
-                .collect();
-            out.push_str(&format!(
-                "- {} ({})\n",
-                table.qualified_name(),
-                cols.join(", ")
-            ));
-            table_count += 1;
+                }
+            }
+            (score, t)
+        })
+        .collect();
+    if !hint_lower.is_empty() || active_lower.is_some() {
+        all_tables.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    }
+    for (idx, (_, table)) in all_tables.iter().enumerate() {
+        if idx >= 60 {
+            out.push_str("... (additional tables omitted)\n");
+            return out;
         }
+        let cols: Vec<String> = table
+            .columns
+            .iter()
+            .take(24)
+            .map(|c| {
+                if c.is_primary_key {
+                    format!("{} {} PK", c.name, c.data_type)
+                } else {
+                    format!("{} {}", c.name, c.data_type)
+                }
+            })
+            .collect();
+        let kind_tag = match table.kind {
+            opengrip_core::TableKind::View => " [VIEW]",
+            opengrip_core::TableKind::MaterializedView => " [MVIEW]",
+            opengrip_core::TableKind::Table => "",
+        };
+        let fk_suffix = if table.foreign_keys.is_empty() {
+            String::new()
+        } else {
+            let fks: Vec<String> = table
+                .foreign_keys
+                .iter()
+                .take(6)
+                .map(|fk| format!("{}->{}.{}", fk.column, fk.target_table, fk.target_column))
+                .collect();
+            format!(" | FK: {}", fks.join(", "))
+        };
+        out.push_str(&format!(
+            "- {}{} ({}){}\n",
+            table.qualified_name(),
+            kind_tag,
+            cols.join(", "),
+            fk_suffix
+        ));
     }
     out
 }
@@ -714,19 +769,20 @@ where
         }
     }
 
-    if !pending.trim().is_empty() {
-        if let Some(delta) = parse_stream_line(cfg.provider, &pending) {
-            accumulated.push_str(&delta);
-            on_delta(&delta);
-        }
+    if !pending.trim().is_empty()
+        && let Some(delta) = parse_stream_line(cfg.provider, &pending)
+    {
+        accumulated.push_str(&delta);
+        on_delta(&delta);
     }
 
     // Graceful fallback if the server returned a single non-streaming JSON payload.
-    if accumulated.is_empty() && !raw_all.trim().is_empty() {
-        if let Ok(full) = parse_ai_reply_json(cfg.provider, &raw_all) {
-            on_delta(&full);
-            return Ok(full);
-        }
+    if accumulated.is_empty()
+        && !raw_all.trim().is_empty()
+        && let Ok(full) = parse_ai_reply_json(cfg.provider, &raw_all)
+    {
+        on_delta(&full);
+        return Ok(full);
     }
 
     if accumulated.is_empty() {
@@ -806,10 +862,10 @@ pub async fn fetch_ollama_models(endpoint: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AiProvider, AiRequestConfig, build_ai_request_body, build_schema_only_context,
-        extract_sql_from_reply, fetch_ollama_models, fetch_ollama_models_with_transport,
-        generate_sql_with_ai, generate_sql_with_transport, ollama_tags_url, parse_ai_reply_json,
-        parse_ollama_models_json,
+        AiProvider, AiRequestConfig, build_ai_request_body, build_schema_context_ranked,
+        build_schema_only_context, extract_sql_from_reply, fetch_ollama_models,
+        fetch_ollama_models_with_transport, generate_sql_with_ai, generate_sql_with_transport,
+        ollama_tags_url, parse_ai_reply_json, parse_ollama_models_json,
     };
     use http_body_util::BodyExt as _;
     use hyper::{Method, StatusCode};
@@ -1000,6 +1056,16 @@ mod tests {
         assert!(big_ctx.contains("t_59"));
         assert!(!big_ctx.contains("t_60"));
         assert!(big_ctx.contains("... (additional tables omitted)"));
+
+        // Ranked context promotes prompt-mentioned tables above the 60-table cutoff
+        let ranked = build_schema_context_ranked(
+            EngineKind::Postgres,
+            &big_schemas,
+            "count rows in t_64",
+            Some("t_63"),
+        );
+        assert!(ranked.contains("public.t_63"));
+        assert!(ranked.contains("public.t_64"));
 
         // Fence extraction variants
         assert_eq!(

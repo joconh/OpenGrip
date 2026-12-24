@@ -425,11 +425,13 @@ fn parse_datagrip_xml(xml: &str) -> Vec<ParsedDataGripSource> {
         let start = cursor + rel_start;
         let after_tag = start + "<data-source".len();
         // Ensure tag boundary (space, '>', '/', '\n', '\r', '\t')
-        if let Some(next_ch) = xml[after_tag..].chars().next() {
-            if !next_ch.is_whitespace() && next_ch != '>' && next_ch != '/' {
-                cursor = after_tag;
-                continue;
-            }
+        if let Some(next_ch) = xml[after_tag..].chars().next()
+            && !next_ch.is_whitespace()
+            && next_ch != '>'
+            && next_ch != '/'
+        {
+            cursor = after_tag;
+            continue;
         }
         let Some(open_end_rel) = xml[after_tag..].find('>') else {
             break;
@@ -569,14 +571,12 @@ fn extract_xml_property_value(body: &str, prop_name: &str) -> Option<String> {
             break;
         };
         let tag = &body[start..=start + end_rel];
-        if let Some(name) = extract_xml_attr(tag, "name") {
-            if name.eq_ignore_ascii_case(prop_name) {
-                if let Some(val) = extract_xml_attr(tag, "value") {
-                    if !val.trim().is_empty() {
-                        return Some(val);
-                    }
-                }
-            }
+        if let Some(name) = extract_xml_attr(tag, "name")
+            && name.eq_ignore_ascii_case(prop_name)
+            && let Some(val) = extract_xml_attr(tag, "value")
+            && !val.trim().is_empty()
+        {
+            return Some(val);
         }
         cursor = start + end_rel + 1;
     }
@@ -586,12 +586,12 @@ fn extract_xml_property_value(body: &str, prop_name: &str) -> Option<String> {
 fn extract_user_from_jdbc_query(jdbc_url: &str) -> Option<String> {
     let query = jdbc_url.split_once('?')?.1;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.eq_ignore_ascii_case("user") || k.eq_ignore_ascii_case("username") {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        if let Some((k, v)) = pair.split_once('=')
+            && (k.eq_ignore_ascii_case("user") || k.eq_ignore_ascii_case("username"))
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }

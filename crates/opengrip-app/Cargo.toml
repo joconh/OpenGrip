@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+dirs.workspace = true
 gpui-kit.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -20,6 +21,7 @@ opengrip-core.workspace = true
 opengrip-drivers.workspace = true
 opengrip-sql.workspace = true
 opengrip-storage.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

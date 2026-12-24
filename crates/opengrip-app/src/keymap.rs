@@ -3,16 +3,17 @@ use crate::workspace::{
     EditSelectedCell, ExpandSelectStar, ExplainQuery, ExplorerDown, ExplorerEnter, ExplorerLeft,
     ExplorerRight, ExplorerUp, ExportCsv, ExportJsonl, ExportMarkdown, ExportSql, ExtractCte,
     FoldAll, FormatSql, GoToDefinition, HideApp, HideOtherApps, ImportCsv, InspectTableDdl,
-    JumpToForeignKey, JumpToMatchingBracket, MinimizeWindow, NewScratchFile, NewTab,
-    OpenAiAssistant, OpenDataCompare, OpenDbSearch, OpenDiffPreview, OpenDumpRestore,
-    OpenErDiagram, OpenExportDialog, OpenImportWizard, OpenInsertRow, OpenPaletteActions,
-    OpenPaletteConnections, OpenPaletteObjects, OpenSchemaDiff, OpenSessionMonitor, OpenSettings,
-    OpenTableDesigner, OpenTransfer, PaletteConfirm, PaletteDown, PaletteNextTab, PalettePrevTab,
-    PaletteUp, PasteConnection, QualifyColumns, Quit, ReconnectActive, RefreshSchema, RenameFolder,
-    RenameSymbol, RunQuery, RunScript, SaveScript, SelectAllGrid, SelectNextOccurrence,
-    ShowHistory, ToggleChartView, ToggleConnect, ToggleFold, ToggleFullScreen, ToggleInspector,
-    TogglePalette, ToggleResultsLayout, ToggleSidebar, ToggleTheme, ToggleTranspose, ToggleVimMode,
-    UnfoldAll,
+    JumpToForeignKey, JumpToMatchingBracket, MinimizeWindow, NewScratchFile, NewTab, NextTab,
+    OpenAiAssistant, OpenColumnPicker, OpenDataCompare, OpenDbSearch, OpenDiffPreview,
+    OpenDumpRestore, OpenErDiagram, OpenExportDialog, OpenFindReplace, OpenImportWizard,
+    OpenInsertRow, OpenPaletteActions, OpenPaletteConnections, OpenPaletteObjects, OpenReplace,
+    OpenSchemaDiff, OpenSessionMonitor, OpenSettings, OpenTableDesigner, OpenTransfer,
+    PaletteConfirm, PaletteDown, PaletteNextTab, PalettePrevTab, PaletteUp, PasteConnection,
+    PrevTab, QualifyColumns, QuickFix, Quit, ReconnectActive, RefreshSchema, RenameFolder,
+    RenameSymbol, ReopenClosedTab, RunQuery, RunScript, SaveScript, SelectAllGrid,
+    SelectNextOccurrence, ShowHistory, ToggleChartView, ToggleConnect, ToggleFold,
+    ToggleFullScreen, ToggleInspector, TogglePalette, TogglePinTab, ToggleResultsLayout,
+    ToggleResultsPane, ToggleSidebar, ToggleTheme, ToggleTranspose, UnfoldAll,
 };
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyDownEvent};
 use std::collections::BTreeMap;
@@ -111,6 +112,11 @@ pub enum ShortcutId {
     NewScratchFile,
     NewTab,
     CloseTab,
+    NextTab,
+    PrevTab,
+    ReopenClosedTab,
+    TogglePinTab,
+    ToggleResultsPane,
     SaveScript,
     RefreshSchema,
     // Editor & Refactoring
@@ -125,9 +131,12 @@ pub enum ShortcutId {
     UnfoldAll,
     ToggleFold,
     GoToDefinition,
-    ToggleVimMode,
+    OpenFindReplace,
+    OpenReplace,
+    QuickFix,
     // Results & Data Editing
     JumpToForeignKey,
+    OpenColumnPicker,
     ToggleResultsLayout,
     ToggleTranspose,
     ToggleChartView,
@@ -189,6 +198,11 @@ impl ShortcutId {
         Self::NewScratchFile,
         Self::NewTab,
         Self::CloseTab,
+        Self::NextTab,
+        Self::PrevTab,
+        Self::ReopenClosedTab,
+        Self::TogglePinTab,
+        Self::ToggleResultsPane,
         Self::SaveScript,
         // Editor & Refactor
         Self::FormatSql,
@@ -202,9 +216,12 @@ impl ShortcutId {
         Self::UnfoldAll,
         Self::ToggleFold,
         Self::GoToDefinition,
-        Self::ToggleVimMode,
+        Self::OpenFindReplace,
+        Self::OpenReplace,
+        Self::QuickFix,
         // Results & Data
         Self::JumpToForeignKey,
+        Self::OpenColumnPicker,
         Self::ToggleResultsLayout,
         Self::ToggleTranspose,
         Self::ToggleChartView,
@@ -257,6 +274,11 @@ impl ShortcutId {
             Self::NewScratchFile => "new_scratch_file",
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
+            Self::NextTab => "next_tab",
+            Self::PrevTab => "prev_tab",
+            Self::ReopenClosedTab => "reopen_closed_tab",
+            Self::TogglePinTab => "toggle_pin_tab",
+            Self::ToggleResultsPane => "toggle_results_pane",
             Self::SaveScript => "save_script",
             Self::RefreshSchema => "refresh_schema",
             Self::FormatSql => "format_sql",
@@ -270,8 +292,11 @@ impl ShortcutId {
             Self::UnfoldAll => "unfold_all",
             Self::ToggleFold => "toggle_fold",
             Self::GoToDefinition => "go_to_definition",
-            Self::ToggleVimMode => "toggle_vim_mode",
+            Self::OpenFindReplace => "open_find_replace",
+            Self::OpenReplace => "open_replace",
+            Self::QuickFix => "quick_fix",
             Self::JumpToForeignKey => "jump_to_foreign_key",
+            Self::OpenColumnPicker => "open_column_picker",
             Self::ToggleResultsLayout => "toggle_results_layout",
             Self::ToggleTranspose => "toggle_transpose",
             Self::ToggleChartView => "toggle_chart_view",
@@ -324,6 +349,11 @@ impl ShortcutId {
             | Self::NewScratchFile
             | Self::NewTab
             | Self::CloseTab
+            | Self::NextTab
+            | Self::PrevTab
+            | Self::ReopenClosedTab
+            | Self::TogglePinTab
+            | Self::ToggleResultsPane
             | Self::SaveScript
             | Self::RefreshSchema => "Workspace",
             Self::FormatSql
@@ -337,8 +367,11 @@ impl ShortcutId {
             | Self::UnfoldAll
             | Self::ToggleFold
             | Self::GoToDefinition
-            | Self::ToggleVimMode => "Editor",
+            | Self::OpenFindReplace
+            | Self::OpenReplace
+            | Self::QuickFix => "Editor",
             Self::JumpToForeignKey
+            | Self::OpenColumnPicker
             | Self::ToggleResultsLayout
             | Self::ToggleTranspose
             | Self::ToggleChartView
@@ -386,6 +419,11 @@ impl ShortcutId {
             Self::NewScratchFile => "New Scratch File",
             Self::NewTab => "New SQL console tab",
             Self::CloseTab => "Close active tab",
+            Self::NextTab => "Switch to next tab",
+            Self::PrevTab => "Switch to previous tab",
+            Self::ReopenClosedTab => "Reopen last closed tab",
+            Self::TogglePinTab => "Pin / unpin active tab",
+            Self::ToggleResultsPane => "Toggle Results pane visibility",
             Self::SaveScript => "Save SQL script",
             Self::RefreshSchema => "Refresh database schema",
             Self::FormatSql => "Format SQL statement",
@@ -399,8 +437,11 @@ impl ShortcutId {
             Self::UnfoldAll => "Unfold all SQL regions",
             Self::ToggleFold => "Toggle fold at caret",
             Self::GoToDefinition => "Go to Definition at caret",
-            Self::ToggleVimMode => "Toggle Vim mode indicator",
+            Self::OpenFindReplace => "Find in Editor / Results",
+            Self::OpenReplace => "Find and Replace in Editor",
+            Self::QuickFix => "Quick Fixes / Intentions at caret",
             Self::JumpToForeignKey => "Jump to Foreign Key row in Results grid",
+            Self::OpenColumnPicker => "Show / Hide Results Columns picker",
             Self::ToggleResultsLayout => "Toggle Results pane position (Bottom / Right)",
             Self::ToggleTranspose => "Toggle Transpose Results grid",
             Self::ToggleChartView => "Toggle GPU Charts view",
@@ -517,6 +558,21 @@ pub const fn default_keystroke(
         (CloseTab, DataGrip, MacOs) => "cmd-w",
         (CloseTab, DataGrip, Other) => "ctrl-f4",
 
+        (NextTab, _, MacOs) => "cmd-shift-]",
+        (NextTab, _, Other) => "ctrl-pagedown",
+
+        (PrevTab, _, MacOs) => "cmd-shift-[",
+        (PrevTab, _, Other) => "ctrl-pageup",
+
+        (ReopenClosedTab, _, MacOs) => "cmd-shift-t",
+        (ReopenClosedTab, _, Other) => "ctrl-shift-t",
+
+        (TogglePinTab, _, MacOs) => "cmd-shift-i",
+        (TogglePinTab, _, Other) => "ctrl-shift-i",
+
+        (ToggleResultsPane, _, MacOs) => "cmd-shift-f12",
+        (ToggleResultsPane, _, Other) => "ctrl-shift-f12",
+
         (SaveScript, _, MacOs) => "cmd-s",
         (SaveScript, _, Other) => "ctrl-s",
 
@@ -553,8 +609,16 @@ pub const fn default_keystroke(
         (GoToDefinition, Native, _) => "f12",
         (GoToDefinition, DataGrip, _) => "f4",
 
-        (ToggleVimMode, _, MacOs) => "ctrl-alt-v",
-        (ToggleVimMode, _, Other) => "alt-shift-v",
+        (OpenFindReplace, _, MacOs) => "cmd-f",
+        (OpenFindReplace, _, Other) => "ctrl-f",
+
+        (OpenReplace, _, MacOs) => "cmd-alt-f",
+        (OpenReplace, _, Other) => "ctrl-h",
+
+        (QuickFix, _, _) => "alt-enter",
+
+        (OpenColumnPicker, _, MacOs) => "cmd-f12",
+        (OpenColumnPicker, _, Other) => "ctrl-f12",
 
         (JumpToForeignKey, _, MacOs) => "cmd-down",
         (JumpToForeignKey, _, Other) => "ctrl-down",
@@ -948,6 +1012,11 @@ fn boxed_action_for_shortcut(id: ShortcutId) -> Option<Box<dyn Action>> {
         ShortcutId::NewScratchFile => Box::new(NewScratchFile),
         ShortcutId::NewTab => Box::new(NewTab),
         ShortcutId::CloseTab => Box::new(CloseTab),
+        ShortcutId::NextTab => Box::new(NextTab),
+        ShortcutId::PrevTab => Box::new(PrevTab),
+        ShortcutId::ReopenClosedTab => Box::new(ReopenClosedTab),
+        ShortcutId::TogglePinTab => Box::new(TogglePinTab),
+        ShortcutId::ToggleResultsPane => Box::new(ToggleResultsPane),
         ShortcutId::SaveScript => Box::new(SaveScript),
         ShortcutId::RefreshSchema => Box::new(RefreshSchema),
         ShortcutId::FormatSql => Box::new(FormatSql),
@@ -961,8 +1030,11 @@ fn boxed_action_for_shortcut(id: ShortcutId) -> Option<Box<dyn Action>> {
         ShortcutId::UnfoldAll => Box::new(UnfoldAll),
         ShortcutId::ToggleFold => Box::new(ToggleFold),
         ShortcutId::GoToDefinition => Box::new(GoToDefinition),
-        ShortcutId::ToggleVimMode => Box::new(ToggleVimMode),
+        ShortcutId::OpenFindReplace => Box::new(OpenFindReplace),
+        ShortcutId::OpenReplace => Box::new(OpenReplace),
+        ShortcutId::QuickFix => Box::new(QuickFix),
         ShortcutId::JumpToForeignKey => Box::new(JumpToForeignKey),
+        ShortcutId::OpenColumnPicker => Box::new(OpenColumnPicker),
         ShortcutId::ToggleResultsLayout => Box::new(ToggleResultsLayout),
         ShortcutId::ToggleTranspose => Box::new(ToggleTranspose),
         ShortcutId::ToggleChartView => Box::new(ToggleChartView),
@@ -1020,6 +1092,11 @@ fn static_binding_for_shortcut(id: ShortcutId, keystroke: &'static str) -> Optio
         ShortcutId::NewScratchFile => KeyBinding::new(ks, NewScratchFile, ctx),
         ShortcutId::NewTab => KeyBinding::new(ks, NewTab, ctx),
         ShortcutId::CloseTab => KeyBinding::new(ks, CloseTab, ctx),
+        ShortcutId::NextTab => KeyBinding::new(ks, NextTab, ctx),
+        ShortcutId::PrevTab => KeyBinding::new(ks, PrevTab, ctx),
+        ShortcutId::ReopenClosedTab => KeyBinding::new(ks, ReopenClosedTab, ctx),
+        ShortcutId::TogglePinTab => KeyBinding::new(ks, TogglePinTab, ctx),
+        ShortcutId::ToggleResultsPane => KeyBinding::new(ks, ToggleResultsPane, ctx),
         ShortcutId::SaveScript => KeyBinding::new(ks, SaveScript, ctx),
         ShortcutId::RefreshSchema => KeyBinding::new(ks, RefreshSchema, ctx),
         ShortcutId::FormatSql => KeyBinding::new(ks, FormatSql, ctx),
@@ -1033,8 +1110,11 @@ fn static_binding_for_shortcut(id: ShortcutId, keystroke: &'static str) -> Optio
         ShortcutId::UnfoldAll => KeyBinding::new(ks, UnfoldAll, ctx),
         ShortcutId::ToggleFold => KeyBinding::new(ks, ToggleFold, ctx),
         ShortcutId::GoToDefinition => KeyBinding::new(ks, GoToDefinition, ctx),
-        ShortcutId::ToggleVimMode => KeyBinding::new(ks, ToggleVimMode, ctx),
+        ShortcutId::OpenFindReplace => KeyBinding::new(ks, OpenFindReplace, ctx),
+        ShortcutId::OpenReplace => KeyBinding::new(ks, OpenReplace, ctx),
+        ShortcutId::QuickFix => KeyBinding::new(ks, QuickFix, ctx),
         ShortcutId::JumpToForeignKey => KeyBinding::new(ks, JumpToForeignKey, ctx),
+        ShortcutId::OpenColumnPicker => KeyBinding::new(ks, OpenColumnPicker, ctx),
         ShortcutId::ToggleResultsLayout => KeyBinding::new(ks, ToggleResultsLayout, ctx),
         ShortcutId::ToggleTranspose => KeyBinding::new(ks, ToggleTranspose, ctx),
         ShortcutId::ToggleChartView => KeyBinding::new(ks, ToggleChartView, ctx),

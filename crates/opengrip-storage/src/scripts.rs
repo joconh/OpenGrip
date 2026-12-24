@@ -65,7 +65,7 @@ pub fn list_scripts(dir: &Path) -> Result<Vec<SavedScript>> {
             scripts.push(SavedScript { name, path });
         }
     }
-    scripts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    scripts.sort_by_key(|a| a.name.to_lowercase());
     Ok(scripts)
 }
 
@@ -75,10 +75,10 @@ pub fn read_script(path: &Path) -> Result<String> {
 }
 
 pub fn write_script(path: &Path, contents: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, contents)
         .with_context(|| format!("Failed to write SQL script {}", path.display()))
@@ -112,7 +112,7 @@ pub fn list_scratches(dir: &Path) -> Result<Vec<SavedScript>> {
             scratches.push(SavedScript { name, path });
         }
     }
-    scratches.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    scratches.sort_by_key(|a| a.name.to_lowercase());
     Ok(scratches)
 }
 
@@ -124,12 +124,11 @@ pub fn next_scratch_path(dir: &Path, ext: &str) -> PathBuf {
             if !path.is_file() {
                 continue;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if let Some(num_str) = stem.strip_prefix("scratch_") {
-                    if let Ok(n) = num_str.parse::<usize>() {
-                        max_idx = max_idx.max(n);
-                    }
-                }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Some(num_str) = stem.strip_prefix("scratch_")
+                && let Ok(n) = num_str.parse::<usize>()
+            {
+                max_idx = max_idx.max(n);
             }
         }
     }

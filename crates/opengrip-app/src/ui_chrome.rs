@@ -61,6 +61,7 @@ impl Render for JbTooltip {
 
 /// Crisp JetBrains New UI 24x24 flat icon button (transparent at rest, subtle hover fill,
 /// rounded-md corners, optional `#2E436E` active pill, and native hover tooltip with shortcut).
+#[allow(clippy::too_many_arguments)]
 pub fn jb_icon_btn(
     id: impl Into<ElementId>,
     icon: UiIcon,

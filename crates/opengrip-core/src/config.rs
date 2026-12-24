@@ -582,12 +582,11 @@ fn parse_mssql_jdbc_url(rest: &str) -> Option<ParsedConnectionUrl> {
                         ssl_mode = Some(SslMode::Disable);
                     }
                 }
-                "trustservercertificate" => {
+                "trustservercertificate"
                     if v.trim().eq_ignore_ascii_case("true")
-                        && ssl_mode == Some(SslMode::VerifyFull)
-                    {
-                        ssl_mode = Some(SslMode::Require);
-                    }
+                        && ssl_mode == Some(SslMode::VerifyFull) =>
+                {
+                    ssl_mode = Some(SslMode::Require);
                 }
                 _ => {}
             }
@@ -1304,10 +1303,11 @@ pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
         }
         match key.to_ascii_lowercase().as_str() {
             "host" => {
-                if let Some(h) = current.take() {
-                    if !h.alias.contains('*') && !h.alias.contains('?') {
-                        hosts.push(h);
-                    }
+                if let Some(h) = current.take()
+                    && !h.alias.contains('*')
+                    && !h.alias.contains('?')
+                {
+                    hosts.push(h);
                 }
                 let first_alias = val.split_whitespace().next().unwrap_or("").to_string();
                 current = Some(SshConfigHost {
@@ -1330,10 +1330,10 @@ pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
                 }
             }
             "port" => {
-                if let Some(ref mut h) = current {
-                    if let Ok(p) = val.parse::<u16>() {
-                        h.port = p;
-                    }
+                if let Some(ref mut h) = current
+                    && let Ok(p) = val.parse::<u16>()
+                {
+                    h.port = p;
                 }
             }
             "identityfile" => {
@@ -1349,10 +1349,11 @@ pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
             _ => {}
         }
     }
-    if let Some(h) = current {
-        if !h.alias.contains('*') && !h.alias.contains('?') {
-            hosts.push(h);
-        }
+    if let Some(h) = current
+        && !h.alias.contains('*')
+        && !h.alias.contains('?')
+    {
+        hosts.push(h);
     }
     hosts
 }
@@ -1844,10 +1845,10 @@ impl ConnectionConfig {
         let mut auth_token = String::new();
         if let Some(q) = query_part {
             for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k.eq_ignore_ascii_case("authtoken") || k.eq_ignore_ascii_case("token") {
-                        auth_token = v.to_string();
-                    }
+                if let Some((k, v)) = pair.split_once('=')
+                    && (k.eq_ignore_ascii_case("authtoken") || k.eq_ignore_ascii_case("token"))
+                {
+                    auth_token = v.to_string();
                 }
             }
         }

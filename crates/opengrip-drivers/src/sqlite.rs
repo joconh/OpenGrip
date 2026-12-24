@@ -558,10 +558,10 @@ fn quote_sqlite_ident(ident: &str) -> String {
 }
 
 fn map_sqlite_err(err: rusqlite::Error) -> DbError {
-    if let rusqlite::Error::SqliteFailure(inner, _) = &err {
-        if inner.code == rusqlite::ErrorCode::OperationInterrupted {
-            return DbError::Cancelled;
-        }
+    if let rusqlite::Error::SqliteFailure(inner, _) = &err
+        && inner.code == rusqlite::ErrorCode::OperationInterrupted
+    {
+        return DbError::Cancelled;
     }
     DbError::QueryFailed(err.to_string())
 }

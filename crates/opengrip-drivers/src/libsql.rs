@@ -413,10 +413,8 @@ impl DatabaseDriver for LibSqlDriver {
         if trimmed.is_empty() {
             return Ok(QueryResult::empty(0));
         }
-        if self.read_only {
-            if !is_read_only_sql(trimmed, EngineKind::LibSql) {
-                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
-            }
+        if self.read_only && !is_read_only_sql(trimmed, EngineKind::LibSql) {
+            return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
         }
         let start = Instant::now();
         let results = self.run_pipeline(&[trimmed]).await?;

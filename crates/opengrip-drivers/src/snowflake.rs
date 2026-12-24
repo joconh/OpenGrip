@@ -274,13 +274,13 @@ impl DatabaseDriver for SnowflakeDriver {
         }
 
         let mut messages = Vec::new();
-        if let Some(msg) = val.get("message").and_then(Value::as_str) {
-            if !msg.trim().is_empty() {
-                messages.push(emit_live_message(
-                    &self.live_subscribers,
-                    format!("[SNOWFLAKE] {msg}"),
-                ));
-            }
+        if let Some(msg) = val.get("message").and_then(Value::as_str)
+            && !msg.trim().is_empty()
+        {
+            messages.push(emit_live_message(
+                &self.live_subscribers,
+                format!("[SNOWFLAKE] {msg}"),
+            ));
         }
         if let Some(handle) = val.get("statementHandle").and_then(Value::as_str) {
             messages.push(emit_live_message(
@@ -291,10 +291,10 @@ impl DatabaseDriver for SnowflakeDriver {
         if let Some(stats) = val.get("stats").and_then(Value::as_object) {
             let mut parts = Vec::new();
             for (k, v) in stats {
-                if let Some(n) = v.as_i64() {
-                    if n != 0 {
-                        parts.push(format!("{k}={n}"));
-                    }
+                if let Some(n) = v.as_i64()
+                    && n != 0
+                {
+                    parts.push(format!("{k}={n}"));
                 }
             }
             if !parts.is_empty() {

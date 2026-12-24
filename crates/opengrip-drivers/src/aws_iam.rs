@@ -29,7 +29,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -200,13 +200,13 @@ pub fn load_aws_credentials_from_env_or_file() -> Option<(String, String, Option
     if let (Ok(ak), Ok(sk)) = (
         std::env::var("AWS_ACCESS_KEY_ID"),
         std::env::var("AWS_SECRET_ACCESS_KEY"),
-    ) {
-        if !ak.trim().is_empty() && !sk.trim().is_empty() {
-            let st = std::env::var("AWS_SESSION_TOKEN")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            return Some((ak.trim().to_string(), sk.trim().to_string(), st));
-        }
+    ) && !ak.trim().is_empty()
+        && !sk.trim().is_empty()
+    {
+        let st = std::env::var("AWS_SESSION_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        return Some((ak.trim().to_string(), sk.trim().to_string(), st));
     }
     let home = std::env::var("HOME").ok()?;
     let creds_path = std::path::PathBuf::from(home)

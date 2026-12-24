@@ -218,6 +218,7 @@ impl Render for ColumnHeaderTooltip {
 
 pub struct QueryTableDelegate {
     result: QueryResult,
+    row_order: Vec<usize>,
     table_info: Option<TableInfo>,
     row_offset: usize,
     columns: Vec<Column>,
@@ -240,6 +241,7 @@ impl QueryTableDelegate {
     pub fn empty() -> Self {
         Self {
             result: QueryResult::empty(0),
+            row_order: Vec::new(),
             table_info: None,
             row_offset: 0,
             columns: Vec::new(),
@@ -280,6 +282,7 @@ impl QueryTableDelegate {
                 .zip(result.columns.iter())
                 .all(|(a, b)| a.name == b.name);
         self.row_offset = row_offset;
+        self.row_order = (0..result.rows.len()).collect();
         self.result = result;
         if !same_schema {
             self.col_order = (0..self.result.columns.len()).collect();
@@ -325,6 +328,19 @@ impl QueryTableDelegate {
     pub fn show_all_cols(&mut self) {
         self.hidden_cols.clear();
         self.rebuild_layout();
+    }
+
+    pub fn is_col_hidden(&self, data_col: usize) -> bool {
+        self.hidden_cols.contains(&data_col)
+    }
+
+    pub fn toggle_col_visibility(&mut self, data_col: usize) {
+        if self.hidden_cols.contains(&data_col) {
+            self.hidden_cols.remove(&data_col);
+            self.rebuild_layout();
+        } else {
+            self.hide_col(data_col);
+        }
     }
 
     pub fn hidden_col_count(&self) -> usize {
@@ -422,6 +438,12 @@ impl QueryTableDelegate {
         self.is_dragging_rows = false;
     }
 
+    pub fn select_single_cell(&mut self, row: usize, data_col: usize) {
+        self.selection.select_single(row, data_col);
+        self.is_dragging = false;
+        self.is_dragging_rows = false;
+    }
+
     pub fn select_all(&mut self) {
         self.selection
             .select_all(self.result.rows.len(), self.result.columns.len());
@@ -431,6 +453,29 @@ impl QueryTableDelegate {
 
     pub fn current_result(&self) -> &QueryResult {
         &self.result
+    }
+
+    pub fn visual_to_data_row(&self, visual_row_ix: usize) -> Option<usize> {
+        self.row_order.get(visual_row_ix).copied()
+    }
+
+    pub fn display_result(&self) -> std::borrow::Cow<'_, QueryResult> {
+        if self.sort_col.is_none() || self.sort_dir == ColumnSort::Default {
+            return std::borrow::Cow::Borrowed(&self.result);
+        }
+        let rows = self
+            .row_order
+            .iter()
+            .filter_map(|&idx| self.result.rows.get(idx).cloned())
+            .collect();
+        std::borrow::Cow::Owned(QueryResult {
+            columns: self.result.columns.clone(),
+            rows,
+            rows_affected: self.result.rows_affected,
+            elapsed_ms: self.result.elapsed_ms,
+            truncated: self.result.truncated,
+            messages: self.result.messages.clone(),
+        })
     }
 
     pub fn set_overlays(
@@ -471,22 +516,48 @@ impl QueryTableDelegate {
 
         match sort {
             ColumnSort::Ascending => {
-                self.result.rows.sort_by(|a, b| {
-                    let va = a.get(data_col).unwrap_or(&CellValue::Null);
-                    let vb = b.get(data_col).unwrap_or(&CellValue::Null);
+                self.row_order.sort_by(|&a, &b| {
+                    let va = self
+                        .result
+                        .rows
+                        .get(a)
+                        .and_then(|r| r.get(data_col))
+                        .unwrap_or(&CellValue::Null);
+                    let vb = self
+                        .result
+                        .rows
+                        .get(b)
+                        .and_then(|r| r.get(data_col))
+                        .unwrap_or(&CellValue::Null);
                     compare_cells(va, vb)
                 });
             }
             ColumnSort::Descending => {
-                self.result.rows.sort_by(|a, b| {
-                    let va = a.get(data_col).unwrap_or(&CellValue::Null);
-                    let vb = b.get(data_col).unwrap_or(&CellValue::Null);
+                self.row_order.sort_by(|&a, &b| {
+                    let va = self
+                        .result
+                        .rows
+                        .get(a)
+                        .and_then(|r| r.get(data_col))
+                        .unwrap_or(&CellValue::Null);
+                    let vb = self
+                        .result
+                        .rows
+                        .get(b)
+                        .and_then(|r| r.get(data_col))
+                        .unwrap_or(&CellValue::Null);
                     compare_cells(vb, va)
                 });
             }
-            ColumnSort::Default => {}
+            ColumnSort::Default => {
+                self.sort_col = None;
+                self.row_order = (0..self.result.rows.len()).collect();
+            }
         }
 
+        self.selection.clear();
+        self.is_dragging = false;
+        self.is_dragging_rows = false;
         true
     }
 }
@@ -877,7 +948,7 @@ impl TableDelegate for QueryTableDelegate {
                     )
                     .into_any_element();
             }
-            let src_row = col_ix - 1;
+            let src_row = self.visual_to_data_row(col_ix - 1).unwrap_or(col_ix - 1);
             let src_col = row_ix;
             let cell = self
                 .dirty_cells
@@ -898,8 +969,9 @@ impl TableDelegate for QueryTableDelegate {
         }
 
         let tokens = DataGripTokens::for_theme(cx);
+        let data_row = self.visual_to_data_row(row_ix).unwrap_or(row_ix);
         if col_ix == 0 {
-            let is_deleted = self.deleted_rows.contains(&row_ix);
+            let is_deleted = self.deleted_rows.contains(&data_row);
             let col_count = self.result.columns.len();
             let row_selected = col_count > 0 && self.selection.contains(row_ix, 0);
             return h_flex()
@@ -970,8 +1042,8 @@ impl TableDelegate for QueryTableDelegate {
         let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
             return div().into_any_element();
         };
-        let is_deleted = self.deleted_rows.contains(&row_ix);
-        let edited_val = self.dirty_cells.get(&(row_ix, data_col));
+        let is_deleted = self.deleted_rows.contains(&data_row);
+        let edited_val = self.dirty_cells.get(&(data_row, data_col));
         let is_dirty = edited_val.is_some();
         let is_selected = self.selection.contains(row_ix, data_col);
 
@@ -979,7 +1051,7 @@ impl TableDelegate for QueryTableDelegate {
             .or_else(|| {
                 self.result
                     .rows
-                    .get(row_ix)
+                    .get(data_row)
                     .and_then(|row| row.get(data_col))
             })
             .unwrap_or(&CellValue::Null);
@@ -1441,7 +1513,8 @@ mod tests {
 
         // Sort by "id" (visual col 1) ascending -> 10, 20, 30
         assert!(del.sort_by_visual_col(1, ColumnSort::Ascending));
-        let ids: Vec<&CellValue> = del.current_result().rows.iter().map(|r| &r[0]).collect();
+        let sorted = del.display_result();
+        let ids: Vec<&CellValue> = sorted.rows.iter().map(|r| &r[0]).collect();
         assert_eq!(
             ids,
             vec![
@@ -1450,26 +1523,31 @@ mod tests {
                 &CellValue::Int(30)
             ]
         );
+        // Canonical rows remain untouched; visual_to_data_row maps back accurately.
+        assert_eq!(del.current_result().rows[0][0], CellValue::Int(30));
+        assert_eq!(del.visual_to_data_row(0), Some(1));
+        assert_eq!(del.visual_to_data_row(1), Some(2));
+        assert_eq!(del.visual_to_data_row(2), Some(0));
         assert_eq!(del.columns[1].sort, Some(ColumnSort::Ascending));
         assert_eq!(del.columns[2].sort, Some(ColumnSort::Default));
 
         // Sort by "name" (visual col 2) descending -> Null comes first in desc (compare_cells(Null, _) = Greater)
         assert!(del.sort_by_visual_col(2, ColumnSort::Descending));
-        assert_eq!(del.current_result().rows[0][1], CellValue::Null);
-        assert_eq!(
-            del.current_result().rows[1][1],
-            CellValue::Text(Arc::from("Charlie"))
-        );
-        assert_eq!(
-            del.current_result().rows[2][1],
-            CellValue::Text(Arc::from("Alice"))
-        );
+        let desc = del.display_result();
+        assert_eq!(desc.rows[0][1], CellValue::Null);
+        assert_eq!(desc.rows[1][1], CellValue::Text(Arc::from("Charlie")));
+        assert_eq!(desc.rows[2][1], CellValue::Text(Arc::from("Alice")));
+        assert_eq!(del.visual_to_data_row(0), Some(1));
         assert_eq!(del.columns[1].sort, Some(ColumnSort::Default));
         assert_eq!(del.columns[2].sort, Some(ColumnSort::Descending));
 
-        // ColumnSort::Default preserves current row order and updates indicator
+        // ColumnSort::Default restores original row order [0, 1, 2]
         assert!(del.sort_by_visual_col(2, ColumnSort::Default));
         assert_eq!(del.columns[2].sort, Some(ColumnSort::Default));
+        assert_eq!(del.visual_to_data_row(0), Some(0));
+        assert_eq!(del.visual_to_data_row(1), Some(1));
+        assert_eq!(del.visual_to_data_row(2), Some(2));
+        assert_eq!(del.display_result().rows[0][0], CellValue::Int(30));
 
         // Transposed returns false
         del.set_transposed(true);

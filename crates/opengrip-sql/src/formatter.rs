@@ -93,7 +93,36 @@ enum FmtTok {
     Word(String),
     Literal(String),
     Comment(String),
+    Op(String),
     Punct(char),
+}
+
+const MULTI_CHAR_OPS: &[&str] = &[
+    "->>", "#>>", "::", "!=", "<>", "<=", ">=", "->", "#>", "||", "&&", "@>", "<@", "?|", "?&",
+    ":=", "+=", "-=", "*=", "/=",
+];
+
+fn is_tight_op(op: &str) -> bool {
+    matches!(op, "::" | "->" | "->>" | "#>" | "#>>")
+}
+
+fn match_dollar_quote_tag(sql: &str, start: usize) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut i = start + 1;
+    if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if bytes.get(i) == Some(&b'$') {
+        Some(&sql[start..=i])
+    } else {
+        None
+    }
 }
 
 fn lex_for_format(sql: &str) -> Vec<FmtTok> {
@@ -126,7 +155,7 @@ fn lex_for_format(sql: &str) -> Vec<FmtTok> {
             out.push(FmtTok::Comment(sql[start..i].to_string()));
             continue;
         }
-        if b == b'\'' || b == b'"' {
+        if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
             let start = i;
             i += 1;
@@ -139,6 +168,62 @@ fn lex_for_format(sql: &str) -> Vec<FmtTok> {
                     i += 1;
                     break;
                 }
+                i += 1;
+            }
+            out.push(FmtTok::Literal(sql[start..i].to_string()));
+            continue;
+        }
+        // T-SQL [bracket] identifiers with ]] escaping
+        if b == b'[' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b']' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(FmtTok::Literal(sql[start..i].to_string()));
+            continue;
+        }
+        // PostgreSQL dollar-quoted strings ($tag$...$tag$)
+        if b == b'$'
+            && let Some(tag) = match_dollar_quote_tag(sql, i)
+            && let Some(rel_end) = sql[i + tag.len()..].find(tag)
+        {
+            let end = i + tag.len() + rel_end + tag.len();
+            out.push(FmtTok::Literal(sql[i..end].to_string()));
+            i = end;
+            continue;
+        }
+        // Multi-character SQL operators (check longest first before single-char punct/params)
+        if let Some(op) = MULTI_CHAR_OPS.iter().find(|op| sql[i..].starts_with(**op)) {
+            out.push(FmtTok::Op((*op).to_string()));
+            i += op.len();
+            continue;
+        }
+        // Positional & named parameters: $1, :name, @name
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(FmtTok::Literal(sql[start..i].to_string()));
+            continue;
+        }
+        if (b == b':' || b == b'@')
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             out.push(FmtTok::Literal(sql[start..i].to_string()));
@@ -205,16 +290,31 @@ fn format_single_statement(stmt: &str) -> String {
     let mut out = String::new();
     let mut paren_depth: usize = 0;
     let mut in_select_list = false;
+    let mut no_space_next = false;
     let mut idx = 0;
 
     while idx < toks.len() {
         match &toks[idx] {
             FmtTok::Comment(c) => {
+                no_space_next = false;
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
                 out.push_str(c);
                 out.push('\n');
+                idx += 1;
+            }
+            FmtTok::Op(op) => {
+                if is_tight_op(op) {
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push_str(op);
+                    no_space_next = true;
+                } else {
+                    no_space_next = false;
+                    append_spaced(&mut out, op);
+                }
                 idx += 1;
             }
             FmtTok::Punct(ch) => {
@@ -227,17 +327,24 @@ fn format_single_statement(stmt: &str) -> String {
                         let attach = prev_word
                             .as_deref()
                             .is_some_and(|w| !UPPER_KEYWORDS.contains(&w));
-                        if !attach && !out.is_empty() && !out.ends_with(['\n', ' ', '(']) {
+                        if !attach
+                            && !no_space_next
+                            && !out.is_empty()
+                            && !out.ends_with(['\n', ' ', '('])
+                        {
                             out.push(' ');
                         }
+                        no_space_next = false;
                         out.push('(');
                         paren_depth += 1;
                     }
                     ')' => {
+                        no_space_next = false;
                         paren_depth = paren_depth.saturating_sub(1);
                         out.push(')');
                     }
                     ',' => {
+                        no_space_next = false;
                         out.push(',');
                         if paren_depth == 0 && in_select_list {
                             out.push_str("\n    ");
@@ -245,19 +352,56 @@ fn format_single_statement(stmt: &str) -> String {
                             out.push(' ');
                         }
                     }
-                    '.' => out.push('.'),
-                    ';' => out.push(';'),
-                    other => {
-                        if !out.is_empty() && !out.ends_with(['\n', ' ', '(']) {
+                    '.' => {
+                        no_space_next = false;
+                        out.push('.');
+                    }
+                    ';' => {
+                        no_space_next = false;
+                        out.push(';');
+                    }
+                    '-' => {
+                        let prev_is_unary = match idx.checked_sub(1).and_then(|p| toks.get(p)) {
+                            None => true,
+                            Some(FmtTok::Punct(p)) => {
+                                matches!(
+                                    p,
+                                    '(' | ',' | '=' | '<' | '>' | '+' | '-' | '*' | '/' | '%'
+                                )
+                            }
+                            Some(FmtTok::Op(op)) => !is_tight_op(op),
+                            Some(FmtTok::Word(w)) => {
+                                UPPER_KEYWORDS.contains(&w.to_ascii_uppercase().as_str())
+                            }
+                            _ => false,
+                        };
+                        let next_is_num = toks.get(idx + 1).is_some_and(|t| match t {
+                            FmtTok::Word(w) => w.starts_with(|c: char| c.is_ascii_digit()),
+                            _ => false,
+                        });
+                        if !no_space_next && !out.is_empty() && !out.ends_with(['\n', ' ', '(']) {
                             out.push(' ');
                         }
+                        out.push('-');
+                        no_space_next = prev_is_unary && next_is_num;
+                    }
+                    other => {
+                        if !no_space_next && !out.is_empty() && !out.ends_with(['\n', ' ', '(']) {
+                            out.push(' ');
+                        }
+                        no_space_next = false;
                         out.push(other);
                     }
                 }
                 idx += 1;
             }
             FmtTok::Literal(lit) => {
-                append_spaced(&mut out, lit);
+                if no_space_next {
+                    out.push_str(lit);
+                    no_space_next = false;
+                } else {
+                    append_spaced(&mut out, lit);
+                }
                 idx += 1;
             }
             FmtTok::Word(raw) => {
@@ -266,9 +410,28 @@ fn format_single_statement(stmt: &str) -> String {
                     FmtTok::Word(w) => Some(w.to_ascii_uppercase()),
                     _ => None,
                 });
+                let next2_up = toks.get(idx + 2).and_then(|t| match t {
+                    FmtTok::Word(w) => Some(w.to_ascii_uppercase()),
+                    _ => None,
+                });
 
                 // Compound clauses at top level
                 if paren_depth == 0 {
+                    if matches!(
+                        (up.as_str(), next_up.as_deref(), next2_up.as_deref()),
+                        ("LEFT", Some("OUTER"), Some("JOIN"))
+                            | ("RIGHT", Some("OUTER"), Some("JOIN"))
+                            | ("FULL", Some("OUTER"), Some("JOIN"))
+                    ) {
+                        no_space_next = false;
+                        in_select_list = false;
+                        push_newline(&mut out);
+                        out.push_str(&up);
+                        out.push_str(" OUTER JOIN");
+                        idx += 3;
+                        continue;
+                    }
+
                     if matches!(
                         (up.as_str(), next_up.as_deref()),
                         ("LEFT", Some("JOIN"))
@@ -279,6 +442,7 @@ fn format_single_statement(stmt: &str) -> String {
                             | ("GROUP", Some("BY"))
                             | ("ORDER", Some("BY"))
                     ) {
+                        no_space_next = false;
                         in_select_list = false;
                         push_newline(&mut out);
                         out.push_str(&up);
@@ -289,6 +453,7 @@ fn format_single_statement(stmt: &str) -> String {
                     }
 
                     if up == "SELECT" {
+                        no_space_next = false;
                         in_select_list = true;
                         if !out.is_empty() && !out.ends_with('\n') {
                             out.push('\n');
@@ -299,6 +464,7 @@ fn format_single_statement(stmt: &str) -> String {
                     }
 
                     if MAJOR_SINGLE_CLAUSES.contains(&up.as_str()) {
+                        no_space_next = false;
                         in_select_list = false;
                         push_newline(&mut out);
                         out.push_str(&up);
@@ -307,6 +473,7 @@ fn format_single_statement(stmt: &str) -> String {
                     }
 
                     if matches!(up.as_str(), "AND" | "OR") {
+                        no_space_next = false;
                         push_newline(&mut out);
                         out.push_str("    ");
                         out.push_str(&up);
@@ -320,7 +487,12 @@ fn format_single_statement(stmt: &str) -> String {
                 } else {
                     raw.as_str()
                 };
-                append_spaced(&mut out, rendered);
+                if no_space_next {
+                    out.push_str(rendered);
+                    no_space_next = false;
+                } else {
+                    append_spaced(&mut out, rendered);
+                }
                 idx += 1;
             }
         }
@@ -460,5 +632,37 @@ mod tests {
             let twice = format_sql(&once);
             assert_eq!(once, twice, "format_sql not idempotent for:\n{sql}");
         }
+    }
+
+    #[test]
+    fn preserves_compound_operators_dialect_quotes_params_and_outer_joins() {
+        let sql = "select payload::jsonb->>'k', payload->'a', a || b, `col name`, [tbl col], -1 from t left outer join u on t.id = u.id where t.x != -2 and t.y <> 3 and t.z <= 4 and t.w >= 5 and t.id = :org_id and t.n = $1 and t.m = $$hello world$$;";
+        let formatted = format_sql(sql);
+        for needle in [
+            "payload::jsonb->>'k'",
+            "payload->'a'",
+            "a || b",
+            "`col name`",
+            "[tbl col]",
+            "-1",
+            "\nLEFT OUTER JOIN u",
+            "t.x != -2",
+            "t.y <> 3",
+            "t.z <= 4",
+            "t.w >= 5",
+            "t.id = :org_id",
+            "t.n = $1",
+            "$$hello world$$",
+        ] {
+            assert!(
+                formatted.contains(needle),
+                "missing {needle:?} in:\n{formatted}"
+            );
+        }
+        assert_eq!(
+            formatted,
+            format_sql(&formatted),
+            "must be idempotent:\n{formatted}"
+        );
     }
 }

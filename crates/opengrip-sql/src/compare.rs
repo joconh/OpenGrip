@@ -91,21 +91,17 @@ pub fn compare_query_results(
         .collect();
     let right_key_idx = right_col_map[key_idx].unwrap_or(0);
 
-    let mut left_map: BTreeMap<String, Vec<CellValue>> = BTreeMap::new();
+    let mut left_map: BTreeMap<(bool, String), Vec<CellValue>> = BTreeMap::new();
     for row in &left.rows {
-        let key = row
-            .get(key_idx)
-            .map(CellValue::display_text)
-            .unwrap_or_default();
+        let cell = row.get(key_idx).unwrap_or(&CellValue::Null);
+        let key = (matches!(cell, CellValue::Null), cell.display_text());
         left_map.insert(key, row.clone());
     }
 
-    let mut right_map: BTreeMap<String, Vec<CellValue>> = BTreeMap::new();
+    let mut right_map: BTreeMap<(bool, String), Vec<CellValue>> = BTreeMap::new();
     for row in &right.rows {
-        let key = row
-            .get(right_key_idx)
-            .map(CellValue::display_text)
-            .unwrap_or_default();
+        let cell = row.get(right_key_idx).unwrap_or(&CellValue::Null);
+        let key = (matches!(cell, CellValue::Null), cell.display_text());
         let projected: Vec<CellValue> = right_col_map
             .iter()
             .map(|opt_ix| {
@@ -118,7 +114,7 @@ pub fn compare_query_results(
         right_map.insert(key, projected);
     }
 
-    let mut all_keys: Vec<String> = left_map
+    let mut all_keys: Vec<(bool, String)> = left_map
         .keys()
         .chain(right_map.keys())
         .cloned()
@@ -134,8 +130,9 @@ pub fn compare_query_results(
     let qkey = quote_ident_for(&key_column, engine);
     let quoted_cols: Vec<String> = columns.iter().map(|c| quote_ident_for(c, engine)).collect();
 
-    for key in all_keys {
-        match (left_map.get(&key), right_map.get(&key)) {
+    for key_entry in all_keys {
+        let key_display = key_entry.1.clone();
+        match (left_map.get(&key_entry), right_map.get(&key_entry)) {
             (Some(lrow), None) => {
                 let vals: Vec<String> = lrow.iter().map(|v| sql_literal(v, engine)).collect();
                 stmts.push(format!(
@@ -144,7 +141,7 @@ pub fn compare_query_results(
                     vals.join(", ")
                 ));
                 entries.push(RowDiffEntry {
-                    key,
+                    key: key_display,
                     kind: RowDiffKind::Added,
                     left_row: Some(lrow.clone()),
                     right_row: None,
@@ -152,12 +149,14 @@ pub fn compare_query_results(
             }
             (None, Some(rrow)) => {
                 let key_val = rrow.get(key_idx).unwrap_or(&CellValue::Null);
-                stmts.push(format!(
-                    "DELETE FROM {qtable} WHERE {qkey} = {};",
-                    sql_literal(key_val, engine)
-                ));
+                let where_clause = if matches!(key_val, CellValue::Null) {
+                    format!("{qkey} IS NULL")
+                } else {
+                    format!("{qkey} = {}", sql_literal(key_val, engine))
+                };
+                stmts.push(format!("DELETE FROM {qtable} WHERE {where_clause};"));
                 entries.push(RowDiffEntry {
-                    key,
+                    key: key_display,
                     kind: RowDiffKind::Removed,
                     left_row: None,
                     right_row: Some(rrow.clone()),
@@ -168,7 +167,7 @@ pub fn compare_query_results(
                 for c in 0..columns.len() {
                     let lv = lrow.get(c).unwrap_or(&CellValue::Null);
                     let rv = rrow.get(c).unwrap_or(&CellValue::Null);
-                    if lv.display_text() != rv.display_text() {
+                    if lv != rv {
                         changed.push(c);
                     }
                 }
@@ -183,13 +182,17 @@ pub fn compare_query_results(
                         })
                         .collect();
                     let key_val = lrow.get(key_idx).unwrap_or(&CellValue::Null);
+                    let where_clause = if matches!(key_val, CellValue::Null) {
+                        format!("{qkey} IS NULL")
+                    } else {
+                        format!("{qkey} = {}", sql_literal(key_val, engine))
+                    };
                     stmts.push(format!(
-                        "UPDATE {qtable} SET {} WHERE {qkey} = {};",
-                        sets.join(", "),
-                        sql_literal(key_val, engine)
+                        "UPDATE {qtable} SET {} WHERE {where_clause};",
+                        sets.join(", ")
                     ));
                     entries.push(RowDiffEntry {
-                        key,
+                        key: key_display,
                         kind: RowDiffKind::Modified {
                             changed_cols: changed,
                         },
@@ -204,6 +207,11 @@ pub fn compare_query_results(
 
     let sync_sql = if stmts.is_empty() {
         "-- Datasets are identical (0 row differences).".to_string()
+    } else if engine == EngineKind::MsSql {
+        format!(
+            "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
+            stmts.join("\n")
+        )
     } else {
         format!("BEGIN;\n{}\nCOMMIT;", stmts.join("\n"))
     };
@@ -451,5 +459,53 @@ mod tests {
                 .sync_sql
                 .contains("INSERT INTO \"users\" (\"id\", \"name\")")
         );
+    }
+
+    #[test]
+    fn distinguishes_sql_null_from_text_null_and_uses_mssql_tx_keywords() {
+        use std::sync::Arc;
+        let cols = vec![
+            ColumnMeta {
+                name: "id".into(),
+                type_name: "int".into(),
+                nullable: Some(true),
+            },
+            ColumnMeta {
+                name: "val".into(),
+                type_name: "text".into(),
+                nullable: Some(true),
+            },
+        ];
+        let left = QueryResult {
+            columns: cols.clone(),
+            rows: vec![
+                vec![CellValue::Int(1), CellValue::Null],
+                vec![CellValue::Null, CellValue::Text(Arc::from("a"))],
+            ],
+            rows_affected: Some(0),
+            elapsed_ms: 0,
+            truncated: false,
+            messages: Vec::new(),
+        };
+        let right = QueryResult {
+            columns: cols,
+            rows: vec![
+                vec![CellValue::Int(1), CellValue::Text(Arc::from("NULL"))],
+                vec![
+                    CellValue::Text(Arc::from("NULL")),
+                    CellValue::Text(Arc::from("b")),
+                ],
+            ],
+            rows_affected: Some(0),
+            elapsed_ms: 0,
+            truncated: false,
+            messages: Vec::new(),
+        };
+        let diff = compare_query_results(&left, &right, Some("id"), "dbo", "t", EngineKind::MsSql);
+        assert_eq!(diff.unchanged_count, 0);
+        assert!(diff.sync_sql.contains("BEGIN TRANSACTION;"));
+        assert!(diff.sync_sql.contains("COMMIT TRANSACTION;"));
+        assert!(diff.sync_sql.contains("SET [val] = NULL WHERE [id] = 1;"));
+        assert!(diff.sync_sql.contains("WHERE [id] = N'NULL';"));
     }
 }

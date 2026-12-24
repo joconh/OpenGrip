@@ -102,6 +102,7 @@ struct BoundTable<'a> {
 #[derive(Debug, Default)]
 struct QueryScope<'a> {
     ctes: Vec<String>,
+    cte_columns: HashMap<String, Vec<String>>,
     bound_tables: Vec<BoundTable<'a>>,
     raw_table_refs: Vec<(String, usize, usize)>,
     has_unresolvable_source: bool,
@@ -461,6 +462,7 @@ fn extract_scope<'a>(
     }
 
     if !scope.ctes.is_empty() {
+        scope.cte_columns = extract_cte_columns(sql);
         scope.has_unresolvable_source = true;
     }
 
@@ -620,6 +622,23 @@ pub fn complete_sql_in_schema(
                         kind: CompletionKind::Column,
                         detail: format_column_detail(tbl, col),
                         documentation: Some(column_hover_markdown(tbl, col)),
+                        sort_priority: 0,
+                    });
+                }
+            }
+        } else if let Some((cte_name, cols)) = scope
+            .cte_columns
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(qualifier))
+        {
+            for col_name in cols {
+                if matches_prefix(col_name, &prefix_lower) {
+                    items.push(SqlCompletion {
+                        label: col_name.clone(),
+                        insert_text: col_name.clone(),
+                        kind: CompletionKind::Column,
+                        detail: format!("CTE · {cte_name}"),
+                        documentation: None,
                         sort_priority: 0,
                     });
                 }
@@ -1198,10 +1217,10 @@ fn detect_clause(toks_before: &[Tok<'_>]) -> Clause {
                 _ => None,
             }
         };
-        if let Some(c) = new_clause {
-            if let Some(slot) = stack.last_mut() {
-                *slot = c;
-            }
+        if let Some(c) = new_clause
+            && let Some(slot) = stack.last_mut()
+        {
+            *slot = c;
         }
     }
     *stack.last().unwrap_or(&Clause::Start)
@@ -1573,6 +1592,22 @@ fn push_scope_columns(
             }
         }
     }
+    for (cte_name, cols) in &scope.cte_columns {
+        for col_name in cols {
+            if matches_prefix(col_name, prefix_lower)
+                && seen.insert(format!("col:{}", col_name.to_ascii_lowercase()))
+            {
+                items.push(SqlCompletion {
+                    label: col_name.clone(),
+                    insert_text: col_name.clone(),
+                    kind: CompletionKind::Column,
+                    detail: format!("CTE · {cte_name}"),
+                    documentation: None,
+                    sort_priority: priority,
+                });
+            }
+        }
+    }
 }
 
 fn push_tables(
@@ -1910,17 +1945,15 @@ pub fn hover_sql_in_schema(
             .bound_tables
             .iter()
             .find(|b| b.alias.eq_ignore_ascii_case(qualifier))
-        {
-            if let Some(col) = bound
+            && let Some(col) = bound
                 .table
                 .columns
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(word))
-            {
-                return Some(SqlHover {
-                    markdown: column_hover_markdown(bound.table, col),
-                });
-            }
+        {
+            return Some(SqlHover {
+                markdown: column_hover_markdown(bound.table, col),
+            });
         }
         if let Some(tbl) = find_table_in_schema(schemas, active_schema, Some(qualifier), word) {
             return Some(SqlHover {
@@ -2482,11 +2515,11 @@ fn validate_statement_columns(
                 if let Some(having) = &select.having {
                     ctx.check_expr(having);
                 }
-                if let Some(order_by) = &query.order_by {
-                    if let sqlparser::ast::OrderByKind::Expressions(exprs) = &order_by.kind {
-                        for ob in exprs {
-                            ctx.check_expr(&ob.expr);
-                        }
+                if let Some(order_by) = &query.order_by
+                    && let sqlparser::ast::OrderByKind::Expressions(exprs) = &order_by.kind
+                {
+                    for ob in exprs {
+                        ctx.check_expr(&ob.expr);
                     }
                 }
             } else if matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
@@ -3325,23 +3358,21 @@ fn complete_mongodb(sql: &str, clamped: usize, schemas: &[SchemaInfo]) -> Comple
     // 3. Inside `db.<coll>.<method>(...)`: suggest inferred BSON fields of `<coll>`
     if let Some(db_pos) = before.rfind("db.") {
         let after_db = &before[db_pos + 3..];
-        if let Some((coll_name, rest)) = after_db.split_once('.') {
-            if rest.contains('(') {
-                if let Some(coll) = all_colls.iter().find(|c| c.name == coll_name) {
-                    for col in &coll.columns {
-                        if prefix_lower.is_empty()
-                            || col.name.to_ascii_lowercase().contains(&prefix_lower)
-                        {
-                            items.push(SqlCompletion {
-                                label: col.name.clone(),
-                                insert_text: col.name.clone(),
-                                kind: CompletionKind::Column,
-                                detail: format!("{} ({})", col.data_type, coll.name),
-                                documentation: None,
-                                sort_priority: 4,
-                            });
-                        }
-                    }
+        if let Some((coll_name, rest)) = after_db.split_once('.')
+            && rest.contains('(')
+            && let Some(coll) = all_colls.iter().find(|c| c.name == coll_name)
+        {
+            for col in &coll.columns {
+                if prefix_lower.is_empty() || col.name.to_ascii_lowercase().contains(&prefix_lower)
+                {
+                    items.push(SqlCompletion {
+                        label: col.name.clone(),
+                        insert_text: col.name.clone(),
+                        kind: CompletionKind::Column,
+                        detail: format!("{} ({})", col.data_type, coll.name),
+                        documentation: None,
+                        sort_priority: 4,
+                    });
                 }
             }
         }
@@ -3635,19 +3666,17 @@ pub fn resolve_definition_at_offset(
             .bound_tables
             .iter()
             .find(|b| b.alias.eq_ignore_ascii_case(qualifier))
-        {
-            if let Some(col) = bound
+            && let Some(col) = bound
                 .table
                 .columns
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(word))
-            {
-                return Some(DefinitionTarget::Column {
-                    schema: bound.table.schema.clone(),
-                    table: bound.table.name.clone(),
-                    column: col.name.clone(),
-                });
-            }
+        {
+            return Some(DefinitionTarget::Column {
+                schema: bound.table.schema.clone(),
+                table: bound.table.name.clone(),
+                column: col.name.clone(),
+            });
         }
         if let Some(s) = schemas
             .iter()
@@ -3783,27 +3812,26 @@ pub fn detect_sql_fold_regions(sql: &str) -> Vec<FoldRegion> {
                 let label: String = trimmed.chars().take(48).collect();
                 paren_stack.push((line_no, label));
             } else if tok.text == ")" {
-                if let Some((start_line, label)) = paren_stack.pop() {
-                    if line_no > start_line {
-                        regions.push(FoldRegion {
-                            start_line,
-                            end_line: line_no,
-                            label,
-                        });
-                    }
+                if let Some((start_line, label)) = paren_stack.pop()
+                    && line_no > start_line
+                {
+                    regions.push(FoldRegion {
+                        start_line,
+                        end_line: line_no,
+                        label,
+                    });
                 }
             } else if tok.text.eq_ignore_ascii_case("CASE") {
                 case_stack.push(line_no);
-            } else if tok.text.eq_ignore_ascii_case("END") {
-                if let Some(start_line) = case_stack.pop() {
-                    if line_no > start_line {
-                        regions.push(FoldRegion {
-                            start_line,
-                            end_line: line_no,
-                            label: "CASE ... END".to_string(),
-                        });
-                    }
-                }
+            } else if tok.text.eq_ignore_ascii_case("END")
+                && let Some(start_line) = case_stack.pop()
+                && line_no > start_line
+            {
+                regions.push(FoldRegion {
+                    start_line,
+                    end_line: line_no,
+                    label: "CASE ... END".to_string(),
+                });
             }
         }
     }
@@ -4143,6 +4171,14 @@ mod tests {
             ctes.get("active_users").map(Vec::as_slice),
             Some(&["id".to_string(), "user_email".to_string()][..])
         );
+        // Dot-completion on CTE exposes projected columns
+        let dot_sql = "WITH active_users AS (SELECT id, email AS user_email FROM users) SELECT active_users. FROM active_users;";
+        let cursor = dot_sql.find("active_users.").unwrap() + "active_users.".len();
+        let dot_res = complete_sql(dot_sql, cursor, &sample_schemas(), EngineKind::Postgres);
+        let dot_labels: Vec<&str> = dot_res.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(dot_labels.contains(&"id"), "got {dot_labels:?}");
+        assert!(dot_labels.contains(&"user_email"), "got {dot_labels:?}");
+
         let folds = detect_sql_fold_regions(sql);
         assert_eq!(folds.len(), 1);
         assert_eq!(folds[0].start_line, 1);

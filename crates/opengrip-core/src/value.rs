@@ -88,9 +88,8 @@ impl CellValue {
             | Self::Uuid(s) => {
                 let cap = max_chars.max(1);
                 let mut out = String::with_capacity(s.len().min(cap + 4));
-                let mut count = 0usize;
                 let mut truncated = false;
-                for ch in s.chars() {
+                for (count, ch) in s.chars().enumerate() {
                     if count >= cap {
                         truncated = true;
                         break;
@@ -99,7 +98,6 @@ impl CellValue {
                         '\n' | '\r' | '\t' => out.push(' '),
                         c => out.push(c),
                     }
-                    count += 1;
                 }
                 if truncated {
                     out.push('…');

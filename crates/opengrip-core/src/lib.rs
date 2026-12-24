@@ -7,8 +7,9 @@ pub mod value;
 
 pub use changeset::{
     CellEdit, ChangeSet, ColumnInputKind, DeletedRow, InsertedRow, build_table_query,
-    calendar_month_grid, classify_column_type, limited_select, parse_cell_input, qualified_table,
-    quote_ident, quote_ident_for, sql_literal, validate_and_parse_cell_input,
+    calendar_month_grid, classify_column_type, current_local_date_time, limited_select,
+    parse_cell_input, qualified_table, quote_ident, quote_ident_for, sql_literal,
+    validate_and_parse_cell_input,
 };
 pub use config::{
     AuthType, ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind,
