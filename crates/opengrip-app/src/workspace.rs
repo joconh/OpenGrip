@@ -63,13 +63,14 @@ use opengrip_core::{
 };
 use opengrip_sql::{
     AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, LiveTemplate, RowDiffKind, SafetyWarning,
-    SchemaDiff, ScriptUsage, analyze_sql, bind_query_params_batch, build_explain_sql,
-    builtin_sql_live_templates, compare_explain_plans, compare_query_results, diff_schemas,
-    expand_select_star, extract_single_select_table, extract_subquery_to_cte,
+    SchemaDiff, ScriptUsage, analyze_sql, bind_query_params_batch, build_explain_analyze_sql,
+    build_explain_sql, builtin_sql_live_templates, compare_explain_plans, compare_query_results,
+    diff_schemas, expand_select_star, extract_single_select_table, extract_subquery_to_cte,
     find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
-    generate_table_ddl, parse_explain_result, qualify_columns, rename_sql_identifier,
-    resolve_definition_at_offset, split_statements_for, statement_at_offset_for,
-    statement_range_at_offset_for, unique_param_names, wrap_paginated_select,
+    generate_table_ddl, is_explain_analyze_mutating, parse_explain_result_with_mode,
+    qualify_columns, rename_sql_identifier, resolve_definition_at_offset, split_statements_for,
+    statement_at_offset_for, statement_range_at_offset_for, supports_explain_analyze,
+    unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
@@ -77,7 +78,8 @@ use opengrip_storage::{
     ParsedImportData, PasswordStorageBackend, QueryHistoryEntry, SavedConsole, SavedScript,
     WorkspaceStore, build_import_inserts, build_sql_dump, default_plugins_dir,
     default_scratches_dir, default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools,
-    export_connections_json, git_stage_and_commit, git_status, import_connections_json,
+    export_connections_json, git_checkout_branch, git_diff_file, git_discard_file,
+    git_list_branches, git_stage_and_commit, git_stage_file, git_status, import_connections_json,
     import_from_datagrip_path, infer_create_table_sql, install_sample_plugin, list_scratches,
     list_scripts, load_plugins, next_scratch_path, parse_github_release_json, parse_import_file,
     read_script, rename_scratch_extension, render_plugin_template, write_script, write_xlsx_file,
@@ -644,6 +646,7 @@ enum NativeDialogKind {
     ManageDatabases,
     ManageSchemas,
     PasswordPrompt,
+    GitDiff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,8 +871,10 @@ pub struct OpenGripWorkspace {
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
     find_opts: crate::find_replace::FindOptions,
+    find_selection_scope: Option<std::ops::Range<usize>>,
     find_active_idx: Option<usize>,
     find_error: Option<String>,
+    explain_analyze_mode: bool,
     show_quick_fix_menu: bool,
     show_grid_search_bar: bool,
     grid_search_input: Entity<InputState>,
@@ -914,6 +919,12 @@ pub struct OpenGripWorkspace {
     // v0.16.0: Git panel, Plugins & Opt-in Auto-Updater
     git_repo_status: GitRepoStatus,
     git_commit_input: Entity<InputState>,
+    show_git_diff_modal: bool,
+    git_diff_target: Option<String>,
+    git_diff_content: String,
+    git_diff_error: Option<String>,
+    git_diff_loading: bool,
+    git_branches: Vec<String>,
     loaded_plugins: Vec<OpenGripPlugin>,
     shared_plugins: SharedPlugins,
     custom_live_templates: Vec<LiveTemplate>,
@@ -957,6 +968,8 @@ pub struct OpenGripWorkspace {
     er_zoom: f32,
     er_pan: (f32, f32),
     er_page: usize,
+    er_focus_table: Option<String>,
+    er_focus_hops: usize,
     show_ddl_modal: bool,
     ddl_table: Option<TableInfo>,
     ddl_object_title: Option<String>,
@@ -1143,6 +1156,11 @@ pub struct OpenGripWorkspace {
     ai_response: String,
     ai_loading: bool,
     ai_error: Option<String>,
+    ai_abort: Option<tokio::task::AbortHandle>,
+    ai_request_gen: u64,
+    ai_attached_tables: Vec<String>,
+    ai_mention_query: Option<String>,
+    ai_show_table_picker: bool,
 
     // Settings Dialog & Persisted Preferences
     show_about_modal: bool,
@@ -1605,6 +1623,11 @@ impl OpenGripWorkspace {
         } else {
             GitRepoStatus::default()
         };
+        let git_branches = if load_disk_extras && git_repo_status.is_repo {
+            git_list_branches(&scripts_dir).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let ddl_add_col_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("new_column_name"));
         let ddl_add_col_type = cx.new(|cx| {
@@ -1937,6 +1960,38 @@ impl OpenGripWorkspace {
             },
         );
 
+        let find_input_sub = cx.subscribe_in(
+            &find_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    ws.find_active_idx = Some(0);
+                    ws.find_error = None;
+                    ws.sync_editor_find_highlights(window, cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    ws.step_editor_find(!shift, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let replace_input_sub = cx.subscribe_in(
+            &replace_input,
+            window,
+            |ws, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    ws.replace_current_editor_match(window, cx);
+                }
+            },
+        );
+        let ai_mention_sub = cx.subscribe(&ai_prompt_input, |ws, ed, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let text = ed.read(cx).value().to_string();
+                ws.ai_mention_query = crate::ai::active_at_mention_query(&text);
+                cx.notify();
+            }
+        });
         let schema_filter_sub = cx.subscribe(&schema_filter_input, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
@@ -2100,8 +2155,10 @@ impl OpenGripWorkspace {
             find_input,
             replace_input,
             find_opts: crate::find_replace::FindOptions::default(),
+            find_selection_scope: None,
             find_active_idx: None,
             find_error: None,
+            explain_analyze_mode: false,
             show_quick_fix_menu: false,
             show_grid_search_bar: false,
             grid_search_input,
@@ -2143,6 +2200,12 @@ impl OpenGripWorkspace {
             copy_table_status: None,
             git_repo_status,
             git_commit_input,
+            show_git_diff_modal: false,
+            git_diff_target: None,
+            git_diff_content: String::new(),
+            git_diff_error: None,
+            git_diff_loading: false,
+            git_branches,
             loaded_plugins,
             shared_plugins,
             custom_live_templates,
@@ -2178,6 +2241,8 @@ impl OpenGripWorkspace {
             er_zoom: 1.0,
             er_pan: (0.0, 0.0),
             er_page: 0,
+            er_focus_table: None,
+            er_focus_hops: 1,
             show_ddl_modal: false,
             ddl_table: None,
             ddl_object_title: None,
@@ -2373,6 +2438,11 @@ impl OpenGripWorkspace {
             ai_response: String::new(),
             ai_loading: false,
             ai_error: None,
+            ai_abort: None,
+            ai_request_gen: 0,
+            ai_attached_tables: Vec::new(),
+            ai_mention_query: None,
+            ai_show_table_picker: false,
             show_about_modal: false,
             show_settings_modal: false,
             settings_category: SettingsCategory::Appearance,
@@ -2395,6 +2465,9 @@ impl OpenGripWorkspace {
                 pal_sub,
                 insp_sub,
                 ai_prompt_sub,
+                ai_mention_sub,
+                find_input_sub,
+                replace_input_sub,
                 tab_rename_sub,
                 rename_symbol_sub,
                 result_rename_sub,
@@ -2837,7 +2910,21 @@ impl Render for OpenGripWorkspace {
                 if ws.has_open_modal() {
                     return;
                 }
+                let (sql, sel) = {
+                    let ed = ws.active_tab().editor_state.read(cx);
+                    (ed.value().to_string(), ed.selected_range())
+                };
+                let (seed_query, seed_scope) = crate::find_replace::initial_find_seed(&sql, sel);
+                if let Some(q) = seed_query {
+                    ws.find_input.update(cx, |i, cx| i.set_value(q, window, cx));
+                    ws.find_opts.in_selection = false;
+                    ws.find_selection_scope = None;
+                } else if let Some(scope) = seed_scope {
+                    ws.find_opts.in_selection = true;
+                    ws.find_selection_scope = Some(scope);
+                }
                 ws.show_find_bar = true;
+                ws.sync_editor_find_highlights(window, cx);
                 ws.find_input.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
             }))
@@ -2845,8 +2932,22 @@ impl Render for OpenGripWorkspace {
                 if ws.has_open_modal() {
                     return;
                 }
+                let (sql, sel) = {
+                    let ed = ws.active_tab().editor_state.read(cx);
+                    (ed.value().to_string(), ed.selected_range())
+                };
+                let (seed_query, seed_scope) = crate::find_replace::initial_find_seed(&sql, sel);
+                if let Some(q) = seed_query {
+                    ws.find_input.update(cx, |i, cx| i.set_value(q, window, cx));
+                    ws.find_opts.in_selection = false;
+                    ws.find_selection_scope = None;
+                } else if let Some(scope) = seed_scope {
+                    ws.find_opts.in_selection = true;
+                    ws.find_selection_scope = Some(scope);
+                }
                 ws.show_find_bar = true;
                 ws.find_show_replace = true;
+                ws.sync_editor_find_highlights(window, cx);
                 ws.find_input.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
             }))
@@ -3029,6 +3130,8 @@ impl Render for OpenGripWorkspace {
                     cx.notify();
                 } else if ws.show_find_bar {
                     ws.show_find_bar = false;
+                    ws.find_selection_scope = None;
+                    ws.clear_editor_find_highlights(cx);
                     cx.notify();
                 } else if ws.ollama_dropdown_open_sidebar {
                     ws.ollama_dropdown_open_sidebar = false;
@@ -3393,8 +3496,16 @@ impl Render for OpenGripWorkspace {
                                         ActivePopover::ConnectionDropdown(pos) => self
                                             .render_connection_dropdown(*pos, viewport, cx)
                                             .into_any_element(),
+                                        ActivePopover::TabConnectionDropdown(tab_id, pos) => self
+                                            .render_tab_connection_dropdown(
+                                                *tab_id, *pos, viewport, cx,
+                                            )
+                                            .into_any_element(),
                                         ActivePopover::SchemaDropdown(pos) => self
                                             .render_schema_dropdown(*pos, viewport, cx)
+                                            .into_any_element(),
+                                        ActivePopover::TabSchemaDropdown(tab_id, pos) => self
+                                            .render_tab_schema_dropdown(*tab_id, *pos, viewport, cx)
                                             .into_any_element(),
                                         ActivePopover::ScratchLangDropdown(pos) => self
                                             .render_scratch_lang_dropdown(*pos, viewport, cx)

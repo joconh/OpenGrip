@@ -225,6 +225,9 @@ pub struct QueryTab {
     pub live_messages: Vec<String>,
     pub last_error: Option<String>,
     pub safety_warnings: Vec<SafetyWarning>,
+    pub find_decorations: Option<gpui_kit::component::input::RangeDecorationCollection>,
+    pub find_ruler_decorations:
+        Option<gpui_kit::component::input::OverviewRulerDecorationCollection>,
     cached_split_statements: std::cell::RefCell<(u64, EngineKind, Vec<String>)>,
 }
 
@@ -320,6 +323,8 @@ impl QueryTab {
             live_messages: Vec::new(),
             last_error: None,
             safety_warnings: Vec::new(),
+            find_decorations: None,
+            find_ruler_decorations: None,
             cached_split_statements: std::cell::RefCell::new((0, engine, Vec::new())),
         }
     }
@@ -394,6 +399,8 @@ impl QueryTab {
             live_messages: Vec::new(),
             last_error: None,
             safety_warnings: Vec::new(),
+            find_decorations: None,
+            find_ruler_decorations: None,
             cached_split_statements: std::cell::RefCell::new((0, engine, Vec::new())),
         }
     }

@@ -3473,7 +3473,11 @@ impl OpenGripWorkspace {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("EXPLAIN ANALYZE Plan"),
+                                            .child(if plan.analyzed {
+                                                "EXPLAIN ANALYZE Plan"
+                                            } else {
+                                                "EXPLAIN Plan (Estimated)"
+                                            }),
                                     )
                                     .child(
                                         Button::new("explain-ai-optimize-btn")

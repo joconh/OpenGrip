@@ -273,21 +273,109 @@ pub struct AiRequestConfig {
 }
 
 /// Build a compact, schema-only context string (table + column names only; NEVER sends row data).
+#[cfg(test)]
 pub fn build_schema_only_context(engine: EngineKind, schemas: &[SchemaInfo]) -> String {
     build_schema_context_ranked(engine, schemas, "", None)
 }
 
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + needle.len().max(1);
+    }
+    false
+}
+
+/// Extract `@table` or `@schema.table` mentions from a prompt, ignoring emails like `foo@bar.com`.
+pub fn extract_table_mentions(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = prompt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b'(' | b'[' | b',' | b';');
+        if bytes[i] == b'@' && prev_ok {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.'))
+            {
+                end += 1;
+            }
+            let tok = prompt[start..end].trim_end_matches('.');
+            if !tok.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(tok)) {
+                out.push(tok.to_string());
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// If the prompt ends inside an `@mention` token, return the query fragment after `@`.
+pub fn active_at_mention_query(prompt: &str) -> Option<String> {
+    let bytes = prompt.as_bytes();
+    let mut end = bytes.len();
+    while end > 0
+        && (bytes[end - 1].is_ascii_alphanumeric() || matches!(bytes[end - 1], b'_' | b'.'))
+    {
+        end -= 1;
+    }
+    if end == 0 || bytes[end - 1] != b'@' {
+        return None;
+    }
+    let at_pos = end - 1;
+    let prev_ok = at_pos == 0 || bytes[at_pos - 1].is_ascii_whitespace();
+    if !prev_ok {
+        return None;
+    }
+    Some(prompt[end..].to_string())
+}
+
 /// Build a relevance-ranked schema-only context including FK relationships and view badges
 /// so prompts referencing specific tables always keep them inside the 60-table context window.
+#[cfg(test)]
 pub fn build_schema_context_ranked(
     engine: EngineKind,
     schemas: &[SchemaInfo],
     prompt_hint: &str,
     active_table: Option<&str>,
 ) -> String {
+    build_schema_context_ranked_with_pins(engine, schemas, prompt_hint, active_table, &[])
+}
+
+/// Like [`build_schema_context_ranked`], with explicitly pinned `@table` names ranked highest (+200).
+pub fn build_schema_context_ranked_with_pins(
+    engine: EngineKind,
+    schemas: &[SchemaInfo],
+    prompt_hint: &str,
+    active_table: Option<&str>,
+    pinned_tables: &[String],
+) -> String {
     let mut out = format!("Database engine: {}\nSchema:\n", engine.display_name());
     let hint_lower = prompt_hint.to_ascii_lowercase();
     let active_lower = active_table.map(str::to_ascii_lowercase);
+    let pins_lower: Vec<String> = pinned_tables
+        .iter()
+        .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut all_tables: Vec<(usize, &opengrip_core::TableInfo)> = schemas
         .iter()
         .flat_map(|s| s.tables.iter())
@@ -295,17 +383,22 @@ pub fn build_schema_context_ranked(
             let mut score = 0usize;
             let q = t.qualified_name().to_ascii_lowercase();
             let n = t.name.to_ascii_lowercase();
+            if pins_lower.iter().any(|p| p == &q || p == &n) {
+                score += 200;
+            }
             if active_lower.as_deref() == Some(q.as_str())
                 || active_lower.as_deref() == Some(n.as_str())
             {
                 score += 100;
             }
             if !hint_lower.is_empty() {
-                if hint_lower.contains(&n) {
+                if contains_word(&hint_lower, &q) || contains_word(&hint_lower, &n) {
                     score += 50;
                 }
                 for col in &t.columns {
-                    if col.name.len() >= 3 && hint_lower.contains(&col.name.to_ascii_lowercase()) {
+                    if col.name.len() >= 3
+                        && contains_word(&hint_lower, &col.name.to_ascii_lowercase())
+                    {
                         score += 5;
                     }
                 }
@@ -313,7 +406,7 @@ pub fn build_schema_context_ranked(
             (score, t)
         })
         .collect();
-    if !hint_lower.is_empty() || active_lower.is_some() {
+    if !hint_lower.is_empty() || active_lower.is_some() || !pins_lower.is_empty() {
         all_tables.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     }
     for (idx, (_, table)) in all_tables.iter().enumerate() {
@@ -648,7 +741,9 @@ where
         return Err(anyhow!("AI endpoint URL is empty"));
     }
 
-    let schema_ctx = build_schema_only_context(engine, schemas);
+    let hint = format!("{user_prompt}\n{current_sql}");
+    let mentions = extract_table_mentions(user_prompt);
+    let schema_ctx = build_schema_context_ranked_with_pins(engine, schemas, &hint, None, &mentions);
     let system_prompt = "You are a concise SQL assistant inside OpenGrip. \
         Return valid, read-safe SQL matching the target database dialect. \
         Output SQL inside a single ```sql code block with a brief one-line explanation if helpful.";
@@ -697,6 +792,7 @@ pub async fn generate_sql_with_ai(
 
 /// Stream an opt-in schema-only multi-turn SQL chat request from Ollama, OpenAI-compatible,
 /// or Anthropic Claude endpoints, invoking `on_delta` as tokens arrive and returning the full reply.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_sql_with_ai<F>(
     cfg: &AiRequestConfig,
     engine: EngineKind,
@@ -704,6 +800,8 @@ pub async fn stream_sql_with_ai<F>(
     current_sql: &str,
     history: &[AiChatMessage],
     user_prompt: &str,
+    active_table: Option<&str>,
+    pinned_tables: &[String],
     mut on_delta: F,
 ) -> Result<String>
 where
@@ -714,7 +812,15 @@ where
         return Err(anyhow!("AI endpoint URL is empty"));
     }
 
-    let schema_ctx = build_schema_only_context(engine, schemas);
+    let mut all_pins = pinned_tables.to_vec();
+    for m in extract_table_mentions(user_prompt) {
+        if !all_pins.iter().any(|p| p.eq_ignore_ascii_case(&m)) {
+            all_pins.push(m);
+        }
+    }
+    let hint = format!("{user_prompt}\n{current_sql}");
+    let schema_ctx =
+        build_schema_context_ranked_with_pins(engine, schemas, &hint, active_table, &all_pins);
     let system_prompt = "You are a concise SQL assistant inside OpenGrip. \
         Return valid, read-safe SQL matching the target database dialect. \
         Output SQL inside a single ```sql code block with a brief explanation if helpful.";
@@ -862,10 +968,12 @@ pub async fn fetch_ollama_models(endpoint: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AiProvider, AiRequestConfig, build_ai_request_body, build_schema_context_ranked,
-        build_schema_only_context, extract_sql_from_reply, fetch_ollama_models,
-        fetch_ollama_models_with_transport, generate_sql_with_ai, generate_sql_with_transport,
-        ollama_tags_url, parse_ai_reply_json, parse_ollama_models_json,
+        AiProvider, AiRequestConfig, active_at_mention_query, build_ai_request_body,
+        build_schema_context_ranked, build_schema_context_ranked_with_pins,
+        build_schema_only_context, extract_sql_from_reply, extract_table_mentions,
+        fetch_ollama_models, fetch_ollama_models_with_transport, generate_sql_with_ai,
+        generate_sql_with_transport, ollama_tags_url, parse_ai_reply_json,
+        parse_ollama_models_json,
     };
     use http_body_util::BodyExt as _;
     use hyper::{Method, StatusCode};
@@ -1066,6 +1174,67 @@ mod tests {
         );
         assert!(ranked.contains("public.t_63"));
         assert!(ranked.contains("public.t_64"));
+
+        // Pinned @tables rank ahead of everything even with empty prompt hint
+        let pinned = build_schema_context_ranked_with_pins(
+            EngineKind::Postgres,
+            &big_schemas,
+            "a simple query",
+            None,
+            &["t_64".to_string()],
+        );
+        assert!(pinned.contains("public.t_64"));
+
+        // Word-boundary matching prevents short table names from false-matching words
+        let short_schemas = vec![SchemaInfo {
+            name: "public".to_string(),
+            tables: vec![
+                TableInfo {
+                    schema: "public".to_string(),
+                    name: "a".to_string(),
+                    kind: TableKind::Table,
+                    columns: vec![],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                },
+                TableInfo {
+                    schema: "public".to_string(),
+                    name: "orders".to_string(),
+                    kind: TableKind::Table,
+                    columns: vec![],
+                    foreign_keys: vec![],
+                    indexes: vec![],
+                    triggers: vec![],
+                    row_estimate: None,
+                    comment: None,
+                },
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let boundary = build_schema_context_ranked_with_pins(
+            EngineKind::Postgres,
+            &short_schemas,
+            "calculate total orders",
+            None,
+            &[],
+        );
+        assert!(boundary.find("public.orders").unwrap() < boundary.find("public.a ").unwrap());
+
+        assert_eq!(
+            extract_table_mentions("join @users and @public.orders; email foo@bar.com"),
+            vec!["users".to_string(), "public.orders".to_string()]
+        );
+        assert_eq!(
+            active_at_mention_query("show me @ord"),
+            Some("ord".to_string())
+        );
+        assert_eq!(active_at_mention_query("email foo@bar"), None);
+        assert_eq!(active_at_mention_query("show me @"), Some(String::new()));
 
         // Fence extraction variants
         assert_eq!(
@@ -1447,6 +1616,7 @@ mod tests {
                 children: vec![],
             }],
             raw_text: String::new(),
+            analyzed: false,
         };
         let explain_prompt = build_explain_plan_prompt("", &plan);
         assert!(explain_prompt.contains("Seq Scan on orders"));

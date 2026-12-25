@@ -946,10 +946,20 @@ impl OpenGripWorkspace {
             *guard = ordered;
         }
         if let Ok(mut guard) = self.shared_active_schema.write() {
-            *guard = self.active_schema.clone();
+            let eff = self
+                .tabs
+                .get(self.active_tab_idx)
+                .and_then(|t| t.bound_schema.clone())
+                .or_else(|| self.active_schema.clone());
+            *guard = eff;
         }
         if let Ok(mut guard) = self.shared_engine.write() {
-            *guard = self.active_engine();
+            *guard = self
+                .tabs
+                .get(self.active_tab_idx)
+                .and_then(|t| self.connection_by_id(t.connection_id))
+                .map(|c| c.config.engine())
+                .unwrap_or_else(|| self.active_engine());
         }
     }
 
@@ -2121,24 +2131,42 @@ impl OpenGripWorkspace {
                                         .xsmall()
                                         .label("↻")
                                         .on_click(cx.listener(|ws, _, _, cx| {
-                                            ws.git_repo_status = git_status(&ws.scripts_dir);
+                                            ws.refresh_git_panel_status(cx);
                                             cx.notify();
                                         })),
                                 ),
                         )
                         .when(self.git_repo_status.is_repo, |col| {
-                            let mut changed = v_flex().w_full().gap_0p5();
-                            for f in self.git_repo_status.files.iter().take(6) {
+                            let branches = self.git_branches.clone();
+                            let cur_branch = self.git_repo_status.branch.clone();
+                            let mut changed = v_flex()
+                                .id("git-changed-files-scroll")
+                                .w_full()
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .gap_0p5();
+                            for (fidx, f) in self.git_repo_status.files.iter().enumerate() {
+                                let rel_path = f.path.clone();
+                                let status_str = f.status.clone();
                                 changed = changed.child(
                                     h_flex()
+                                        .id(SharedString::from(format!("git-file-{fidx}")))
                                         .w_full()
+                                        .px_1()
+                                        .py_0p5()
+                                        .rounded_sm()
                                         .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().list_hover))
                                         .text_size(px(10.))
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            ws.open_git_diff_for_file(rel_path.clone(), cx);
+                                        }))
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(cx.theme().warning)
-                                                .child(f.status.clone()),
+                                                .child(status_str),
                                         )
                                         .child(
                                             div()
@@ -2149,7 +2177,52 @@ impl OpenGripWorkspace {
                                         ),
                                 );
                             }
-                            col.child(changed)
+                            col.when(branches.len() > 1, |c| {
+                                c.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Branch:"),
+                                        )
+                                        .children(branches.into_iter().take(6).map(|b| {
+                                            let is_cur = b == cur_branch;
+                                            let b_target = b.clone();
+                                            Button::new(SharedString::from(format!("git-br-{b}")))
+                                                .xsmall()
+                                                .when(is_cur, |btn| btn.primary())
+                                                .when(!is_cur, |btn| btn.ghost())
+                                                .label(b)
+                                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                                    if b_target != ws.git_repo_status.branch {
+                                                        match git_checkout_branch(
+                                                            &ws.scripts_dir,
+                                                            &b_target,
+                                                        ) {
+                                                            Ok(_) => {
+                                                                ws.refresh_git_panel_status(cx);
+                                                                ws.status_notice = Some(format!(
+                                                                    "Switched Git branch to {b_target}"
+                                                                ));
+                                                            }
+                                                            Err(e) => {
+                                                                ws.status_notice = Some(format!(
+                                                                    "Git checkout failed: {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        })),
+                                )
+                            })
+                            .child(changed)
                                 .child(Input::new(&self.git_commit_input).small())
                                 .child(
                                     Button::new("git-commit-all-btn")
@@ -2169,8 +2242,7 @@ impl OpenGripWorkspace {
                                                     ws.git_commit_input.update(cx, |i, cx| {
                                                         i.set_value("", window, cx);
                                                     });
-                                                    ws.git_repo_status =
-                                                        git_status(&ws.scripts_dir);
+                                                    ws.refresh_git_panel_status(cx);
                                                     ws.status_notice =
                                                         Some("Committed SQL scripts".to_string());
                                                 }
@@ -3420,6 +3492,34 @@ impl OpenGripWorkspace {
                                 .child("Copy Table to Connection..."),
                         ),
                 )
+                .child({
+                    let tbl_er = table.clone();
+                    h_flex()
+                        .id("tbl-ctx-show-er-1hop")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.active_popover = None;
+                            ws.close_all_modals();
+                            ws.er_focus_table = Some(tbl_er.qualified_name());
+                            ws.er_focus_hops = 1;
+                            ws.er_page = 0;
+                            ws.er_pan = (0.0, 0.0);
+                            ws.show_er_modal = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Show in ER Diagram (1-hop)"),
+                        )
+                })
             })
             .child(
                 h_flex()
