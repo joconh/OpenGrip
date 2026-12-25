@@ -680,6 +680,7 @@ impl OpenGripWorkspace {
             self.databases = entry.cached_databases.clone();
             self.active_database = resolved_active_db;
             self.schemas = cached_schemas.unwrap_or_default();
+            self.schema_revision = self.schema_revision.wrapping_add(1);
             self.active_schema = entry.cached_active_schema.clone().or_else(|| {
                 self.schemas
                     .iter()
@@ -5840,6 +5841,7 @@ impl OpenGripWorkspace {
                     self.databases = dbs;
                     self.active_database = active_db.clone();
                     self.schemas = schemas;
+                    self.schema_revision = self.schema_revision.wrapping_add(1);
                     self.active_schema = active_schema.or_else(|| {
                         self.schemas
                             .iter()
@@ -5906,6 +5908,7 @@ impl OpenGripWorkspace {
                     self.databases = databases;
                     self.active_database = current_db.clone();
                     self.schemas = schemas;
+                    self.schema_revision = self.schema_revision.wrapping_add(1);
                     self.selected_table = None;
                     self.expanded_tables.clear();
                     if let Some(ref db_name) = current_db {

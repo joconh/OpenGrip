@@ -465,6 +465,33 @@ impl DatabaseDriver for LibSqlDriver {
         self.execute_query(&sql, limit).await
     }
 
+    async fn load_object_ddl(
+        &self,
+        _schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let escaped_name = name.replace('\'', "''");
+        let escaped_kind = kind.to_ascii_lowercase().replace('\'', "''");
+        let sql = format!(
+            "SELECT sql FROM sqlite_master WHERE name = '{escaped_name}' AND lower(type) = '{escaped_kind}'"
+        );
+        let res = self.execute_query(&sql, 1).await?;
+        if let Some(ddl) = res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .filter(|c| !c.is_null())
+            .map(|c| c.display_text())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok(format!("{ddl};"));
+        }
+        Ok(format!(
+            "-- No DDL stored in sqlite_master for {kind} {name}"
+        ))
+    }
+
     async fn execute_transaction(&self, statements: &[String]) -> Result<u64, DbError> {
         if self.read_only {
             return Err(DbError::ReadOnlyViolation(

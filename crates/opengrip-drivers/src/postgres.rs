@@ -1088,14 +1088,25 @@ impl DatabaseDriver for PostgresDriver {
         for row in trg_rows {
             let schema: String = row.get(0);
             let table: String = row.get(1);
-            trgs_by_table
-                .entry((schema, table))
-                .or_default()
-                .push(TriggerInfo {
-                    name: row.get(2),
-                    timing: row.get(3),
-                    event: row.get(4),
+            let name: String = row.get(2);
+            let timing: String = row.get(3);
+            let event: String = row.get(4);
+            let list = trgs_by_table.entry((schema, table)).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|t| t.name == name && t.timing == timing)
+            {
+                if !existing.event.split(" OR ").any(|e| e == event) {
+                    existing.event.push_str(" OR ");
+                    existing.event.push_str(&event);
+                }
+            } else {
+                list.push(TriggerInfo {
+                    name,
+                    timing,
+                    event,
                 });
+            }
         }
 
         let routine_rows = client
@@ -1294,7 +1305,7 @@ impl DatabaseDriver for PostgresDriver {
                         quote_ident(name)
                     )
                 }),
-            "MATERIALIZED VIEW" => client
+            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => client
                 .query_opt(
                     "SELECT pg_get_viewdef(c.oid, true)
                      FROM pg_class c
@@ -1337,19 +1348,18 @@ impl DatabaseDriver for PostgresDriver {
                 .ok()
                 .flatten()
                 .map(|r| format!("{};", r.get::<_, String>(0))),
-            "FUNCTION" | "PROCEDURE" => client
+            "FUNCTION" | "PROCEDURE" | "ROUTINE" => client
                 .query_opt(
-                    "SELECT pg_get_functiondef(p.oid)
+                    "SELECT string_agg(pg_get_functiondef(p.oid), E'\n\n')
                      FROM pg_proc p
                      JOIN pg_namespace n ON n.oid = p.pronamespace
-                     WHERE n.nspname = $1 AND p.proname = $2
-                     LIMIT 1",
+                     WHERE n.nspname = $1 AND p.proname = $2",
                     &[&schema, &name],
                 )
                 .await
                 .ok()
                 .flatten()
-                .map(|r| r.get::<_, String>(0)),
+                .and_then(|r| r.get::<_, Option<String>>(0)),
             "SEQUENCE" => client
                 .query_opt(
                     "SELECT data_type, start_value, increment, minimum_value, maximum_value

@@ -4,7 +4,7 @@ use crate::keymap::{
 };
 use crate::themes::ThemePreset;
 use opengrip_core::{ConnectionConfig, SchemaInfo, TableInfo};
-use opengrip_storage::SavedScript;
+use opengrip_storage::{SavedScript, SavedSnippet};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -151,6 +151,7 @@ pub enum PaletteAction {
         name: String,
     },
     OpenScratch(PathBuf),
+    InsertSnippet(String),
     SwitchTab(Uuid),
 }
 
@@ -205,6 +206,7 @@ pub fn build_palette_items_for_tab(
         &[],
         &[],
         &[],
+        &[],
         preset,
         platform,
         overrides,
@@ -219,6 +221,7 @@ pub fn build_palette_items_for_tab_ext(
     schemas: &[SchemaInfo],
     scripts: &[SavedScript],
     scratches: &[SavedScript],
+    snippets: &[SavedSnippet],
     open_tabs: &[(Uuid, String, String)],
     custom_themes: &[(String, String)],
     recent_titles: &[String],
@@ -727,6 +730,21 @@ pub fn build_palette_items_for_tab_ext(
                 action: PaletteAction::OpenScratch(scratch.path.clone()),
             });
         }
+
+        for snippet in snippets {
+            let subtitle = if snippet.tags.trim().is_empty() {
+                snippet.sql.lines().next().unwrap_or("").trim().to_string()
+            } else {
+                format!("tags: {}", snippet.tags.trim())
+            };
+            candidates.push(PaletteItem {
+                category: "SNIPPET",
+                title: snippet.title.clone(),
+                subtitle,
+                shortcut: None,
+                action: PaletteAction::InsertSnippet(snippet.sql.clone()),
+            });
+        }
     }
 
     let mru_boost = |title: &str| -> i32 {
@@ -988,6 +1006,16 @@ mod tests {
         let recent = vec!["console-9.sql".to_string(), "Prod".to_string()];
         let overrides = CustomKeybindings::new();
 
+        let snippets = vec![SavedSnippet {
+            id: Uuid::new_v4(),
+            title: "Active Users Query".into(),
+            folder: None,
+            tags: "users,analytics".into(),
+            engine: Some("postgres".into()),
+            sql: "SELECT * FROM users WHERE active = true;".into(),
+            updated_at: String::new(),
+        }];
+
         // Empty query on All balances recent items, actions, connections, and objects
         let all = build_palette_items_for_tab_ext(
             "",
@@ -996,6 +1024,7 @@ mod tests {
             &schemas,
             &scripts,
             &scratches,
+            &snippets,
             &open_tabs,
             &custom_themes,
             &recent,
@@ -1009,7 +1038,7 @@ mod tests {
         assert!(all.iter().any(|i| i.title == "public.users"));
         assert!(all.iter().any(|i| i.title == "scratch_1.json"));
 
-        // Filtered query indexes custom themes and applies MRU boost
+        // Filtered query indexes custom themes, snippets, and applies MRU boost
         let theme_hits = build_palette_items_for_tab_ext(
             "Nord",
             PaletteTab::All,
@@ -1017,6 +1046,7 @@ mod tests {
             &schemas,
             &scripts,
             &scratches,
+            &snippets,
             &open_tabs,
             &custom_themes,
             &recent,
@@ -1029,5 +1059,24 @@ mod tests {
                 .iter()
                 .any(|i| i.title == "Custom Theme: Nord Frost")
         );
+
+        let snippet_hits = build_palette_items_for_tab_ext(
+            "Active Users",
+            PaletteTab::All,
+            &conns,
+            &schemas,
+            &scripts,
+            &scratches,
+            &snippets,
+            &open_tabs,
+            &custom_themes,
+            &recent,
+            KeymapPreset::Native,
+            Platform::MacOs,
+            &overrides,
+        );
+        assert!(snippet_hits.iter().any(|i| {
+            i.category == "SNIPPET" && matches!(&i.action, PaletteAction::InsertSnippet(_))
+        }));
     }
 }

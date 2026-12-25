@@ -343,6 +343,40 @@ impl DatabaseDriver for ClickHouseDriver {
         Ok(())
     }
 
+    async fn load_object_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: &str,
+    ) -> Result<String, DbError> {
+        let db = if schema.trim().is_empty() {
+            self.database
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "default".to_string())
+        } else {
+            schema.trim().to_string()
+        };
+        let qobj = format!(
+            "{}.{}",
+            opengrip_core::quote_ident_for(&db, EngineKind::ClickHouse),
+            opengrip_core::quote_ident_for(name, EngineKind::ClickHouse)
+        );
+        let res = self
+            .execute_query(&format!("SHOW CREATE TABLE {qobj}"), 1)
+            .await?;
+        if let Some(ddl) = res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .map(|c| c.display_text())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok(format!("{ddl};"));
+        }
+        Ok(format!("-- DDL unavailable for {kind} {db}.{name}"))
+    }
+
     async fn execute_query(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {

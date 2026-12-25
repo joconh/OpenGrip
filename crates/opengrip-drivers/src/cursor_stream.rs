@@ -55,17 +55,26 @@ pub fn build_cursor_statements(
     }
 }
 
-/// Stream up to `max_chunks` chunks from a PostgreSQL server-side cursor inside a read transaction.
-pub async fn stream_postgres_cursor(
+/// Stream up to `max_chunks` chunks from a PostgreSQL server-side cursor inside a read transaction,
+/// passing each fetched chunk to `on_chunk` without accumulating the entire result in RAM.
+/// Returning `Ok(false)` from `on_chunk` stops iteration cleanly.
+pub async fn stream_postgres_cursor_chunks<F>(
     driver: &dyn DatabaseDriver,
     sql: &str,
     config: &ServerCursorConfig,
     max_chunks: usize,
-) -> Result<QueryResult, DbError> {
+    mut on_chunk: F,
+) -> Result<usize, DbError>
+where
+    F: FnMut(QueryResult) -> Result<bool, DbError>,
+{
     let Some((declare_sql, fetch_sql, close_sql)) =
         build_cursor_statements(sql, config, EngineKind::Postgres)
     else {
-        return driver.execute_query(sql, config.fetch_size).await;
+        let single = driver.execute_query(sql, config.fetch_size).await?;
+        let count = single.rows.len();
+        let _ = on_chunk(single)?;
+        return Ok(count);
     };
 
     driver.begin_transaction().await?;
@@ -74,18 +83,21 @@ pub async fn stream_postgres_cursor(
         return Err(err);
     }
 
-    let mut combined: Option<QueryResult> = None;
+    let mut total_rows = 0usize;
     for _ in 0..max_chunks.max(1) {
         match driver.execute_query(&fetch_sql, config.fetch_size).await {
             Ok(chunk) => {
                 let count = chunk.rows.len();
-                if let Some(ref mut acc) = combined {
-                    acc.elapsed_ms += chunk.elapsed_ms;
-                    acc.rows.extend(chunk.rows);
-                } else {
-                    combined = Some(chunk);
-                }
-                if count < config.fetch_size {
+                total_rows += count;
+                let keep_going = match on_chunk(chunk) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = driver.execute_query(&close_sql, 1).await;
+                        let _ = driver.rollback_transaction().await;
+                        return Err(err);
+                    }
+                };
+                if !keep_going || count < config.fetch_size {
                     break;
                 }
             }
@@ -100,6 +112,27 @@ pub async fn stream_postgres_cursor(
     let _ = driver.execute_query(&close_sql, 1).await;
     let _ = driver.commit_transaction().await;
 
+    Ok(total_rows)
+}
+
+/// Stream up to `max_chunks` chunks from a PostgreSQL server-side cursor inside a read transaction.
+pub async fn stream_postgres_cursor(
+    driver: &dyn DatabaseDriver,
+    sql: &str,
+    config: &ServerCursorConfig,
+    max_chunks: usize,
+) -> Result<QueryResult, DbError> {
+    let mut combined: Option<QueryResult> = None;
+    stream_postgres_cursor_chunks(driver, sql, config, max_chunks, |chunk| {
+        if let Some(ref mut acc) = combined {
+            acc.elapsed_ms += chunk.elapsed_ms;
+            acc.rows.extend(chunk.rows);
+        } else {
+            combined = Some(chunk);
+        }
+        Ok(true)
+    })
+    .await?;
     Ok(combined.unwrap_or_else(|| QueryResult::empty(0)))
 }
 
@@ -318,6 +351,52 @@ mod tests {
                 FakeCall::Query("CLOSE cur".into(), 1),
                 FakeCall::Rollback,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_postgres_cursor_chunks_supports_early_stop_and_callback_error() {
+        let cfg = ServerCursorConfig {
+            cursor_name: "c_stop".into(),
+            fetch_size: 3,
+        };
+        let driver = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![
+                Ok(QueryResult::empty(0)), // DECLARE
+                Ok(chunk_result(3, 1)),    // FETCH #1
+                Ok(QueryResult::empty(0)), // CLOSE
+            ],
+        );
+        let mut seen = Vec::new();
+        let total = stream_postgres_cursor_chunks(&driver, "SELECT 1", &cfg, 5, |chunk| {
+            seen.push(chunk.rows.len());
+            Ok(false)
+        })
+        .await
+        .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(seen, vec![3]);
+        assert!(driver.calls().iter().any(|c| matches!(c, FakeCall::Commit)));
+
+        let err_drv = FakeDriver::new(
+            EngineKind::Postgres,
+            vec![
+                Ok(QueryResult::empty(0)), // DECLARE
+                Ok(chunk_result(2, 1)),    // FETCH #1
+                Ok(QueryResult::empty(0)), // CLOSE
+            ],
+        );
+        let res = stream_postgres_cursor_chunks(&err_drv, "SELECT 1", &cfg, 5, |_| {
+            Err(DbError::QueryFailed("disk full".into()))
+        })
+        .await;
+        assert!(matches!(res, Err(DbError::QueryFailed(_))));
+        assert!(
+            err_drv
+                .calls()
+                .iter()
+                .any(|c| matches!(c, FakeCall::Rollback))
         );
     }
 }

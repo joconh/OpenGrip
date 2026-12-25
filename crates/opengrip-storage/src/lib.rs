@@ -10,8 +10,12 @@ pub mod updater;
 pub mod xlsx;
 
 pub use dump::{
-    NativeDumpTools, ParsedImportData, build_import_inserts, build_sql_dump,
-    detect_native_dump_tools, infer_create_table_sql, parse_import_file,
+    DumpOptions, ImportColumnMapping, ImportParseOptions, NativeDumpCommand, NativeDumpTools,
+    ParsedImportData, build_import_inserts, build_import_inserts_mapped, build_native_dump_command,
+    build_sql_dump, detect_native_dump_tools, infer_create_table_sql,
+    infer_create_table_sql_mapped, map_column_type, parse_import_file,
+    parse_import_file_with_options, sort_tables_by_fk_dependencies, write_sql_dump_footer,
+    write_sql_dump_header, write_sql_dump_table_chunk, write_sql_dump_table_ddl,
 };
 pub use git::{
     GitFileStatus, GitRepoStatus, git_checkout_branch, git_diff_file, git_discard_file,
@@ -37,7 +41,7 @@ pub use scripts::{
     SavedScript, default_scratches_dir, default_scripts_dir, list_scratches, list_scripts,
     next_scratch_path, read_script, rename_scratch_extension, write_script,
 };
-pub use store::{CachedConnectionMetadata, SavedConsole, WorkspaceStore};
+pub use store::{CachedConnectionMetadata, SavedConsole, SavedSnippet, WorkspaceStore};
 pub use transfer::{
     ConnectionExportBundle, DataGripImportResult, DetectedDataGripDir, detect_datagrip_dirs,
     export_connections_json, import_connections_json, import_from_datagrip_path,

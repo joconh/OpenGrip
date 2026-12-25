@@ -752,37 +752,45 @@ impl DatabaseDriver for OracleDriver {
         kind: &str,
     ) -> Result<String, DbError> {
         let conn = Arc::clone(&self.conn);
-        let obj_type = kind.to_ascii_uppercase();
+        let candidates: Vec<String> = match kind.to_ascii_uppercase().as_str() {
+            "MATERIALIZED VIEW" | "MATERIALIZED_VIEW" => vec!["MATERIALIZED_VIEW".to_string()],
+            "ROUTINE" => vec!["FUNCTION".to_string(), "PROCEDURE".to_string()],
+            other => vec![other.to_string()],
+        };
         let obj_name = name.to_string();
         let obj_schema = schema.to_string();
+        let obj_type_label = kind.to_ascii_uppercase();
         tokio::task::spawn_blocking(move || {
             let guard = conn
                 .lock()
                 .map_err(|_| DbError::QueryFailed("Oracle mutex poisoned".to_string()))?;
-            let sql = if obj_schema.trim().is_empty() {
-                format!(
-                    "SELECT DBMS_METADATA.GET_DDL('{}', '{}') FROM dual",
-                    obj_type.replace('\'', "''"),
-                    obj_name.replace('\'', "''")
-                )
-            } else {
-                format!(
-                    "SELECT DBMS_METADATA.GET_DDL('{}', '{}', '{}') FROM dual",
-                    obj_type.replace('\'', "''"),
-                    obj_name.replace('\'', "''"),
-                    obj_schema.replace('\'', "''")
-                )
-            };
-            let ddl = guard
-                .query(&sql, &[])
-                .ok()
-                .and_then(|mut cur| cur.next().and_then(|r| r.ok()))
-                .and_then(|row| row.get::<String>(0).ok());
-            Ok(ddl.unwrap_or_else(|| {
-                format!(
-                    "-- DDL unavailable via DBMS_METADATA for {obj_type} {obj_schema}.{obj_name}"
-                )
-            }))
+            for obj_type in &candidates {
+                let sql = if obj_schema.trim().is_empty() {
+                    format!(
+                        "SELECT DBMS_METADATA.GET_DDL('{}', '{}') FROM dual",
+                        obj_type.replace('\'', "''"),
+                        obj_name.replace('\'', "''")
+                    )
+                } else {
+                    format!(
+                        "SELECT DBMS_METADATA.GET_DDL('{}', '{}', '{}') FROM dual",
+                        obj_type.replace('\'', "''"),
+                        obj_name.replace('\'', "''"),
+                        obj_schema.replace('\'', "''")
+                    )
+                };
+                let ddl = guard
+                    .query(&sql, &[])
+                    .ok()
+                    .and_then(|mut cur| cur.next().and_then(|r| r.ok()))
+                    .and_then(|row| row.get::<String>(0).ok());
+                if let Some(text) = ddl {
+                    return Ok(text);
+                }
+            }
+            Ok(format!(
+                "-- DDL unavailable via DBMS_METADATA for {obj_type_label} {obj_schema}.{obj_name}"
+            ))
         })
         .await
         .map_err(|e| DbError::QueryFailed(e.to_string()))?

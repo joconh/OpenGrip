@@ -81,23 +81,32 @@ pub(super) fn build_designer_ddl_pure(
 ) -> String {
     if let Some(orig) = alter_target {
         let mut ops = alter_ops.to_vec();
-        // Diff current designer_columns against original table columns
-        for orig_col in &orig.columns {
-            if !columns
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(&orig_col.name))
-            {
-                ops.push(AlterTableOp::DropColumn {
-                    name: orig_col.name.clone(),
-                });
-            }
+        let trimmed_tbl = table_name.trim();
+        let mut renamed_table = None;
+        if !trimmed_tbl.is_empty() && !trimmed_tbl.eq_ignore_ascii_case(&orig.name) {
+            renamed_table = Some(trimmed_tbl.to_string());
         }
+
+        // Track which original columns are still present (matched by original_name or name).
+        let mut matched_orig_names: HashSet<String> = HashSet::new();
         for cur_col in columns {
+            let match_key = cur_col
+                .original_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cur_col.name);
             if let Some(orig_col) = orig
                 .columns
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(&cur_col.name))
+                .find(|c| c.name.eq_ignore_ascii_case(match_key))
             {
+                matched_orig_names.insert(orig_col.name.to_ascii_lowercase());
+                if !orig_col.name.eq_ignore_ascii_case(&cur_col.name) {
+                    ops.push(AlterTableOp::RenameColumn {
+                        from: orig_col.name.clone(),
+                        to: cur_col.name.clone(),
+                    });
+                }
                 if !orig_col.data_type.eq_ignore_ascii_case(&cur_col.data_type) {
                     ops.push(AlterTableOp::AlterColumnType {
                         name: cur_col.name.clone(),
@@ -112,26 +121,60 @@ pub(super) fn build_designer_ddl_pure(
                         data_type: cur_col.data_type.clone(),
                     });
                 }
+                let orig_def = orig_col.default_value.as_deref().unwrap_or("").trim();
+                let cur_def = cur_col.default_val.trim();
+                if orig_def != cur_def {
+                    ops.push(AlterTableOp::SetColumnDefault {
+                        name: cur_col.name.clone(),
+                        default_value: (!cur_def.is_empty()).then(|| cur_def.to_string()),
+                    });
+                }
             } else {
                 ops.push(AlterTableOp::AddColumn {
                     name: cur_col.name.clone(),
                     data_type: cur_col.data_type.clone(),
                     nullable: cur_col.nullable,
-                    default_value: if cur_col.default_val.trim().is_empty() {
-                        None
-                    } else {
-                        Some(cur_col.default_val.trim().to_string())
-                    },
+                    default_value: (!cur_col.default_val.trim().is_empty())
+                        .then(|| cur_col.default_val.trim().to_string()),
                 });
             }
         }
-        let stmts = generate_alter_table_sql(&orig.schema, &orig.name, &ops, engine);
-        if stmts.is_empty() {
+        for orig_col in &orig.columns {
+            if !matched_orig_names.contains(&orig_col.name.to_ascii_lowercase()) {
+                ops.push(AlterTableOp::DropColumn {
+                    name: orig_col.name.clone(),
+                });
+            }
+        }
+        if let Some(new_name) = renamed_table {
+            ops.push(AlterTableOp::RenameTable { new_name });
+        }
+        if ops.is_empty() {
             return format!(
-                "-- No changes yet for {}. Add, drop, or modify columns above.",
+                "-- No changes yet for {}. Add, rename, drop, or modify columns above.",
                 orig.qualified_name()
             );
         }
+        let needs_sqlite_rebuild = matches!(engine, EngineKind::Sqlite | EngineKind::LibSql)
+            && ops.iter().any(|op| {
+                matches!(
+                    op,
+                    AlterTableOp::AlterColumnType { .. }
+                        | AlterTableOp::SetColumnNullable { .. }
+                        | AlterTableOp::SetColumnDefault { .. }
+                        | AlterTableOp::DropConstraint { .. }
+                        | AlterTableOp::AddForeignKey { .. }
+                        | AlterTableOp::AddUniqueConstraint { .. }
+                        | AlterTableOp::AddCheckConstraint { .. }
+                )
+            });
+        if needs_sqlite_rebuild {
+            let stmts = generate_sqlite_table_rebuild_sql(orig, &ops, engine);
+            if !stmts.is_empty() {
+                return stmts.join("\n");
+            }
+        }
+        let stmts = generate_alter_table_sql(&orig.schema, &orig.name, &ops, engine);
         return stmts.join("\n");
     }
 
@@ -166,7 +209,76 @@ pub(super) fn build_designer_ddl_pure(
     if !pks.is_empty() {
         lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
     }
-    format!("CREATE TABLE {qtable} (\n{}\n);", lines.join(",\n"))
+    let mut extra_indexes = Vec::new();
+    for op in alter_ops {
+        match op {
+            AlterTableOp::AddForeignKey {
+                constraint_name,
+                column,
+                target_table,
+                target_column,
+            } => {
+                let qtt = if let Some((ts, tn)) = target_table.split_once('.') {
+                    qualified_table(ts.trim(), tn.trim(), engine)
+                } else {
+                    quote_ident_for(target_table, engine)
+                };
+                lines.push(format!(
+                    "    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                    quote_ident_for(constraint_name, engine),
+                    quote_ident_for(column, engine),
+                    qtt,
+                    quote_ident_for(target_column, engine)
+                ));
+            }
+            AlterTableOp::AddUniqueConstraint {
+                constraint_name,
+                columns: ucols,
+            } => {
+                let qcols = ucols
+                    .iter()
+                    .map(|c| quote_ident_for(c, engine))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "    CONSTRAINT {} UNIQUE ({qcols})",
+                    quote_ident_for(constraint_name, engine)
+                ));
+            }
+            AlterTableOp::AddCheckConstraint {
+                constraint_name,
+                expression,
+            } => {
+                lines.push(format!(
+                    "    CONSTRAINT {} CHECK ({expression})",
+                    quote_ident_for(constraint_name, engine)
+                ));
+            }
+            AlterTableOp::AddIndex {
+                index_name,
+                columns: icols,
+                unique,
+            } => {
+                let uniq = if *unique { "UNIQUE " } else { "" };
+                let qcols = icols
+                    .iter()
+                    .map(|c| quote_ident_for(c, engine))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                extra_indexes.push(format!(
+                    "CREATE {uniq}INDEX {} ON {qtable} ({qcols});",
+                    quote_ident_for(index_name, engine)
+                ));
+            }
+            _ => {}
+        }
+    }
+    let mut out = format!("CREATE TABLE {qtable} (\n{}\n);", lines.join(",\n"));
+    for idx_sql in extra_indexes {
+        out.push('\n');
+        out.push_str(&idx_sql);
+    }
+    out
 }
 
 impl OpenGripWorkspace {
@@ -196,31 +308,64 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         };
+        let src_engine = src_driver.engine();
         let dst_engine = dst_driver.engine();
-        let ddl = generate_table_ddl(&src_tbl, dst_engine);
+        let dst_schema = if matches!(dst_engine, EngineKind::Sqlite | EngineKind::LibSql) {
+            String::new()
+        } else {
+            dst_entry.cached_active_schema.clone().unwrap_or_default()
+        };
+        let mut mapped_tbl = src_tbl.clone();
+        mapped_tbl.schema = dst_schema.clone();
+        for col in &mut mapped_tbl.columns {
+            col.data_type = map_column_type(&col.data_type, src_engine, dst_engine);
+        }
+        let ddl = generate_table_ddl(&mapped_tbl, dst_engine);
         let src_schema = src_tbl.schema.clone();
         let src_name = src_tbl.name.clone();
-        let dst_qtable = qualified_table("", &src_tbl.name, dst_engine);
+        let dst_qtable = qualified_table(&dst_schema, &src_tbl.name, dst_engine);
         self.copy_table_status = Some(format!(
-            "Copying {} → {}...",
+            "Streaming {} → {}...",
             src_tbl.qualified_name(),
             dst_entry.config.name
         ));
         cx.notify();
 
         let task = runtime::runtime().spawn(async move {
-            let data = src_driver
-                .preview_table(&src_schema, &src_name, 5000)
-                .await?;
-            let _ = dst_driver.execute_query(&ddl, 1).await;
-            let mut stmts = Vec::new();
-            if !data.columns.is_empty() && !data.rows.is_empty() {
+            let ddl_res = dst_driver.execute_query(&ddl, 1).await;
+            let mut ddl_note = String::new();
+            if let Err(err) = ddl_res {
+                let msg = err.to_string().to_ascii_lowercase();
+                if msg.contains("already exists") {
+                    ddl_note = " (target table already existed)".to_string();
+                } else {
+                    return Err(err);
+                }
+            }
+            const PAGE_SIZE: usize = 1000;
+            let mut offset = 0usize;
+            let mut total_rows = 0usize;
+            loop {
+                let select_sql = build_table_query(
+                    &src_schema,
+                    &src_name,
+                    src_engine,
+                    None,
+                    None,
+                    offset,
+                    PAGE_SIZE,
+                );
+                let data = src_driver.execute_query(&select_sql, PAGE_SIZE).await?;
+                if data.columns.is_empty() || data.rows.is_empty() {
+                    break;
+                }
                 let cols: Vec<String> = data
                     .columns
                     .iter()
                     .map(|c| quote_ident_for(&c.name, dst_engine))
                     .collect();
                 let col_list = cols.join(", ");
+                let mut stmts = Vec::with_capacity(data.rows.len());
                 for row in &data.rows {
                     let vals: Vec<String> =
                         row.iter().map(|v| sql_literal(v, dst_engine)).collect();
@@ -229,11 +374,15 @@ impl OpenGripWorkspace {
                         vals.join(", ")
                     ));
                 }
-            }
-            if !stmts.is_empty() {
+                let page_count = data.rows.len();
                 dst_driver.execute_transaction(&stmts).await?;
+                total_rows += page_count;
+                if page_count < PAGE_SIZE {
+                    break;
+                }
+                offset += PAGE_SIZE;
             }
-            Ok::<usize, opengrip_core::DbError>(data.rows.len())
+            Ok::<(usize, String), opengrip_core::DbError>((total_rows, ddl_note))
         });
 
         let dst_name = dst_entry.config.name.clone();
@@ -241,9 +390,9 @@ impl OpenGripWorkspace {
             let res = task.await;
             let _ = this.update(cx, |ws, cx| {
                 match res {
-                    Ok(Ok(rows)) => {
+                    Ok(Ok((rows, note))) => {
                         ws.copy_table_status =
-                            Some(format!("✓ Copied {rows} row(s) into \"{dst_name}\""));
+                            Some(format!("✓ Copied {rows} row(s) into \"{dst_name}\"{note}"));
                         ws.status_notice = ws.copy_table_status.clone();
                     }
                     Ok(Err(e)) => {
@@ -375,6 +524,46 @@ impl OpenGripWorkspace {
             )
     }
 
+    pub(super) fn open_create_table_designer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        self.designer_alter_target = None;
+        self.designer_alter_ops.clear();
+        self.designer_tab = DesignerTab::Columns;
+        self.designer_edit_col_idx = None;
+        self.designer_table_name
+            .update(cx, |i, cx| i.set_value("new_table", window, cx));
+        self.designer_col_name
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.designer_col_default
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.designer_col_pk = false;
+        self.designer_col_nullable = true;
+        self.designer_columns = vec![
+            DesignerColumn {
+                original_name: None,
+                name: "id".to_string(),
+                data_type: "INTEGER".to_string(),
+                is_pk: true,
+                nullable: false,
+                default_val: String::new(),
+            },
+            DesignerColumn {
+                original_name: None,
+                name: "created_at".to_string(),
+                data_type: "TIMESTAMP".to_string(),
+                is_pk: false,
+                nullable: false,
+                default_val: "CURRENT_TIMESTAMP".to_string(),
+            },
+        ];
+        self.show_table_designer_modal = true;
+        cx.notify();
+    }
+
     pub(super) fn open_alter_table_designer(
         &mut self,
         table: &TableInfo,
@@ -384,12 +573,15 @@ impl OpenGripWorkspace {
         self.close_all_modals();
         self.designer_alter_target = Some(table.clone());
         self.designer_alter_ops.clear();
+        self.designer_tab = DesignerTab::Columns;
+        self.designer_edit_col_idx = None;
         self.designer_table_name
             .update(cx, |i, cx| i.set_value(table.name.clone(), window, cx));
         self.designer_columns = table
             .columns
             .iter()
             .map(|c| DesignerColumn {
+                original_name: Some(c.name.clone()),
                 name: c.name.clone(),
                 data_type: c.data_type.clone(),
                 is_pk: c.is_primary_key,
@@ -741,6 +933,337 @@ impl OpenGripWorkspace {
             )
     }
 
+    pub(super) fn open_er_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        let conn_id = self.active_connection_id;
+        self.er_node_overrides = self
+            .store
+            .load_er_node_positions(conn_id)
+            .unwrap_or_default();
+        self.er_dragging_pan = None;
+        self.er_dragging_node = None;
+        self.er_drag_moved = false;
+        self.show_er_modal = true;
+        self.ensure_er_cache();
+        cx.notify();
+    }
+
+    pub(super) fn ensure_er_cache(&mut self) {
+        let key = (
+            self.active_connection_id,
+            self.schema_revision,
+            self.er_focus_table.clone(),
+            self.er_focus_hops,
+        );
+        if self.er_cache_key.as_ref() == Some(&key) && self.er_cached_layout.is_some() {
+            return;
+        }
+        let diagram = self.active_er_diagram();
+        let layout = diagram.compute_layered_layout();
+        self.er_cached_diagram = Some(diagram);
+        self.er_cached_layout = Some(layout);
+        self.er_cache_key = Some(key);
+    }
+
+    pub(super) fn open_dump_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.dump_status = None;
+        self.dump_tools_loading = true;
+        self.show_dump_modal = true;
+        cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { detect_native_dump_tools() });
+        cx.spawn(async move |this, cx| {
+            let tools = task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.dump_tools = tools;
+                ws.dump_tools_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn insert_snippet_text(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab().kind == TabKind::TableViewer {
+            self.open_sql_in_new_tab("snippet.sql", sql, window, cx);
+            return;
+        }
+        let ed = self.tabs[self.focused_tab_idx()].editor_state.clone();
+        ed.update(cx, |editor, cx| {
+            let cur = editor.cursor();
+            editor.set_selected_range(cur..cur, cx);
+            editor.replace(sql, window, cx);
+            editor.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn save_active_selection_as_snippet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.snippet_title_input.read(cx).value().trim().to_string();
+        let tags = self.snippet_tags_input.read(cx).value().trim().to_string();
+        let sql = {
+            let ed = self.tabs[self.focused_tab_idx()].editor_state.read(cx);
+            let sel = ed.selected_text().to_string();
+            if !sel.trim().is_empty() {
+                sel
+            } else {
+                ed.value().to_string()
+            }
+        };
+        if title.is_empty() || sql.trim().is_empty() {
+            self.status_notice =
+                Some("Enter a snippet title and have SQL in the active editor.".to_string());
+            cx.notify();
+            return;
+        }
+        let snippet = SavedSnippet {
+            id: Uuid::new_v4(),
+            title,
+            folder: None,
+            tags,
+            engine: self.snippet_engine_filter.clone(),
+            sql,
+            updated_at: String::new(),
+        };
+        if let Err(e) = self.store.save_snippet(&snippet) {
+            self.status_notice = Some(format!("Failed to save snippet: {e}"));
+        } else {
+            self.saved_snippets.insert(0, snippet);
+            self.snippet_title_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.snippet_tags_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.snippet_show_save_form = false;
+            self.status_notice = Some("Saved SQL snippet".to_string());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_object_source_in_console(
+        &mut self,
+        schema: String,
+        name: String,
+        kind: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(driver) = self.active_driver() else {
+            self.status_notice = Some("Connect to a database to edit object source".to_string());
+            cx.notify();
+            return;
+        };
+        let tab_title = format!("{name}.sql");
+        let rx =
+            runtime::spawn_db(async move { driver.load_object_ddl(&schema, &name, &kind).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update_in(cx, |ws, window, cx| match res {
+                Ok(ddl) => {
+                    let body = format!(
+                        "-- Edit source below and run ({}) to recompile; then refresh schema.\n{ddl}\n",
+                        ws.shortcut(ShortcutId::RunScript)
+                    );
+                    ws.open_sql_in_new_tab(&tab_title, body, window, cx);
+                }
+                Err(err) => {
+                    ws.status_notice = Some(format!("Failed to load source: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_execute_routine_modal(
+        &mut self,
+        schema: String,
+        name: String,
+        kind: String,
+        arguments: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_modals();
+        let params = parse_routine_parameters(&arguments);
+        let inputs = params
+            .iter()
+            .map(|p| {
+                let placeholder = format!("{} ({})", p.name, p.data_type);
+                let default_v = p.default_value.clone().unwrap_or_default();
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(default_v)
+                })
+            })
+            .collect();
+        self.exec_routine_schema = schema;
+        self.exec_routine_name = name;
+        self.exec_routine_kind = kind;
+        self.exec_routine_params = params;
+        self.exec_routine_inputs = inputs;
+        self.show_exec_routine_modal = true;
+        cx.notify();
+    }
+
+    fn build_exec_routine_preview_sql(&self, cx: &App) -> String {
+        let engine = self.active_engine();
+        let args: Vec<String> = self
+            .exec_routine_params
+            .iter()
+            .zip(self.exec_routine_inputs.iter())
+            .map(|(p, inp)| {
+                let raw = inp.read(cx).value().trim().to_string();
+                if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+                    "NULL".to_string()
+                } else {
+                    let ty = p.data_type.to_ascii_lowercase();
+                    if ty.contains("int")
+                        || ty.contains("num")
+                        || ty.contains("dec")
+                        || ty.contains("float")
+                        || ty.contains("double")
+                        || ty.contains("real")
+                        || ty.contains("bool")
+                    {
+                        raw
+                    } else {
+                        sql_literal(&opengrip_core::CellValue::Text(raw.into()), engine)
+                    }
+                }
+            })
+            .collect();
+        build_execute_routine_sql(
+            &self.exec_routine_schema,
+            &self.exec_routine_name,
+            &self.exec_routine_kind,
+            &args,
+            engine,
+        )
+    }
+
+    pub(super) fn render_execute_routine_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview_sql = self.build_exec_routine_preview_sql(cx);
+        let sql_open = preview_sql.clone();
+        let sql_run = preview_sql.clone();
+        let tab_title = format!("exec_{}.sql", self.exec_routine_name);
+        let mut form = v_flex().w_full().gap_2();
+        if self.exec_routine_params.is_empty() {
+            form = form.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This routine takes no input parameters."),
+            );
+        } else {
+            for (param, inp) in self
+                .exec_routine_params
+                .iter()
+                .zip(self.exec_routine_inputs.iter())
+            {
+                form = form.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(param.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(90.))
+                                .text_xs()
+                                .text_color(cx.theme().info)
+                                .truncate()
+                                .child(param.data_type.clone()),
+                        )
+                        .child(div().flex_1().child(Input::new(inp).small())),
+                );
+            }
+        }
+
+        v_flex()
+            .id("exec-routine-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .justify_between()
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .id("exec-routine-scroll")
+                    .flex_1()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .child(form)
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(cx.theme().sidebar)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(preview_sql),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("exec-rout-console")
+                            .secondary()
+                            .small()
+                            .label("Open in Console")
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_exec_routine_modal = false;
+                                ws.open_sql_in_new_tab(&tab_title, sql_open.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("exec-rout-run")
+                            .primary()
+                            .small()
+                            .label("▶ Execute")
+                            .on_click(cx.listener({
+                                let tab_title = format!("exec_{}.sql", self.exec_routine_name);
+                                move |ws, _, window, cx| {
+                                    ws.show_exec_routine_modal = false;
+                                    ws.open_sql_in_new_tab(&tab_title, sql_run.clone(), window, cx);
+                                    ws.run_active_tab_smart(cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+
     pub(super) fn active_er_diagram(&self) -> ErDiagram {
         let full = ErDiagram::from_schemas(&self.schemas);
         if let Some(ref tbl) = self.er_focus_table
@@ -856,38 +1379,311 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn render_er_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        const ER_PAGE_SIZE: usize = 60;
-        const ER_MAX_RENDERED_EDGES: usize = 250;
+        const ER_MAX_RENDERED_EDGES: usize = 350;
 
-        let diagram = self.active_er_diagram();
+        let diagram = match self.er_cached_diagram.as_ref() {
+            Some(d) => d.clone(),
+            None => self.active_er_diagram(),
+        };
+        let layout = match self.er_cached_layout.as_ref() {
+            Some(l) => l.clone(),
+            None => diagram.compute_layered_layout(),
+        };
         let node_count = diagram.nodes.len();
         let edge_count = diagram.edges.len();
-        let total_pages = node_count.div_ceil(ER_PAGE_SIZE).max(1);
-        let current_page = self.er_page.min(total_pages - 1);
-        let page_start = current_page * ER_PAGE_SIZE;
-        let page_end = (page_start + ER_PAGE_SIZE).min(node_count);
 
-        let zoom = self.er_zoom.clamp(0.5, 1.6);
+        let zoom = self.er_zoom.clamp(0.35, 2.0);
         let (pan_x, pan_y) = self.er_pan;
-        let card_w = (230.0 * zoom).clamp(150.0, 340.0);
+        let lod_compact = zoom < 0.65;
 
-        let mut cards = h_flex()
-            .flex_wrap()
-            .gap_3()
-            .p_3()
-            .pl(px((12.0 + pan_x).max(0.0)))
-            .pt(px((12.0 + pan_y).max(0.0)))
-            .items_start();
-        for node in &diagram.nodes[page_start..page_end] {
+        // Build effective world positions (persisted drag override or auto-layout).
+        let mut world_rects: HashMap<String, (f32, f32, f32, f32)> =
+            HashMap::with_capacity(layout.nodes.len());
+        let mut bare_to_id: HashMap<String, String> = HashMap::with_capacity(layout.nodes.len());
+        let mut cols_by_id: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(layout.nodes.len());
+        for ln in &layout.nodes {
+            let (wx, wy) = self
+                .er_node_overrides
+                .get(&ln.table_id)
+                .copied()
+                .unwrap_or((ln.x, ln.y));
+            world_rects.insert(ln.table_id.clone(), (wx, wy, ln.width, ln.height));
+            let bare = ln
+                .table_id
+                .rsplit('.')
+                .next()
+                .unwrap_or(&ln.table_id)
+                .to_ascii_lowercase();
+            bare_to_id
+                .entry(bare)
+                .or_insert_with(|| ln.table_id.clone());
+        }
+        for n in &diagram.nodes {
+            let tid = n.table.qualified_name();
+            cols_by_id.insert(
+                tid,
+                n.table
+                    .columns
+                    .iter()
+                    .take(14)
+                    .map(|c| c.name.to_ascii_lowercase())
+                    .collect(),
+            );
+        }
+
+        let resolve_id = |raw: &str| -> Option<String> {
+            let low = raw.to_ascii_lowercase();
+            if let Some(found) = world_rects.keys().find(|k| k.to_ascii_lowercase() == low) {
+                return Some(found.clone());
+            }
+            let bare = low.rsplit('.').next().unwrap_or(&low);
+            bare_to_id.get(bare).cloned()
+        };
+
+        // Precompute orthogonal edge polylines in world coordinates using current node positions.
+        let mut edge_paths: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
+        for edge in diagram.edges.iter().take(ER_MAX_RENDERED_EDGES) {
+            let (Some(from_id), Some(to_id)) =
+                (resolve_id(&edge.from_table), resolve_id(&edge.to_table))
+            else {
+                continue;
+            };
+            let (Some(&(fx, fy, fw, fh)), Some(&(tx, ty, tw, th))) =
+                (world_rects.get(&from_id), world_rects.get(&to_id))
+            else {
+                continue;
+            };
+            let from_col_y = cols_by_id
+                .get(&from_id)
+                .and_then(|cols| {
+                    cols.iter()
+                        .position(|c| c == &edge.from_column.to_ascii_lowercase())
+                })
+                .map(|i| fy + 44.0 + i as f32 * 20.0)
+                .unwrap_or(fy + fh * 0.5);
+            let to_col_y = cols_by_id
+                .get(&to_id)
+                .and_then(|cols| {
+                    cols.iter()
+                        .position(|c| c == &edge.to_column.to_ascii_lowercase())
+                })
+                .map(|i| ty + 44.0 + i as f32 * 20.0)
+                .unwrap_or(ty + th * 0.5);
+            let right_to_left = fx >= tx + tw;
+            let sx = if right_to_left { fx } else { fx + fw };
+            let ex = if right_to_left { tx + tw } else { tx };
+            let mid_x = (sx + ex) * 0.5;
+            edge_paths.push((
+                vec![
+                    (sx, from_col_y),
+                    (mid_x, from_col_y),
+                    (mid_x, to_col_y),
+                    (ex, to_col_y),
+                ],
+                right_to_left,
+            ));
+        }
+
+        let edge_color = cx.theme().info.opacity(0.8);
+        let minimap_bg = cx.theme().popover.opacity(0.92);
+        let minimap_border = cx.theme().border;
+        let minimap_node_color = cx.theme().primary.opacity(0.6);
+        let minimap_vp_color = cx.theme().warning;
+        let canvas_w = layout.canvas_width.max(800.0);
+        let canvas_h = layout.canvas_height.max(600.0);
+        let mini_rects: Vec<(f32, f32, f32, f32)> = world_rects.values().copied().collect();
+
+        let edge_canvas = canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds, _state, window, _cx| {
+                for (pts, right_to_left) in &edge_paths {
+                    if pts.len() < 2 {
+                        continue;
+                    }
+                    let screen_pts: Vec<Point<Pixels>> = pts
+                        .iter()
+                        .map(|(wx, wy)| {
+                            point(
+                                bounds.origin.x + px(wx * zoom + pan_x),
+                                bounds.origin.y + px(wy * zoom + pan_y),
+                            )
+                        })
+                        .collect();
+                    let mut pb = PathBuilder::stroke(px(1.5));
+                    pb.move_to(screen_pts[0]);
+                    for pt in &screen_pts[1..] {
+                        pb.line_to(*pt);
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, edge_color);
+                    }
+                    // Crow's-foot fork at the `from` (many) end
+                    let p0 = screen_pts[0];
+                    let dir = if *right_to_left { -1.0_f32 } else { 1.0_f32 };
+                    let foot = 7.0 * zoom.clamp(0.5, 1.3);
+                    let mut cf = PathBuilder::stroke(px(1.3));
+                    cf.move_to(point(p0.x + px(dir * foot), p0.y));
+                    cf.line_to(point(p0.x, p0.y - px(foot * 0.6)));
+                    cf.move_to(point(p0.x + px(dir * foot), p0.y));
+                    cf.line_to(point(p0.x, p0.y + px(foot * 0.6)));
+                    if let Ok(cf_path) = cf.build() {
+                        window.paint_path(cf_path, edge_color);
+                    }
+                    // Single bar tick at the `to` (one) end
+                    let plast = screen_pts[screen_pts.len() - 1];
+                    let tick_x = plast.x + px(dir * foot * 0.7);
+                    let mut tk = PathBuilder::stroke(px(1.5));
+                    tk.move_to(point(tick_x, plast.y - px(foot * 0.6)));
+                    tk.line_to(point(tick_x, plast.y + px(foot * 0.6)));
+                    if let Ok(tk_path) = tk.build() {
+                        window.paint_path(tk_path, edge_color);
+                    }
+                }
+            },
+        )
+        .size_full();
+
+        let minimap = canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds, _state, window, _cx| {
+                window.paint_quad(fill(bounds, minimap_bg));
+                let mw: f32 = bounds.size.width.into();
+                let mh: f32 = bounds.size.height.into();
+                let scale = (mw / canvas_w).min(mh / canvas_h) * 0.92;
+                let off_x = (mw - canvas_w * scale) * 0.5;
+                let off_y = (mh - canvas_h * scale) * 0.5;
+                for &(wx, wy, ww, wh) in &mini_rects {
+                    let rx = bounds.origin.x + px(off_x + wx * scale);
+                    let ry = bounds.origin.y + px(off_y + wy * scale);
+                    let rw = px((ww * scale).max(2.0));
+                    let rh = px((wh * scale).max(2.0));
+                    window.paint_quad(fill(
+                        Bounds::new(point(rx, ry), size(rw, rh)),
+                        minimap_node_color,
+                    ));
+                }
+                // Current viewport rectangle in world coordinates (assuming ~640x520 viewport)
+                let vx = (-pan_x / zoom).max(0.0);
+                let vy = (-pan_y / zoom).max(0.0);
+                let vw = (640.0 / zoom).min(canvas_w);
+                let vh = (520.0 / zoom).min(canvas_h);
+                let mut vp = PathBuilder::stroke(px(1.2));
+                let x0 = bounds.origin.x + px(off_x + vx * scale);
+                let y0 = bounds.origin.y + px(off_y + vy * scale);
+                let x1 = x0 + px((vw * scale).max(4.0));
+                let y1 = y0 + px((vh * scale).max(4.0));
+                vp.move_to(point(x0, y0));
+                vp.line_to(point(x1, y0));
+                vp.line_to(point(x1, y1));
+                vp.line_to(point(x0, y1));
+                vp.line_to(point(x0, y0));
+                if let Ok(vp_path) = vp.build() {
+                    window.paint_path(vp_path, minimap_vp_color);
+                }
+            },
+        )
+        .w(px(148.))
+        .h(px(96.))
+        .rounded_md()
+        .border_1()
+        .border_color(minimap_border);
+
+        let mut viewport = div()
+            .id("er-canvas-viewport")
+            .relative()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, ev: &MouseDownEvent, _, _| {
+                    ws.er_dragging_pan = Some((ev.position, ws.er_pan));
+                    ws.er_drag_moved = false;
+                }),
+            )
+            .on_mouse_move(cx.listener(|ws, ev: &MouseMoveEvent, _, cx| {
+                if let Some((ref tid, start_pos, start_world)) = ws.er_dragging_node.clone() {
+                    let dx: f32 = (ev.position.x - start_pos.x).into();
+                    let dy: f32 = (ev.position.y - start_pos.y).into();
+                    if dx.abs() > 3.0 || dy.abs() > 3.0 {
+                        ws.er_drag_moved = true;
+                    }
+                    let z = ws.er_zoom.clamp(0.35, 2.0);
+                    let nx = start_world.0 + dx / z;
+                    let ny = start_world.1 + dy / z;
+                    ws.er_node_overrides.insert(tid.clone(), (nx, ny));
+                    cx.notify();
+                } else if let Some((start_pos, start_pan)) = ws.er_dragging_pan {
+                    let dx: f32 = (ev.position.x - start_pos.x).into();
+                    let dy: f32 = (ev.position.y - start_pos.y).into();
+                    if dx.abs() > 3.0 || dy.abs() > 3.0 {
+                        ws.er_drag_moved = true;
+                    }
+                    ws.er_pan = (start_pan.0 + dx, start_pan.1 + dy);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    if let Some((tid, _, _)) = ws.er_dragging_node.take()
+                        && let Some(&(wx, wy)) = ws.er_node_overrides.get(&tid)
+                    {
+                        let conn_id = ws.active_connection_id;
+                        let _ = ws.store.save_er_node_position(conn_id, &tid, wx, wy);
+                    }
+                    ws.er_dragging_pan = None;
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(|ws, ev: &ScrollEvent, _, cx| {
+                let delta_y: f32 = match ev.delta {
+                    ScrollDelta::Pixels(p) => p.y.into(),
+                    ScrollDelta::Lines(l) => l.y * 24.0,
+                };
+                if delta_y.abs() < 0.1 {
+                    return;
+                }
+                let old_z = ws.er_zoom.clamp(0.35, 2.0);
+                let factor = if delta_y > 0.0 { 1.08 } else { 0.92 };
+                let new_z = (old_z * factor).clamp(0.35, 2.0);
+                // Keep cursor anchor fixed in world space
+                let cx_px: f32 = ev.position.x.into();
+                let cy_px: f32 = ev.position.y.into();
+                let wx = (cx_px - ws.er_pan.0) / old_z;
+                let wy = (cy_px - ws.er_pan.1) / old_z;
+                ws.er_zoom = new_z;
+                ws.er_pan = (cx_px - wx * new_z, cy_px - wy * new_z);
+                cx.notify();
+            }))
+            .child(div().absolute().inset_0().child(edge_canvas));
+
+        for node in &diagram.nodes {
             let tbl = node.table.clone();
-            let mut cols = v_flex().w_full().gap_0p5().p_2();
-            for col in node.table.columns.iter().take(12) {
+            let focus_qname = tbl.qualified_name();
+            let (wx, wy, ww, _) = world_rects
+                .get(&focus_qname)
+                .copied()
+                .unwrap_or((node.x, node.y, 240.0, 120.0));
+            let sx = wx * zoom + pan_x;
+            let sy = wy * zoom + pan_y;
+            let card_w = (ww * zoom).clamp(120.0, 420.0);
+
+            let mut cols = v_flex().w_full().gap_0p5().p_1p5();
+            let mut hidden_cols = 0usize;
+            for col in node.table.columns.iter().take(14) {
                 let is_fk = node.table.foreign_key_for_column(&col.name).is_some();
+                if lod_compact && !col.is_primary_key && !is_fk {
+                    hidden_cols += 1;
+                    continue;
+                }
                 cols = cols.child(
                     h_flex()
                         .w_full()
                         .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             h_flex()
                                 .gap_1()
@@ -895,7 +1691,7 @@ impl OpenGripWorkspace {
                                 .when(col.is_primary_key, |r| {
                                     r.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px((10.0 * zoom).clamp(8.0, 12.0)))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(cx.theme().warning)
                                             .child("PK"),
@@ -904,7 +1700,7 @@ impl OpenGripWorkspace {
                                 .when(is_fk, |r| {
                                     r.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px((10.0 * zoom).clamp(8.0, 12.0)))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(cx.theme().info)
                                             .child("FK"),
@@ -912,85 +1708,113 @@ impl OpenGripWorkspace {
                                 })
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px((11.0 * zoom).clamp(8.5, 13.0)))
                                         .text_color(cx.theme().foreground)
+                                        .truncate()
                                         .child(col.name.clone()),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(col.data_type.to_lowercase()),
-                        ),
+                        .when(!lod_compact, |r| {
+                            r.child(
+                                div()
+                                    .text_size(px((10.0 * zoom).clamp(8.0, 11.5)))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(col.data_type.to_lowercase()),
+                            )
+                        }),
+                );
+            }
+            if hidden_cols > 0 {
+                cols = cols.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("+{hidden_cols} cols")),
                 );
             }
 
-            let focus_qname = tbl.qualified_name();
-            cards =
-                cards.child(
-                    v_flex()
-                        .id(SharedString::from(format!("er-card-{focus_qname}")))
-                        .w(px(card_w))
-                        .rounded_md()
-                        .bg(cx.theme().sidebar)
-                        .border_1()
+            let drag_id = focus_qname.clone();
+            let focus_btn_id = focus_qname.clone();
+            let card = v_flex()
+                .id(SharedString::from(format!("er-card-{focus_qname}")))
+                .absolute()
+                .left(px(sx))
+                .top(px(sy))
+                .w(px(card_w))
+                .rounded_md()
+                .bg(cx.theme().sidebar)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_sm()
+                .hover(|s| s.border_color(cx.theme().primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                        ws.er_dragging_node = Some((drag_id.clone(), ev.position, (wx, wy)));
+                        ws.er_drag_moved = false;
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    if ws.er_drag_moved {
+                        return;
+                    }
+                    ws.show_er_modal = false;
+                    ws.preview_table(&tbl, window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .justify_between()
+                        .items_center()
+                        .bg(cx.theme().tab_bar)
+                        .border_b_1()
                         .border_color(cx.theme().border)
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(cx.theme().primary))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.show_er_modal = false;
-                            ws.preview_table(&tbl, window, cx);
-                        }))
+                        .cursor_grab()
+                        .child(
+                            div()
+                                .text_size(px((11.0 * zoom).clamp(9.0, 13.0)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(focus_qname.clone()),
+                        )
                         .child(
                             h_flex()
-                                .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .justify_between()
+                                .gap_1()
                                 .items_center()
-                                .bg(cx.theme().tab_bar)
-                                .border_b_1()
-                                .border_color(cx.theme().border)
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "er-focus-{focus_btn_id}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Focus")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.er_focus_table = Some(focus_btn_id.clone());
+                                        ws.er_focus_hops = ws.er_focus_hops.max(1);
+                                        ws.er_pan = (0.0, 0.0);
+                                        ws.ensure_er_cache();
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    })),
+                                )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(cx.theme().foreground)
-                                        .truncate()
-                                        .child(node.table.qualified_name()),
-                                )
-                                .child({
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "er-focus-{focus_qname}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Focus")
-                                            .on_click(cx.listener(move |ws, _, _, cx| {
-                                                ws.er_focus_table = Some(focus_qname.clone());
-                                                ws.er_focus_hops = ws.er_focus_hops.max(1);
-                                                ws.er_page = 0;
-                                                ws.er_pan = (0.0, 0.0);
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            })),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(node.table.kind.badge()),
-                                        )
-                                }),
-                        )
-                        .child(cols),
-                );
+                                        .text_size(px(9.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(node.table.kind.badge()),
+                                ),
+                        ),
+                )
+                .child(cols);
+            viewport = viewport.child(card);
         }
+
+        viewport = viewport.child(div().absolute().right_3().bottom_3().child(minimap));
 
         let mut rel_list = v_flex().w_full().gap_1().p_2();
         if diagram.edges.is_empty() {
@@ -1050,58 +1874,16 @@ impl OpenGripWorkspace {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if total_pages > 1 {
-                                        format!(
-                                            "{node_count} table(s) (showing {}–{}) · {edge_count} foreign key(s)",
-                                            page_start + 1,
-                                            page_end
-                                        )
-                                    } else {
-                                        format!(
-                                            "{node_count} table(s) · {edge_count} foreign key(s)"
-                                        )
-                                    }),
-                            )
-                            .when(total_pages > 1, |row| {
-                                row.child(
-                                    Button::new("er-page-prev")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("◀")
-                                        .on_click(cx.listener(|ws, _, _, cx| {
-                                            ws.er_page = ws.er_page.saturating_sub(1);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "Page {}/{total_pages}",
-                                            current_page + 1
-                                        )),
-                                )
-                                .child(
-                                    Button::new("er-page-next")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("▶")
-                                        .on_click(cx.listener(move |ws, _, _, cx| {
-                                            ws.er_page =
-                                                (ws.er_page + 1).min(total_pages.saturating_sub(1));
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                        h_flex().gap_2().items_center().child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{node_count} table(s) · {edge_count} foreign key(s){}",
+                                    if lod_compact { " · LOD compact" } else { "" }
+                                )),
+                        ),
                     )
                     .child(
                         h_flex()
@@ -1112,7 +1894,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("−")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_zoom = (ws.er_zoom - 0.15).max(0.5);
+                                        ws.er_zoom = (ws.er_zoom - 0.15).max(0.35);
                                         cx.notify();
                                     })),
                             )
@@ -1128,7 +1910,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("+")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_zoom = (ws.er_zoom + 0.15).min(1.6);
+                                        ws.er_zoom = (ws.er_zoom + 0.15).min(2.0);
                                         cx.notify();
                                     })),
                             )
@@ -1176,10 +1958,14 @@ impl OpenGripWorkspace {
                                 Button::new("er-pan-reset")
                                     .ghost()
                                     .xsmall()
-                                    .label("Reset")
+                                    .label("Reset Layout")
                                     .on_click(cx.listener(|ws, _, _, cx| {
                                         ws.er_zoom = 1.0;
                                         ws.er_pan = (0.0, 0.0);
+                                        ws.er_node_overrides.clear();
+                                        let _ = ws
+                                            .store
+                                            .clear_er_node_positions(ws.active_connection_id);
                                         cx.notify();
                                     })),
                             )
@@ -1206,7 +1992,7 @@ impl OpenGripWorkspace {
                                                 .label("All")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
                                                     ws.er_focus_hops = 0;
-                                                    ws.er_page = 0;
+                                                    ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
                                         )
@@ -1218,8 +2004,8 @@ impl OpenGripWorkspace {
                                                 .label("1-hop")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
                                                     ws.er_focus_hops = 1;
-                                                    ws.er_page = 0;
                                                     ws.er_pan = (0.0, 0.0);
+                                                    ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
                                         )
@@ -1231,8 +2017,8 @@ impl OpenGripWorkspace {
                                                 .label("2-hop")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
                                                     ws.er_focus_hops = 2;
-                                                    ws.er_page = 0;
                                                     ws.er_pan = (0.0, 0.0);
+                                                    ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
                                         )
@@ -1243,7 +2029,7 @@ impl OpenGripWorkspace {
                                                 .label("×")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
                                                     ws.er_focus_table = None;
-                                                    ws.er_page = 0;
+                                                    ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
                                         ),
@@ -1294,14 +2080,7 @@ impl OpenGripWorkspace {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .child(
-                        v_flex()
-                            .id("er-cards-scroll")
-                            .flex_1()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .child(cards),
-                    )
+                    .child(viewport)
                     .child(
                         v_flex()
                             .w(px(260.))
@@ -2724,98 +3503,169 @@ impl OpenGripWorkspace {
 
     pub(super) fn render_table_designer_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ddl_preview = self.build_designer_ddl(cx);
-        let mut col_rows = v_flex().w_full().gap_1();
-        for (idx, col) in self.designer_columns.iter().enumerate() {
-            let pk_tag = if col.is_pk { "PK" } else { "" };
-            let nn_tag = if !col.nullable { "NOT NULL" } else { "NULL" };
-            col_rows = col_rows.child(
-                h_flex()
-                    .w_full()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(cx.theme().sidebar)
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .child(col.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().info)
-                                    .child(col.data_type.clone()),
-                            )
-                            .when(!pk_tag.is_empty(), |r| {
-                                r.child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(cx.theme().warning)
-                                        .child(pk_tag),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(nn_tag),
-                            ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("des-del-col-{idx}")))
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(move |ws, _, _, cx| {
-                                if idx < ws.designer_columns.len() {
-                                    ws.designer_columns.remove(idx);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+        let tab = self.designer_tab;
+        let is_alter = self.designer_alter_target.is_some();
+
+        let tab_bar = h_flex()
+            .w_full()
+            .gap_1()
+            .pb_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(
+                [
+                    (DesignerTab::Columns, "Columns"),
+                    (DesignerTab::ForeignKeys, "Foreign Keys"),
+                    (DesignerTab::Indexes, "Indexes"),
+                    (DesignerTab::Constraints, "Constraints"),
+                ]
+                .into_iter()
+                .map(|(dt, label)| {
+                    Button::new(SharedString::from(format!("des-tab-{label}")))
+                        .xsmall()
+                        .with_variant(if tab == dt {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .label(label)
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.designer_tab = dt;
+                            cx.notify();
+                        }))
+                }),
             );
-        }
 
-        let ddl_for_run = ddl_preview.clone();
-        let ddl_for_tab = ddl_preview.clone();
+        let body_section = match tab {
+            DesignerTab::Columns => {
+                let mut col_rows = v_flex().w_full().gap_1();
+                for (idx, col) in self.designer_columns.iter().enumerate() {
+                    let is_editing = self.designer_edit_col_idx == Some(idx);
+                    let pk_tag = if col.is_pk { "PK" } else { "" };
+                    let nn_tag = if !col.nullable { "NOT NULL" } else { "NULL" };
+                    let col_c = col.clone();
+                    col_rows =
+                        col_rows.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(if is_editing {
+                                    cx.theme().primary.opacity(0.16)
+                                } else {
+                                    cx.theme().sidebar
+                                })
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child(match col.original_name.as_deref() {
+                                                    Some(orig)
+                                                        if !orig
+                                                            .eq_ignore_ascii_case(&col.name) =>
+                                                    {
+                                                        format!("{orig} → {}", col.name)
+                                                    }
+                                                    _ => col.name.clone(),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().info)
+                                                .child(col.data_type.clone()),
+                                        )
+                                        .when(!col.default_val.trim().is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "DEFAULT {}",
+                                                        col.default_val.trim()
+                                                    )),
+                                            )
+                                        })
+                                        .when(!pk_tag.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(cx.theme().warning)
+                                                    .child(pk_tag),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(nn_tag),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "des-edit-col-{idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Edit")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                ws.designer_edit_col_idx = Some(idx);
+                                                ws.designer_col_pk = col_c.is_pk;
+                                                ws.designer_col_nullable = col_c.nullable;
+                                                ws.designer_col_name.update(cx, |i, cx| {
+                                                    i.set_value(col_c.name.clone(), window, cx)
+                                                });
+                                                ws.designer_col_type.update(cx, |i, cx| {
+                                                    i.set_value(col_c.data_type.clone(), window, cx)
+                                                });
+                                                ws.designer_col_default.update(cx, |i, cx| {
+                                                    i.set_value(
+                                                        col_c.default_val.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "des-del-col-{idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                if idx < ws.designer_columns.len() {
+                                                    ws.designer_columns.remove(idx);
+                                                    if ws.designer_edit_col_idx == Some(idx) {
+                                                        ws.designer_edit_col_idx = None;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        ),
+                                ),
+                        );
+                }
 
-        v_flex()
-            .id("table-designer-card")
-            .size_full()
-            .bg(cx.theme().popover)
-            .overflow_hidden()
-            .child(
+                let editing = self.designer_edit_col_idx.is_some();
                 v_flex()
                     .w_full()
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Table Name"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.designer_table_name).small()),
-                            ),
-                    )
+                    .gap_2()
                     .child(
                         h_flex()
                             .w_full()
@@ -2868,7 +3718,7 @@ impl OpenGripWorkspace {
                                 Button::new("des-add-col")
                                     .primary()
                                     .small()
-                                    .label("+ Add")
+                                    .label(if editing { "Update" } else { "+ Add" })
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         let name = ws
                                             .designer_col_name
@@ -2889,13 +3739,25 @@ impl OpenGripWorkspace {
                                             .trim()
                                             .to_string();
                                         if !name.is_empty() && !dtype.is_empty() {
-                                            ws.designer_columns.push(DesignerColumn {
-                                                name,
-                                                data_type: dtype,
-                                                is_pk: ws.designer_col_pk,
-                                                nullable: ws.designer_col_nullable,
-                                                default_val: def,
-                                            });
+                                            if let Some(eidx) = ws.designer_edit_col_idx.take()
+                                                && let Some(slot) =
+                                                    ws.designer_columns.get_mut(eidx)
+                                            {
+                                                slot.name = name;
+                                                slot.data_type = dtype;
+                                                slot.is_pk = ws.designer_col_pk;
+                                                slot.nullable = ws.designer_col_nullable;
+                                                slot.default_val = def;
+                                            } else {
+                                                ws.designer_columns.push(DesignerColumn {
+                                                    original_name: None,
+                                                    name,
+                                                    data_type: dtype,
+                                                    is_pk: ws.designer_col_pk,
+                                                    nullable: ws.designer_col_nullable,
+                                                    default_val: def,
+                                                });
+                                            }
                                             ws.designer_col_pk = false;
                                             ws.designer_col_name
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
@@ -2914,6 +3776,526 @@ impl OpenGripWorkspace {
                             .overflow_y_scroll()
                             .child(col_rows),
                     )
+                    .into_any_element()
+            }
+            DesignerTab::ForeignKeys => {
+                let mut rows = v_flex().w_full().gap_1();
+                if let Some(ref orig) = self.designer_alter_target {
+                    for fk in &orig.foreign_keys {
+                        let cname = format!("fk_{}_{}", orig.name, fk.column);
+                        rows = rows.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().sidebar)
+                                .justify_between()
+                                .child(div().text_xs().text_color(cx.theme().foreground).child(
+                                    format!(
+                                        "{} → {}{}.{}",
+                                        fk.column,
+                                        if fk.target_schema.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("{}.", fk.target_schema)
+                                        },
+                                        fk.target_table,
+                                        fk.target_column
+                                    ),
+                                ))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "des-drop-fk-{}",
+                                        fk.column
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Drop")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.designer_alter_ops.push(AlterTableOp::DropConstraint {
+                                            constraint_name: cname.clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                                ),
+                        );
+                    }
+                }
+                for (i, op) in self.designer_alter_ops.iter().enumerate() {
+                    if let AlterTableOp::AddForeignKey {
+                        constraint_name,
+                        column,
+                        target_table,
+                        target_column,
+                    } = op
+                    {
+                        rows = rows.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().info.opacity(0.12))
+                                .justify_between()
+                                .child(div().text_xs().text_color(cx.theme().info).child(format!(
+                                    "+ {constraint_name}: {column} → {target_table}.{target_column}"
+                                )))
+                                .child(
+                                    Button::new(SharedString::from(format!("des-rm-fk-{i}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            if i < ws.designer_alter_ops.len() {
+                                                ws.designer_alter_ops.remove(i);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_fk_col).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_fk_target_table).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .child(Input::new(&self.designer_fk_target_col).small()),
+                            )
+                            .child(
+                                Button::new("des-add-fk")
+                                    .primary()
+                                    .small()
+                                    .label("+ FK")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        let col =
+                                            ws.designer_fk_col.read(cx).value().trim().to_string();
+                                        let ttbl = ws
+                                            .designer_fk_target_table
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let tcol = ws
+                                            .designer_fk_target_col
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if !col.is_empty() && !ttbl.is_empty() && !tcol.is_empty() {
+                                            let tname = ws
+                                                .designer_table_name
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            ws.designer_alter_ops.push(
+                                                AlterTableOp::AddForeignKey {
+                                                    constraint_name: format!("fk_{tname}_{col}"),
+                                                    column: col,
+                                                    target_table: ttbl,
+                                                    target_column: tcol,
+                                                },
+                                            );
+                                            ws.designer_fk_col
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            ws.designer_fk_target_table
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("designer-fks-scroll")
+                            .w_full()
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .child(rows),
+                    )
+                    .into_any_element()
+            }
+            DesignerTab::Indexes => {
+                let mut rows = v_flex().w_full().gap_1();
+                if let Some(ref orig) = self.designer_alter_target {
+                    for ix in &orig.indexes {
+                        let iname = ix.name.clone();
+                        rows =
+                            rows.child(
+                                h_flex()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(cx.theme().sidebar)
+                                    .justify_between()
+                                    .child(div().text_xs().text_color(cx.theme().foreground).child(
+                                        format!(
+                                            "{} ({}){}",
+                                            ix.name,
+                                            ix.columns.join(", "),
+                                            if ix.is_unique { " [UNIQUE]" } else { "" }
+                                        ),
+                                    ))
+                                    .when(!ix.is_primary, |r| {
+                                        r.child(
+                                            Button::new(SharedString::from(format!(
+                                                "des-drop-idx-{}",
+                                                ix.name
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Drop")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                ws.designer_alter_ops.push(
+                                                    AlterTableOp::DropIndex {
+                                                        index_name: iname.clone(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
+                            );
+                    }
+                }
+                for (i, op) in self.designer_alter_ops.iter().enumerate() {
+                    if let AlterTableOp::AddIndex {
+                        index_name,
+                        columns: icols,
+                        unique,
+                    } = op
+                    {
+                        rows = rows.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().info.opacity(0.12))
+                                .justify_between()
+                                .child(div().text_xs().text_color(cx.theme().info).child(format!(
+                                    "+ {}{} ({})",
+                                    if *unique { "UNIQUE " } else { "" },
+                                    index_name,
+                                    icols.join(", ")
+                                )))
+                                .child(
+                                    Button::new(SharedString::from(format!("des-rm-idx-{i}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            if i < ws.designer_alter_ops.len() {
+                                                ws.designer_alter_ops.remove(i);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .child(Input::new(&self.designer_idx_name).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_idx_cols).small()),
+                            )
+                            .child(
+                                Button::new("des-idx-uniq")
+                                    .xsmall()
+                                    .with_variant(if self.designer_idx_unique {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("UNIQUE")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.designer_idx_unique = !ws.designer_idx_unique;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("des-add-idx")
+                                    .primary()
+                                    .small()
+                                    .label("+ Index")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        let iname = ws
+                                            .designer_idx_name
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let cols: Vec<String> = ws
+                                            .designer_idx_cols
+                                            .read(cx)
+                                            .value()
+                                            .split(',')
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        if !iname.is_empty() && !cols.is_empty() {
+                                            ws.designer_alter_ops.push(AlterTableOp::AddIndex {
+                                                index_name: iname,
+                                                columns: cols,
+                                                unique: ws.designer_idx_unique,
+                                            });
+                                            ws.designer_idx_name
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            ws.designer_idx_cols
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            ws.designer_idx_unique = false;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("designer-idx-scroll")
+                            .w_full()
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .child(rows),
+                    )
+                    .into_any_element()
+            }
+            DesignerTab::Constraints => {
+                let mut rows = v_flex().w_full().gap_1();
+                if let Some(ref orig) = self.designer_alter_target {
+                    for cc in &orig.check_constraints {
+                        let cname = cc.name.clone();
+                        rows = rows.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().sidebar)
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .child(format!("CHECK {}: {}", cc.name, cc.expression)),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "des-drop-cc-{}",
+                                        cc.name
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Drop")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.designer_alter_ops.push(AlterTableOp::DropConstraint {
+                                            constraint_name: cname.clone(),
+                                        });
+                                        cx.notify();
+                                    })),
+                                ),
+                        );
+                    }
+                }
+                for (i, op) in self.designer_alter_ops.iter().enumerate() {
+                    let label = match op {
+                        AlterTableOp::AddCheckConstraint {
+                            constraint_name,
+                            expression,
+                        } => Some(format!("+ CHECK {constraint_name} ({expression})")),
+                        AlterTableOp::AddUniqueConstraint {
+                            constraint_name,
+                            columns: ucols,
+                        } => Some(format!("+ UNIQUE {constraint_name} ({})", ucols.join(", "))),
+                        AlterTableOp::DropConstraint { constraint_name } => {
+                            Some(format!("− DROP CONSTRAINT {constraint_name}"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(text) = label {
+                        rows = rows.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().info.opacity(0.12))
+                                .justify_between()
+                                .child(div().text_xs().text_color(cx.theme().info).child(text))
+                                .child(
+                                    Button::new(SharedString::from(format!("des-rm-con-{i}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            if i < ws.designer_alter_ops.len() {
+                                                ws.designer_alter_ops.remove(i);
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("des-con-kind")
+                                    .xsmall()
+                                    .secondary()
+                                    .label(if self.designer_con_is_unique {
+                                        "UNIQUE"
+                                    } else {
+                                        "CHECK"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.designer_con_is_unique = !ws.designer_con_is_unique;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(150.))
+                                    .child(Input::new(&self.designer_con_name).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_con_expr).small()),
+                            )
+                            .child(
+                                Button::new("des-add-con")
+                                    .primary()
+                                    .small()
+                                    .label("+ Add")
+                                    .on_click(cx.listener(|ws, _, window, cx| {
+                                        let cname = ws
+                                            .designer_con_name
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let expr = ws
+                                            .designer_con_expr
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if !cname.is_empty() && !expr.is_empty() {
+                                            if ws.designer_con_is_unique {
+                                                let cols: Vec<String> = expr
+                                                    .split(',')
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                if !cols.is_empty() {
+                                                    ws.designer_alter_ops.push(
+                                                        AlterTableOp::AddUniqueConstraint {
+                                                            constraint_name: cname,
+                                                            columns: cols,
+                                                        },
+                                                    );
+                                                }
+                                            } else {
+                                                ws.designer_alter_ops.push(
+                                                    AlterTableOp::AddCheckConstraint {
+                                                        constraint_name: cname,
+                                                        expression: expr,
+                                                    },
+                                                );
+                                            }
+                                            ws.designer_con_name
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            ws.designer_con_expr
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("designer-con-scroll")
+                            .w_full()
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .child(rows),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let ddl_for_run = ddl_preview.clone();
+        let ddl_for_tab = ddl_preview.clone();
+
+        v_flex()
+            .id("table-designer-card")
+            .size_full()
+            .bg(cx.theme().popover)
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .id("table-designer-scroll")
+                    .flex_1()
+                    .w_full()
+                    .p_4()
+                    .gap_2p5()
+                    .overflow_y_scroll()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Table Name"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.designer_table_name).small()),
+                            ),
+                    )
+                    .child(tab_bar)
+                    .child(body_section)
                     .child(
                         div()
                             .w_full()
@@ -2941,26 +4323,23 @@ impl OpenGripWorkspace {
                             .secondary()
                             .small()
                             .label("Open in Console")
-                            .on_click(cx.listener({
-                                let is_alter = self.designer_alter_target.is_some();
-                                move |ws, _, window, cx| {
-                                    ws.show_table_designer_modal = false;
-                                    ws.designer_alter_target = None;
-                                    ws.designer_alter_ops.clear();
-                                    let title = if is_alter {
-                                        "alter_table.sql"
-                                    } else {
-                                        "create_table.sql"
-                                    };
-                                    ws.open_sql_in_new_tab(title, ddl_for_tab.clone(), window, cx);
-                                }
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.show_table_designer_modal = false;
+                                ws.designer_alter_target = None;
+                                ws.designer_alter_ops.clear();
+                                let title = if is_alter {
+                                    "alter_table.sql"
+                                } else {
+                                    "create_table.sql"
+                                };
+                                ws.open_sql_in_new_tab(title, ddl_for_tab.clone(), window, cx);
                             })),
                     )
                     .child(
                         Button::new("des-execute")
                             .primary()
                             .small()
-                            .label(if self.designer_alter_target.is_some() {
+                            .label(if is_alter {
                                 "▶ Apply Changes"
                             } else {
                                 "▶ Create Table"
@@ -2998,18 +4377,23 @@ impl OpenGripWorkspace {
             return;
         };
         let engine = self.active_engine();
-        let tables: Vec<TableInfo> = self
+        let raw_tables: Vec<TableInfo> = self
             .schemas
             .iter()
             .flat_map(|s| s.tables.iter())
             .filter(|t| t.kind == TableKind::Table)
             .cloned()
             .collect();
-        if tables.is_empty() {
+        if raw_tables.is_empty() {
             self.dump_status = Some(Err("No tables available to dump.".into()));
             cx.notify();
             return;
         }
+        let order = sort_tables_by_fk_dependencies(&raw_tables);
+        let tables: Vec<TableInfo> = order.into_iter().map(|i| raw_tables[i].clone()).collect();
+        let opts = self.dump_options;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dump_cancel_flag = Some(Arc::clone(&cancel));
         let default_dir = std::env::var("HOME")
             .map(|h| PathBuf::from(h).join("Desktop"))
             .ok()
@@ -3024,40 +4408,188 @@ impl OpenGripWorkspace {
             let Ok(Ok(Some(path))) = save_rx.await else {
                 let _ = this.update(cx, |ws, cx| {
                     ws.is_dumping = false;
+                    ws.dump_cancel_flag = None;
                     cx.notify();
                 });
                 return;
             };
+            let out_path = path.clone();
             let rx = runtime::spawn_db(async move {
-                let mut bundle = Vec::new();
-                for tbl in tables {
-                    let ddl = generate_table_ddl(&tbl, engine);
-                    let qres = driver
-                        .preview_table(&tbl.schema, &tbl.name, 50_000)
-                        .await
-                        .unwrap_or_else(|_| opengrip_core::QueryResult::empty(0));
-                    bundle.push((tbl, ddl, qres));
+                use std::io::Write;
+                let file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                let mut writer = std::io::BufWriter::new(file);
+                write_sql_dump_header(&mut writer, engine, tables.len())
+                    .map_err(|e| e.to_string())?;
+                let mut total_rows = 0usize;
+                const PAGE_SIZE: usize = 1000;
+                for tbl in &tables {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Export cancelled.".to_string());
+                    }
+                    let ddl = generate_table_ddl(tbl, engine);
+                    write_sql_dump_table_ddl(&mut writer, tbl, &ddl, engine, opts)
+                        .map_err(|e| e.to_string())?;
+                    if !opts.schema_only {
+                        let mut offset = 0usize;
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err("Export cancelled.".to_string());
+                            }
+                            let select_sql = build_table_query(
+                                &tbl.schema,
+                                &tbl.name,
+                                engine,
+                                None,
+                                None,
+                                offset,
+                                PAGE_SIZE,
+                            );
+                            let qres = driver
+                                .execute_query(&select_sql, PAGE_SIZE)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let count = qres.rows.len();
+                            if count == 0 || qres.columns.is_empty() {
+                                break;
+                            }
+                            write_sql_dump_table_chunk(&mut writer, tbl, &qres, engine)
+                                .map_err(|e| e.to_string())?;
+                            total_rows += count;
+                            if count < PAGE_SIZE {
+                                break;
+                            }
+                            offset += PAGE_SIZE;
+                        }
+                        writeln!(writer).map_err(|e| e.to_string())?;
+                    }
                 }
-                build_sql_dump(&bundle, engine)
+                write_sql_dump_footer(&mut writer, engine).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())?;
+                let len = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                Ok::<(u64, usize), String>((len, total_rows))
             });
-            let Ok(sql_dump) = rx.await else {
+            let Ok(res) = rx.await else {
                 return;
             };
-            let write_res = std::fs::write(&path, &sql_dump);
             let _ = this.update(cx, |ws, cx| {
                 ws.is_dumping = false;
-                match write_res {
-                    Ok(()) => {
+                ws.dump_cancel_flag = None;
+                match res {
+                    Ok((bytes, rows)) => {
                         let msg = format!(
-                            "Exported SQL dump ({} bytes) to {}",
-                            sql_dump.len(),
+                            "Exported SQL dump ({bytes} bytes, {rows} rows) to {}",
                             path.display()
                         );
                         ws.dump_status = Some(Ok(msg.clone()));
                         ws.status_notice = Some(msg);
                     }
                     Err(e) => {
-                        ws.dump_status = Some(Err(format!("Failed writing dump: {e}")));
+                        ws.dump_status = Some(Err(e));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn export_native_cli_dump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self.connection_by_id(self.active_connection_id) else {
+            self.dump_status = Some(Err("No active connection selected.".into()));
+            cx.notify();
+            return;
+        };
+        let cfg = conn.config.clone();
+        let opts = self.dump_options;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dump_cancel_flag = Some(Arc::clone(&cancel));
+        let default_dir = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Desktop"))
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.scripts_dir.clone());
+        let save_rx = cx.prompt_for_new_path(&default_dir, Some("opengrip-native-dump.sql"));
+        self.is_dumping = true;
+        self.dump_cli_log.clear();
+        self.dump_status = None;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = save_rx.await else {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_dumping = false;
+                    ws.dump_cancel_flag = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(spec) = build_native_dump_command(&cfg, &path, opts) else {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.is_dumping = false;
+                    ws.dump_cancel_flag = None;
+                    ws.dump_status = Some(Err(
+                        "Native CLI dump is not supported for this connection type.".into(),
+                    ));
+                    cx.notify();
+                });
+                return;
+            };
+            let is_sqlite_stdout = spec.program == "sqlite3";
+            let out_path = path.clone();
+            let rx = runtime::spawn_db(async move {
+                let mut cmd = tokio::process::Command::new(&spec.program);
+                cmd.args(&spec.args).envs(spec.env);
+                if is_sqlite_stdout {
+                    let f = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                    cmd.stdout(std::process::Stdio::from(f));
+                    cmd.stderr(std::process::Stdio::piped());
+                } else {
+                    cmd.stdout(std::process::Stdio::piped());
+                    cmd.stderr(std::process::Stdio::piped());
+                }
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to start {}: {e}", spec.program))?;
+                let out = loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.kill().await;
+                        return Err(format!("Cancelled {}.", spec.program));
+                    }
+                    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                        break child.wait_with_output().await.map_err(|e| e.to_string())?;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                };
+                let mut log = String::new();
+                if !out.stdout.is_empty() {
+                    log.push_str(&String::from_utf8_lossy(&out.stdout));
+                }
+                if !out.stderr.is_empty() {
+                    log.push_str(&String::from_utf8_lossy(&out.stderr));
+                }
+                if out.status.success() {
+                    Ok((spec.program, log))
+                } else {
+                    Err(format!(
+                        "{} exited with {}: {}",
+                        spec.program, out.status, log
+                    ))
+                }
+            });
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |ws, cx| {
+                ws.is_dumping = false;
+                ws.dump_cancel_flag = None;
+                match res {
+                    Ok((prog, log)) => {
+                        ws.dump_cli_log = log;
+                        let msg = format!("Native {prog} completed → {}", path.display());
+                        ws.dump_status = Some(Ok(msg.clone()));
+                        ws.status_notice = Some(msg);
+                    }
+                    Err(e) => {
+                        ws.dump_cli_log = e.clone();
+                        ws.dump_status = Some(Err(e));
                     }
                 }
                 cx.notify();
@@ -3097,29 +4629,50 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn render_dump_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tools_summary = format!(
-            "Detected CLI tools: pg_dump={} · pg_restore={} · mysqldump={} · sqlite3={}",
-            if self.dump_tools.pg_dump {
-                "✓"
-            } else {
-                "—"
-            },
-            if self.dump_tools.pg_restore {
-                "✓"
-            } else {
-                "—"
-            },
-            if self.dump_tools.mysqldump {
-                "✓"
-            } else {
-                "—"
-            },
-            if self.dump_tools.sqlite3 {
-                "✓"
-            } else {
-                "—"
-            },
-        );
+        let tools_summary = if self.dump_tools_loading {
+            "Scanning PATH for native dump tools...".to_string()
+        } else {
+            format!(
+                "Detected CLI tools: pg_dump={} · pg_restore={} · mysqldump={} · sqlite3={}",
+                if self.dump_tools.pg_dump {
+                    "✓"
+                } else {
+                    "—"
+                },
+                if self.dump_tools.pg_restore {
+                    "✓"
+                } else {
+                    "—"
+                },
+                if self.dump_tools.mysqldump {
+                    "✓"
+                } else {
+                    "—"
+                },
+                if self.dump_tools.sqlite3 {
+                    "✓"
+                } else {
+                    "—"
+                },
+            )
+        };
+        let active_native_prog = self
+            .connection_by_id(self.active_connection_id)
+            .and_then(|c| {
+                let spec = build_native_dump_command(
+                    &c.config,
+                    std::path::Path::new("/tmp/check.sql"),
+                    self.dump_options,
+                )?;
+                let installed = match spec.program.as_str() {
+                    "pg_dump" => self.dump_tools.pg_dump,
+                    "mysqldump" => self.dump_tools.mysqldump,
+                    "sqlite3" => self.dump_tools.sqlite3,
+                    _ => false,
+                };
+                installed.then_some(spec.program)
+            });
+        let opts = self.dump_options;
 
         v_flex()
             .id("dump-modal-card")
@@ -3139,7 +4692,7 @@ impl OpenGripWorkspace {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Export a full transactional schema + data SQL dump using OpenGrip's pure-Rust exporter, or restore an existing .sql file."),
+                            .child("Stream an FK-ordered SQL dump directly to disk, invoke native CLI tools without shell interpolation, or restore an existing .sql file."),
                     )
                     .child(
                         div()
@@ -3154,6 +4707,60 @@ impl OpenGripWorkspace {
                     .child(
                         h_flex()
                             .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("dump-opt-schema")
+                                    .xsmall()
+                                    .with_variant(if opts.schema_only {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(if opts.schema_only { "☑ Schema Only" } else { "☐ Schema Only" })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.dump_options.schema_only = !ws.dump_options.schema_only;
+                                        if ws.dump_options.schema_only {
+                                            ws.dump_options.data_only = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("dump-opt-data")
+                                    .xsmall()
+                                    .with_variant(if opts.data_only {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(if opts.data_only { "☑ Data Only" } else { "☐ Data Only" })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.dump_options.data_only = !ws.dump_options.data_only;
+                                        if ws.dump_options.data_only {
+                                            ws.dump_options.schema_only = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("dump-opt-drop")
+                                    .xsmall()
+                                    .with_variant(if opts.drop_if_exists {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(if opts.drop_if_exists { "☑ DROP IF EXISTS" } else { "☐ DROP IF EXISTS" })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.dump_options.drop_if_exists = !ws.dump_options.drop_if_exists;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
                             .child(
                                 Button::new("run-sql-dump")
                                     .primary()
@@ -3161,12 +4768,27 @@ impl OpenGripWorkspace {
                                     .label(if self.is_dumping {
                                         "Exporting..."
                                     } else {
-                                        "Export Full SQL Dump..."
+                                        "Export Streaming SQL Dump..."
                                     })
                                     .on_click(cx.listener(|ws, _, window, cx| {
-                                        ws.export_full_sql_dump(window, cx);
+                                        if !ws.is_dumping {
+                                            ws.export_full_sql_dump(window, cx);
+                                        }
                                     })),
                             )
+                            .when_some(active_native_prog, |row, prog| {
+                                row.child(
+                                    Button::new("run-native-cli-dump")
+                                        .secondary()
+                                        .small()
+                                        .label(format!("Run Native {prog}..."))
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            if !ws.is_dumping {
+                                                ws.export_native_cli_dump(window, cx);
+                                            }
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("run-sql-restore")
                                     .secondary()
@@ -3175,8 +4797,36 @@ impl OpenGripWorkspace {
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.restore_sql_dump_file(window, cx);
                                     })),
-                            ),
+                            )
+                            .when(self.is_dumping, |row| {
+                                row.child(
+                                    Button::new("cancel-sql-dump")
+                                        .danger()
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            if let Some(ref flag) = ws.dump_cancel_flag {
+                                                flag.store(true, Ordering::Relaxed);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
+                    .when(!self.dump_cli_log.is_empty(), |v| {
+                        v.child(
+                            div()
+                                .w_full()
+                                .p_2()
+                                .rounded_md()
+                                .bg(cx.theme().sidebar)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.dump_cli_log.clone()),
+                        )
+                    })
                     .when_some(self.dump_status.clone(), |v, st| {
                         let (bg, fg, msg) = match st {
                             Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
@@ -3202,11 +4852,12 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let opts = self.read_import_opts(cx);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select CSV, TSV, JSON, or JSONL Data File".into()),
+            prompt: Some("Select CSV, TSV, JSON, JSONL, or XLSX Data File".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -3215,18 +4866,79 @@ impl OpenGripWorkspace {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let parsed = parse_import_file(&path);
+            let parse_path = path.clone();
+            let parse_opts = opts.clone();
+            let task = runtime::spawn_db(async move {
+                parse_import_file_with_options(&parse_path, &parse_opts).map_err(|e| e.to_string())
+            });
+            let Ok(parsed) = task.await else { return };
             let stem = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "imported_data".to_string());
             let _ = this.update_in(cx, |ws, window, cx| match parsed {
                 Ok(data) => {
+                    ws.import_wizard_path = Some(path);
+                    ws.import_wizard_opts = opts;
+                    ws.import_wizard_mappings = ImportColumnMapping::from_headers(&data.headers);
                     ws.import_wizard_table_input.update(cx, |inp, cx| {
                         inp.set_value(stem, window, cx);
                     });
                     ws.import_wizard_status = Some(Ok(format!(
                         "Loaded {} ({} cols × {} rows)",
+                        data.source_format,
+                        data.headers.len(),
+                        data.rows.len()
+                    )));
+                    ws.import_wizard_data = Some(data);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.import_wizard_status = Some(Err(format!("Parse error: {e}")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn read_import_opts(&self, cx: &App) -> ImportParseOptions {
+        let delim_raw = self
+            .import_wizard_delimiter_input
+            .read(cx)
+            .value()
+            .to_string();
+        let delimiter = if delim_raw == "\\t" {
+            Some('\t')
+        } else {
+            delim_raw.chars().next()
+        };
+        let null_token = self.import_wizard_null_input.read(cx).value().to_string();
+        ImportParseOptions {
+            delimiter,
+            has_header: self.import_wizard_opts.has_header,
+            null_token,
+            sheet_name: self.import_wizard_opts.sheet_name.clone(),
+        }
+    }
+
+    pub(super) fn reparse_import_wizard(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.import_wizard_path.clone() else {
+            return;
+        };
+        let opts = self.read_import_opts(cx);
+        let opts_task = opts.clone();
+        let rx = runtime::spawn_db(async move {
+            parse_import_file_with_options(&path, &opts_task).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(data) => {
+                    ws.import_wizard_opts = opts;
+                    ws.import_wizard_mappings = ImportColumnMapping::from_headers(&data.headers);
+                    ws.import_wizard_status = Some(Ok(format!(
+                        "Reparsed {} ({} cols × {} rows)",
                         data.source_format,
                         data.headers.len(),
                         data.rows.len()
@@ -3266,46 +4978,223 @@ impl OpenGripWorkspace {
             .clone()
             .unwrap_or_else(|| "main".to_string());
         let engine = self.active_engine();
-        let mut stmts = Vec::new();
-        if self.import_wizard_create_table {
-            stmts.push(infer_create_table_sql(&schema, &table, &data, engine));
-        }
-        stmts.extend(build_import_inserts(&schema, &table, &data, engine));
+        let mappings = if self.import_wizard_mappings.is_empty() {
+            ImportColumnMapping::from_headers(&data.headers)
+        } else {
+            self.import_wizard_mappings.clone()
+        };
+        let null_token = self.import_wizard_null_input.read(cx).value().to_string();
+        let create_table = self.import_wizard_create_table;
         let row_total = data.rows.len();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.import_wizard_cancel = Some(Arc::clone(&cancel));
+        self.import_wizard_running = true;
+        self.import_wizard_progress = Some((0, row_total));
+        self.import_wizard_status = Some(Ok(format!("Importing 0/{row_total} row(s)...")));
+        cx.notify();
 
-        let rx = runtime::spawn_db(async move { driver.execute_transaction(&stmts).await });
+        let table_task = table.clone();
+        let rx = runtime::spawn_db(async move {
+            if create_table {
+                let ddl =
+                    infer_create_table_sql_mapped(&schema, &table_task, &data, &mappings, engine);
+                driver.execute_query(&ddl, 1).await?;
+            }
+            let stmts = build_import_inserts_mapped(
+                &schema,
+                &table_task,
+                &data,
+                &mappings,
+                &null_token,
+                engine,
+            );
+            const BATCH: usize = 500;
+            for chunk in stmts.chunks(BATCH) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(opengrip_core::DbError::Cancelled);
+                }
+                driver.execute_transaction(chunk).await?;
+            }
+            Ok::<usize, opengrip_core::DbError>(row_total)
+        });
         cx.spawn(async move |this, cx| {
             let Ok(res) = rx.await else {
                 return;
             };
-            let _ = this.update(cx, |ws, cx| match res {
-                Ok(_) => {
-                    let msg = format!("Imported {row_total} row(s) into {table}");
-                    ws.import_wizard_status = Some(Ok(msg.clone()));
-                    ws.status_notice = Some(msg);
-                    ws.show_import_wizard_modal = false;
-                    ws.refresh_schema(cx);
-                    cx.notify();
+            let _ = this.update(cx, |ws, cx| {
+                ws.import_wizard_running = false;
+                ws.import_wizard_cancel = None;
+                match res {
+                    Ok(rows) => {
+                        ws.import_wizard_progress = Some((rows, rows));
+                        let msg = format!("Imported {rows} row(s) into {table}");
+                        ws.import_wizard_status = Some(Ok(msg.clone()));
+                        ws.status_notice = Some(msg);
+                        ws.show_import_wizard_modal = false;
+                        ws.refresh_schema(cx);
+                    }
+                    Err(e) => {
+                        ws.import_wizard_status = Some(Err(format!("Import failed: {e}")));
+                    }
                 }
-                Err(e) => {
-                    ws.import_wizard_status = Some(Err(format!("Import failed: {e}")));
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
     }
 
     pub(super) fn render_import_wizard_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview_summary = self.import_wizard_data.as_ref().map(|d| {
-            format!(
-                "Format: {} · Columns: {} · Rows: {}",
-                d.source_format,
-                d.headers.join(", "),
-                d.rows.len()
-            )
+        const TYPE_CHOICES: &[Option<&str>] = &[
+            None,
+            Some("TEXT"),
+            Some("INTEGER"),
+            Some("DOUBLE PRECISION"),
+            Some("BOOLEAN"),
+            Some("TIMESTAMP"),
+        ];
+        let can_run = self.import_wizard_data.is_some() && !self.import_wizard_running;
+
+        let mut mapping_rows = v_flex().w_full().gap_1();
+        for (idx, m) in self.import_wizard_mappings.iter().enumerate() {
+            let type_label = m.type_override.as_deref().unwrap_or("Auto").to_string();
+            let cur_ov = m.type_override.clone();
+            mapping_rows = mapping_rows.child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(cx.theme().sidebar)
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!("imp-skip-{idx}")))
+                                    .xsmall()
+                                    .with_variant(if !m.skip {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label(if m.skip { "SKIP" } else { "INC" })
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if let Some(slot) = ws.import_wizard_mappings.get_mut(idx) {
+                                            slot.skip = !slot.skip;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if m.skip {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .child(m.target_name.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!("imp-type-{idx}")))
+                                    .secondary()
+                                    .xsmall()
+                                    .label(type_label)
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if let Some(slot) = ws.import_wizard_mappings.get_mut(idx) {
+                                            let pos = TYPE_CHOICES
+                                                .iter()
+                                                .position(|c| *c == cur_ov.as_deref())
+                                                .unwrap_or(0);
+                                            let next = TYPE_CHOICES[(pos + 1) % TYPE_CHOICES.len()];
+                                            slot.type_override = next.map(str::to_string);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("imp-lz-{idx}")))
+                                    .xsmall()
+                                    .with_variant(if m.preserve_leading_zeros {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("00x")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if let Some(slot) = ws.import_wizard_mappings.get_mut(idx) {
+                                            slot.preserve_leading_zeros =
+                                                !slot.preserve_leading_zeros;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        let preview_table = self.import_wizard_data.as_ref().map(|d| {
+            let active_cols: Vec<&ImportColumnMapping> = self
+                .import_wizard_mappings
+                .iter()
+                .filter(|m| !m.skip)
+                .take(6)
+                .collect();
+            let mut tbl = v_flex()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .overflow_hidden();
+            let mut hdr = h_flex()
+                .w_full()
+                .bg(cx.theme().tab_bar)
+                .px_2()
+                .py_1()
+                .gap_2();
+            for m in &active_cols {
+                hdr = hdr.child(
+                    div()
+                        .flex_1()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(m.target_name.clone()),
+                );
+            }
+            tbl = tbl.child(hdr);
+            for row in d.rows.iter().take(10) {
+                let mut r = h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_0p5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border.opacity(0.6));
+                for m in &active_cols {
+                    r = r.child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.))
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(row.get(m.source_index).cloned().unwrap_or_default()),
+                    );
+                }
+                tbl = tbl.child(r);
+            }
+            tbl
         });
-        let can_run = self.import_wizard_data.is_some();
 
         v_flex()
             .id("import-wizard-card")
@@ -3319,7 +5208,7 @@ impl OpenGripWorkspace {
                     .min_h_0()
                     .w_full()
                     .p_4()
-                    .gap_3()
+                    .gap_2p5()
                     .overflow_y_scroll()
                     .child(
                         h_flex()
@@ -3359,17 +5248,62 @@ impl OpenGripWorkspace {
                                     })),
                             ),
                     )
-                    .when_some(preview_summary, |v, text| {
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(130.))
+                                    .child(Input::new(&self.import_wizard_delimiter_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .child(Input::new(&self.import_wizard_null_input).small()),
+                            )
+                            .child(
+                                Button::new("toggle-imp-header")
+                                    .xsmall()
+                                    .with_variant(if self.import_wizard_opts.has_header {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label(if self.import_wizard_opts.has_header {
+                                        "☑ Header"
+                                    } else {
+                                        "☐ Header"
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.import_wizard_opts.has_header =
+                                            !ws.import_wizard_opts.has_header;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.import_wizard_path.is_some(), |r| {
+                                r.child(
+                                    Button::new("reparse-imp-wiz")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("Re-parse")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.reparse_import_wizard(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(!self.import_wizard_mappings.is_empty(), |v| {
                         v.child(
-                            div()
-                                .p_2p5()
-                                .rounded_md()
-                                .bg(cx.theme().sidebar)
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(text),
+                            v_flex()
+                                .id("imp-map-scroll")
+                                .w_full()
+                                .max_h(px(130.))
+                                .overflow_y_scroll()
+                                .child(mapping_rows),
                         )
                     })
+                    .when_some(preview_table, |v, tbl| v.child(tbl))
                     .when_some(self.import_wizard_status.clone(), |v, st| {
                         let (bg, fg, msg) = match st {
                             Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
@@ -3397,12 +5331,26 @@ impl OpenGripWorkspace {
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
+                    .when(self.import_wizard_running, |row| {
+                        row.child(
+                            Button::new("cancel-imp-wiz")
+                                .danger()
+                                .small()
+                                .label("Cancel Import")
+                                .on_click(cx.listener(|ws, _, _, cx| {
+                                    if let Some(ref flag) = ws.import_wizard_cancel {
+                                        flag.store(true, Ordering::Relaxed);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(can_run, |row| {
                         row.child(
                             Button::new("exec-imp-wiz")
                                 .primary()
                                 .small()
-                                .label("▶ Import Atomically")
+                                .label("▶ Import Batched")
                                 .on_click(cx.listener(|ws, _, _, cx| {
                                     ws.execute_import_wizard(cx);
                                 })),
@@ -3828,6 +5776,7 @@ mod tests {
     fn build_designer_ddl_pure_generates_create_table_with_pk_not_null_and_default() {
         let cols = vec![
             DesignerColumn {
+                original_name: None,
                 name: "id".into(),
                 data_type: "BIGINT".into(),
                 is_pk: true,
@@ -3835,6 +5784,7 @@ mod tests {
                 default_val: String::new(),
             },
             DesignerColumn {
+                original_name: None,
                 name: "email".into(),
                 data_type: "TEXT".into(),
                 is_pk: false,
@@ -3842,6 +5792,7 @@ mod tests {
                 default_val: String::new(),
             },
             DesignerColumn {
+                original_name: None,
                 name: "created_at".into(),
                 data_type: "TIMESTAMPTZ".into(),
                 is_pk: false,
@@ -3918,6 +5869,7 @@ mod tests {
             .columns
             .iter()
             .map(|c| DesignerColumn {
+                original_name: Some(c.name.clone()),
                 name: c.name.clone(),
                 data_type: c.data_type.clone(),
                 is_pk: c.is_primary_key,
@@ -3938,6 +5890,7 @@ mod tests {
         // Drop legacy_col, change balance type & nullability, add status column with default
         let modified = vec![
             DesignerColumn {
+                original_name: Some("id".into()),
                 name: "id".into(),
                 data_type: "INTEGER".into(),
                 is_pk: true,
@@ -3945,6 +5898,7 @@ mod tests {
                 default_val: String::new(),
             },
             DesignerColumn {
+                original_name: Some("balance".into()),
                 name: "balance".into(),
                 data_type: "NUMERIC(12,2)".into(),
                 is_pk: false,
@@ -3952,6 +5906,7 @@ mod tests {
                 default_val: String::new(),
             },
             DesignerColumn {
+                original_name: None,
                 name: "status".into(),
                 data_type: "TEXT".into(),
                 is_pk: false,
@@ -3978,6 +5933,69 @@ mod tests {
         assert!(
             alter_sql.contains("ALTER COLUMN \"balance\" SET NOT NULL"),
             "{alter_sql}"
+        );
+
+        // In-place rename + default change + table rename emits RENAME COLUMN / SET DEFAULT / RENAME TO
+        let renamed_cols = vec![
+            DesignerColumn {
+                original_name: Some("id".into()),
+                name: "id".into(),
+                data_type: "INTEGER".into(),
+                is_pk: true,
+                nullable: false,
+                default_val: String::new(),
+            },
+            DesignerColumn {
+                original_name: Some("legacy_col".into()),
+                name: "modern_col".into(),
+                data_type: "TEXT".into(),
+                is_pk: false,
+                nullable: true,
+                default_val: "'v2'".into(),
+            },
+            DesignerColumn {
+                original_name: Some("balance".into()),
+                name: "balance".into(),
+                data_type: "INTEGER".into(),
+                is_pk: false,
+                nullable: true,
+                default_val: String::new(),
+            },
+        ];
+        let renamed_sql = build_designer_ddl_pure(
+            EngineKind::Postgres,
+            Some(&orig),
+            &[],
+            Some("public"),
+            "accounts_v2",
+            &renamed_cols,
+        );
+        assert!(
+            renamed_sql.contains("RENAME COLUMN \"legacy_col\" TO \"modern_col\""),
+            "{renamed_sql}"
+        );
+        assert!(
+            !renamed_sql.contains("DROP COLUMN \"legacy_col\""),
+            "must rename in place: {renamed_sql}"
+        );
+        assert!(renamed_sql.contains("SET DEFAULT 'v2'"), "{renamed_sql}");
+        assert!(
+            renamed_sql.contains("RENAME TO \"accounts_v2\""),
+            "{renamed_sql}"
+        );
+
+        // SQLite column type alteration falls back to full table rebuild script
+        let sqlite_rebuild = build_designer_ddl_pure(
+            EngineKind::Sqlite,
+            Some(&orig),
+            &[],
+            Some("main"),
+            "accounts",
+            &modified,
+        );
+        assert!(
+            sqlite_rebuild.contains("PRAGMA foreign_keys = OFF;"),
+            "{sqlite_rebuild}"
         );
         assert!(
             alter_sql.contains("ADD COLUMN \"status\" TEXT NOT NULL DEFAULT 'active'"),

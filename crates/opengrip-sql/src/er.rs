@@ -432,13 +432,37 @@ impl ErDiagram {
             .map(|n| n.table.qualified_name())
             .collect();
 
+        // Normalized case-insensitive lookup map supporting both `schema.table` and bare `table`.
+        let mut id_lookup: HashMap<String, &str> = HashMap::with_capacity(node_ids.len() * 2);
+        let mut col_lookup: HashMap<&str, &[opengrip_core::ColumnInfo]> =
+            HashMap::with_capacity(node_ids.len());
+        for (idx, nid) in node_ids.iter().enumerate() {
+            id_lookup.insert(nid.to_ascii_lowercase(), nid.as_str());
+            let bare = self.nodes[idx].table.name.to_ascii_lowercase();
+            id_lookup.entry(bare).or_insert(nid.as_str());
+            col_lookup.insert(nid.as_str(), self.nodes[idx].table.columns.as_slice());
+        }
+        let resolve_node_id = |raw: &str| -> Option<&str> {
+            id_lookup
+                .get(&raw.to_ascii_lowercase())
+                .copied()
+                .or_else(|| {
+                    raw.rsplit('.')
+                        .next()
+                        .and_then(|bare| id_lookup.get(&bare.to_ascii_lowercase()).copied())
+                })
+        };
+
         let mut in_degree: HashMap<&str, usize> = HashMap::with_capacity(node_ids.len());
         for nid in &node_ids {
             in_degree.insert(nid.as_str(), 0);
         }
         for edge in &self.edges {
-            if edge.from_table != edge.to_table
-                && let Some(deg) = in_degree.get_mut(edge.from_table.as_str())
+            if let (Some(from_id), Some(to_id)) = (
+                resolve_node_id(&edge.from_table),
+                resolve_node_id(&edge.to_table),
+            ) && from_id != to_id
+                && let Some(deg) = in_degree.get_mut(from_id)
             {
                 *deg += 1;
             }
@@ -458,11 +482,17 @@ impl ErDiagram {
         for _ in 0..4 {
             let mut changed = false;
             for edge in &self.edges {
-                if edge.from_table == edge.to_table {
+                let (Some(from_id), Some(to_id)) = (
+                    resolve_node_id(&edge.from_table),
+                    resolve_node_id(&edge.to_table),
+                ) else {
+                    continue;
+                };
+                if from_id == to_id {
                     continue;
                 }
-                let parent_layer = *layers.get(edge.to_table.as_str()).unwrap_or(&0);
-                if let Some(child_layer) = layers.get_mut(edge.from_table.as_str()) {
+                let parent_layer = *layers.get(to_id).unwrap_or(&0);
+                if let Some(child_layer) = layers.get_mut(from_id) {
                     let target = (parent_layer + 1).min(5);
                     if *child_layer < target {
                         *child_layer = target;
@@ -515,17 +545,35 @@ impl ErDiagram {
             }
         }
 
-        // Route orthogonal Manhattan polylines between child and parent boxes
+        let anchor_y_for_col = |nid: &str, col_name: &str, top_y: f32, h: f32| -> f32 {
+            if let Some(cols) = col_lookup.get(nid)
+                && let Some(pos) = cols
+                    .iter()
+                    .take(12)
+                    .position(|c| c.name.eq_ignore_ascii_case(col_name))
+            {
+                return (top_y + 42.0 + (pos as f32) * 20.0).min(top_y + h - 8.0);
+            }
+            top_y + h * 0.5
+        };
+
+        // Route orthogonal Manhattan polylines between exact column anchor rows
         let mut routed_edges = Vec::with_capacity(self.edges.len());
         for (idx, edge) in self.edges.iter().enumerate() {
-            let Some(&(fx, fy, fw, fh)) = pos_map.get(edge.from_table.as_str()) else {
+            let (Some(from_id), Some(to_id)) = (
+                resolve_node_id(&edge.from_table),
+                resolve_node_id(&edge.to_table),
+            ) else {
                 continue;
             };
-            let Some(&(tx, ty, tw, th)) = pos_map.get(edge.to_table.as_str()) else {
+            let Some(&(fx, fy, fw, fh)) = pos_map.get(from_id) else {
                 continue;
             };
-            let start_y = fy + fh * 0.5;
-            let end_y = ty + th * 0.5;
+            let Some(&(tx, ty, tw, th)) = pos_map.get(to_id) else {
+                continue;
+            };
+            let start_y = anchor_y_for_col(from_id, &edge.from_column, fy, fh);
+            let end_y = anchor_y_for_col(to_id, &edge.to_column, ty, th);
             let lane_offset = ((idx % 5) as f32 - 2.0) * 10.0;
             let points = if fx >= tx + tw {
                 let mid_x = (tx + tw + fx) * 0.5 + lane_offset;
@@ -545,9 +593,9 @@ impl ErDiagram {
                 ]
             };
             routed_edges.push(ErOrthogonalEdge {
-                from_table: edge.from_table.clone(),
+                from_table: from_id.to_string(),
                 from_column: edge.from_column.clone(),
-                to_table: edge.to_table.clone(),
+                to_table: to_id.to_string(),
                 to_column: edge.to_column.clone(),
                 points,
             });
@@ -1077,5 +1125,51 @@ mod tests {
         let svg = ErDiagram::from_schemas(&schemas).to_routed_svg();
         assert!(svg.contains("s&amp;1.a&lt;b&gt;c"));
         assert!(!svg.contains("a<b>c"));
+    }
+
+    #[test]
+    fn compute_layered_layout_normalizes_edges_and_anchors_to_column_rows() {
+        let schemas = vec![SchemaInfo {
+            name: "public".into(),
+            tables: vec![
+                mk_table("public", "orgs", 3, vec![]),
+                mk_table(
+                    "public",
+                    "users",
+                    4,
+                    vec![ForeignKeyInfo {
+                        column: "col_2".into(),
+                        target_schema: "".into(),
+                        target_table: "ORGS".into(),
+                        target_column: "col_1".into(),
+                    }],
+                ),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let layout = ErDiagram::from_schemas(&schemas).compute_layered_layout();
+        assert_eq!(layout.nodes.len(), 2);
+        assert_eq!(layout.edges.len(), 1);
+        let org = layout
+            .nodes
+            .iter()
+            .find(|n| n.table_id == "public.orgs")
+            .unwrap();
+        let usr = layout
+            .nodes
+            .iter()
+            .find(|n| n.table_id == "public.users")
+            .unwrap();
+        assert_eq!(org.layer, 0);
+        assert!(usr.layer >= 1);
+        let edge = &layout.edges[0];
+        assert_eq!(edge.to_table, "public.orgs");
+        // Verify start_y and end_y anchor to column rows rather than always box midpoint.
+        let start_y = edge.points[0].1;
+        let end_y = edge.points.last().unwrap().1;
+        assert!((start_y - (usr.y + 42.0 + 2.0 * 20.0)).abs() < 1.0);
+        assert!((end_y - (org.y + 42.0 + 1.0 * 20.0)).abs() < 1.0);
     }
 }
