@@ -169,6 +169,46 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+/// Adjust a locked `In Selection` byte span after replacing `match_range` with `replacement_len` bytes.
+pub fn adjust_scope_after_replace(
+    scope: Range<usize>,
+    match_range: Range<usize>,
+    replacement_len: usize,
+) -> Range<usize> {
+    let old_len = match_range.end.saturating_sub(match_range.start);
+    let delta = replacement_len as isize - old_len as isize;
+    let new_start = if match_range.end <= scope.start {
+        (scope.start as isize + delta).max(0) as usize
+    } else {
+        scope.start
+    };
+    let new_end = if match_range.start <= scope.end {
+        (scope.end as isize + delta).max(new_start as isize) as usize
+    } else {
+        scope.end
+    };
+    new_start..new_end
+}
+
+/// Compute initial Find query / locked `In Selection` scope from an editor selection.
+/// Single-line selections seed the query; multi-line selections lock `in_selection`.
+pub fn initial_find_seed(
+    text: &str,
+    selected: Range<usize>,
+) -> (Option<String>, Option<Range<usize>>) {
+    let s = floor_char_boundary(text, selected.start.min(text.len()));
+    let e = floor_char_boundary(text, selected.end.min(text.len()).max(s));
+    if s >= e {
+        return (None, None);
+    }
+    let slice = &text[s..e];
+    if slice.contains('\n') {
+        (None, Some(s..e))
+    } else {
+        (Some(slice.to_string()), None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -278,6 +318,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(single, "SELECT col_1, x2 FROM t;");
+    }
+
+    #[test]
+    fn adjust_scope_and_initial_find_seed_behave_cleanly() {
+        assert_eq!(super::adjust_scope_after_replace(10..30, 12..15, 7), 10..34);
+        assert_eq!(super::adjust_scope_after_replace(10..30, 12..18, 2), 10..26);
+        assert_eq!(super::adjust_scope_after_replace(10..30, 0..4, 10), 16..36);
+
+        let sql = "SELECT user_id\nFROM users\nWHERE id = 1;";
+        let (seed, scope) = super::initial_find_seed(sql, 7..14);
+        assert_eq!(seed.as_deref(), Some("user_id"));
+        assert_eq!(scope, None);
+
+        let (seed_ml, scope_ml) = super::initial_find_seed(sql, 0..25);
+        assert_eq!(seed_ml, None);
+        assert_eq!(scope_ml, Some(0..25));
+
+        let (seed_empty, scope_empty) = super::initial_find_seed(sql, 4..4);
+        assert_eq!(seed_empty, None);
+        assert_eq!(scope_empty, None);
     }
 
     #[test]

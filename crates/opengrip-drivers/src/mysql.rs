@@ -616,6 +616,53 @@ impl DatabaseDriver for MySqlDriver {
         run_mysql_query(&mut conn, trimmed, max_rows, start, &self.live_subscribers).await
     }
 
+    async fn execute_batch_results(
+        &self,
+        statements: &[String],
+        max_rows: usize,
+    ) -> Result<Vec<QueryResult>, DbError> {
+        let mut all = Vec::new();
+        for sql in statements {
+            let trimmed = sql.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.read_only && !is_read_only_sql(trimmed, EngineKind::MySql) {
+                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+            }
+            let start = Instant::now();
+            let mut tx_guard = self.tx_conn.lock().await;
+            if let Some(conn) = tx_guard.as_mut() {
+                all.extend(
+                    run_mysql_query_multi(conn, trimmed, max_rows, start, &self.live_subscribers)
+                        .await?,
+                );
+                continue;
+            }
+            drop(tx_guard);
+
+            let mut conn = self
+                .pool
+                .get_conn()
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let active_schema = self
+                .active_schema
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(schema) = active_schema {
+                let use_sql = format!("USE {}", quote_ident_for(&schema, EngineKind::MySql));
+                let _ = conn.query_drop(&use_sql).await;
+            }
+            all.extend(
+                run_mysql_query_multi(&mut conn, trimmed, max_rows, start, &self.live_subscribers)
+                    .await?,
+            );
+        }
+        Ok(all)
+    }
+
     async fn preview_table(
         &self,
         schema: &str,
@@ -865,6 +912,113 @@ async fn collect_mysql_warnings(
         }
     }
     messages
+}
+
+async fn run_mysql_query_multi(
+    conn: &mut Conn,
+    trimmed: &str,
+    max_rows: usize,
+    start: Instant,
+    live_subscribers: &LiveMessageSubscribers,
+) -> Result<Vec<QueryResult>, DbError> {
+    let mut result = conn
+        .query_iter(trimmed)
+        .await
+        .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+
+    let mut out = Vec::new();
+    let mut total_warnings = 0u16;
+    let mut last_affected = 0u64;
+    let mut last_info = String::new();
+
+    while !result.is_empty() {
+        let info_line = result.info().into_owned();
+        if !info_line.trim().is_empty() {
+            last_info = info_line.clone();
+        }
+        total_warnings = total_warnings.saturating_add(result.warnings());
+        let cols = result.columns_ref();
+        if cols.is_empty() {
+            last_affected = result.affected_rows();
+            // Advance past empty/OK set boundary.
+            let _ = result.for_each(|_| {}).await;
+            continue;
+        }
+        let columns: Vec<ColumnMeta> = cols
+            .iter()
+            .map(|col| ColumnMeta {
+                name: col.name_str().into_owned(),
+                type_name: format!("{:?}", col.column_type()),
+                nullable: None,
+            })
+            .collect();
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut truncated = false;
+        result
+            .for_each(|row: Row| {
+                if rows.len() < max_rows {
+                    rows.push(
+                        row.unwrap_raw()
+                            .into_iter()
+                            .map(|v| v.map(decode_mysql_value).unwrap_or(CellValue::Null))
+                            .collect(),
+                    );
+                } else {
+                    truncated = true;
+                }
+            })
+            .await
+            .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let mut messages = Vec::new();
+        if !info_line.trim().is_empty() {
+            messages.push(emit_live_message(
+                live_subscribers,
+                format!("[MYSQL] {}", info_line.trim()),
+            ));
+        }
+        out.push(QueryResult {
+            columns,
+            rows,
+            rows_affected: None,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            truncated,
+            messages,
+        });
+    }
+    let final_affected = if out.is_empty() {
+        result.affected_rows().max(last_affected)
+    } else {
+        last_affected
+    };
+    total_warnings = total_warnings.saturating_add(result.warnings());
+    let final_info = result.info().into_owned();
+    if last_info.trim().is_empty() && !final_info.trim().is_empty() {
+        last_info = final_info;
+    }
+    drop(result);
+
+    let mut extra_messages = Vec::new();
+    if out.is_empty() && !last_info.trim().is_empty() {
+        extra_messages.push(emit_live_message(
+            live_subscribers,
+            format!("[MYSQL] {}", last_info.trim()),
+        ));
+    }
+    if total_warnings > 0 && !trimmed.to_ascii_uppercase().starts_with("SHOW WARNINGS") {
+        extra_messages.extend(collect_mysql_warnings(conn, live_subscribers).await);
+    }
+
+    if out.is_empty() {
+        out.push(
+            QueryResult::command_ok(final_affected, start.elapsed().as_millis() as u64)
+                .with_messages(extra_messages),
+        );
+    } else if !extra_messages.is_empty()
+        && let Some(last) = out.last_mut()
+    {
+        last.messages.extend(extra_messages);
+    }
+    Ok(out)
 }
 
 async fn run_mysql_query(

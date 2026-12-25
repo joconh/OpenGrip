@@ -44,7 +44,15 @@ pub fn render_explain_plan(plan: &QueryPlan, cx: &App) -> AnyElement {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(cx.theme().secondary_foreground)
-                                .child(format!("{} Plan", plan.engine.display_name())),
+                                .child(format!(
+                                    "{} Plan · {}",
+                                    plan.engine.display_name(),
+                                    if plan.analyzed {
+                                        "Analyzed"
+                                    } else {
+                                        "Estimated"
+                                    }
+                                )),
                         )
                         .child(
                             div()
@@ -246,6 +254,7 @@ mod tests {
             engine: EngineKind::Postgres,
             sql: "SELECT * FROM orders JOIN users ON orders.user_id = users.id".to_string(),
             raw_text: "Hash Join".to_string(),
+            analyzed: false,
             total_time_ms: Some(42.5),
             roots: vec![PlanNode {
                 node_type: "Hash Join".to_string(),
@@ -296,6 +305,7 @@ mod tests {
             engine: EngineKind::Sqlite,
             sql: "SELECT 1".to_string(),
             raw_text: "SEARCH items".to_string(),
+            analyzed: false,
             total_time_ms: None,
             roots: vec![PlanNode {
                 node_type: "SEARCH".to_string(),

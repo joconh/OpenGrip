@@ -345,6 +345,63 @@ async fn run_all_result_sets(
     collect(client, sql, max_rows, true).await
 }
 
+async fn collect_all_sets(
+    client: &mut TdsClient,
+    sql: &str,
+    max_rows: usize,
+) -> Result<Vec<QueryResult>, DbError> {
+    let start = Instant::now();
+    let mut stream = client.simple_query(sql).await.map_err(query_error)?;
+    let mut sets: Vec<(Vec<ColumnMeta>, Vec<Vec<CellValue>>, bool)> = Vec::new();
+    while let Some(item) = stream.try_next().await.map_err(query_error)? {
+        match item {
+            QueryItem::Metadata(meta) => {
+                let idx = meta.result_index();
+                while sets.len() <= idx {
+                    sets.push((Vec::new(), Vec::new(), false));
+                }
+                sets[idx].0 = meta.columns().iter().map(decode::column_meta).collect();
+            }
+            QueryItem::Row(row) => {
+                let idx = row.result_index();
+                while sets.len() <= idx {
+                    sets.push((Vec::new(), Vec::new(), false));
+                }
+                let entry = &mut sets[idx];
+                if entry.1.len() >= max_rows {
+                    entry.2 = true;
+                    continue;
+                }
+                if entry.1.is_empty() {
+                    decode::refine_type_names(&mut entry.0, &row);
+                }
+                entry
+                    .1
+                    .push(row.cells().map(|(_, data)| decode::cell(data)).collect());
+            }
+        }
+    }
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let mut out = Vec::new();
+    for (columns, rows, truncated) in sets {
+        if columns.is_empty() && rows.is_empty() {
+            continue;
+        }
+        out.push(QueryResult {
+            columns,
+            rows,
+            rows_affected: None,
+            elapsed_ms,
+            truncated,
+            messages: Vec::new(),
+        });
+    }
+    if out.is_empty() {
+        out.push(QueryResult::command_ok(0, elapsed_ms));
+    }
+    Ok(out)
+}
+
 async fn collect(
     client: &mut TdsClient,
     sql: &str,
@@ -468,6 +525,48 @@ impl DatabaseDriver for MsSqlDriver {
             .map(|m| emit_live_message(&self.live_subscribers, m))
             .collect();
         Ok(result)
+    }
+
+    async fn execute_batch_results(
+        &self,
+        statements: &[String],
+        max_rows: usize,
+    ) -> Result<Vec<QueryResult>, DbError> {
+        let mut all = Vec::new();
+        for sql in statements {
+            let trimmed = sql.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let explained = trimmed.strip_prefix(SHOWPLAN_PREFIX).map(str::trim);
+            if self.read_only && explained.is_none() && !is_read_only_tsql(trimmed) {
+                return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
+            }
+            if explained.is_some() || is_single_dml_without_output(trimmed, EngineKind::MsSql) {
+                all.push(self.execute_query(trimmed, max_rows).await?);
+                continue;
+            }
+            let mut cancelled = self.cancel.subscribe();
+            let request = async {
+                let mut lease = self.lease().await?;
+                let res = collect_all_sets(&mut lease.client, trimmed, max_rows).await;
+                lease.finish(res)
+            };
+            let mut batch = tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err(DbError::Cancelled),
+                res = request => res,
+            }?;
+            for r in &mut batch {
+                r.messages = r
+                    .messages
+                    .drain(..)
+                    .map(|m| emit_live_message(&self.live_subscribers, m))
+                    .collect();
+            }
+            all.extend(batch);
+        }
+        Ok(all)
     }
 
     async fn preview_table(

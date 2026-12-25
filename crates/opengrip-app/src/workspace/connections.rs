@@ -648,6 +648,9 @@ impl OpenGripWorkspace {
         self.active_popover = None;
         self.expanded_tables.clear();
         self.selected_table = None;
+        self.er_focus_table = None;
+        self.ai_attached_tables.clear();
+        self.ai_mention_query = None;
 
         let is_connected = entry.driver.is_some();
         let mut resolved_active_db = entry.cached_active_database.clone();

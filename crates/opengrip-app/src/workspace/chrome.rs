@@ -103,6 +103,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::ManageDatabases)
         } else if self.show_manage_schemas_modal {
             Some(NativeDialogKind::ManageSchemas)
+        } else if self.show_git_diff_modal {
+            Some(NativeDialogKind::GitDiff)
         } else {
             None
         }
@@ -150,6 +152,17 @@ impl OpenGripWorkspace {
             }
             NativeDialogKind::ErDiagram => {
                 ("ER Diagram".to_string(), size(px(920.), px(640.)), true)
+            }
+            NativeDialogKind::GitDiff => {
+                let target = self
+                    .git_diff_target
+                    .clone()
+                    .unwrap_or_else(|| "File".to_string());
+                (
+                    format!("Git Diff — {target}"),
+                    size(px(820.), px(560.)),
+                    true,
+                )
             }
             NativeDialogKind::Ddl => {
                 let obj = self
@@ -385,6 +398,9 @@ impl OpenGripWorkspace {
             }
             NativeDialogKind::ManageSchemas => {
                 self.show_manage_schemas_modal = false;
+                self.show_git_diff_modal = false;
+                self.git_diff_target = None;
+                self.git_diff_error = None;
                 self.manage_target_conn_id = None;
             }
             NativeDialogKind::PasswordPrompt => {
@@ -392,6 +408,11 @@ impl OpenGripWorkspace {
                 if let Some(w) = window {
                     self.clear_password_prompt_inputs(w, cx);
                 }
+            }
+            NativeDialogKind::GitDiff => {
+                self.show_git_diff_modal = false;
+                self.git_diff_target = None;
+                self.git_diff_error = None;
             }
         }
         if matches!(
@@ -595,6 +616,7 @@ impl OpenGripWorkspace {
             NativeDialogKind::PasswordPrompt => {
                 self.render_password_prompt_modal(cx).into_any_element()
             }
+            NativeDialogKind::GitDiff => self.render_git_diff_modal(cx).into_any_element(),
         }
     }
 
@@ -706,6 +728,9 @@ impl OpenGripWorkspace {
         self.rename_folder_source = None;
         self.show_manage_databases_modal = false;
         self.show_manage_schemas_modal = false;
+        self.show_git_diff_modal = false;
+        self.git_diff_target = None;
+        self.git_diff_error = None;
         self.manage_target_conn_id = None;
         self.new_folder_parent = None;
         self.new_folder_error = None;

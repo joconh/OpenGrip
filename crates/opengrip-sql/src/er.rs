@@ -112,6 +112,26 @@ impl ErDiagram {
                 edges: Vec::new(),
             };
         };
+        // Map both qualified and unqualified lowercase names to canonical qualified keys.
+        let mut key_lookup: HashMap<String, String> = HashMap::new();
+        for n in &self.nodes {
+            let canon = n.table.qualified_name().to_ascii_lowercase();
+            key_lookup
+                .entry(canon.clone())
+                .or_insert_with(|| canon.clone());
+            key_lookup
+                .entry(n.table.name.to_ascii_lowercase())
+                .or_insert(canon);
+        }
+        let resolve = |raw: &str| -> String {
+            let lower = raw.to_ascii_lowercase();
+            if let Some(k) = key_lookup.get(&lower) {
+                return k.clone();
+            }
+            let tail = raw.rsplit('.').next().unwrap_or(raw).to_ascii_lowercase();
+            key_lookup.get(&tail).cloned().unwrap_or(lower)
+        };
+
         let seed_key = seed.table.qualified_name().to_ascii_lowercase();
         let mut visited = HashSet::from([seed_key.clone()]);
         let mut queue = VecDeque::from([(seed_key, 0usize)]);
@@ -120,8 +140,8 @@ impl ErDiagram {
                 continue;
             }
             for e in &self.edges {
-                let from_k = e.from_table.to_ascii_lowercase();
-                let to_k = e.to_table.to_ascii_lowercase();
+                let from_k = resolve(&e.from_table);
+                let to_k = resolve(&e.to_table);
                 if from_k == cur && visited.insert(to_k.clone()) {
                     queue.push_back((to_k, dist + 1));
                 } else if to_k == cur && visited.insert(from_k.clone()) {
@@ -129,18 +149,35 @@ impl ErDiagram {
                 }
             }
         }
-        let nodes: Vec<ErNode> = self
+        let mut nodes: Vec<ErNode> = self
             .nodes
             .iter()
             .filter(|n| visited.contains(&n.table.qualified_name().to_ascii_lowercase()))
             .cloned()
             .collect();
+        // Repack surviving nodes into a compact grid so `to_svg()` has no sparse margins.
+        let cols = 3usize;
+        let gap_x = 56.0_f32;
+        let gap_y = 44.0_f32;
+        let mut col_x = 24.0_f32;
+        let mut row_y = 24.0_f32;
+        let mut row_max_h = 0.0_f32;
+        for (idx, n) in nodes.iter_mut().enumerate() {
+            if idx > 0 && idx % cols == 0 {
+                col_x = 24.0;
+                row_y += row_max_h + gap_y;
+                row_max_h = 0.0;
+            }
+            n.x = col_x;
+            n.y = row_y;
+            col_x += n.width + gap_x;
+            row_max_h = row_max_h.max(n.height);
+        }
         let edges: Vec<ErEdge> = self
             .edges
             .iter()
             .filter(|e| {
-                visited.contains(&e.from_table.to_ascii_lowercase())
-                    && visited.contains(&e.to_table.to_ascii_lowercase())
+                visited.contains(&resolve(&e.from_table)) && visited.contains(&resolve(&e.to_table))
             })
             .cloned()
             .collect();
@@ -555,7 +592,7 @@ impl ErDiagram {
                 ln.height,
                 ln.x + 10.0,
                 ln.y + 22.0,
-                ln.table_id
+                xml_escape(&ln.table_id)
             ));
         }
         out.push_str("</svg>\n");
@@ -974,5 +1011,61 @@ mod tests {
         let two_hop = diagram.focus_neighbors("users", 2);
         assert_eq!(two_hop.nodes.len(), 3); // users + orders + order_items
         assert_eq!(two_hop.edges.len(), 2);
+    }
+
+    #[test]
+    fn focus_neighbors_matches_unqualified_fk_target_and_repacks_coords() {
+        let schemas = vec![SchemaInfo {
+            name: "public".into(),
+            tables: vec![
+                mk_table("public", "aaa_unrelated", 1, vec![]),
+                mk_table("public", "bbb_unrelated", 1, vec![]),
+                mk_table("public", "ccc_unrelated", 1, vec![]),
+                mk_table("public", "users", 2, vec![]),
+                mk_table(
+                    "public",
+                    "orders",
+                    3,
+                    vec![ForeignKeyInfo {
+                        column: "user_id".into(),
+                        target_schema: "".into(),
+                        target_table: "users".into(),
+                        target_column: "id".into(),
+                    }],
+                ),
+            ]
+            .into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let diagram = ErDiagram::from_schemas(&schemas);
+        let one_hop = diagram.focus_neighbors("public.users", 1);
+        assert_eq!(one_hop.nodes.len(), 2);
+        assert_eq!(one_hop.edges.len(), 1);
+        // Repacked coordinates start near origin instead of preserving huge grid offsets.
+        let min_x = one_hop
+            .nodes
+            .iter()
+            .map(|n| n.x)
+            .fold(f32::INFINITY, f32::min);
+        let min_y = one_hop
+            .nodes
+            .iter()
+            .map(|n| n.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(min_x < 40.0 && min_y < 40.0);
+    }
+
+    #[test]
+    fn to_routed_svg_xml_escapes_table_ids() {
+        let schemas = vec![SchemaInfo {
+            name: "s&1".into(),
+            tables: vec![mk_table("s&1", "a<b>c", 1, vec![])].into(),
+            routines: vec![].into(),
+            sequences: vec![].into(),
+        }];
+        let svg = ErDiagram::from_schemas(&schemas).to_routed_svg();
+        assert!(svg.contains("s&amp;1.a&lt;b&gt;c"));
+        assert!(!svg.contains("a<b>c"));
     }
 }

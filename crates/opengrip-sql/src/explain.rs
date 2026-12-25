@@ -53,6 +53,7 @@ pub struct QueryPlan {
     pub total_time_ms: Option<f64>,
     pub roots: Vec<PlanNode>,
     pub raw_text: String,
+    pub analyzed: bool,
 }
 
 impl QueryPlan {
@@ -112,14 +113,42 @@ pub fn build_explain_analyze_sql(sql: &str, engine: EngineKind) -> String {
     }
 }
 
+/// Returns `true` when the engine supports executing `EXPLAIN ANALYZE`.
+pub fn supports_explain_analyze(engine: EngineKind) -> bool {
+    matches!(
+        engine,
+        EngineKind::Postgres | EngineKind::MySql | EngineKind::DuckDb
+    )
+}
+
+/// Returns `true` when running `EXPLAIN ANALYZE` on `sql` could execute mutating SQL.
+pub fn is_explain_analyze_mutating(sql: &str, engine: EngineKind) -> bool {
+    let wrapped = build_explain_analyze_sql(sql, engine);
+    crate::analyze_sql(sql, engine).is_write
+        || crate::analyze_sql(&wrapped, engine).is_write
+        || !crate::readonly::is_read_only_sql(sql, engine)
+}
+
 /// Parse the `QueryResult` of an `EXPLAIN` statement into a structured `QueryPlan`.
 pub fn parse_explain_result(sql: &str, engine: EngineKind, result: &QueryResult) -> QueryPlan {
-    match engine {
+    parse_explain_result_with_mode(sql, engine, result, false)
+}
+
+/// Parse the `QueryResult` of an `EXPLAIN` (or `EXPLAIN ANALYZE`) statement into a `QueryPlan`.
+pub fn parse_explain_result_with_mode(
+    sql: &str,
+    engine: EngineKind,
+    result: &QueryResult,
+    analyzed: bool,
+) -> QueryPlan {
+    let mut plan = match engine {
         EngineKind::Postgres => parse_postgres_json_plan(sql, result),
         EngineKind::MySql => parse_mysql_json_plan(sql, result),
         EngineKind::Sqlite | EngineKind::LibSql => parse_sqlite_query_plan(sql, engine, result),
         _ => parse_generic_explain_plan(sql, engine, result),
-    }
+    };
+    plan.analyzed = analyzed;
+    plan
 }
 
 fn parse_mysql_json_plan(sql: &str, result: &QueryResult) -> QueryPlan {
@@ -130,6 +159,11 @@ fn parse_mysql_json_plan(sql: &str, result: &QueryResult) -> QueryPlan {
         .map(|c| c.display_text())
         .collect::<Vec<_>>()
         .join("\n");
+    if raw_text.trim_start().starts_with("->")
+        && let Some(plan) = parse_mysql_analyze_tree(sql, &raw_text)
+    {
+        return plan;
+    }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
         return parse_generic_explain_plan(sql, EngineKind::MySql, result);
     };
@@ -155,7 +189,120 @@ fn parse_mysql_json_plan(sql: &str, result: &QueryResult) -> QueryPlan {
         total_time_ms: total_cost,
         roots: nodes,
         raw_text,
+        analyzed: false,
     }
+}
+
+fn parse_mysql_stat_value(segment: &str, key: &str) -> Option<f64> {
+    let idx = segment.find(key)?;
+    let rest = &segment[idx + key.len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'e' || *c == 'E' || *c == '-')
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    token.parse::<f64>().ok()
+}
+
+fn parse_mysql_time_range_end(segment: &str) -> Option<f64> {
+    let idx = segment.find("actual time=")?;
+    let rest = &segment[idx + "actual time=".len()..];
+    let end_tok = rest.split([' ', ')']).next().unwrap_or("");
+    let rhs = end_tok.rsplit("..").next().unwrap_or(end_tok);
+    rhs.parse::<f64>().ok()
+}
+
+fn parse_mysql_analyze_tree(sql: &str, raw_text: &str) -> Option<QueryPlan> {
+    let mut flat: Vec<(usize, PlanNode)> = Vec::new();
+    for line in raw_text.lines() {
+        let trimmed_start = line.trim_start();
+        let Some(after_arrow) = trimmed_start.strip_prefix("->") else {
+            continue;
+        };
+        let indent = line.len() - trimmed_start.len();
+        let body = after_arrow.trim();
+        let (title, meta) = match body.find("  (") {
+            Some(i) => (body[..i].trim(), &body[i..]),
+            None => (body, ""),
+        };
+        let lower_title = title.to_ascii_lowercase();
+        let relation = if let Some(pos) = lower_title.find(" on ") {
+            let after = title[pos + 4..].trim();
+            after
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let total_cost = parse_mysql_stat_value(meta, "cost=");
+        let actual_time_ms = parse_mysql_time_range_end(meta);
+        let plan_rows = parse_mysql_stat_value(meta, "(cost=")
+            .and_then(|_| meta.split("actual time=").next())
+            .and_then(|est| parse_mysql_stat_value(est, "rows="));
+        let actual_rows = meta
+            .split("actual time=")
+            .nth(1)
+            .and_then(|act| parse_mysql_stat_value(act, "rows="));
+        let is_bottleneck = lower_title.contains("table scan");
+        flat.push((
+            indent,
+            PlanNode {
+                node_type: title.to_string(),
+                relation,
+                actual_time_ms,
+                startup_cost: None,
+                total_cost,
+                plan_rows,
+                actual_rows,
+                shared_hit_blocks: None,
+                shared_read_blocks: None,
+                detail: (!meta.trim().is_empty()).then(|| meta.trim().to_string()),
+                is_bottleneck,
+                children: Vec::new(),
+            },
+        ));
+    }
+    if flat.is_empty() {
+        return None;
+    }
+    // Fold indented flat list into parent-child tree.
+    let mut stack: Vec<(usize, PlanNode)> = Vec::new();
+    let mut roots: Vec<PlanNode> = Vec::new();
+    for (indent, node) in flat {
+        while let Some((top_indent, _)) = stack.last() {
+            if *top_indent >= indent {
+                let (_, finished) = stack.pop().unwrap();
+                if let Some((_, parent)) = stack.last_mut() {
+                    parent.children.push(finished);
+                } else {
+                    roots.push(finished);
+                }
+            } else {
+                break;
+            }
+        }
+        stack.push((indent, node));
+    }
+    while let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.children.push(finished);
+        } else {
+            roots.push(finished);
+        }
+    }
+    let total_time_ms = roots.first().and_then(|n| n.actual_time_ms);
+    Some(QueryPlan {
+        engine: EngineKind::MySql,
+        sql: sql.to_string(),
+        total_time_ms,
+        roots,
+        raw_text: raw_text.to_string(),
+        analyzed: true,
+    })
 }
 
 fn collect_mysql_json_nodes(v: &serde_json::Value, out: &mut Vec<PlanNode>) {
@@ -234,6 +381,7 @@ fn parse_postgres_json_plan(sql: &str, result: &QueryResult) -> QueryPlan {
         total_time_ms: exec_time.or_else(|| root.as_ref().and_then(|n| n.actual_time_ms)),
         roots: root.into_iter().collect(),
         raw_text,
+        analyzed: false,
     }
 }
 
@@ -384,6 +532,7 @@ fn parse_sqlite_query_plan(sql: &str, engine: EngineKind, result: &QueryResult) 
         total_time_ms: Some(result.elapsed_ms as f64),
         roots,
         raw_text: raw_lines.join("\n"),
+        analyzed: false,
     }
 }
 
@@ -423,6 +572,7 @@ fn parse_generic_explain_plan(sql: &str, engine: EngineKind, result: &QueryResul
         total_time_ms: Some(result.elapsed_ms as f64),
         roots,
         raw_text: raw_lines.join("\n"),
+        analyzed: false,
     }
 }
 
@@ -622,6 +772,58 @@ mod tests {
             build_explain_analyze_sql("SELECT 1;", EngineKind::MySql),
             "EXPLAIN ANALYZE SELECT 1;"
         );
+        assert!(supports_explain_analyze(EngineKind::Postgres));
+        assert!(supports_explain_analyze(EngineKind::MySql));
+        assert!(supports_explain_analyze(EngineKind::DuckDb));
+        assert!(!supports_explain_analyze(EngineKind::Sqlite));
+        assert!(!supports_explain_analyze(EngineKind::MsSql));
+        assert!(!supports_explain_analyze(EngineKind::Oracle));
+    }
+
+    #[test]
+    fn parses_mysql_explain_analyze_tree_and_mutating_guard() {
+        let tree = concat!(
+            "-> Filter: (orders.total > 100)  (cost=12.50 rows=50) (actual time=0.12..1.45 rows=42 loops=1)\n",
+            "    -> Table scan on orders  (cost=12.50 rows=500) (actual time=0.08..0.95 rows=500 loops=1)\n",
+        );
+        let res = QueryResult {
+            columns: vec![],
+            rows: vec![vec![CellValue::Text(Arc::from(tree))]],
+            rows_affected: None,
+            elapsed_ms: 2,
+            truncated: false,
+            messages: vec![],
+        };
+        let plan = parse_explain_result_with_mode(
+            "SELECT * FROM orders WHERE total > 100",
+            EngineKind::MySql,
+            &res,
+            true,
+        );
+        assert!(plan.analyzed);
+        assert_eq!(plan.roots.len(), 1);
+        let root = &plan.roots[0];
+        assert!(root.node_type.contains("Filter"));
+        assert_eq!(root.total_cost, Some(12.50));
+        assert_eq!(root.plan_rows, Some(50.0));
+        assert_eq!(root.actual_time_ms, Some(1.45));
+        assert_eq!(root.actual_rows, Some(42.0));
+        assert_eq!(root.children.len(), 1);
+        assert!(root.children[0].is_bottleneck);
+        assert_eq!(root.children[0].relation.as_deref(), Some("orders"));
+
+        assert!(is_explain_analyze_mutating(
+            "DELETE FROM users WHERE id = 1",
+            EngineKind::Postgres
+        ));
+        assert!(is_explain_analyze_mutating(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            EngineKind::Postgres
+        ));
+        assert!(!is_explain_analyze_mutating(
+            "SELECT * FROM users WHERE id = 1",
+            EngineKind::Postgres
+        ));
     }
 
     #[test]
@@ -873,6 +1075,7 @@ mod tests {
                 }],
             }],
             raw_text: String::new(),
+            analyzed: false,
         };
         assert!((plan_no_total.reference_time_ms() - 9.5).abs() < 1e-6);
 
@@ -882,6 +1085,7 @@ mod tests {
             total_time_ms: None,
             roots: vec![],
             raw_text: String::new(),
+            analyzed: false,
         };
         assert!((empty_plan.reference_time_ms() - 0.001).abs() < 1e-6);
 

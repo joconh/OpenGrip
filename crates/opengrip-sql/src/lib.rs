@@ -17,7 +17,8 @@ pub use ddl::{
 pub use er::{ErDiagram, ErEdge, ErLayeredLayout, ErLayoutNode, ErNode, ErOrthogonalEdge};
 pub use explain::{
     ExplainComparison, PlanNode, QueryPlan, build_explain_analyze_sql, build_explain_sql,
-    compare_explain_plans, parse_explain_result,
+    compare_explain_plans, is_explain_analyze_mutating, parse_explain_result,
+    parse_explain_result_with_mode, supports_explain_analyze,
 };
 pub use formatter::format_sql;
 pub use intel::{

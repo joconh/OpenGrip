@@ -13,7 +13,11 @@ pub use dump::{
     NativeDumpTools, ParsedImportData, build_import_inserts, build_sql_dump,
     detect_native_dump_tools, infer_create_table_sql, parse_import_file,
 };
-pub use git::{GitFileStatus, GitRepoStatus, git_diff_file, git_stage_and_commit, git_status};
+pub use git::{
+    GitFileStatus, GitRepoStatus, git_checkout_branch, git_diff_file, git_discard_file,
+    git_list_branches, git_repo_root, git_stage_and_commit, git_stage_file, git_status,
+    git_unstage_file,
+};
 pub use plugins::{
     CustomExportTemplate, DialectExtension, OpenGripPlugin, default_plugins_dir,
     install_sample_plugin, load_plugins, render_plugin_template,

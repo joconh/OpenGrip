@@ -513,8 +513,247 @@ impl OpenGripWorkspace {
         ));
     }
 
+    pub(super) fn refresh_git_panel_status(&mut self, cx: &mut Context<Self>) {
+        let dir = self.scripts_dir.clone();
+        self.git_repo_status = git_status(&dir);
+        self.git_branches = git_list_branches(&dir).unwrap_or_default();
+        cx.notify();
+    }
+
+    pub(super) fn open_git_diff_for_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.git_diff_target = Some(rel_path.clone());
+        self.git_diff_content.clear();
+        self.git_diff_error = None;
+        self.git_diff_loading = true;
+        self.show_git_diff_modal = true;
+        cx.notify();
+
+        let dir = self.scripts_dir.clone();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { git_diff_file(&dir, &rel_path).map_err(|e| e.to_string()) });
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.git_diff_loading = false;
+                match res {
+                    Ok(diff) => {
+                        ws.git_diff_content = if diff.trim().is_empty() {
+                            "No textual changes for this file.".to_string()
+                        } else {
+                            diff
+                        };
+                    }
+                    Err(e) => {
+                        ws.git_diff_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_git_diff_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let target = self
+            .git_diff_target
+            .clone()
+            .unwrap_or_else(|| "File".to_string());
+        let status_code = self
+            .git_repo_status
+            .files
+            .iter()
+            .find(|f| f.path == target)
+            .map(|f| f.status.clone())
+            .unwrap_or_default();
+        let is_untracked = status_code == "??";
+
+        let mut lines_col = v_flex().w_full().gap_0p5().p_2();
+        for line in self.git_diff_content.lines() {
+            let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                (cx.theme().success.opacity(0.14), cx.theme().success)
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                (cx.theme().danger.opacity(0.14), cx.theme().danger)
+            } else if line.starts_with("@@") {
+                (cx.theme().primary.opacity(0.12), cx.theme().primary)
+            } else if line.starts_with("diff ")
+                || line.starts_with("index ")
+                || line.starts_with("---")
+                || line.starts_with("+++")
+                || line.starts_with("new file")
+            {
+                (cx.theme().transparent, cx.theme().muted_foreground)
+            } else {
+                (cx.theme().transparent, cx.theme().foreground)
+            };
+            lines_col = lines_col.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_0p5()
+                    .bg(bg)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(11.5))
+                    .text_color(fg)
+                    .child(line.to_string()),
+            );
+        }
+
+        v_flex()
+            .id("git-diff-modal")
+            .size_full()
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(target.clone()),
+                            )
+                            .when(!status_code.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().warning)
+                                        .child(status_code.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child({
+                                let t = target.clone();
+                                Button::new("git-diff-stage")
+                                    .secondary()
+                                    .xsmall()
+                                    .label("Stage")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        match git_stage_file(&ws.scripts_dir, &t) {
+                                            Ok(_) => {
+                                                ws.refresh_git_panel_status(cx);
+                                                ws.status_notice = Some(format!("Staged {t}"));
+                                            }
+                                            Err(e) => {
+                                                ws.git_diff_error = Some(e.to_string());
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                            })
+                            .when(!is_untracked && !status_code.is_empty(), |row| {
+                                let t = target.clone();
+                                row.child(
+                                    Button::new("git-diff-discard")
+                                        .danger()
+                                        .xsmall()
+                                        .label("Discard")
+                                        .on_click(cx.listener(move |ws, _, _, cx| {
+                                            match git_discard_file(&ws.scripts_dir, &t) {
+                                                Ok(_) => {
+                                                    ws.refresh_git_panel_status(cx);
+                                                    ws.status_notice =
+                                                        Some(format!("Discarded changes in {t}"));
+                                                    ws.show_git_diff_modal = false;
+                                                    ws.git_diff_target = None;
+                                                }
+                                                Err(e) => {
+                                                    ws.git_diff_error = Some(e.to_string());
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child({
+                                let content = self.git_diff_content.clone();
+                                Button::new("git-diff-copy")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Copy Diff")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            content.clone(),
+                                        ));
+                                        ws.status_notice = Some("Copied Git diff".to_string());
+                                        cx.notify();
+                                    }))
+                            })
+                            .child({
+                                let t = target.clone();
+                                Button::new("git-diff-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("↻ Refresh")
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        ws.open_git_diff_for_file(t.clone(), cx);
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("git-diff-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .child(if self.git_diff_loading {
+                        div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Loading diff...")
+                            .into_any_element()
+                    } else if let Some(ref err) = self.git_diff_error {
+                        div()
+                            .p_4()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(format!("Git diff failed: {err}"))
+                            .into_any_element()
+                    } else {
+                        lines_col.into_any_element()
+                    }),
+            )
+    }
+
+    pub(super) fn active_er_diagram(&self) -> ErDiagram {
+        let full = ErDiagram::from_schemas(&self.schemas);
+        if let Some(ref tbl) = self.er_focus_table
+            && self.er_focus_hops > 0
+        {
+            full.focus_neighbors(tbl, self.er_focus_hops)
+        } else {
+            full
+        }
+    }
+
     pub(super) fn export_er_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let diagram = ErDiagram::from_schemas(&self.schemas);
+        let diagram = self.active_er_diagram();
         let svg = diagram.to_svg();
         let dir = self.scripts_dir.clone();
         let rx = cx.prompt_for_new_path(&dir, Some("schema-er.svg"));
@@ -620,7 +859,7 @@ impl OpenGripWorkspace {
         const ER_PAGE_SIZE: usize = 60;
         const ER_MAX_RENDERED_EDGES: usize = 250;
 
-        let diagram = ErDiagram::from_schemas(&self.schemas);
+        let diagram = self.active_er_diagram();
         let node_count = diagram.nodes.len();
         let edge_count = diagram.edges.len();
         let total_pages = node_count.div_ceil(ER_PAGE_SIZE).max(1);
@@ -687,50 +926,70 @@ impl OpenGripWorkspace {
                 );
             }
 
-            cards = cards.child(
-                v_flex()
-                    .id(SharedString::from(format!(
-                        "er-card-{}",
-                        tbl.qualified_name()
-                    )))
-                    .w(px(card_w))
-                    .rounded_md()
-                    .bg(cx.theme().sidebar)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(cx.theme().primary))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.show_er_modal = false;
-                        ws.preview_table(&tbl, window, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_2p5()
-                            .py_1p5()
-                            .justify_between()
-                            .items_center()
-                            .bg(cx.theme().tab_bar)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .truncate()
-                                    .child(node.table.qualified_name()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(node.table.kind.badge()),
-                            ),
-                    )
-                    .child(cols),
-            );
+            let focus_qname = tbl.qualified_name();
+            cards =
+                cards.child(
+                    v_flex()
+                        .id(SharedString::from(format!("er-card-{focus_qname}")))
+                        .w(px(card_w))
+                        .rounded_md()
+                        .bg(cx.theme().sidebar)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(cx.theme().primary))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.show_er_modal = false;
+                            ws.preview_table(&tbl, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .justify_between()
+                                .items_center()
+                                .bg(cx.theme().tab_bar)
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(node.table.qualified_name()),
+                                )
+                                .child({
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "er-focus-{focus_qname}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Focus")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                ws.er_focus_table = Some(focus_qname.clone());
+                                                ws.er_focus_hops = ws.er_focus_hops.max(1);
+                                                ws.er_page = 0;
+                                                ws.er_pan = (0.0, 0.0);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(node.table.kind.badge()),
+                                        )
+                                }),
+                        )
+                        .child(cols),
+                );
         }
 
         let mut rel_list = v_flex().w_full().gap_1().p_2();
@@ -924,14 +1183,79 @@ impl OpenGripWorkspace {
                                         cx.notify();
                                     })),
                             )
+                            .when_some(self.er_focus_table.clone(), |bar, f_tbl| {
+                                let hops = self.er_focus_hops;
+                                bar.child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(cx.theme().secondary_foreground)
+                                                .child(format!("Focus: {f_tbl}")),
+                                        )
+                                        .child(
+                                            Button::new("er-hop-all")
+                                                .xsmall()
+                                                .when(hops == 0, |b| b.primary())
+                                                .when(hops != 0, |b| b.ghost())
+                                                .label("All")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.er_focus_hops = 0;
+                                                    ws.er_page = 0;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("er-hop-1")
+                                                .xsmall()
+                                                .when(hops == 1, |b| b.primary())
+                                                .when(hops != 1, |b| b.ghost())
+                                                .label("1-hop")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.er_focus_hops = 1;
+                                                    ws.er_page = 0;
+                                                    ws.er_pan = (0.0, 0.0);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("er-hop-2")
+                                                .xsmall()
+                                                .when(hops == 2, |b| b.primary())
+                                                .when(hops != 2, |b| b.ghost())
+                                                .label("2-hop")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.er_focus_hops = 2;
+                                                    ws.er_page = 0;
+                                                    ws.er_pan = (0.0, 0.0);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("er-focus-clear")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.er_focus_table = None;
+                                                    ws.er_page = 0;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
                             .child(
                                 Button::new("er-copy-mermaid")
                                     .secondary()
                                     .small()
                                     .label("Copy Mermaid")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        let mermaid_src =
-                                            ErDiagram::from_schemas(&ws.schemas).to_mermaid();
+                                        let mermaid_src = ws.active_er_diagram().to_mermaid();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             mermaid_src,
                                         ));
@@ -946,8 +1270,7 @@ impl OpenGripWorkspace {
                                     .small()
                                     .label("Copy Routed SVG")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        let svg =
-                                            ErDiagram::from_schemas(&ws.schemas).to_routed_svg();
+                                        let svg = ws.active_er_diagram().to_routed_svg();
                                         cx.write_to_clipboard(ClipboardItem::new_string(svg));
                                         ws.status_notice = Some(
                                             "Copied layered orthogonal-routed ER SVG".to_string(),
