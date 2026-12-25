@@ -2,6 +2,23 @@
 
 All notable changes to **OpenGrip** are documented in this file.
 
+## [0.21.0] - DataGrip Parity Tracks 1–5: Grid UX, Split Editor, SQL LSP, 2D ER Canvas, Streaming Scale & Driver Reliability
+
+### Added
+- **Track 1 — Multi-Result Sets, EXPLAIN ANALYZE & In-App Git Diff** (#14): Multi-result-set tabs (`Result N.M`), opt-in `EXPLAIN ANALYZE` with mutating SQL guard, per-tab connection & schema switcher, ER 1-hop/2-hop neighbor focus, in-app Git diff viewer & branch switching, smart AI schema ranking + Stop + `@table` chips, and Find `In Selection` + inline highlights.
+- **Track 2 — Results Grid Power UX & Rich Inspector** (#15): Schema `CheckConstraint` & enum metadata, `build_count_query`, upgraded Data Compare modal, staged `+` rows & `Decimal` sorting, full keyboard grid navigation / NULL / paste / clone / undo-redo / bulk inline edit, right-click cell menu, inline `Lookup FK ▾` tray, rich Inspector (Enum/UUID/BLOB/JSON/XML/hex/image preview), Smart Pager w/ unsaved-edits guard, and theme-aware Date/Time picker.
+- **Track 3 — Gutter Run Icons, Resizable Split Editor, Sessions & SQL LSP** (#16): Gutter `▶` statement run icons, active-statement highlighting & quick-fix bar, resizable split editor (`ToggleSplitEditor`), per-console isolated sessions & transactions (`open_session()`, `classify_tx_control()`), and background SQL LSP (dialect lexer, CTEs, `WINDOW`/`QUALIFY`/`MERGE`, UTF-16 offsets, live templates, `ctrl-space`).
+- **Track 4 — 4-Tab Designer, 2D ER Canvas, Streaming Scale, Session Restore & Routine Lifecycle** (#17):
+  - 4-tab Modify Table Designer (`Columns | Foreign Keys | Indexes | Constraints`) with in-place column rename, table rename, default diff, and SQLite/LibSQL table rebuild DDL.
+  - True 2D interactive ER `gpui::canvas()` with cached layout, orthogonal FK routes & crow's-foot markers, free pan, cursor-centered scroll zoom, persisted node drag positions, zoom LOD (`< 0.65`), and minimap overlay.
+  - Streaming Copy Table (1,000-row paging, `map_column_type`, surfaced DDL errors), streaming `BufWriter` SQL dumps (FK-sorted, `DumpOptions`, Cancel), non-blocking native dump tool detection, argv-only native CLI runner (`pg_dump`/`mysqldump`/`sqlite3`), and off-thread Import Wizard (options, column mapping + `00x` leading-zero preservation, 10-row preview, 500-row batched tx + Cancel).
+  - Full session restore (`TableViewer`, `pinned`, `bound_schema`, `cursor_offset`, `Scratch` tabs, `left_tool_window`, `show_ai_sidebar`), Saved SQL Snippets sidebar + Command Palette indexing, and routine/view/trigger lifecycle (`Execute Routine…`, `Edit Source in Console`, `Refresh Materialized View`, `Enable/Disable Trigger`, `Drop…`, async View `Copy DDL`).
+- **Track 5 — Driver Reliability, Structured EXPLAIN Parsers & ModalStack** (#18):
+  - Shared 15s `CONNECT_TIMEOUT` across SSH, MySQL, MSSQL, Oracle, ClickHouse, LibSQL, Snowflake, BigQuery, MongoDB, and Redis.
+  - Captured Tokio `Handle` for `CancelHandle` in `PostgresDriver`, reusable hyper `HttpClient` on `SnowflakeDriver` and `BigQueryDriver`, and `cancel_handle()` across remaining drivers (MySQL, DuckDB, ClickHouse, Oracle, BigQuery, Snowflake, LibSQL, MongoDB, Redis).
+  - Structured `EXPLAIN` parsers for DuckDB (`EXPLAIN (FORMAT JSON)` 2-col + ASCII fallback), MSSQL (`SHOWPLAN_TEXT` tree), Oracle (`DBMS_XPLAN.DISPLAY()` pipe table + `K`/`M`/`G` + `Predicate Information`), and MySQL JSON (`query_cost` kept off `total_time_ms` + recursive subqueries/union/duplicates/buffer).
+  - `ModalStack` (`modals.rs`) replacing 25 modal booleans while preserving `PasswordPrompt` over `Connect`, unified `DismissOverlay`, `param_input_subscriptions` leak fix, and grouped workspace state structs (`workspace/state.rs`).
+
 ## [0.20.0] - DataGrip Parity Phases 1–6, Scratch Files, URL Autocomplete & Zero-Warning Clippy
 
 ### Added

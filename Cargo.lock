@@ -6656,7 +6656,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-app"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -6682,7 +6682,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-core"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6694,7 +6694,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-drivers"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6731,7 +6731,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-sql"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "opengrip-core",
  "serde",
@@ -6741,7 +6741,7 @@ dependencies = [
 
 [[package]]
 name = "opengrip-storage"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
