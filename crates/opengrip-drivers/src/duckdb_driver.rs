@@ -3,9 +3,9 @@ use async_trait::async_trait;
 use duckdb::types::ValueRef;
 use duckdb::{AccessMode, Config, Connection};
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, IndexInfo, QueryResult, SchemaInfo, SequenceInfo, TableInfo, TableKind,
-    quote_ident,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, IndexInfo, QueryResult, SchemaInfo, SequenceInfo,
+    TableInfo, TableKind, quote_ident,
 };
 use opengrip_sql::analyze_sql;
 use std::collections::BTreeMap;
@@ -17,6 +17,7 @@ pub struct DuckDbDriver {
     label: String,
     read_only: bool,
     conn: Arc<Mutex<Connection>>,
+    interrupt: Arc<duckdb::InterruptHandle>,
     in_manual_tx: Arc<AtomicBool>,
     live_subscribers: LiveMessageSubscribers,
 }
@@ -45,10 +46,12 @@ impl DuckDbDriver {
                 .map_err(|e| DbError::ConnectionFailed(e.to_string()))?
         };
 
+        let interrupt = conn.interrupt_handle();
         Ok(Self {
             label: config.name.clone(),
             read_only: config.read_only,
             conn: Arc::new(Mutex::new(conn)),
+            interrupt,
             in_manual_tx: Arc::new(AtomicBool::new(false)),
             live_subscribers: new_live_subscribers(),
         })
@@ -71,6 +74,11 @@ impl DatabaseDriver for DuckDbDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let handle = Arc::clone(&self.interrupt);
+        Some(CancelHandle::new(move || handle.interrupt()))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -408,10 +416,12 @@ impl DatabaseDriver for DuckDbDriver {
         })
         .await
         .map_err(|e| DbError::ConnectionFailed(e.to_string()))??;
+        let interrupt = cloned.interrupt_handle();
         Ok(Some(Arc::new(Self {
             label: self.label.clone(),
             read_only: self.read_only,
             conn: Arc::new(Mutex::new(cloned)),
+            interrupt,
             in_manual_tx: Arc::new(AtomicBool::new(false)),
             live_subscribers: new_live_subscribers(),
         })))
@@ -870,5 +880,14 @@ mod tests {
             .unwrap();
         assert_eq!(res.rows.len(), 1);
         assert_eq!(res.rows[0][0].display_text(), "7");
+    }
+
+    #[tokio::test]
+    async fn duckdb_cancel_handle_exists_and_works() {
+        let drv = DuckDbDriver::connect(&ConnectionConfig::duckdb_memory("cancel")).unwrap();
+        let cancel = drv.cancel_handle().expect("duckdb cancel handle");
+        cancel.cancel();
+        let res = drv.execute_query("SELECT 1;", 10).await.unwrap();
+        assert_eq!(res.rows[0][0].display_text(), "1");
     }
 }

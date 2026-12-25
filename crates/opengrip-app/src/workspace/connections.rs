@@ -521,7 +521,7 @@ impl OpenGripWorkspace {
                 tab.is_running = false;
             }
         }
-        if self.show_connect_modal {
+        if self.modal_stack.contains(NativeDialogKind::Connect) {
             self.connect_error = Some("Connection cancelled by user.".to_string());
         }
         self.record_audit_log(
@@ -656,7 +656,7 @@ impl OpenGripWorkspace {
         self.active_popover = None;
         self.expanded_tables.clear();
         self.selected_table = None;
-        self.er_focus_table = None;
+        self.er.focus_table = None;
         self.ai_attached_tables.clear();
         self.ai_mention_query = None;
 
@@ -1884,7 +1884,7 @@ impl OpenGripWorkspace {
         });
         self.switch_connect_engine(ConnectFormEngine::Postgres, window, cx);
         self.connect_engine_dropdown_open = false;
-        self.show_connect_modal = true;
+        self.modal_stack.push(NativeDialogKind::Connect);
         cx.notify();
     }
 
@@ -2070,7 +2070,7 @@ impl OpenGripWorkspace {
             });
         }
 
-        self.show_connect_modal = true;
+        self.modal_stack.push(NativeDialogKind::Connect);
         self.connect_name_input
             .update(cx, |inp, cx| inp.focus(window, cx));
         self.status_notice = Some(
@@ -2233,7 +2233,7 @@ impl OpenGripWorkspace {
             self.connect_use_aws_iam = false;
         }
         self.connect_engine_dropdown_open = false;
-        self.show_connect_modal = true;
+        self.modal_stack.push(NativeDialogKind::Connect);
         cx.notify();
     }
 
@@ -2521,7 +2521,7 @@ impl OpenGripWorkspace {
             self.refresh_active_connection_tab_diagnostics(cx);
         }
 
-        self.show_connect_modal = false;
+        self.modal_stack.remove(NativeDialogKind::Connect);
         self.editing_connection_id = None;
         self.connect_error = None;
         self.connect_test_result = None;
@@ -2606,7 +2606,7 @@ impl OpenGripWorkspace {
                             });
                             false
                         };
-                        ws.show_connect_modal = false;
+                        ws.modal_stack.remove(NativeDialogKind::Connect);
                         ws.editing_connection_id = None;
                         ws.connect_error = None;
                         ws.connect_test_result = None;
@@ -3968,7 +3968,7 @@ impl OpenGripWorkspace {
                                         if ws.is_testing_connection {
                                             ws.cancel_test_connection(cx);
                                         }
-                                        ws.show_connect_modal = false;
+                                        ws.modal_stack.remove(NativeDialogKind::Connect);
                                         ws.editing_connection_id = None;
                                         ws.connect_error = None;
                                         ws.connect_test_result = None;
@@ -4051,7 +4051,7 @@ impl OpenGripWorkspace {
         self.new_folder_name_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
-        self.show_new_folder_modal = true;
+        self.modal_stack.push(NativeDialogKind::NewFolder);
         cx.notify();
     }
 
@@ -4078,7 +4078,7 @@ impl OpenGripWorkspace {
         }
         self.expanded_tables
             .remove(&explorer::conn_folder_collapsed_key(&full_path));
-        self.show_new_folder_modal = false;
+        self.modal_stack.remove(NativeDialogKind::NewFolder);
         self.new_folder_parent = None;
         self.new_folder_error = None;
         self.status_notice = Some(format!("Created folder '{full_path}'"));
@@ -4276,7 +4276,7 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_new_folder_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::NewFolder);
                                 ws.new_folder_parent = None;
                                 ws.new_folder_error = None;
                                 cx.notify();
@@ -5447,7 +5447,7 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_connect_modal {
+        if self.modal_stack.contains(NativeDialogKind::Connect) {
             self.connect_password_input.update(cx, |inp, cx| {
                 inp.set_value(new_password.to_string(), window, cx);
             });
@@ -5972,7 +5972,7 @@ impl OpenGripWorkspace {
                         cached_active_schema: None,
                     });
                 }
-                self.show_connect_modal = false;
+                self.modal_stack.remove(NativeDialogKind::Connect);
                 self.editing_connection_id = None;
                 self.connect_error = None;
                 self.connect_test_result = None;

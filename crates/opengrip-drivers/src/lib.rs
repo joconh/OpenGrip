@@ -54,6 +54,9 @@ pub use ssh::SshTunnel;
 use opengrip_core::{ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError};
 use std::sync::{Arc, Mutex};
 
+/// Shared connect/handshake timeout applied across network database drivers and SSH tunnels.
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Shared fan-out registry for streaming real-time server logs to active UI subscribers.
 pub type LiveMessageSubscribers = Arc<Mutex<Vec<std::sync::mpsc::Sender<String>>>>;
 

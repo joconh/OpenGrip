@@ -1379,7 +1379,7 @@ impl OpenGripWorkspace {
         self.usages_symbol = ident.clone();
         self.usages_results = find_usages_in_sources(&ident, &sources);
         self.close_all_modals();
-        self.show_usages_modal = true;
+        self.modal_stack.push(NativeDialogKind::FindUsages);
         cx.notify();
     }
 
@@ -1481,8 +1481,8 @@ impl OpenGripWorkspace {
         }
         let pending = std::mem::take(&mut self.pending_param_statements);
         let stmts = bind_query_params_batch(&pending, &values);
-        self.show_params_modal = false;
-        self.param_inputs.clear();
+        self.modal_stack.remove(NativeDialogKind::Params);
+        self.clear_param_modal_state();
         if !stmts.is_empty() {
             self.execute_statements_in_active_tab_direct(stmts, cx);
         }
@@ -2633,7 +2633,7 @@ impl OpenGripWorkspace {
                 self.close_all_modals();
                 self.prod_confirm_statements = statements;
                 self.prod_confirm_warnings = warnings;
-                self.show_prod_confirm_modal = true;
+                self.modal_stack.push(NativeDialogKind::ProdConfirm);
                 cx.notify();
                 return;
             }
@@ -2651,9 +2651,9 @@ impl OpenGripWorkspace {
         let params = unique_param_names(&joined);
         if !params.is_empty() {
             self.close_all_modals();
+            self.clear_param_modal_state();
             self.pending_param_statements = statements;
-            self.param_inputs.clear();
-            self.show_params_modal = true;
+            self.modal_stack.push(NativeDialogKind::Params);
             self.status_notice = Some(format!(
                 "Query requires {} parameter(s): {}",
                 params.len(),
@@ -6714,9 +6714,8 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_params_modal = false;
-                                ws.pending_param_statements.clear();
-                                ws.param_inputs.clear();
+                                ws.modal_stack.remove(NativeDialogKind::Params);
+                                ws.clear_param_modal_state();
                                 cx.notify();
                             })),
                     )

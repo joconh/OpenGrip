@@ -3,8 +3,8 @@
 use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
 };
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
@@ -280,6 +280,7 @@ pub struct RedisDriver {
     username: String,
     password: String,
     tls: bool,
+    cancel: tokio::sync::watch::Sender<u64>,
     live_subscribers: LiveMessageSubscribers,
 }
 
@@ -312,6 +313,7 @@ impl RedisDriver {
             username,
             password,
             tls,
+            cancel: tokio::sync::watch::Sender::new(0),
             live_subscribers: new_live_subscribers(),
         };
         // Verify connectivity via PING
@@ -346,21 +348,35 @@ impl RedisDriver {
             return Ok(Vec::new());
         }
         let addr = format!("{}:{}", self.host, self.port);
-        let tcp = TcpStream::connect(&addr).await.map_err(|e| {
-            DbError::ConnectionFailed(format!("Cannot connect to Redis at {addr}: {e}"))
-        })?;
+        let tcp = tokio::time::timeout(crate::CONNECT_TIMEOUT, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| {
+                DbError::ConnectionFailed(format!(
+                    "Redis connect timed out after {:.1}s to {addr}",
+                    crate::CONNECT_TIMEOUT.as_secs_f64()
+                ))
+            })?
+            .map_err(|e| {
+                DbError::ConnectionFailed(format!("Cannot connect to Redis at {addr}: {e}"))
+            })?;
         let stream: Box<dyn RedisIo> = if self.tls {
             let server_name = ServerName::try_from(self.host.clone()).map_err(|e| {
                 DbError::InvalidConfig(format!("Invalid TLS server name {}: {e}", self.host))
             })?;
-            let tls = build_tls_connector()?
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| {
-                    DbError::ConnectionFailed(format!(
-                        "Redis TLS handshake with {addr} failed: {e}"
-                    ))
-                })?;
+            let tls = tokio::time::timeout(
+                crate::CONNECT_TIMEOUT,
+                build_tls_connector()?.connect(server_name, tcp),
+            )
+            .await
+            .map_err(|_| {
+                DbError::ConnectionFailed(format!(
+                    "Redis TLS handshake timed out after {:.1}s to {addr}",
+                    crate::CONNECT_TIMEOUT.as_secs_f64()
+                ))
+            })?
+            .map_err(|e| {
+                DbError::ConnectionFailed(format!("Redis TLS handshake with {addr} failed: {e}"))
+            })?;
             Box::new(tls)
         } else {
             Box::new(tcp)
@@ -411,7 +427,13 @@ impl RedisDriver {
 
         let mut replies = Vec::with_capacity(commands.len());
         for _ in commands {
-            replies.push(read_resp_value(&mut reader).await?);
+            replies.push(
+                tokio::time::timeout(crate::CONNECT_TIMEOUT, read_resp_value(&mut reader))
+                    .await
+                    .map_err(|_| {
+                        DbError::ConnectionFailed("Timed out waiting for Redis reply".into())
+                    })??,
+            );
         }
         Ok(replies)
     }
@@ -755,6 +777,11 @@ impl DatabaseDriver for RedisDriver {
         Some(subscribe_live(&self.live_subscribers))
     }
 
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        Some(CancelHandle::new(move || cancel.send_modify(|n| *n += 1)))
+    }
+
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
         let mut indexed: Vec<(u32, String)> = Vec::new();
         if let Ok(RespValue::BulkString(Some(info))) =
@@ -1022,7 +1049,12 @@ impl DatabaseDriver for RedisDriver {
             self.db_index.store(idx, Ordering::SeqCst);
         }
 
-        let resp = self.send_command(&args).await?;
+        let mut cancelled = self.cancel.subscribe();
+        let resp = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err(DbError::Cancelled),
+            r = self.send_command(&args) => r?,
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match resp {
             RespValue::Error(err) => Err(DbError::QueryFailed(err)),
@@ -1783,5 +1815,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(drv2.list_databases().await.unwrap(), vec!["db1"]);
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_aborts_stalled_redis_command() {
+        use crate::test_support::{MockRespServer, resp_simple};
+        let srv = MockRespServer::start(|cmd| match cmd[0].as_str() {
+            "PING" => resp_simple("PONG"),
+            _ => resp_simple("OK"),
+        })
+        .await;
+        let drv = Arc::new(
+            RedisDriver::connect(&redis_cfg(srv.port(), 0, "", "", false))
+                .await
+                .unwrap(),
+        );
+        let cancel = drv.cancel_handle().expect("redis cancel handle");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = listener.local_addr().unwrap().port();
+        let stall = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            drop(sock);
+        });
+        let stalled_drv = Arc::new(RedisDriver {
+            label: "stall".into(),
+            read_only: false,
+            host: "127.0.0.1".into(),
+            port: stall_port,
+            db_index: AtomicU8::new(0),
+            username: String::new(),
+            password: String::new(),
+            tls: false,
+            cancel: tokio::sync::watch::Sender::new(0),
+            live_subscribers: new_live_subscribers(),
+        });
+        let stalled_cancel = stalled_drv.cancel_handle().expect("redis cancel handle");
+        let d2 = Arc::clone(&stalled_drv);
+        let q = tokio::spawn(async move { d2.execute_query("GET slow_key", 10).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        stalled_cancel.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), q)
+            .await
+            .expect("redis query must cancel promptly")
+            .unwrap();
+        assert!(matches!(res, Err(DbError::Cancelled)), "got: {res:?}");
+        // Smoke-check original driver's cancel handle doesn't panic
+        cancel.cancel();
+        stall.abort();
     }
 }

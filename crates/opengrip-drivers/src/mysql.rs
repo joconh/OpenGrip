@@ -4,13 +4,14 @@ use async_trait::async_trait;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, IndexInfo, LockInfo, QueryResult, RoleInfo, RoutineInfo,
-    SchemaInfo, SessionInfo, SslMode, TableInfo, TableKind, TriggerInfo, quote_ident_for,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, LockInfo, QueryResult,
+    RoleInfo, RoutineInfo, SchemaInfo, SessionInfo, SslMode, TableInfo, TableKind, TriggerInfo,
+    quote_ident_for,
 };
 use opengrip_sql::is_read_only_sql;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
@@ -99,6 +100,8 @@ pub struct MySqlDriver {
     tx_conn: Arc<AsyncMutex<Option<Conn>>>,
     session_conn: Option<Arc<AsyncMutex<Conn>>>,
     in_session_tx: AtomicBool,
+    active_conn_id: Arc<AtomicU64>,
+    rt_handle: tokio::runtime::Handle,
     live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<Arc<SshTunnel>>,
 }
@@ -141,16 +144,27 @@ impl MySqlDriver {
         );
 
         let pool = Pool::new(opts);
-        // Verify connection immediately
-        let mut conn = pool
-            .get_conn()
+        // Verify connection immediately (bounded by CONNECT_TIMEOUT)
+        let verify_fut = async {
+            let mut conn = pool
+                .get_conn()
+                .await
+                .map_err(classify_mysql_connect_error)?;
+            let _: Option<i32> = conn
+                .query_first("SELECT 1")
+                .await
+                .map_err(classify_mysql_connect_error)?;
+            drop(conn);
+            Ok::<(), DbError>(())
+        };
+        tokio::time::timeout(crate::CONNECT_TIMEOUT, verify_fut)
             .await
-            .map_err(classify_mysql_connect_error)?;
-        let _: Option<i32> = conn
-            .query_first("SELECT 1")
-            .await
-            .map_err(classify_mysql_connect_error)?;
-        drop(conn);
+            .map_err(|_| {
+                DbError::ConnectionFailed(format!(
+                    "MySQL connection timed out after {:.1}s",
+                    crate::CONNECT_TIMEOUT.as_secs_f64()
+                ))
+            })??;
 
         Ok(Self {
             label: config.name.clone(),
@@ -161,6 +175,8 @@ impl MySqlDriver {
             tx_conn: Arc::new(AsyncMutex::new(None)),
             session_conn: None,
             in_session_tx: AtomicBool::new(false),
+            active_conn_id: Arc::new(AtomicU64::new(0)),
+            rt_handle: tokio::runtime::Handle::current(),
             live_subscribers: new_live_subscribers(),
             _ssh_tunnel: ssh_tunnel.map(Arc::new),
         })
@@ -208,8 +224,9 @@ impl MySqlDriver {
             ssl_mode,
             false,
         );
-        let mut conn = Conn::new(sandbox_opts)
+        let mut conn = tokio::time::timeout(crate::CONNECT_TIMEOUT, Conn::new(sandbox_opts))
             .await
+            .map_err(|_| DbError::ConnectionFailed("MySQL sandbox connect timed out".into()))?
             .map_err(classify_mysql_connect_error)?;
         let alter_sql = build_mysql_alter_user_password_sql(new_password);
         conn.query_drop(alter_sql)
@@ -228,15 +245,21 @@ impl MySqlDriver {
             config.read_only,
         );
         let pool = Pool::new(fresh_opts);
-        let mut verify_conn = pool
-            .get_conn()
+        let verify_fut = async {
+            let mut verify_conn = pool
+                .get_conn()
+                .await
+                .map_err(classify_mysql_connect_error)?;
+            let _: Option<i32> = verify_conn
+                .query_first("SELECT 1")
+                .await
+                .map_err(classify_mysql_connect_error)?;
+            drop(verify_conn);
+            Ok::<(), DbError>(())
+        };
+        tokio::time::timeout(crate::CONNECT_TIMEOUT, verify_fut)
             .await
-            .map_err(classify_mysql_connect_error)?;
-        let _: Option<i32> = verify_conn
-            .query_first("SELECT 1")
-            .await
-            .map_err(classify_mysql_connect_error)?;
-        drop(verify_conn);
+            .map_err(|_| DbError::ConnectionFailed("MySQL verify connect timed out".into()))??;
 
         Ok(Self {
             label: config.name.clone(),
@@ -247,6 +270,8 @@ impl MySqlDriver {
             tx_conn: Arc::new(AsyncMutex::new(None)),
             session_conn: None,
             in_session_tx: AtomicBool::new(false),
+            active_conn_id: Arc::new(AtomicU64::new(0)),
+            rt_handle: tokio::runtime::Handle::current(),
             live_subscribers: new_live_subscribers(),
             _ssh_tunnel: ssh_tunnel.map(Arc::new),
         })
@@ -290,6 +315,24 @@ impl DatabaseDriver for MySqlDriver {
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         Ok(())
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let active_conn_id = Arc::clone(&self.active_conn_id);
+        let pool = self.pool.clone();
+        let rt_handle = self.rt_handle.clone();
+        Some(CancelHandle::new(move || {
+            let cid = active_conn_id.load(Ordering::SeqCst);
+            if cid == 0 {
+                return;
+            }
+            let pool = pool.clone();
+            rt_handle.spawn(async move {
+                if let Ok(mut conn) = pool.get_conn().await {
+                    let _ = conn.query_drop(format!("KILL QUERY {cid}")).await;
+                }
+            });
+        }))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -652,12 +695,20 @@ impl DatabaseDriver for MySqlDriver {
         let start = Instant::now();
         if let Some(ref pinned) = self.session_conn {
             let mut conn = pinned.lock().await;
-            return run_mysql_query(&mut conn, trimmed, max_rows, start, &self.live_subscribers)
-                .await;
+            self.active_conn_id
+                .store(u64::from(conn.id()), Ordering::SeqCst);
+            let res =
+                run_mysql_query(&mut conn, trimmed, max_rows, start, &self.live_subscribers).await;
+            self.active_conn_id.store(0, Ordering::SeqCst);
+            return res;
         }
         let mut tx_guard = self.tx_conn.lock().await;
         if let Some(conn) = tx_guard.as_mut() {
-            return run_mysql_query(conn, trimmed, max_rows, start, &self.live_subscribers).await;
+            self.active_conn_id
+                .store(u64::from(conn.id()), Ordering::SeqCst);
+            let res = run_mysql_query(conn, trimmed, max_rows, start, &self.live_subscribers).await;
+            self.active_conn_id.store(0, Ordering::SeqCst);
+            return res;
         }
         drop(tx_guard);
 
@@ -666,6 +717,8 @@ impl DatabaseDriver for MySqlDriver {
             .get_conn()
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        self.active_conn_id
+            .store(u64::from(conn.id()), Ordering::SeqCst);
         let active_schema = self
             .active_schema
             .read()
@@ -784,6 +837,8 @@ impl DatabaseDriver for MySqlDriver {
             tx_conn: Arc::new(AsyncMutex::new(None)),
             session_conn: Some(Arc::new(AsyncMutex::new(conn))),
             in_session_tx: AtomicBool::new(false),
+            active_conn_id: Arc::new(AtomicU64::new(0)),
+            rt_handle: self.rt_handle.clone(),
             live_subscribers: new_live_subscribers(),
             _ssh_tunnel: self._ssh_tunnel.clone(),
         })))

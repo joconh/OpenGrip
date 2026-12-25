@@ -508,7 +508,7 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Close")
                             .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_copy_table_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::CopyTable);
                                 cx.notify();
                             })),
                     )
@@ -530,19 +530,22 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_all_modals();
-        self.designer_alter_target = None;
-        self.designer_alter_ops.clear();
-        self.designer_tab = DesignerTab::Columns;
-        self.designer_edit_col_idx = None;
-        self.designer_table_name
+        self.designer.alter_target = None;
+        self.designer.alter_ops.clear();
+        self.designer.tab = DesignerTab::Columns;
+        self.designer.edit_col_idx = None;
+        self.designer
+            .table_name
             .update(cx, |i, cx| i.set_value("new_table", window, cx));
-        self.designer_col_name
+        self.designer
+            .col_name
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.designer_col_default
+        self.designer
+            .col_default
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.designer_col_pk = false;
-        self.designer_col_nullable = true;
-        self.designer_columns = vec![
+        self.designer.col_pk = false;
+        self.designer.col_nullable = true;
+        self.designer.columns = vec![
             DesignerColumn {
                 original_name: None,
                 name: "id".to_string(),
@@ -560,7 +563,7 @@ impl OpenGripWorkspace {
                 default_val: "CURRENT_TIMESTAMP".to_string(),
             },
         ];
-        self.show_table_designer_modal = true;
+        self.modal_stack.push(NativeDialogKind::TableDesigner);
         cx.notify();
     }
 
@@ -571,13 +574,14 @@ impl OpenGripWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_all_modals();
-        self.designer_alter_target = Some(table.clone());
-        self.designer_alter_ops.clear();
-        self.designer_tab = DesignerTab::Columns;
-        self.designer_edit_col_idx = None;
-        self.designer_table_name
+        self.designer.alter_target = Some(table.clone());
+        self.designer.alter_ops.clear();
+        self.designer.tab = DesignerTab::Columns;
+        self.designer.edit_col_idx = None;
+        self.designer
+            .table_name
             .update(cx, |i, cx| i.set_value(table.name.clone(), window, cx));
-        self.designer_columns = table
+        self.designer.columns = table
             .columns
             .iter()
             .map(|c| DesignerColumn {
@@ -589,7 +593,7 @@ impl OpenGripWorkspace {
                 default_val: c.default_value.clone().unwrap_or_default(),
             })
             .collect();
-        self.show_table_designer_modal = true;
+        self.modal_stack.push(NativeDialogKind::TableDesigner);
         cx.notify();
     }
 
@@ -623,7 +627,7 @@ impl OpenGripWorkspace {
         });
         self.ddl_object_title = None;
         self.ddl_table = Some(table);
-        self.show_ddl_modal = true;
+        self.modal_stack.push(NativeDialogKind::Ddl);
         cx.notify();
     }
 
@@ -651,7 +655,7 @@ impl OpenGripWorkspace {
         self.ddl_editor.update(cx, |ed, cx| {
             ed.set_value(format!("-- Loading DDL for {kind} {name}..."), window, cx);
         });
-        self.show_ddl_modal = true;
+        self.modal_stack.push(NativeDialogKind::Ddl);
         cx.notify();
 
         let rx =
@@ -697,7 +701,7 @@ impl OpenGripWorkspace {
             None,
             self.active_engine(),
         );
-        self.show_ddl_modal = false;
+        self.modal_stack.remove(NativeDialogKind::Ddl);
         self.open_sql_in_new_tab(format!("alter_{}.sql", table.name), sql, window, cx);
         self.status_notice = Some(format!(
             "Generated ALTER TABLE ADD COLUMN for {}",
@@ -718,7 +722,7 @@ impl OpenGripWorkspace {
         self.git_diff_content.clear();
         self.git_diff_error = None;
         self.git_diff_loading = true;
-        self.show_git_diff_modal = true;
+        self.modal_stack.push(NativeDialogKind::GitDiff);
         cx.notify();
 
         let dir = self.scripts_dir.clone();
@@ -868,7 +872,8 @@ impl OpenGripWorkspace {
                                                     ws.refresh_git_panel_status(cx);
                                                     ws.status_notice =
                                                         Some(format!("Discarded changes in {t}"));
-                                                    ws.show_git_diff_modal = false;
+                                                    ws.modal_stack
+                                                        .remove(NativeDialogKind::GitDiff);
                                                     ws.git_diff_target = None;
                                                 }
                                                 Err(e) => {
@@ -936,14 +941,14 @@ impl OpenGripWorkspace {
     pub(super) fn open_er_modal(&mut self, cx: &mut Context<Self>) {
         self.close_all_modals();
         let conn_id = self.active_connection_id;
-        self.er_node_overrides = self
+        self.er.node_overrides = self
             .store
             .load_er_node_positions(conn_id)
             .unwrap_or_default();
-        self.er_dragging_pan = None;
-        self.er_dragging_node = None;
-        self.er_drag_moved = false;
-        self.show_er_modal = true;
+        self.er.dragging_pan = None;
+        self.er.dragging_node = None;
+        self.er.drag_moved = false;
+        self.modal_stack.push(NativeDialogKind::ErDiagram);
         self.ensure_er_cache();
         cx.notify();
     }
@@ -952,24 +957,24 @@ impl OpenGripWorkspace {
         let key = (
             self.active_connection_id,
             self.schema_revision,
-            self.er_focus_table.clone(),
-            self.er_focus_hops,
+            self.er.focus_table.clone(),
+            self.er.focus_hops,
         );
-        if self.er_cache_key.as_ref() == Some(&key) && self.er_cached_layout.is_some() {
+        if self.er.cache_key.as_ref() == Some(&key) && self.er.cached_layout.is_some() {
             return;
         }
         let diagram = self.active_er_diagram();
         let layout = diagram.compute_layered_layout();
-        self.er_cached_diagram = Some(diagram);
-        self.er_cached_layout = Some(layout);
-        self.er_cache_key = Some(key);
+        self.er.cached_diagram = Some(diagram);
+        self.er.cached_layout = Some(layout);
+        self.er.cache_key = Some(key);
     }
 
     pub(super) fn open_dump_modal(&mut self, cx: &mut Context<Self>) {
         self.close_all_modals();
-        self.dump_status = None;
-        self.dump_tools_loading = true;
-        self.show_dump_modal = true;
+        self.dump.status = None;
+        self.dump.tools_loading = true;
+        self.modal_stack.push(NativeDialogKind::DumpRestore);
         cx.notify();
 
         let task = cx
@@ -978,8 +983,8 @@ impl OpenGripWorkspace {
         cx.spawn(async move |this, cx| {
             let tools = task.await;
             let _ = this.update(cx, |ws, cx| {
-                ws.dump_tools = tools;
-                ws.dump_tools_loading = false;
+                ws.dump.tools = tools;
+                ws.dump.tools_loading = false;
                 cx.notify();
             });
         })
@@ -1011,8 +1016,14 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = self.snippet_title_input.read(cx).value().trim().to_string();
-        let tags = self.snippet_tags_input.read(cx).value().trim().to_string();
+        let title = self
+            .snippets
+            .title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let tags = self.snippets.tags_input.read(cx).value().trim().to_string();
         let sql = {
             let ed = self.tabs[self.focused_tab_idx()].editor_state.read(cx);
             let sel = ed.selected_text().to_string();
@@ -1033,19 +1044,21 @@ impl OpenGripWorkspace {
             title,
             folder: None,
             tags,
-            engine: self.snippet_engine_filter.clone(),
+            engine: self.snippets.engine_filter.clone(),
             sql,
             updated_at: String::new(),
         };
         if let Err(e) = self.store.save_snippet(&snippet) {
             self.status_notice = Some(format!("Failed to save snippet: {e}"));
         } else {
-            self.saved_snippets.insert(0, snippet);
-            self.snippet_title_input
+            self.snippets.items.insert(0, snippet);
+            self.snippets
+                .title_input
                 .update(cx, |i, cx| i.set_value("", window, cx));
-            self.snippet_tags_input
+            self.snippets
+                .tags_input
                 .update(cx, |i, cx| i.set_value("", window, cx));
-            self.snippet_show_save_form = false;
+            self.snippets.show_save_form = false;
             self.status_notice = Some("Saved SQL snippet".to_string());
         }
         cx.notify();
@@ -1114,7 +1127,7 @@ impl OpenGripWorkspace {
         self.exec_routine_kind = kind;
         self.exec_routine_params = params;
         self.exec_routine_inputs = inputs;
-        self.show_exec_routine_modal = true;
+        self.modal_stack.push(NativeDialogKind::ExecuteRoutine);
         cx.notify();
     }
 
@@ -1243,7 +1256,7 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Open in Console")
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_exec_routine_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::ExecuteRoutine);
                                 ws.open_sql_in_new_tab(&tab_title, sql_open.clone(), window, cx);
                             })),
                     )
@@ -1255,7 +1268,7 @@ impl OpenGripWorkspace {
                             .on_click(cx.listener({
                                 let tab_title = format!("exec_{}.sql", self.exec_routine_name);
                                 move |ws, _, window, cx| {
-                                    ws.show_exec_routine_modal = false;
+                                    ws.modal_stack.remove(NativeDialogKind::ExecuteRoutine);
                                     ws.open_sql_in_new_tab(&tab_title, sql_run.clone(), window, cx);
                                     ws.run_active_tab_smart(cx);
                                 }
@@ -1266,10 +1279,10 @@ impl OpenGripWorkspace {
 
     pub(super) fn active_er_diagram(&self) -> ErDiagram {
         let full = ErDiagram::from_schemas(&self.schemas);
-        if let Some(ref tbl) = self.er_focus_table
-            && self.er_focus_hops > 0
+        if let Some(ref tbl) = self.er.focus_table
+            && self.er.focus_hops > 0
         {
-            full.focus_neighbors(tbl, self.er_focus_hops)
+            full.focus_neighbors(tbl, self.er.focus_hops)
         } else {
             full
         }
@@ -1310,7 +1323,7 @@ impl OpenGripWorkspace {
         } else {
             0
         };
-        self.show_schema_diff_modal = true;
+        self.modal_stack.push(NativeDialogKind::SchemaDiff);
         self.schema_diff_status = None;
         self.schema_diff_excluded.clear();
         cx.notify();
@@ -1381,19 +1394,19 @@ impl OpenGripWorkspace {
     pub(super) fn render_er_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         const ER_MAX_RENDERED_EDGES: usize = 350;
 
-        let diagram = match self.er_cached_diagram.as_ref() {
+        let diagram = match self.er.cached_diagram.as_ref() {
             Some(d) => d.clone(),
             None => self.active_er_diagram(),
         };
-        let layout = match self.er_cached_layout.as_ref() {
+        let layout = match self.er.cached_layout.as_ref() {
             Some(l) => l.clone(),
             None => diagram.compute_layered_layout(),
         };
         let node_count = diagram.nodes.len();
         let edge_count = diagram.edges.len();
 
-        let zoom = self.er_zoom.clamp(0.35, 2.0);
-        let (pan_x, pan_y) = self.er_pan;
+        let zoom = self.er.zoom.clamp(0.35, 2.0);
+        let (pan_x, pan_y) = self.er.pan;
         let lod_compact = zoom < 0.65;
 
         // Build effective world positions (persisted drag override or auto-layout).
@@ -1404,7 +1417,8 @@ impl OpenGripWorkspace {
             HashMap::with_capacity(layout.nodes.len());
         for ln in &layout.nodes {
             let (wx, wy) = self
-                .er_node_overrides
+                .er
+                .node_overrides
                 .get(&ln.table_id)
                 .copied()
                 .unwrap_or((ln.x, ln.y));
@@ -1599,42 +1613,42 @@ impl OpenGripWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|ws, ev: &MouseDownEvent, _, _| {
-                    ws.er_dragging_pan = Some((ev.position, ws.er_pan));
-                    ws.er_drag_moved = false;
+                    ws.er.dragging_pan = Some((ev.position, ws.er.pan));
+                    ws.er.drag_moved = false;
                 }),
             )
             .on_mouse_move(cx.listener(|ws, ev: &MouseMoveEvent, _, cx| {
-                if let Some((ref tid, start_pos, start_world)) = ws.er_dragging_node.clone() {
+                if let Some((ref tid, start_pos, start_world)) = ws.er.dragging_node.clone() {
                     let dx: f32 = (ev.position.x - start_pos.x).into();
                     let dy: f32 = (ev.position.y - start_pos.y).into();
                     if dx.abs() > 3.0 || dy.abs() > 3.0 {
-                        ws.er_drag_moved = true;
+                        ws.er.drag_moved = true;
                     }
-                    let z = ws.er_zoom.clamp(0.35, 2.0);
+                    let z = ws.er.zoom.clamp(0.35, 2.0);
                     let nx = start_world.0 + dx / z;
                     let ny = start_world.1 + dy / z;
-                    ws.er_node_overrides.insert(tid.clone(), (nx, ny));
+                    ws.er.node_overrides.insert(tid.clone(), (nx, ny));
                     cx.notify();
-                } else if let Some((start_pos, start_pan)) = ws.er_dragging_pan {
+                } else if let Some((start_pos, start_pan)) = ws.er.dragging_pan {
                     let dx: f32 = (ev.position.x - start_pos.x).into();
                     let dy: f32 = (ev.position.y - start_pos.y).into();
                     if dx.abs() > 3.0 || dy.abs() > 3.0 {
-                        ws.er_drag_moved = true;
+                        ws.er.drag_moved = true;
                     }
-                    ws.er_pan = (start_pan.0 + dx, start_pan.1 + dy);
+                    ws.er.pan = (start_pan.0 + dx, start_pan.1 + dy);
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
-                    if let Some((tid, _, _)) = ws.er_dragging_node.take()
-                        && let Some(&(wx, wy)) = ws.er_node_overrides.get(&tid)
+                    if let Some((tid, _, _)) = ws.er.dragging_node.take()
+                        && let Some(&(wx, wy)) = ws.er.node_overrides.get(&tid)
                     {
                         let conn_id = ws.active_connection_id;
                         let _ = ws.store.save_er_node_position(conn_id, &tid, wx, wy);
                     }
-                    ws.er_dragging_pan = None;
+                    ws.er.dragging_pan = None;
                     cx.notify();
                 }),
             )
@@ -1646,16 +1660,16 @@ impl OpenGripWorkspace {
                 if delta_y.abs() < 0.1 {
                     return;
                 }
-                let old_z = ws.er_zoom.clamp(0.35, 2.0);
+                let old_z = ws.er.zoom.clamp(0.35, 2.0);
                 let factor = if delta_y > 0.0 { 1.08 } else { 0.92 };
                 let new_z = (old_z * factor).clamp(0.35, 2.0);
                 // Keep cursor anchor fixed in world space
                 let cx_px: f32 = ev.position.x.into();
                 let cy_px: f32 = ev.position.y.into();
-                let wx = (cx_px - ws.er_pan.0) / old_z;
-                let wy = (cy_px - ws.er_pan.1) / old_z;
-                ws.er_zoom = new_z;
-                ws.er_pan = (cx_px - wx * new_z, cy_px - wy * new_z);
+                let wx = (cx_px - ws.er.pan.0) / old_z;
+                let wy = (cy_px - ws.er.pan.1) / old_z;
+                ws.er.zoom = new_z;
+                ws.er.pan = (cx_px - wx * new_z, cy_px - wy * new_z);
                 cx.notify();
             }))
             .child(div().absolute().inset_0().child(edge_canvas));
@@ -1751,16 +1765,16 @@ impl OpenGripWorkspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                        ws.er_dragging_node = Some((drag_id.clone(), ev.position, (wx, wy)));
-                        ws.er_drag_moved = false;
+                        ws.er.dragging_node = Some((drag_id.clone(), ev.position, (wx, wy)));
+                        ws.er.drag_moved = false;
                         cx.stop_propagation();
                     }),
                 )
                 .on_click(cx.listener(move |ws, _, window, cx| {
-                    if ws.er_drag_moved {
+                    if ws.er.drag_moved {
                         return;
                     }
-                    ws.show_er_modal = false;
+                    ws.modal_stack.remove(NativeDialogKind::ErDiagram);
                     ws.preview_table(&tbl, window, cx);
                 }))
                 .child(
@@ -1794,9 +1808,9 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("Focus")
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        ws.er_focus_table = Some(focus_btn_id.clone());
-                                        ws.er_focus_hops = ws.er_focus_hops.max(1);
-                                        ws.er_pan = (0.0, 0.0);
+                                        ws.er.focus_table = Some(focus_btn_id.clone());
+                                        ws.er.focus_hops = ws.er.focus_hops.max(1);
+                                        ws.er.pan = (0.0, 0.0);
                                         ws.ensure_er_cache();
                                         cx.stop_propagation();
                                         cx.notify();
@@ -1894,7 +1908,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("−")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_zoom = (ws.er_zoom - 0.15).max(0.35);
+                                        ws.er.zoom = (ws.er.zoom - 0.15).max(0.35);
                                         cx.notify();
                                     })),
                             )
@@ -1910,7 +1924,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("+")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_zoom = (ws.er_zoom + 0.15).min(2.0);
+                                        ws.er.zoom = (ws.er.zoom + 0.15).min(2.0);
                                         cx.notify();
                                     })),
                             )
@@ -1920,7 +1934,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("←")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_pan.0 += 60.0;
+                                        ws.er.pan.0 += 60.0;
                                         cx.notify();
                                     })),
                             )
@@ -1930,7 +1944,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("→")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_pan.0 -= 60.0;
+                                        ws.er.pan.0 -= 60.0;
                                         cx.notify();
                                     })),
                             )
@@ -1940,7 +1954,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("↑")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_pan.1 += 60.0;
+                                        ws.er.pan.1 += 60.0;
                                         cx.notify();
                                     })),
                             )
@@ -1950,7 +1964,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("↓")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_pan.1 -= 60.0;
+                                        ws.er.pan.1 -= 60.0;
                                         cx.notify();
                                     })),
                             )
@@ -1960,17 +1974,17 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("Reset Layout")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.er_zoom = 1.0;
-                                        ws.er_pan = (0.0, 0.0);
-                                        ws.er_node_overrides.clear();
+                                        ws.er.zoom = 1.0;
+                                        ws.er.pan = (0.0, 0.0);
+                                        ws.er.node_overrides.clear();
                                         let _ = ws
                                             .store
                                             .clear_er_node_positions(ws.active_connection_id);
                                         cx.notify();
                                     })),
                             )
-                            .when_some(self.er_focus_table.clone(), |bar, f_tbl| {
-                                let hops = self.er_focus_hops;
+                            .when_some(self.er.focus_table.clone(), |bar, f_tbl| {
+                                let hops = self.er.focus_hops;
                                 bar.child(
                                     h_flex()
                                         .gap_0p5()
@@ -1991,7 +2005,7 @@ impl OpenGripWorkspace {
                                                 .when(hops != 0, |b| b.ghost())
                                                 .label("All")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
-                                                    ws.er_focus_hops = 0;
+                                                    ws.er.focus_hops = 0;
                                                     ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
@@ -2003,8 +2017,8 @@ impl OpenGripWorkspace {
                                                 .when(hops != 1, |b| b.ghost())
                                                 .label("1-hop")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
-                                                    ws.er_focus_hops = 1;
-                                                    ws.er_pan = (0.0, 0.0);
+                                                    ws.er.focus_hops = 1;
+                                                    ws.er.pan = (0.0, 0.0);
                                                     ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
@@ -2016,8 +2030,8 @@ impl OpenGripWorkspace {
                                                 .when(hops != 2, |b| b.ghost())
                                                 .label("2-hop")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
-                                                    ws.er_focus_hops = 2;
-                                                    ws.er_pan = (0.0, 0.0);
+                                                    ws.er.focus_hops = 2;
+                                                    ws.er.pan = (0.0, 0.0);
                                                     ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
@@ -2028,7 +2042,7 @@ impl OpenGripWorkspace {
                                                 .xsmall()
                                                 .label("×")
                                                 .on_click(cx.listener(|ws, _, _, cx| {
-                                                    ws.er_focus_table = None;
+                                                    ws.er.focus_table = None;
                                                     ws.ensure_er_cache();
                                                     cx.notify();
                                                 })),
@@ -2167,7 +2181,7 @@ impl OpenGripWorkspace {
                                     .label("Open in Tab")
                                     .on_click(cx.listener(move |ws, _, window, cx| {
                                         let txt = ws.ddl_editor.read(cx).value().to_string();
-                                        ws.show_ddl_modal = false;
+                                        ws.modal_stack.remove(NativeDialogKind::Ddl);
                                         ws.open_sql_in_new_tab(
                                             format!("ddl_{title}.sql"),
                                             txt,
@@ -2454,7 +2468,7 @@ impl OpenGripWorkspace {
                             .label("Open in New SQL Tab")
                             .on_click(cx.listener(|ws, _, window, cx| {
                                 let txt = ws.schema_diff_editor.read(cx).value().to_string();
-                                ws.show_schema_diff_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::SchemaDiff);
                                 ws.open_sql_in_new_tab("migration.sql", txt, window, cx);
                             })),
                     ),
@@ -2465,7 +2479,7 @@ impl OpenGripWorkspace {
         self.close_all_modals();
         self.detected_datagrip_dirs = detect_datagrip_dirs();
         self.transfer_status = None;
-        self.show_transfer_modal = true;
+        self.modal_stack.push(NativeDialogKind::Transfer);
         cx.notify();
     }
 
@@ -2735,7 +2749,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn open_data_compare_modal(&mut self, cx: &mut Context<Self>) {
         self.close_all_modals();
-        self.show_data_compare_modal = true;
+        self.modal_stack.push(NativeDialogKind::DataCompare);
         let sources = self.collect_data_compare_sources();
         self.data_compare_left_idx = 0;
         self.data_compare_right_idx = 1.min(sources.len().saturating_sub(1));
@@ -3218,7 +3232,7 @@ impl OpenGripWorkspace {
                                 .small()
                                 .label("Open Sync SQL in Console")
                                 .on_click(cx.listener(move |ws, _, window, cx| {
-                                    ws.show_data_compare_modal = false;
+                                    ws.modal_stack.remove(NativeDialogKind::DataCompare);
                                     ws.open_sql_in_new_tab(
                                         "data_sync.sql".to_string(),
                                         sql_open.clone(),
@@ -3233,7 +3247,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn open_db_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
-        self.show_db_search_modal = true;
+        self.modal_stack.push(NativeDialogKind::DbSearch);
         self.db_search_input.update(cx, |inp, cx| {
             inp.focus(window, cx);
         });
@@ -3264,7 +3278,7 @@ impl OpenGripWorkspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_db_search_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::DbSearch);
                                 ws.preview_table(&tbl, window, cx);
                             }))
                             .child(
@@ -3312,7 +3326,7 @@ impl OpenGripWorkspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_db_search_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::DbSearch);
                                 ws.preview_table(&table, window, cx);
                             }))
                             .child(
@@ -3359,7 +3373,7 @@ impl OpenGripWorkspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_db_search_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::DbSearch);
                                 ws.open_object_ddl_modal(
                                     schema.clone(),
                                     index_name.clone(),
@@ -3409,7 +3423,7 @@ impl OpenGripWorkspace {
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().list_hover))
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_db_search_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::DbSearch);
                                 ws.open_object_ddl_modal(
                                     schema.clone(),
                                     name.clone(),
@@ -3490,21 +3504,21 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn build_designer_ddl(&self, cx: &App) -> String {
-        let name = self.designer_table_name.read(cx).value().to_string();
+        let name = self.designer.table_name.read(cx).value().to_string();
         build_designer_ddl_pure(
             self.active_engine(),
-            self.designer_alter_target.as_ref(),
-            &self.designer_alter_ops,
+            self.designer.alter_target.as_ref(),
+            &self.designer.alter_ops,
             self.active_schema.as_deref(),
             &name,
-            &self.designer_columns,
+            &self.designer.columns,
         )
     }
 
     pub(super) fn render_table_designer_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ddl_preview = self.build_designer_ddl(cx);
-        let tab = self.designer_tab;
-        let is_alter = self.designer_alter_target.is_some();
+        let tab = self.designer.tab;
+        let is_alter = self.designer.alter_target.is_some();
 
         let tab_bar = h_flex()
             .w_full()
@@ -3530,7 +3544,7 @@ impl OpenGripWorkspace {
                         })
                         .label(label)
                         .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.designer_tab = dt;
+                            ws.designer.tab = dt;
                             cx.notify();
                         }))
                 }),
@@ -3539,8 +3553,8 @@ impl OpenGripWorkspace {
         let body_section = match tab {
             DesignerTab::Columns => {
                 let mut col_rows = v_flex().w_full().gap_1();
-                for (idx, col) in self.designer_columns.iter().enumerate() {
-                    let is_editing = self.designer_edit_col_idx == Some(idx);
+                for (idx, col) in self.designer.columns.iter().enumerate() {
+                    let is_editing = self.designer.edit_col_idx == Some(idx);
                     let pk_tag = if col.is_pk { "PK" } else { "" };
                     let nn_tag = if !col.nullable { "NOT NULL" } else { "NULL" };
                     let col_c = col.clone();
@@ -3622,16 +3636,16 @@ impl OpenGripWorkspace {
                                             .xsmall()
                                             .label("Edit")
                                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                                ws.designer_edit_col_idx = Some(idx);
-                                                ws.designer_col_pk = col_c.is_pk;
-                                                ws.designer_col_nullable = col_c.nullable;
-                                                ws.designer_col_name.update(cx, |i, cx| {
+                                                ws.designer.edit_col_idx = Some(idx);
+                                                ws.designer.col_pk = col_c.is_pk;
+                                                ws.designer.col_nullable = col_c.nullable;
+                                                ws.designer.col_name.update(cx, |i, cx| {
                                                     i.set_value(col_c.name.clone(), window, cx)
                                                 });
-                                                ws.designer_col_type.update(cx, |i, cx| {
+                                                ws.designer.col_type.update(cx, |i, cx| {
                                                     i.set_value(col_c.data_type.clone(), window, cx)
                                                 });
-                                                ws.designer_col_default.update(cx, |i, cx| {
+                                                ws.designer.col_default.update(cx, |i, cx| {
                                                     i.set_value(
                                                         col_c.default_val.clone(),
                                                         window,
@@ -3649,10 +3663,10 @@ impl OpenGripWorkspace {
                                             .xsmall()
                                             .label("×")
                                             .on_click(cx.listener(move |ws, _, _, cx| {
-                                                if idx < ws.designer_columns.len() {
-                                                    ws.designer_columns.remove(idx);
-                                                    if ws.designer_edit_col_idx == Some(idx) {
-                                                        ws.designer_edit_col_idx = None;
+                                                if idx < ws.designer.columns.len() {
+                                                    ws.designer.columns.remove(idx);
+                                                    if ws.designer.edit_col_idx == Some(idx) {
+                                                        ws.designer.edit_col_idx = None;
                                                     }
                                                     cx.notify();
                                                 }
@@ -3662,7 +3676,7 @@ impl OpenGripWorkspace {
                         );
                 }
 
-                let editing = self.designer_edit_col_idx.is_some();
+                let editing = self.designer.edit_col_idx.is_some();
                 v_flex()
                     .w_full()
                     .gap_2()
@@ -3674,43 +3688,43 @@ impl OpenGripWorkspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.designer_col_name).small()),
+                                    .child(Input::new(&self.designer.col_name).small()),
                             )
                             .child(
                                 div()
                                     .w(px(140.))
-                                    .child(Input::new(&self.designer_col_type).small()),
+                                    .child(Input::new(&self.designer.col_type).small()),
                             )
                             .child(
                                 div()
                                     .w(px(120.))
-                                    .child(Input::new(&self.designer_col_default).small()),
+                                    .child(Input::new(&self.designer.col_default).small()),
                             )
                             .child(
                                 Button::new("des-toggle-pk")
                                     .xsmall()
-                                    .with_variant(if self.designer_col_pk {
+                                    .with_variant(if self.designer.col_pk {
                                         ButtonVariant::Primary
                                     } else {
                                         ButtonVariant::Secondary
                                     })
                                     .label("PK")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.designer_col_pk = !ws.designer_col_pk;
+                                        ws.designer.col_pk = !ws.designer.col_pk;
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 Button::new("des-toggle-nn")
                                     .xsmall()
-                                    .with_variant(if !self.designer_col_nullable {
+                                    .with_variant(if !self.designer.col_nullable {
                                         ButtonVariant::Primary
                                     } else {
                                         ButtonVariant::Secondary
                                     })
                                     .label("NN")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.designer_col_nullable = !ws.designer_col_nullable;
+                                        ws.designer.col_nullable = !ws.designer.col_nullable;
                                         cx.notify();
                                     })),
                             )
@@ -3721,47 +3735,52 @@ impl OpenGripWorkspace {
                                     .label(if editing { "Update" } else { "+ Add" })
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         let name = ws
-                                            .designer_col_name
+                                            .designer
+                                            .col_name
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         let dtype = ws
-                                            .designer_col_type
+                                            .designer
+                                            .col_type
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         let def = ws
-                                            .designer_col_default
+                                            .designer
+                                            .col_default
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         if !name.is_empty() && !dtype.is_empty() {
-                                            if let Some(eidx) = ws.designer_edit_col_idx.take()
+                                            if let Some(eidx) = ws.designer.edit_col_idx.take()
                                                 && let Some(slot) =
-                                                    ws.designer_columns.get_mut(eidx)
+                                                    ws.designer.columns.get_mut(eidx)
                                             {
                                                 slot.name = name;
                                                 slot.data_type = dtype;
-                                                slot.is_pk = ws.designer_col_pk;
-                                                slot.nullable = ws.designer_col_nullable;
+                                                slot.is_pk = ws.designer.col_pk;
+                                                slot.nullable = ws.designer.col_nullable;
                                                 slot.default_val = def;
                                             } else {
-                                                ws.designer_columns.push(DesignerColumn {
+                                                ws.designer.columns.push(DesignerColumn {
                                                     original_name: None,
                                                     name,
                                                     data_type: dtype,
-                                                    is_pk: ws.designer_col_pk,
-                                                    nullable: ws.designer_col_nullable,
+                                                    is_pk: ws.designer.col_pk,
+                                                    nullable: ws.designer.col_nullable,
                                                     default_val: def,
                                                 });
                                             }
-                                            ws.designer_col_pk = false;
-                                            ws.designer_col_name
+                                            ws.designer.col_pk = false;
+                                            ws.designer
+                                                .col_name
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
-                                            ws.designer_col_default
+                                            ws.designer
+                                                .col_default
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
                                             cx.notify();
                                         }
@@ -3780,7 +3799,7 @@ impl OpenGripWorkspace {
             }
             DesignerTab::ForeignKeys => {
                 let mut rows = v_flex().w_full().gap_1();
-                if let Some(ref orig) = self.designer_alter_target {
+                if let Some(ref orig) = self.designer.alter_target {
                     for fk in &orig.foreign_keys {
                         let cname = format!("fk_{}_{}", orig.name, fk.column);
                         rows = rows.child(
@@ -3813,7 +3832,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("Drop")
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        ws.designer_alter_ops.push(AlterTableOp::DropConstraint {
+                                        ws.designer.alter_ops.push(AlterTableOp::DropConstraint {
                                             constraint_name: cname.clone(),
                                         });
                                         cx.notify();
@@ -3822,7 +3841,7 @@ impl OpenGripWorkspace {
                         );
                     }
                 }
-                for (i, op) in self.designer_alter_ops.iter().enumerate() {
+                for (i, op) in self.designer.alter_ops.iter().enumerate() {
                     if let AlterTableOp::AddForeignKey {
                         constraint_name,
                         column,
@@ -3847,8 +3866,8 @@ impl OpenGripWorkspace {
                                         .xsmall()
                                         .label("×")
                                         .on_click(cx.listener(move |ws, _, _, cx| {
-                                            if i < ws.designer_alter_ops.len() {
-                                                ws.designer_alter_ops.remove(i);
+                                            if i < ws.designer.alter_ops.len() {
+                                                ws.designer.alter_ops.remove(i);
                                                 cx.notify();
                                             }
                                         })),
@@ -3866,17 +3885,17 @@ impl OpenGripWorkspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.designer_fk_col).small()),
+                                    .child(Input::new(&self.designer.fk_col).small()),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.designer_fk_target_table).small()),
+                                    .child(Input::new(&self.designer.fk_target_table).small()),
                             )
                             .child(
                                 div()
                                     .w(px(110.))
-                                    .child(Input::new(&self.designer_fk_target_col).small()),
+                                    .child(Input::new(&self.designer.fk_target_col).small()),
                             )
                             .child(
                                 Button::new("des-add-fk")
@@ -3885,27 +3904,30 @@ impl OpenGripWorkspace {
                                     .label("+ FK")
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         let col =
-                                            ws.designer_fk_col.read(cx).value().trim().to_string();
+                                            ws.designer.fk_col.read(cx).value().trim().to_string();
                                         let ttbl = ws
-                                            .designer_fk_target_table
+                                            .designer
+                                            .fk_target_table
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         let tcol = ws
-                                            .designer_fk_target_col
+                                            .designer
+                                            .fk_target_col
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         if !col.is_empty() && !ttbl.is_empty() && !tcol.is_empty() {
                                             let tname = ws
-                                                .designer_table_name
+                                                .designer
+                                                .table_name
                                                 .read(cx)
                                                 .value()
                                                 .trim()
                                                 .to_string();
-                                            ws.designer_alter_ops.push(
+                                            ws.designer.alter_ops.push(
                                                 AlterTableOp::AddForeignKey {
                                                     constraint_name: format!("fk_{tname}_{col}"),
                                                     column: col,
@@ -3913,9 +3935,11 @@ impl OpenGripWorkspace {
                                                     target_column: tcol,
                                                 },
                                             );
-                                            ws.designer_fk_col
+                                            ws.designer
+                                                .fk_col
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
-                                            ws.designer_fk_target_table
+                                            ws.designer
+                                                .fk_target_table
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
                                             cx.notify();
                                         }
@@ -3934,7 +3958,7 @@ impl OpenGripWorkspace {
             }
             DesignerTab::Indexes => {
                 let mut rows = v_flex().w_full().gap_1();
-                if let Some(ref orig) = self.designer_alter_target {
+                if let Some(ref orig) = self.designer.alter_target {
                     for ix in &orig.indexes {
                         let iname = ix.name.clone();
                         rows =
@@ -3964,7 +3988,7 @@ impl OpenGripWorkspace {
                                             .xsmall()
                                             .label("Drop")
                                             .on_click(cx.listener(move |ws, _, _, cx| {
-                                                ws.designer_alter_ops.push(
+                                                ws.designer.alter_ops.push(
                                                     AlterTableOp::DropIndex {
                                                         index_name: iname.clone(),
                                                     },
@@ -3976,7 +4000,7 @@ impl OpenGripWorkspace {
                             );
                     }
                 }
-                for (i, op) in self.designer_alter_ops.iter().enumerate() {
+                for (i, op) in self.designer.alter_ops.iter().enumerate() {
                     if let AlterTableOp::AddIndex {
                         index_name,
                         columns: icols,
@@ -4003,8 +4027,8 @@ impl OpenGripWorkspace {
                                         .xsmall()
                                         .label("×")
                                         .on_click(cx.listener(move |ws, _, _, cx| {
-                                            if i < ws.designer_alter_ops.len() {
-                                                ws.designer_alter_ops.remove(i);
+                                            if i < ws.designer.alter_ops.len() {
+                                                ws.designer.alter_ops.remove(i);
                                                 cx.notify();
                                             }
                                         })),
@@ -4023,24 +4047,24 @@ impl OpenGripWorkspace {
                             .child(
                                 div()
                                     .w(px(160.))
-                                    .child(Input::new(&self.designer_idx_name).small()),
+                                    .child(Input::new(&self.designer.idx_name).small()),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.designer_idx_cols).small()),
+                                    .child(Input::new(&self.designer.idx_cols).small()),
                             )
                             .child(
                                 Button::new("des-idx-uniq")
                                     .xsmall()
-                                    .with_variant(if self.designer_idx_unique {
+                                    .with_variant(if self.designer.idx_unique {
                                         ButtonVariant::Primary
                                     } else {
                                         ButtonVariant::Secondary
                                     })
                                     .label("UNIQUE")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.designer_idx_unique = !ws.designer_idx_unique;
+                                        ws.designer.idx_unique = !ws.designer.idx_unique;
                                         cx.notify();
                                     })),
                             )
@@ -4051,13 +4075,15 @@ impl OpenGripWorkspace {
                                     .label("+ Index")
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         let iname = ws
-                                            .designer_idx_name
+                                            .designer
+                                            .idx_name
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         let cols: Vec<String> = ws
-                                            .designer_idx_cols
+                                            .designer
+                                            .idx_cols
                                             .read(cx)
                                             .value()
                                             .split(',')
@@ -4065,16 +4091,18 @@ impl OpenGripWorkspace {
                                             .filter(|s| !s.is_empty())
                                             .collect();
                                         if !iname.is_empty() && !cols.is_empty() {
-                                            ws.designer_alter_ops.push(AlterTableOp::AddIndex {
+                                            ws.designer.alter_ops.push(AlterTableOp::AddIndex {
                                                 index_name: iname,
                                                 columns: cols,
-                                                unique: ws.designer_idx_unique,
+                                                unique: ws.designer.idx_unique,
                                             });
-                                            ws.designer_idx_name
+                                            ws.designer
+                                                .idx_name
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
-                                            ws.designer_idx_cols
+                                            ws.designer
+                                                .idx_cols
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
-                                            ws.designer_idx_unique = false;
+                                            ws.designer.idx_unique = false;
                                             cx.notify();
                                         }
                                     })),
@@ -4092,7 +4120,7 @@ impl OpenGripWorkspace {
             }
             DesignerTab::Constraints => {
                 let mut rows = v_flex().w_full().gap_1();
-                if let Some(ref orig) = self.designer_alter_target {
+                if let Some(ref orig) = self.designer.alter_target {
                     for cc in &orig.check_constraints {
                         let cname = cc.name.clone();
                         rows = rows.child(
@@ -4118,7 +4146,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label("Drop")
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        ws.designer_alter_ops.push(AlterTableOp::DropConstraint {
+                                        ws.designer.alter_ops.push(AlterTableOp::DropConstraint {
                                             constraint_name: cname.clone(),
                                         });
                                         cx.notify();
@@ -4127,7 +4155,7 @@ impl OpenGripWorkspace {
                         );
                     }
                 }
-                for (i, op) in self.designer_alter_ops.iter().enumerate() {
+                for (i, op) in self.designer.alter_ops.iter().enumerate() {
                     let label = match op {
                         AlterTableOp::AddCheckConstraint {
                             constraint_name,
@@ -4158,8 +4186,8 @@ impl OpenGripWorkspace {
                                         .xsmall()
                                         .label("×")
                                         .on_click(cx.listener(move |ws, _, _, cx| {
-                                            if i < ws.designer_alter_ops.len() {
-                                                ws.designer_alter_ops.remove(i);
+                                            if i < ws.designer.alter_ops.len() {
+                                                ws.designer.alter_ops.remove(i);
                                                 cx.notify();
                                             }
                                         })),
@@ -4179,25 +4207,25 @@ impl OpenGripWorkspace {
                                 Button::new("des-con-kind")
                                     .xsmall()
                                     .secondary()
-                                    .label(if self.designer_con_is_unique {
+                                    .label(if self.designer.con_is_unique {
                                         "UNIQUE"
                                     } else {
                                         "CHECK"
                                     })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.designer_con_is_unique = !ws.designer_con_is_unique;
+                                        ws.designer.con_is_unique = !ws.designer.con_is_unique;
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 div()
                                     .w(px(150.))
-                                    .child(Input::new(&self.designer_con_name).small()),
+                                    .child(Input::new(&self.designer.con_name).small()),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.designer_con_expr).small()),
+                                    .child(Input::new(&self.designer.con_expr).small()),
                             )
                             .child(
                                 Button::new("des-add-con")
@@ -4206,26 +4234,28 @@ impl OpenGripWorkspace {
                                     .label("+ Add")
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         let cname = ws
-                                            .designer_con_name
+                                            .designer
+                                            .con_name
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         let expr = ws
-                                            .designer_con_expr
+                                            .designer
+                                            .con_expr
                                             .read(cx)
                                             .value()
                                             .trim()
                                             .to_string();
                                         if !cname.is_empty() && !expr.is_empty() {
-                                            if ws.designer_con_is_unique {
+                                            if ws.designer.con_is_unique {
                                                 let cols: Vec<String> = expr
                                                     .split(',')
                                                     .map(|s| s.trim().to_string())
                                                     .filter(|s| !s.is_empty())
                                                     .collect();
                                                 if !cols.is_empty() {
-                                                    ws.designer_alter_ops.push(
+                                                    ws.designer.alter_ops.push(
                                                         AlterTableOp::AddUniqueConstraint {
                                                             constraint_name: cname,
                                                             columns: cols,
@@ -4233,16 +4263,18 @@ impl OpenGripWorkspace {
                                                     );
                                                 }
                                             } else {
-                                                ws.designer_alter_ops.push(
+                                                ws.designer.alter_ops.push(
                                                     AlterTableOp::AddCheckConstraint {
                                                         constraint_name: cname,
                                                         expression: expr,
                                                     },
                                                 );
                                             }
-                                            ws.designer_con_name
+                                            ws.designer
+                                                .con_name
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
-                                            ws.designer_con_expr
+                                            ws.designer
+                                                .con_expr
                                                 .update(cx, |i, cx| i.set_value("", window, cx));
                                             cx.notify();
                                         }
@@ -4291,7 +4323,7 @@ impl OpenGripWorkspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.designer_table_name).small()),
+                                    .child(Input::new(&self.designer.table_name).small()),
                             ),
                     )
                     .child(tab_bar)
@@ -4324,9 +4356,9 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Open in Console")
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.show_table_designer_modal = false;
-                                ws.designer_alter_target = None;
-                                ws.designer_alter_ops.clear();
+                                ws.modal_stack.remove(NativeDialogKind::TableDesigner);
+                                ws.designer.alter_target = None;
+                                ws.designer.alter_ops.clear();
                                 let title = if is_alter {
                                     "alter_table.sql"
                                 } else {
@@ -4356,9 +4388,9 @@ impl OpenGripWorkspace {
                                     })
                                     .map(str::to_string)
                                     .collect();
-                                ws.show_table_designer_modal = false;
-                                ws.designer_alter_target = None;
-                                ws.designer_alter_ops.clear();
+                                ws.modal_stack.remove(NativeDialogKind::TableDesigner);
+                                ws.designer.alter_target = None;
+                                ws.designer.alter_ops.clear();
                                 if stmts.is_empty() {
                                     ws.status_notice = Some("No DDL changes to apply.".to_string());
                                     cx.notify();
@@ -4372,7 +4404,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn export_full_sql_dump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(driver) = self.active_driver() else {
-            self.dump_status = Some(Err("Connect to a database first.".into()));
+            self.dump.status = Some(Err("Connect to a database first.".into()));
             cx.notify();
             return;
         };
@@ -4385,30 +4417,30 @@ impl OpenGripWorkspace {
             .cloned()
             .collect();
         if raw_tables.is_empty() {
-            self.dump_status = Some(Err("No tables available to dump.".into()));
+            self.dump.status = Some(Err("No tables available to dump.".into()));
             cx.notify();
             return;
         }
         let order = sort_tables_by_fk_dependencies(&raw_tables);
         let tables: Vec<TableInfo> = order.into_iter().map(|i| raw_tables[i].clone()).collect();
-        let opts = self.dump_options;
+        let opts = self.dump.options;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.dump_cancel_flag = Some(Arc::clone(&cancel));
+        self.dump.cancel_flag = Some(Arc::clone(&cancel));
         let default_dir = std::env::var("HOME")
             .map(|h| PathBuf::from(h).join("Desktop"))
             .ok()
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.scripts_dir.clone());
         let save_rx = cx.prompt_for_new_path(&default_dir, Some("opengrip-dump.sql"));
-        self.is_dumping = true;
-        self.dump_status = None;
+        self.dump.is_dumping = true;
+        self.dump.status = None;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = save_rx.await else {
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_dumping = false;
-                    ws.dump_cancel_flag = None;
+                    ws.dump.is_dumping = false;
+                    ws.dump.cancel_flag = None;
                     cx.notify();
                 });
                 return;
@@ -4472,19 +4504,19 @@ impl OpenGripWorkspace {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                ws.is_dumping = false;
-                ws.dump_cancel_flag = None;
+                ws.dump.is_dumping = false;
+                ws.dump.cancel_flag = None;
                 match res {
                     Ok((bytes, rows)) => {
                         let msg = format!(
                             "Exported SQL dump ({bytes} bytes, {rows} rows) to {}",
                             path.display()
                         );
-                        ws.dump_status = Some(Ok(msg.clone()));
+                        ws.dump.status = Some(Ok(msg.clone()));
                         ws.status_notice = Some(msg);
                     }
                     Err(e) => {
-                        ws.dump_status = Some(Err(e));
+                        ws.dump.status = Some(Err(e));
                     }
                 }
                 cx.notify();
@@ -4495,39 +4527,39 @@ impl OpenGripWorkspace {
 
     pub(super) fn export_native_cli_dump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.connection_by_id(self.active_connection_id) else {
-            self.dump_status = Some(Err("No active connection selected.".into()));
+            self.dump.status = Some(Err("No active connection selected.".into()));
             cx.notify();
             return;
         };
         let cfg = conn.config.clone();
-        let opts = self.dump_options;
+        let opts = self.dump.options;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.dump_cancel_flag = Some(Arc::clone(&cancel));
+        self.dump.cancel_flag = Some(Arc::clone(&cancel));
         let default_dir = std::env::var("HOME")
             .map(|h| PathBuf::from(h).join("Desktop"))
             .ok()
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.scripts_dir.clone());
         let save_rx = cx.prompt_for_new_path(&default_dir, Some("opengrip-native-dump.sql"));
-        self.is_dumping = true;
-        self.dump_cli_log.clear();
-        self.dump_status = None;
+        self.dump.is_dumping = true;
+        self.dump.cli_log.clear();
+        self.dump.status = None;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = save_rx.await else {
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_dumping = false;
-                    ws.dump_cancel_flag = None;
+                    ws.dump.is_dumping = false;
+                    ws.dump.cancel_flag = None;
                     cx.notify();
                 });
                 return;
             };
             let Some(spec) = build_native_dump_command(&cfg, &path, opts) else {
                 let _ = this.update(cx, |ws, cx| {
-                    ws.is_dumping = false;
-                    ws.dump_cancel_flag = None;
-                    ws.dump_status = Some(Err(
+                    ws.dump.is_dumping = false;
+                    ws.dump.cancel_flag = None;
+                    ws.dump.status = Some(Err(
                         "Native CLI dump is not supported for this connection type.".into(),
                     ));
                     cx.notify();
@@ -4578,18 +4610,18 @@ impl OpenGripWorkspace {
             });
             let Ok(res) = rx.await else { return };
             let _ = this.update(cx, |ws, cx| {
-                ws.is_dumping = false;
-                ws.dump_cancel_flag = None;
+                ws.dump.is_dumping = false;
+                ws.dump.cancel_flag = None;
                 match res {
                     Ok((prog, log)) => {
-                        ws.dump_cli_log = log;
+                        ws.dump.cli_log = log;
                         let msg = format!("Native {prog} completed → {}", path.display());
-                        ws.dump_status = Some(Ok(msg.clone()));
+                        ws.dump.status = Some(Ok(msg.clone()));
                         ws.status_notice = Some(msg);
                     }
                     Err(e) => {
-                        ws.dump_cli_log = e.clone();
-                        ws.dump_status = Some(Err(e));
+                        ws.dump.cli_log = e.clone();
+                        ws.dump.status = Some(Err(e));
                     }
                 }
                 cx.notify();
@@ -4621,7 +4653,7 @@ impl OpenGripWorkspace {
                 .map(str::to_string)
                 .collect();
             let _ = this.update(cx, |ws, cx| {
-                ws.show_dump_modal = false;
+                ws.modal_stack.remove(NativeDialogKind::DumpRestore);
                 ws.execute_statements_in_active_tab(stmts, cx);
             });
         })
@@ -4629,27 +4661,27 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn render_dump_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tools_summary = if self.dump_tools_loading {
+        let tools_summary = if self.dump.tools_loading {
             "Scanning PATH for native dump tools...".to_string()
         } else {
             format!(
                 "Detected CLI tools: pg_dump={} · pg_restore={} · mysqldump={} · sqlite3={}",
-                if self.dump_tools.pg_dump {
+                if self.dump.tools.pg_dump {
                     "✓"
                 } else {
                     "—"
                 },
-                if self.dump_tools.pg_restore {
+                if self.dump.tools.pg_restore {
                     "✓"
                 } else {
                     "—"
                 },
-                if self.dump_tools.mysqldump {
+                if self.dump.tools.mysqldump {
                     "✓"
                 } else {
                     "—"
                 },
-                if self.dump_tools.sqlite3 {
+                if self.dump.tools.sqlite3 {
                     "✓"
                 } else {
                     "—"
@@ -4662,17 +4694,17 @@ impl OpenGripWorkspace {
                 let spec = build_native_dump_command(
                     &c.config,
                     std::path::Path::new("/tmp/check.sql"),
-                    self.dump_options,
+                    self.dump.options,
                 )?;
                 let installed = match spec.program.as_str() {
-                    "pg_dump" => self.dump_tools.pg_dump,
-                    "mysqldump" => self.dump_tools.mysqldump,
-                    "sqlite3" => self.dump_tools.sqlite3,
+                    "pg_dump" => self.dump.tools.pg_dump,
+                    "mysqldump" => self.dump.tools.mysqldump,
+                    "sqlite3" => self.dump.tools.sqlite3,
                     _ => false,
                 };
                 installed.then_some(spec.program)
             });
-        let opts = self.dump_options;
+        let opts = self.dump.options;
 
         v_flex()
             .id("dump-modal-card")
@@ -4718,9 +4750,9 @@ impl OpenGripWorkspace {
                                     })
                                     .label(if opts.schema_only { "☑ Schema Only" } else { "☐ Schema Only" })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.dump_options.schema_only = !ws.dump_options.schema_only;
-                                        if ws.dump_options.schema_only {
-                                            ws.dump_options.data_only = false;
+                                        ws.dump.options.schema_only = !ws.dump.options.schema_only;
+                                        if ws.dump.options.schema_only {
+                                            ws.dump.options.data_only = false;
                                         }
                                         cx.notify();
                                     })),
@@ -4735,9 +4767,9 @@ impl OpenGripWorkspace {
                                     })
                                     .label(if opts.data_only { "☑ Data Only" } else { "☐ Data Only" })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.dump_options.data_only = !ws.dump_options.data_only;
-                                        if ws.dump_options.data_only {
-                                            ws.dump_options.schema_only = false;
+                                        ws.dump.options.data_only = !ws.dump.options.data_only;
+                                        if ws.dump.options.data_only {
+                                            ws.dump.options.schema_only = false;
                                         }
                                         cx.notify();
                                     })),
@@ -4752,7 +4784,7 @@ impl OpenGripWorkspace {
                                     })
                                     .label(if opts.drop_if_exists { "☑ DROP IF EXISTS" } else { "☐ DROP IF EXISTS" })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.dump_options.drop_if_exists = !ws.dump_options.drop_if_exists;
+                                        ws.dump.options.drop_if_exists = !ws.dump.options.drop_if_exists;
                                         cx.notify();
                                     })),
                             ),
@@ -4765,13 +4797,13 @@ impl OpenGripWorkspace {
                                 Button::new("run-sql-dump")
                                     .primary()
                                     .small()
-                                    .label(if self.is_dumping {
+                                    .label(if self.dump.is_dumping {
                                         "Exporting..."
                                     } else {
                                         "Export Streaming SQL Dump..."
                                     })
                                     .on_click(cx.listener(|ws, _, window, cx| {
-                                        if !ws.is_dumping {
+                                        if !ws.dump.is_dumping {
                                             ws.export_full_sql_dump(window, cx);
                                         }
                                     })),
@@ -4783,7 +4815,7 @@ impl OpenGripWorkspace {
                                         .small()
                                         .label(format!("Run Native {prog}..."))
                                         .on_click(cx.listener(|ws, _, window, cx| {
-                                            if !ws.is_dumping {
+                                            if !ws.dump.is_dumping {
                                                 ws.export_native_cli_dump(window, cx);
                                             }
                                         })),
@@ -4798,14 +4830,14 @@ impl OpenGripWorkspace {
                                         ws.restore_sql_dump_file(window, cx);
                                     })),
                             )
-                            .when(self.is_dumping, |row| {
+                            .when(self.dump.is_dumping, |row| {
                                 row.child(
                                     Button::new("cancel-sql-dump")
                                         .danger()
                                         .small()
                                         .label("Cancel")
                                         .on_click(cx.listener(|ws, _, _, cx| {
-                                            if let Some(ref flag) = ws.dump_cancel_flag {
+                                            if let Some(ref flag) = ws.dump.cancel_flag {
                                                 flag.store(true, Ordering::Relaxed);
                                             }
                                             cx.notify();
@@ -4813,7 +4845,7 @@ impl OpenGripWorkspace {
                                 )
                             }),
                     )
-                    .when(!self.dump_cli_log.is_empty(), |v| {
+                    .when(!self.dump.cli_log.is_empty(), |v| {
                         v.child(
                             div()
                                 .w_full()
@@ -4824,10 +4856,10 @@ impl OpenGripWorkspace {
                                 .border_color(cx.theme().border)
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(self.dump_cli_log.clone()),
+                                .child(self.dump.cli_log.clone()),
                         )
                     })
-                    .when_some(self.dump_status.clone(), |v, st| {
+                    .when_some(self.dump.status.clone(), |v, st| {
                         let (bg, fg, msg) = match st {
                             Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
                             Err(e) => (cx.theme().danger.opacity(0.15), cx.theme().danger, e),
@@ -4878,23 +4910,23 @@ impl OpenGripWorkspace {
                 .unwrap_or_else(|| "imported_data".to_string());
             let _ = this.update_in(cx, |ws, window, cx| match parsed {
                 Ok(data) => {
-                    ws.import_wizard_path = Some(path);
-                    ws.import_wizard_opts = opts;
-                    ws.import_wizard_mappings = ImportColumnMapping::from_headers(&data.headers);
-                    ws.import_wizard_table_input.update(cx, |inp, cx| {
+                    ws.import_wizard.path = Some(path);
+                    ws.import_wizard.opts = opts;
+                    ws.import_wizard.mappings = ImportColumnMapping::from_headers(&data.headers);
+                    ws.import_wizard.table_input.update(cx, |inp, cx| {
                         inp.set_value(stem, window, cx);
                     });
-                    ws.import_wizard_status = Some(Ok(format!(
+                    ws.import_wizard.status = Some(Ok(format!(
                         "Loaded {} ({} cols × {} rows)",
                         data.source_format,
                         data.headers.len(),
                         data.rows.len()
                     )));
-                    ws.import_wizard_data = Some(data);
+                    ws.import_wizard.data = Some(data);
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.import_wizard_status = Some(Err(format!("Parse error: {e}")));
+                    ws.import_wizard.status = Some(Err(format!("Parse error: {e}")));
                     cx.notify();
                 }
             });
@@ -4904,7 +4936,8 @@ impl OpenGripWorkspace {
 
     fn read_import_opts(&self, cx: &App) -> ImportParseOptions {
         let delim_raw = self
-            .import_wizard_delimiter_input
+            .import_wizard
+            .delimiter_input
             .read(cx)
             .value()
             .to_string();
@@ -4913,17 +4946,17 @@ impl OpenGripWorkspace {
         } else {
             delim_raw.chars().next()
         };
-        let null_token = self.import_wizard_null_input.read(cx).value().to_string();
+        let null_token = self.import_wizard.null_input.read(cx).value().to_string();
         ImportParseOptions {
             delimiter,
-            has_header: self.import_wizard_opts.has_header,
+            has_header: self.import_wizard.opts.has_header,
             null_token,
-            sheet_name: self.import_wizard_opts.sheet_name.clone(),
+            sheet_name: self.import_wizard.opts.sheet_name.clone(),
         }
     }
 
     pub(super) fn reparse_import_wizard(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.import_wizard_path.clone() else {
+        let Some(path) = self.import_wizard.path.clone() else {
             return;
         };
         let opts = self.read_import_opts(cx);
@@ -4935,19 +4968,19 @@ impl OpenGripWorkspace {
             let Ok(res) = rx.await else { return };
             let _ = this.update(cx, |ws, cx| match res {
                 Ok(data) => {
-                    ws.import_wizard_opts = opts;
-                    ws.import_wizard_mappings = ImportColumnMapping::from_headers(&data.headers);
-                    ws.import_wizard_status = Some(Ok(format!(
+                    ws.import_wizard.opts = opts;
+                    ws.import_wizard.mappings = ImportColumnMapping::from_headers(&data.headers);
+                    ws.import_wizard.status = Some(Ok(format!(
                         "Reparsed {} ({} cols × {} rows)",
                         data.source_format,
                         data.headers.len(),
                         data.rows.len()
                     )));
-                    ws.import_wizard_data = Some(data);
+                    ws.import_wizard.data = Some(data);
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.import_wizard_status = Some(Err(format!("Parse error: {e}")));
+                    ws.import_wizard.status = Some(Err(format!("Parse error: {e}")));
                     cx.notify();
                 }
             });
@@ -4956,16 +4989,17 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn execute_import_wizard(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = self.import_wizard_data.clone() else {
+        let Some(data) = self.import_wizard.data.clone() else {
             return;
         };
         let Some(driver) = self.active_driver() else {
-            self.import_wizard_status = Some(Err("Connect to a database first.".into()));
+            self.import_wizard.status = Some(Err("Connect to a database first.".into()));
             cx.notify();
             return;
         };
         let table = self
-            .import_wizard_table_input
+            .import_wizard
+            .table_input
             .read(cx)
             .value()
             .trim()
@@ -4978,19 +5012,19 @@ impl OpenGripWorkspace {
             .clone()
             .unwrap_or_else(|| "main".to_string());
         let engine = self.active_engine();
-        let mappings = if self.import_wizard_mappings.is_empty() {
+        let mappings = if self.import_wizard.mappings.is_empty() {
             ImportColumnMapping::from_headers(&data.headers)
         } else {
-            self.import_wizard_mappings.clone()
+            self.import_wizard.mappings.clone()
         };
-        let null_token = self.import_wizard_null_input.read(cx).value().to_string();
-        let create_table = self.import_wizard_create_table;
+        let null_token = self.import_wizard.null_input.read(cx).value().to_string();
+        let create_table = self.import_wizard.create_table;
         let row_total = data.rows.len();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.import_wizard_cancel = Some(Arc::clone(&cancel));
-        self.import_wizard_running = true;
-        self.import_wizard_progress = Some((0, row_total));
-        self.import_wizard_status = Some(Ok(format!("Importing 0/{row_total} row(s)...")));
+        self.import_wizard.cancel = Some(Arc::clone(&cancel));
+        self.import_wizard.running = true;
+        self.import_wizard.progress = Some((0, row_total));
+        self.import_wizard.status = Some(Ok(format!("Importing 0/{row_total} row(s)...")));
         cx.notify();
 
         let table_task = table.clone();
@@ -5022,19 +5056,19 @@ impl OpenGripWorkspace {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                ws.import_wizard_running = false;
-                ws.import_wizard_cancel = None;
+                ws.import_wizard.running = false;
+                ws.import_wizard.cancel = None;
                 match res {
                     Ok(rows) => {
-                        ws.import_wizard_progress = Some((rows, rows));
+                        ws.import_wizard.progress = Some((rows, rows));
                         let msg = format!("Imported {rows} row(s) into {table}");
-                        ws.import_wizard_status = Some(Ok(msg.clone()));
+                        ws.import_wizard.status = Some(Ok(msg.clone()));
                         ws.status_notice = Some(msg);
-                        ws.show_import_wizard_modal = false;
+                        ws.modal_stack.remove(NativeDialogKind::ImportWizard);
                         ws.refresh_schema(cx);
                     }
                     Err(e) => {
-                        ws.import_wizard_status = Some(Err(format!("Import failed: {e}")));
+                        ws.import_wizard.status = Some(Err(format!("Import failed: {e}")));
                     }
                 }
                 cx.notify();
@@ -5052,10 +5086,10 @@ impl OpenGripWorkspace {
             Some("BOOLEAN"),
             Some("TIMESTAMP"),
         ];
-        let can_run = self.import_wizard_data.is_some() && !self.import_wizard_running;
+        let can_run = self.import_wizard.data.is_some() && !self.import_wizard.running;
 
         let mut mapping_rows = v_flex().w_full().gap_1();
-        for (idx, m) in self.import_wizard_mappings.iter().enumerate() {
+        for (idx, m) in self.import_wizard.mappings.iter().enumerate() {
             let type_label = m.type_override.as_deref().unwrap_or("Auto").to_string();
             let cur_ov = m.type_override.clone();
             mapping_rows = mapping_rows.child(
@@ -5082,7 +5116,7 @@ impl OpenGripWorkspace {
                                     })
                                     .label(if m.skip { "SKIP" } else { "INC" })
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        if let Some(slot) = ws.import_wizard_mappings.get_mut(idx) {
+                                        if let Some(slot) = ws.import_wizard.mappings.get_mut(idx) {
                                             slot.skip = !slot.skip;
                                             cx.notify();
                                         }
@@ -5110,7 +5144,7 @@ impl OpenGripWorkspace {
                                     .xsmall()
                                     .label(type_label)
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        if let Some(slot) = ws.import_wizard_mappings.get_mut(idx) {
+                                        if let Some(slot) = ws.import_wizard.mappings.get_mut(idx) {
                                             let pos = TYPE_CHOICES
                                                 .iter()
                                                 .position(|c| *c == cur_ov.as_deref())
@@ -5131,7 +5165,7 @@ impl OpenGripWorkspace {
                                     })
                                     .label("00x")
                                     .on_click(cx.listener(move |ws, _, _, cx| {
-                                        if let Some(slot) = ws.import_wizard_mappings.get_mut(idx) {
+                                        if let Some(slot) = ws.import_wizard.mappings.get_mut(idx) {
                                             slot.preserve_leading_zeros =
                                                 !slot.preserve_leading_zeros;
                                             cx.notify();
@@ -5142,9 +5176,10 @@ impl OpenGripWorkspace {
             );
         }
 
-        let preview_table = self.import_wizard_data.as_ref().map(|d| {
+        let preview_table = self.import_wizard.data.as_ref().map(|d| {
             let active_cols: Vec<&ImportColumnMapping> = self
-                .import_wizard_mappings
+                .import_wizard
+                .mappings
                 .iter()
                 .filter(|m| !m.skip)
                 .take(6)
@@ -5226,24 +5261,24 @@ impl OpenGripWorkspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.import_wizard_table_input).small()),
+                                    .child(Input::new(&self.import_wizard.table_input).small()),
                             )
                             .child(
                                 Button::new("toggle-imp-create")
                                     .xsmall()
-                                    .with_variant(if self.import_wizard_create_table {
+                                    .with_variant(if self.import_wizard.create_table {
                                         ButtonVariant::Primary
                                     } else {
                                         ButtonVariant::Secondary
                                     })
-                                    .label(if self.import_wizard_create_table {
+                                    .label(if self.import_wizard.create_table {
                                         "☑ Auto CREATE TABLE"
                                     } else {
                                         "☐ Existing Table"
                                     })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.import_wizard_create_table =
-                                            !ws.import_wizard_create_table;
+                                        ws.import_wizard.create_table =
+                                            !ws.import_wizard.create_table;
                                         cx.notify();
                                     })),
                             ),
@@ -5255,33 +5290,33 @@ impl OpenGripWorkspace {
                             .child(
                                 div()
                                     .w(px(130.))
-                                    .child(Input::new(&self.import_wizard_delimiter_input).small()),
+                                    .child(Input::new(&self.import_wizard.delimiter_input).small()),
                             )
                             .child(
                                 div()
                                     .w(px(110.))
-                                    .child(Input::new(&self.import_wizard_null_input).small()),
+                                    .child(Input::new(&self.import_wizard.null_input).small()),
                             )
                             .child(
                                 Button::new("toggle-imp-header")
                                     .xsmall()
-                                    .with_variant(if self.import_wizard_opts.has_header {
+                                    .with_variant(if self.import_wizard.opts.has_header {
                                         ButtonVariant::Primary
                                     } else {
                                         ButtonVariant::Secondary
                                     })
-                                    .label(if self.import_wizard_opts.has_header {
+                                    .label(if self.import_wizard.opts.has_header {
                                         "☑ Header"
                                     } else {
                                         "☐ Header"
                                     })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.import_wizard_opts.has_header =
-                                            !ws.import_wizard_opts.has_header;
+                                        ws.import_wizard.opts.has_header =
+                                            !ws.import_wizard.opts.has_header;
                                         cx.notify();
                                     })),
                             )
-                            .when(self.import_wizard_path.is_some(), |r| {
+                            .when(self.import_wizard.path.is_some(), |r| {
                                 r.child(
                                     Button::new("reparse-imp-wiz")
                                         .secondary()
@@ -5293,7 +5328,7 @@ impl OpenGripWorkspace {
                                 )
                             }),
                     )
-                    .when(!self.import_wizard_mappings.is_empty(), |v| {
+                    .when(!self.import_wizard.mappings.is_empty(), |v| {
                         v.child(
                             v_flex()
                                 .id("imp-map-scroll")
@@ -5304,7 +5339,7 @@ impl OpenGripWorkspace {
                         )
                     })
                     .when_some(preview_table, |v, tbl| v.child(tbl))
-                    .when_some(self.import_wizard_status.clone(), |v, st| {
+                    .when_some(self.import_wizard.status.clone(), |v, st| {
                         let (bg, fg, msg) = match st {
                             Ok(m) => (cx.theme().success.opacity(0.15), cx.theme().success, m),
                             Err(e) => (cx.theme().danger.opacity(0.15), cx.theme().danger, e),
@@ -5331,14 +5366,14 @@ impl OpenGripWorkspace {
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .when(self.import_wizard_running, |row| {
+                    .when(self.import_wizard.running, |row| {
                         row.child(
                             Button::new("cancel-imp-wiz")
                                 .danger()
                                 .small()
                                 .label("Cancel Import")
                                 .on_click(cx.listener(|ws, _, _, cx| {
-                                    if let Some(ref flag) = ws.import_wizard_cancel {
+                                    if let Some(ref flag) = ws.import_wizard.cancel {
                                         flag.store(true, Ordering::Relaxed);
                                     }
                                     cx.notify();
@@ -5361,7 +5396,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn open_sessions_modal(&mut self, cx: &mut Context<Self>) {
         self.close_all_modals();
-        self.show_sessions_modal = true;
+        self.modal_stack.push(NativeDialogKind::Sessions);
         self.refresh_sessions(cx);
     }
 

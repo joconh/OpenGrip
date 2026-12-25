@@ -76,6 +76,7 @@ pub struct PostgresDriver {
     state: Arc<RwLock<PgActiveClient>>,
     active_schema: Arc<RwLock<Option<String>>>,
     in_manual_tx: Arc<AtomicBool>,
+    rt_handle: tokio::runtime::Handle,
     live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<Arc<SshTunnel>>,
 }
@@ -307,6 +308,7 @@ impl PostgresDriver {
             state: Arc::new(RwLock::new(active)),
             active_schema: Arc::new(RwLock::new(None)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            rt_handle: tokio::runtime::Handle::current(),
             live_subscribers,
             _ssh_tunnel: ssh_tunnel.map(Arc::new),
         })
@@ -711,18 +713,17 @@ impl DatabaseDriver for PostgresDriver {
             let guard = self.state.read().ok()?;
             (guard.cancel_token.clone(), guard.tls_connector.clone())
         };
+        let rt_handle = self.rt_handle.clone();
         Some(CancelHandle::new(move || {
             let token = token.clone();
             let tls = tls.clone();
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
-                    if let Some(tls_conn) = tls {
-                        let _ = token.cancel_query(tls_conn).await;
-                    } else {
-                        let _ = token.cancel_query(NoTls).await;
-                    }
-                });
-            }
+            rt_handle.spawn(async move {
+                if let Some(tls_conn) = tls {
+                    let _ = token.cancel_query(tls_conn).await;
+                } else {
+                    let _ = token.cancel_query(NoTls).await;
+                }
+            });
         }))
     }
 
@@ -1270,6 +1271,7 @@ impl DatabaseDriver for PostgresDriver {
             state: Arc::new(RwLock::new(next)),
             active_schema: Arc::new(RwLock::new(active_schema)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            rt_handle: self.rt_handle.clone(),
             live_subscribers,
             _ssh_tunnel: self._ssh_tunnel.clone(),
         };
@@ -2126,5 +2128,31 @@ j843X0qCuJotOam8betpwQ==\n\
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn captured_tokio_handle_spawns_from_plain_non_tokio_thread() {
+        let rt_handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let cancel = CancelHandle::new(move || {
+            let tx = Arc::clone(&tx);
+            rt_handle.spawn(async move {
+                if let Some(sender) = tx.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = sender.send(true);
+                }
+            });
+        });
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            cancel.cancel();
+        })
+        .join()
+        .unwrap();
+        let fired = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("captured runtime must execute cancel future")
+            .unwrap();
+        assert!(fired);
     }
 }

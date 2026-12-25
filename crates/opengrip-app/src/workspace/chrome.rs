@@ -51,64 +51,14 @@ impl OpenGripWorkspace {
     pub(super) fn active_dialog_kind(&self) -> Option<NativeDialogKind> {
         if !self.confirm_delete_connections.is_empty() {
             Some(NativeDialogKind::DeleteConnectionConfirm)
-        } else if self.show_prod_confirm_modal {
-            Some(NativeDialogKind::ProdConfirm)
         } else if self.password_prompt.is_some() {
             Some(NativeDialogKind::PasswordPrompt)
-        } else if self.show_params_modal {
-            Some(NativeDialogKind::Params)
         } else if self.history_detail_entry.is_some() {
             Some(NativeDialogKind::HistoryDetail)
-        } else if self.show_connect_modal {
-            Some(NativeDialogKind::Connect)
-        } else if self.show_settings_modal {
-            Some(NativeDialogKind::Settings)
-        } else if self.show_about_modal {
-            Some(NativeDialogKind::About)
-        } else if self.show_export_modal {
-            Some(NativeDialogKind::Export)
-        } else if self.show_transfer_modal {
-            Some(NativeDialogKind::Transfer)
-        } else if self.show_er_modal {
-            Some(NativeDialogKind::ErDiagram)
-        } else if self.show_ddl_modal {
-            Some(NativeDialogKind::Ddl)
-        } else if self.show_schema_diff_modal {
-            Some(NativeDialogKind::SchemaDiff)
-        } else if self.show_diff_modal {
-            Some(NativeDialogKind::SqlDiff)
-        } else if self.show_insert_modal {
-            Some(NativeDialogKind::InsertRow)
-        } else if self.show_data_compare_modal {
-            Some(NativeDialogKind::DataCompare)
-        } else if self.show_db_search_modal {
-            Some(NativeDialogKind::DbSearch)
-        } else if self.show_table_designer_modal {
-            Some(NativeDialogKind::TableDesigner)
-        } else if self.show_dump_modal {
-            Some(NativeDialogKind::DumpRestore)
-        } else if self.show_import_wizard_modal {
-            Some(NativeDialogKind::ImportWizard)
-        } else if self.show_sessions_modal {
-            Some(NativeDialogKind::Sessions)
-        } else if self.show_usages_modal {
-            Some(NativeDialogKind::FindUsages)
-        } else if self.show_copy_table_modal {
-            Some(NativeDialogKind::CopyTable)
         } else if self.rename_folder_source.is_some() {
             Some(NativeDialogKind::RenameFolder)
-        } else if self.show_new_folder_modal {
-            Some(NativeDialogKind::NewFolder)
-        } else if self.show_manage_databases_modal {
-            Some(NativeDialogKind::ManageDatabases)
-        } else if self.show_manage_schemas_modal {
-            Some(NativeDialogKind::ManageSchemas)
-        } else if self.show_git_diff_modal {
-            Some(NativeDialogKind::GitDiff)
-        } else if self.show_exec_routine_modal {
-            Some(NativeDialogKind::ExecuteRoutine)
         } else {
-            None
+            self.modal_stack.top()
         }
     }
 
@@ -236,7 +186,7 @@ impl OpenGripWorkspace {
                 true,
             ),
             NativeDialogKind::TableDesigner => {
-                let title = if let Some(tbl) = &self.designer_alter_target {
+                let title = if let Some(tbl) = &self.designer.alter_target {
                     format!("Modify Table (ALTER) — {}", tbl.qualified_name())
                 } else {
                     "Visual Table Designer (CREATE TABLE)".to_string()
@@ -333,68 +283,51 @@ impl OpenGripWorkspace {
         }
     }
 
+    pub(super) fn clear_param_modal_state(&mut self) {
+        self.pending_param_statements.clear();
+        self.param_inputs.clear();
+        self.param_input_subscriptions.clear();
+    }
+
     pub(super) fn close_native_dialog(
         &mut self,
         kind: NativeDialogKind,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.modal_stack.remove(kind);
         match kind {
             NativeDialogKind::Connect => {
-                self.show_connect_modal = false;
                 self.connect_engine_dropdown_open = false;
                 self.connect_folder_dropdown_open = false;
                 self.editing_connection_id = None;
                 self.connect_error = None;
                 self.connect_test_result = None;
             }
-            NativeDialogKind::About => self.show_about_modal = false,
             NativeDialogKind::Settings => {
-                self.show_settings_modal = false;
                 self.ollama_dropdown_open_settings = false;
                 self.recording_shortcut = None;
                 self.shortcut_conflict = None;
             }
             NativeDialogKind::HistoryDetail => self.history_detail_entry = None,
-            NativeDialogKind::Params => {
-                self.show_params_modal = false;
-                self.pending_param_statements.clear();
-                self.param_inputs.clear();
-            }
-            NativeDialogKind::Export => self.show_export_modal = false,
-            NativeDialogKind::ErDiagram => self.show_er_modal = false,
-            NativeDialogKind::Ddl => self.show_ddl_modal = false,
-            NativeDialogKind::SchemaDiff => self.show_schema_diff_modal = false,
-            NativeDialogKind::SqlDiff => self.show_diff_modal = false,
-            NativeDialogKind::InsertRow => self.show_insert_modal = false,
-            NativeDialogKind::Transfer => self.show_transfer_modal = false,
+            NativeDialogKind::Params => self.clear_param_modal_state(),
             NativeDialogKind::DeleteConnectionConfirm => self.confirm_delete_connections.clear(),
-            NativeDialogKind::DataCompare => self.show_data_compare_modal = false,
-            NativeDialogKind::DbSearch => self.show_db_search_modal = false,
             NativeDialogKind::TableDesigner => {
-                self.show_table_designer_modal = false;
-                self.designer_alter_target = None;
-                self.designer_alter_ops.clear();
+                self.designer.alter_target = None;
+                self.designer.alter_ops.clear();
             }
-            NativeDialogKind::DumpRestore => self.show_dump_modal = false,
-            NativeDialogKind::ImportWizard => self.show_import_wizard_modal = false,
             NativeDialogKind::ProdConfirm => {
-                self.show_prod_confirm_modal = false;
                 self.prod_confirm_statements.clear();
                 if let Some(w) = window {
                     self.prod_confirm_input
                         .update(cx, |i, cx| i.set_value("", w, cx));
                 }
             }
-            NativeDialogKind::Sessions => self.show_sessions_modal = false,
-            NativeDialogKind::FindUsages => self.show_usages_modal = false,
             NativeDialogKind::CopyTable => {
-                self.show_copy_table_modal = false;
                 self.copy_table_source = None;
                 self.copy_table_status = None;
             }
             NativeDialogKind::NewFolder => {
-                self.show_new_folder_modal = false;
                 self.new_folder_parent = None;
                 self.new_folder_error = None;
             }
@@ -402,15 +335,7 @@ impl OpenGripWorkspace {
                 self.rename_folder_source = None;
                 self.new_folder_error = None;
             }
-            NativeDialogKind::ManageDatabases => {
-                self.show_manage_databases_modal = false;
-                self.manage_target_conn_id = None;
-            }
-            NativeDialogKind::ManageSchemas => {
-                self.show_manage_schemas_modal = false;
-                self.show_git_diff_modal = false;
-                self.git_diff_target = None;
-                self.git_diff_error = None;
+            NativeDialogKind::ManageDatabases | NativeDialogKind::ManageSchemas => {
                 self.manage_target_conn_id = None;
             }
             NativeDialogKind::PasswordPrompt => {
@@ -420,15 +345,14 @@ impl OpenGripWorkspace {
                 }
             }
             NativeDialogKind::GitDiff => {
-                self.show_git_diff_modal = false;
                 self.git_diff_target = None;
                 self.git_diff_error = None;
             }
             NativeDialogKind::ExecuteRoutine => {
-                self.show_exec_routine_modal = false;
                 self.exec_routine_params.clear();
                 self.exec_routine_inputs.clear();
             }
+            _ => {}
         }
         if matches!(
             self.dialog_window_state,
@@ -720,44 +644,21 @@ impl OpenGripWorkspace {
         self.show_palette = false;
         self.show_scratch_picker = false;
         self.show_rename_symbol_modal = false;
-        self.show_diff_modal = false;
-        self.show_insert_modal = false;
-        self.show_er_modal = false;
-        self.show_ddl_modal = false;
-        self.show_schema_diff_modal = false;
-        self.show_connect_modal = false;
+        self.modal_stack.clear();
+        self.clear_param_modal_state();
         self.connect_folder_dropdown_open = false;
         self.editing_connection_id = None;
-        self.show_settings_modal = false;
-        self.show_about_modal = false;
-        self.show_export_modal = false;
-        self.show_transfer_modal = false;
-        self.show_params_modal = false;
-        self.show_data_compare_modal = false;
-        self.show_db_search_modal = false;
-        self.show_table_designer_modal = false;
-        self.show_dump_modal = false;
-        self.show_import_wizard_modal = false;
-        self.show_prod_confirm_modal = false;
-        self.show_sessions_modal = false;
-        self.show_usages_modal = false;
-        self.show_copy_table_modal = false;
-        self.show_new_folder_modal = false;
         self.rename_folder_source = None;
-        self.show_manage_databases_modal = false;
-        self.show_manage_schemas_modal = false;
-        self.show_git_diff_modal = false;
         self.git_diff_target = None;
         self.git_diff_error = None;
-        self.show_exec_routine_modal = false;
         self.exec_routine_params.clear();
         self.exec_routine_inputs.clear();
         self.manage_target_conn_id = None;
         self.new_folder_parent = None;
         self.new_folder_error = None;
         self.active_popover = None;
-        self.designer_alter_target = None;
-        self.designer_alter_ops.clear();
+        self.designer.alter_target = None;
+        self.designer.alter_ops.clear();
         self.confirm_delete_connections.clear();
         self.recording_shortcut = None;
         self.shortcut_conflict = None;
@@ -779,7 +680,7 @@ impl OpenGripWorkspace {
 
     pub(super) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.close_all_modals();
-        self.show_settings_modal = true;
+        self.modal_stack.push(NativeDialogKind::Settings);
         if self.settings_category == SettingsCategory::AiAssistant
             && self.ai_enabled
             && self.ai_provider == AiProvider::Ollama
@@ -792,7 +693,7 @@ impl OpenGripWorkspace {
     pub(super) fn open_settings_at(&mut self, category: SettingsCategory, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.settings_category = category;
-        self.show_settings_modal = true;
+        self.modal_stack.push(NativeDialogKind::Settings);
         if category == SettingsCategory::AiAssistant
             && self.ai_enabled
             && self.ai_provider == AiProvider::Ollama
@@ -911,7 +812,7 @@ impl OpenGripWorkspace {
             &self.schemas,
             &self.saved_scripts,
             &self.saved_scratches,
-            &self.saved_snippets,
+            &self.snippets.items,
             &open_tabs,
             &custom_themes,
             &self.recent_palette_titles,
@@ -1110,14 +1011,14 @@ impl OpenGripWorkspace {
             }
             PaletteAction::OpenImportWizard => {
                 self.close_all_modals();
-                self.import_wizard_status = None;
-                self.show_import_wizard_modal = true;
+                self.import_wizard.status = None;
+                self.modal_stack.push(NativeDialogKind::ImportWizard);
                 cx.notify();
             }
             PaletteAction::SaveScript => self.save_active_tab_script(window, cx),
             PaletteAction::ToggleConnect => {
-                if self.show_connect_modal {
-                    self.show_connect_modal = false;
+                if self.modal_stack.contains(NativeDialogKind::Connect) {
+                    self.modal_stack.remove(NativeDialogKind::Connect);
                     cx.notify();
                 } else {
                     self.open_new_connection_modal(window, cx);
@@ -1461,7 +1362,7 @@ impl OpenGripWorkspace {
         let files_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Files;
         let snippets_active =
             self.show_sidebar && self.left_tool_window == LeftToolWindow::Snippets;
-        let sessions_active = self.show_sessions_modal;
+        let sessions_active = self.modal_stack.contains(NativeDialogKind::Sessions);
 
         v_flex()
             .w(px(40.))
@@ -1751,7 +1652,7 @@ impl OpenGripWorkspace {
                                     .primary()
                                     .label("Close")
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        ws.show_about_modal = false;
+                                        ws.modal_stack.remove(NativeDialogKind::About);
                                         cx.notify();
                                     })),
                             ),
@@ -3034,7 +2935,7 @@ impl OpenGripWorkspace {
                                                     .xsmall()
                                                     .label("Open Sidebar")
                                                     .on_click(cx.listener(|ws, _, window, cx| {
-                                                        ws.show_settings_modal = false;
+                                                        ws.modal_stack.remove(NativeDialogKind::Settings);
                                                         ws.ollama_dropdown_open_settings = false;
                                                         ws.show_ai_sidebar = true;
                                                         if ws.ai_provider == AiProvider::Ollama {
@@ -3434,7 +3335,7 @@ impl OpenGripWorkspace {
                             .small()
                             .label("OK")
                             .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.show_settings_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::Settings);
                                 ws.ollama_dropdown_open_settings = false;
                                 cx.notify();
                             })),
@@ -4049,7 +3950,7 @@ impl OpenGripWorkspace {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|ws, _, window, cx| {
-                                ws.show_prod_confirm_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::ProdConfirm);
                                 ws.prod_confirm_statements.clear();
                                 ws.prod_confirm_input
                                     .update(cx, |i, cx| i.set_value("", window, cx));
@@ -4064,7 +3965,7 @@ impl OpenGripWorkspace {
                                 .label("Execute on PROD")
                                 .on_click(cx.listener(|ws, _, window, cx| {
                                     let stmts = std::mem::take(&mut ws.prod_confirm_statements);
-                                    ws.show_prod_confirm_modal = false;
+                                    ws.modal_stack.remove(NativeDialogKind::ProdConfirm);
                                     ws.prod_confirm_input
                                         .update(cx, |i, cx| i.set_value("", window, cx));
                                     ws.execute_statements_checked_params(stmts, cx);
