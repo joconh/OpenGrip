@@ -1,4 +1,4 @@
-use crate::{analyze_sql, dialect_for, statement_at_offset, statement_ranges_for};
+use crate::{analyze_sql, dialect_for, statement_at_offset_for, statement_ranges_for};
 use opengrip_core::{EngineKind, SchemaInfo, TableInfo};
 use sqlparser::ast::{
     AssignmentTarget, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Query,
@@ -50,14 +50,153 @@ pub struct LiveTemplate {
     pub description: String,
 }
 
+/// Result of expanding a Live Template body containing `$END$`, `$TABLE$`, `$COLUMN$`,
+/// `$1`, or `${1:default}` tab-stop markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTemplateExpansion {
+    pub text: String,
+    pub cursor_offset: usize,
+    pub tab_stops: Vec<std::ops::Range<usize>>,
+}
+
+/// Expand placeholder tokens (`$END$`, `$1`, `${1:default}`, `$TABLE$`, `$COLUMN$`) in a template
+/// body into plain SQL text with computed cursor offset and tab-stop byte ranges.
+pub fn expand_live_template(body: &str) -> LiveTemplateExpansion {
+    let mut text = String::with_capacity(body.len());
+    let mut end_offset: Option<usize> = None;
+    let mut stops: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    let mut named_order = 100u32;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            // `${n:default}` syntax
+            if bytes.get(i + 1) == Some(&b'{')
+                && let Some(close_rel) = body[i + 2..].find('}')
+            {
+                let inner = &body[i + 2..i + 2 + close_rel];
+                if let Some((num_s, def)) = inner.split_once(':')
+                    && let Ok(num) = num_s.trim().parse::<u32>()
+                {
+                    let start = text.len();
+                    text.push_str(def);
+                    stops.push((num, start..text.len()));
+                    i += 2 + close_rel + 1;
+                    continue;
+                }
+            }
+            // `$NAME$` syntax
+            if let Some(next_rel) = body[i + 1..].find('$') {
+                let token = &body[i + 1..i + 1 + next_rel];
+                if !token.is_empty()
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+                {
+                    if token == "END" {
+                        end_offset = Some(text.len());
+                    } else if let Ok(num) = token.parse::<u32>() {
+                        let start = text.len();
+                        stops.push((num, start..start));
+                    } else {
+                        let start = text.len();
+                        stops.push((named_order, start..start));
+                        named_order += 1;
+                    }
+                    i += next_rel + 2;
+                    continue;
+                }
+            }
+            // Bare `$1` / `$2`
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && let Ok(num) = body[i + 1..j].parse::<u32>()
+            {
+                let start = text.len();
+                stops.push((num, start..start));
+                i = j;
+                continue;
+            }
+        }
+        let ch = body[i..].chars().next().unwrap_or('\0');
+        text.push(ch);
+        i += ch.len_utf8();
+    }
+
+    stops.sort_by_key(|(ord, r)| (*ord, r.start));
+    let tab_stops: Vec<std::ops::Range<usize>> = stops.into_iter().map(|(_, r)| r).collect();
+    let cursor_offset = tab_stops
+        .first()
+        .map(|r| r.start)
+        .or(end_offset)
+        .unwrap_or(text.len());
+    LiveTemplateExpansion {
+        text,
+        cursor_offset,
+        tab_stops,
+    }
+}
+
 /// Return the built-in SQL Live Templates shipped with OpenGrip.
 pub fn builtin_sql_live_templates() -> Vec<LiveTemplate> {
+    builtin_sql_live_templates_for(EngineKind::Postgres)
+}
+
+/// Return dialect-aware built-in SQL Live Templates for `engine`.
+pub fn builtin_sql_live_templates_for(engine: EngineKind) -> Vec<LiveTemplate> {
+    let crt_body = match engine {
+        EngineKind::Postgres => {
+            "CREATE TABLE $TABLE$ (\n    id BIGSERIAL PRIMARY KEY,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    $END$\n);"
+        }
+        EngineKind::MySql => {
+            "CREATE TABLE $TABLE$ (\n    id BIGINT AUTO_INCREMENT PRIMARY KEY,\n    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    $END$\n);"
+        }
+        EngineKind::Sqlite | EngineKind::LibSql => {
+            "CREATE TABLE $TABLE$ (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    $END$\n);"
+        }
+        EngineKind::MsSql => {
+            "CREATE TABLE $TABLE$ (\n    id BIGINT IDENTITY(1,1) PRIMARY KEY,\n    created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),\n    $END$\n);"
+        }
+        EngineKind::Oracle => {
+            "CREATE TABLE $TABLE$ (\n    id NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,\n    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,\n    $END$\n);"
+        }
+        EngineKind::ClickHouse => {
+            "CREATE TABLE $TABLE$ (\n    id UInt64,\n    created_at DateTime DEFAULT now(),\n    $END$\n) ENGINE = MergeTree()\nORDER BY id;"
+        }
+        EngineKind::DuckDb => {
+            "CREATE TABLE $TABLE$ (\n    id INTEGER PRIMARY KEY,\n    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n    $END$\n);"
+        }
+        EngineKind::Snowflake | EngineKind::BigQuery => {
+            "CREATE TABLE $TABLE$ (\n    id BIGINT,\n    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n    $END$\n);"
+        }
+        EngineKind::Redis | EngineKind::MongoDb => {
+            "CREATE TABLE $TABLE$ (\n    id BIGINT PRIMARY KEY,\n    $END$\n);"
+        }
+    };
+    let selw_body = match engine {
+        EngineKind::MsSql => "SELECT TOP (500) *\nFROM $TABLE$\nWHERE $COLUMN$ = $END$;",
+        EngineKind::Oracle => {
+            "SELECT *\nFROM $TABLE$\nWHERE $COLUMN$ = $END$\nFETCH FIRST 500 ROWS ONLY;"
+        }
+        _ => "SELECT *\nFROM $TABLE$\nWHERE $COLUMN$ = $END$\nLIMIT 500;",
+    };
     SQL_LIVE_TEMPLATES
         .iter()
-        .map(|&(trigger, body, desc)| LiveTemplate {
-            trigger: trigger.to_string(),
-            body: body.to_string(),
-            description: desc.to_string(),
+        .map(|&(trigger, body, desc)| {
+            let effective_body = match trigger {
+                "crt" => crt_body,
+                "selw" => selw_body,
+                _ => body,
+            };
+            LiveTemplate {
+                trigger: trigger.to_string(),
+                body: effective_body.to_string(),
+                description: desc.to_string(),
+            }
         })
         .collect()
 }
@@ -248,6 +387,72 @@ fn tokenize_sql(sql: &str) -> Vec<Tok<'_>> {
             });
             continue;
         }
+        // Dollar-quoted string (`$$...$$` or `$tag$...$tag$`)
+        if b == b'$' {
+            let start = i;
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'$' {
+                let tag = &sql[start..=j];
+                if let Some(close_rel) = sql[j + 1..].find(tag) {
+                    i = j + 1 + close_rel + tag.len();
+                } else {
+                    i = bytes.len();
+                }
+                out.push(Tok {
+                    text: &sql[start..i],
+                    start,
+                    end: i,
+                });
+                continue;
+            }
+        }
+        // Backtick-quoted identifier (MySQL / BigQuery)
+        if b == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(Tok {
+                text: &sql[start..i],
+                start,
+                end: i,
+            });
+            continue;
+        }
+        // Bracket-quoted identifier (MSSQL / SQLite)
+        if b == b'[' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b']' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(Tok {
+                text: &sql[start..i],
+                start,
+                end: i,
+            });
+            continue;
+        }
         // Double-quoted identifier
         if b == b'"' {
             let start = i;
@@ -301,6 +506,8 @@ fn unquote(ident: &str) -> &str {
     ident
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| ident.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+        .or_else(|| ident.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
         .unwrap_or(ident)
 }
 
@@ -463,7 +670,13 @@ fn extract_scope<'a>(
 
     if !scope.ctes.is_empty() {
         scope.cte_columns = extract_cte_columns(sql);
-        scope.has_unresolvable_source = true;
+        if scope
+            .ctes
+            .iter()
+            .any(|c| !scope.cte_columns.contains_key(c))
+        {
+            scope.has_unresolvable_source = true;
+        }
     }
 
     scope
@@ -553,7 +766,7 @@ pub fn complete_sql_in_schema(
     let prefix = &before[word_start..];
     let prefix_lower = prefix.to_ascii_lowercase();
 
-    let active_stmt = statement_at_offset(sql, clamped);
+    let active_stmt = statement_at_offset_for(sql, clamped, engine);
     let scope = extract_scope(active_stmt, schemas, active_schema);
 
     // Check if we're right after a dot (`alias.` / `table.` / `schema.`)
@@ -765,44 +978,7 @@ pub fn complete_sql_in_schema(
                 "Statement",
                 2,
             );
-            if !pl.is_empty() {
-                // User-defined custom Live Templates take priority and can override built-ins.
-                for tpl in &extra.live_templates {
-                    let abbrev = tpl.trigger.trim();
-                    let abbrev_lower = abbrev.to_ascii_lowercase();
-                    if abbrev.is_empty() || tpl.body.trim().is_empty() {
-                        continue;
-                    }
-                    if abbrev_lower.starts_with(pl) && seen.insert(format!("tpl:{abbrev_lower}")) {
-                        let first_line = tpl.body.lines().next().unwrap_or(&tpl.body);
-                        let desc = if tpl.description.trim().is_empty() {
-                            format!("Custom live template: {abbrev}")
-                        } else {
-                            tpl.description.trim().to_string()
-                        };
-                        items.push(SqlCompletion {
-                            label: format!("{abbrev}  →  {first_line}"),
-                            insert_text: tpl.body.clone(),
-                            kind: CompletionKind::InsertSnippet,
-                            detail: desc,
-                            documentation: Some(format!("```sql\n{}\n```", tpl.body)),
-                            sort_priority: 0,
-                        });
-                    }
-                }
-                for &(abbrev, body, desc) in SQL_LIVE_TEMPLATES {
-                    if abbrev.starts_with(pl) && seen.insert(format!("tpl:{abbrev}")) {
-                        items.push(SqlCompletion {
-                            label: format!("{abbrev}  →  {}", body.lines().next().unwrap_or(body)),
-                            insert_text: body.to_string(),
-                            kind: CompletionKind::InsertSnippet,
-                            detail: desc.to_string(),
-                            documentation: Some(format!("```sql\n{body}\n```")),
-                            sort_priority: 1,
-                        });
-                    }
-                }
-            }
+            push_live_templates(&mut items, &mut seen, pl, engine, extra, 0, 1);
         }
         Clause::Select | Clause::Returning => {
             if prev_kw == "AS" {
@@ -848,14 +1024,24 @@ pub fn complete_sql_in_schema(
                     Clause::Join => {
                         let mut v = vec!["ON", "USING"];
                         v.extend(join_keywords(engine));
-                        v.extend(["WHERE", "GROUP BY", "ORDER BY"]);
+                        v.extend(["WHERE", "GROUP BY", "WINDOW", "QUALIFY", "ORDER BY"]);
                         v.extend(limit_keywords(engine));
                         v
                     }
                     Clause::From => {
                         let mut v = vec!["AS"];
+                        if matches!(
+                            engine,
+                            EngineKind::Postgres
+                                | EngineKind::MySql
+                                | EngineKind::DuckDb
+                                | EngineKind::Snowflake
+                                | EngineKind::Oracle
+                        ) {
+                            v.push("LATERAL");
+                        }
                         v.extend(join_keywords(engine));
-                        v.extend(["WHERE", "GROUP BY", "ORDER BY"]);
+                        v.extend(["WHERE", "GROUP BY", "WINDOW", "QUALIFY", "ORDER BY"]);
                         v.extend(limit_keywords(engine));
                         v.push("UNION");
                         v
@@ -867,6 +1053,9 @@ pub fn complete_sql_in_schema(
             }
         }
         Clause::On | Clause::Where | Clause::Having => {
+            if clause == Clause::On && first_kw == "INSERT" && prev_kw == "ON" {
+                push_keywords(&mut items, &mut seen, pl, &["CONFLICT"], "Upsert clause", 0);
+            }
             if clause == Clause::On && prev_kw == "ON" && scope.bound_tables.len() >= 2 {
                 push_fk_join_conditions(&mut items, &mut seen, &scope, pl, true);
             }
@@ -977,7 +1166,29 @@ pub fn complete_sql_in_schema(
             }
         }
         Clause::Values => {
-            push_functions(&mut items, &mut seen, pl, engine);
+            if first_kw == "INSERT" && prev_kw == "ON" {
+                push_keywords(&mut items, &mut seen, pl, &["CONFLICT"], "Upsert clause", 0);
+            } else if operand && first_kw == "INSERT" {
+                let mut words = Vec::new();
+                if matches!(
+                    engine,
+                    EngineKind::Postgres | EngineKind::Sqlite | EngineKind::DuckDb
+                ) {
+                    words.push("ON CONFLICT");
+                }
+                if matches!(
+                    engine,
+                    EngineKind::Postgres
+                        | EngineKind::Sqlite
+                        | EngineKind::DuckDb
+                        | EngineKind::Oracle
+                ) {
+                    words.push("RETURNING");
+                }
+                push_keywords(&mut items, &mut seen, pl, &words, "Next clause", 2);
+            } else {
+                push_functions(&mut items, &mut seen, pl, engine);
+            }
         }
         Clause::Paren => {
             if operand {
@@ -985,6 +1196,31 @@ pub fn complete_sql_in_schema(
                 words.push("AS");
                 push_keywords(&mut items, &mut seen, pl, &words, "Operator", 3);
             } else {
+                let before_paren = toks_before
+                    .iter()
+                    .rposition(|t| t.text == "(")
+                    .and_then(|pos| pos.checked_sub(1))
+                    .and_then(|i| toks_before.get(i))
+                    .map(|t| t.text.to_ascii_uppercase())
+                    .unwrap_or_default();
+                if before_paren == "OVER" {
+                    push_keywords(
+                        &mut items,
+                        &mut seen,
+                        pl,
+                        &[
+                            "PARTITION BY",
+                            "ORDER BY",
+                            "ROWS BETWEEN",
+                            "RANGE BETWEEN",
+                            "GROUPS BETWEEN",
+                            "UNBOUNDED PRECEDING",
+                            "CURRENT ROW",
+                        ],
+                        "Window",
+                        0,
+                    );
+                }
                 if prev_text == "(" && !pl.is_empty() {
                     push_keywords(&mut items, &mut seen, pl, &["DISTINCT"], "Modifier", 0);
                 }
@@ -995,11 +1231,83 @@ pub fn complete_sql_in_schema(
                         &mut items,
                         &mut seen,
                         pl,
-                        &["SELECT", "CASE", "NOT"],
+                        &["SELECT", "CASE", "NOT", "OVER"],
                         "Expression",
                         4,
                     );
                 }
+            }
+        }
+        Clause::Window => {
+            if operand {
+                push_keywords(
+                    &mut items,
+                    &mut seen,
+                    pl,
+                    &[
+                        "AS",
+                        "PARTITION BY",
+                        "ORDER BY",
+                        "QUALIFY",
+                        "ROWS BETWEEN",
+                        "RANGE BETWEEN",
+                    ],
+                    "Window",
+                    2,
+                );
+            } else {
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
+                push_keywords(
+                    &mut items,
+                    &mut seen,
+                    pl,
+                    &["PARTITION BY", "ORDER BY", "OVER"],
+                    "Window",
+                    2,
+                );
+            }
+        }
+        Clause::Qualify => {
+            if operand {
+                let mut words = predicate_operators(engine);
+                words.push("ORDER BY");
+                words.extend(limit_keywords(engine));
+                push_keywords(
+                    &mut items,
+                    &mut seen,
+                    pl,
+                    &words,
+                    "Operator / next clause",
+                    3,
+                );
+            } else {
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 1);
+                push_functions(&mut items, &mut seen, pl, engine);
+                push_keywords(&mut items, &mut seen, pl, &["OVER"], "Window", 2);
+            }
+        }
+        Clause::Merge => {
+            if matches!(prev_kw.as_str(), "INTO" | "USING") {
+                push_tables(&mut items, &mut seen, &scope, schemas, active_schema, pl);
+            } else {
+                push_keywords(
+                    &mut items,
+                    &mut seen,
+                    pl,
+                    &[
+                        "INTO",
+                        "USING",
+                        "ON",
+                        "WHEN MATCHED THEN",
+                        "WHEN NOT MATCHED THEN",
+                        "UPDATE SET",
+                        "INSERT",
+                        "DELETE",
+                    ],
+                    "Merge clause",
+                    2,
+                );
+                push_scope_columns(&mut items, &mut seen, &scope, schemas, active_schema, pl, 3);
             }
         }
         Clause::With => {
@@ -1014,6 +1322,10 @@ pub fn complete_sql_in_schema(
                 push_tables(&mut items, &mut seen, &scope, schemas, active_schema, pl);
             }
         }
+    }
+
+    if clause != Clause::Start && !pl.is_empty() {
+        push_live_templates(&mut items, &mut seen, pl, engine, extra, 3, 4);
     }
 
     if !extra.is_empty() {
@@ -1141,6 +1453,9 @@ enum Clause {
     Delete,
     Paren,
     With,
+    Window,
+    Qualify,
+    Merge,
     Other,
 }
 
@@ -1206,6 +1521,9 @@ fn detect_clause(toks_before: &[Tok<'_>]) -> Clause {
                 "VALUES" => Some(Clause::Values),
                 "DELETE" => Some(Clause::Delete),
                 "RETURNING" => Some(Clause::Returning),
+                "WINDOW" => Some(Clause::Window),
+                "QUALIFY" => Some(Clause::Qualify),
+                "MERGE" if i == 0 || top == Clause::Start => Some(Clause::Merge),
                 "WITH" if top == Clause::Start => Some(Clause::With),
                 "UNION" | "INTERSECT" | "EXCEPT" => Some(Clause::Start),
                 "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE"
@@ -1295,6 +1613,12 @@ fn is_operand(tok: &str, clause: Clause) -> bool {
         "NATURAL",
         "USING",
         "RETURNING",
+        "WINDOW",
+        "QUALIFY",
+        "MERGE",
+        "LATERAL",
+        "OVER",
+        "CONFLICT",
         "TABLE",
         "FETCH",
         "FIRST",
@@ -1324,13 +1648,22 @@ fn statement_starters(engine: EngineKind) -> Vec<&'static str> {
     ];
     match engine {
         EngineKind::Postgres | EngineKind::MySql | EngineKind::DuckDb => {
+            v.push("MERGE INTO");
             v.push("EXPLAIN ANALYZE");
             v.push("EXPLAIN");
         }
         EngineKind::Sqlite | EngineKind::LibSql => v.push("EXPLAIN QUERY PLAN"),
-        EngineKind::Oracle => v.push("EXPLAIN PLAN FOR"),
-        EngineKind::ClickHouse | EngineKind::Snowflake | EngineKind::BigQuery => v.push("EXPLAIN"),
+        EngineKind::Oracle => {
+            v.push("MERGE INTO");
+            v.push("EXPLAIN PLAN FOR");
+        }
+        EngineKind::ClickHouse => v.push("EXPLAIN"),
+        EngineKind::Snowflake | EngineKind::BigQuery => {
+            v.push("MERGE INTO");
+            v.push("EXPLAIN");
+        }
         EngineKind::MsSql => {
+            v.push("MERGE INTO");
             v.push("EXEC");
             v.push("DECLARE");
         }
@@ -1411,6 +1744,14 @@ fn engine_functions(engine: EngineKind) -> Vec<(&'static str, &'static str)> {
         ("CAST()", "Convert a value to another type"),
         ("TRIM()", "Trim whitespace"),
         ("SUBSTR()", "Substring"),
+        ("ROW_NUMBER()", "Sequential row number inside a window"),
+        ("RANK()", "Rank with gaps inside a window"),
+        ("DENSE_RANK()", "Rank without gaps inside a window"),
+        ("LAG()", "Value from a preceding row in the window"),
+        ("LEAD()", "Value from a following row in the window"),
+        ("FIRST_VALUE()", "First value in the window frame"),
+        ("LAST_VALUE()", "Last value in the window frame"),
+        ("NTILE()", "Distribute rows into N buckets"),
     ];
     let extra: &[(&'static str, &'static str)] = match engine {
         EngineKind::Postgres => &[
@@ -1929,7 +2270,7 @@ pub fn hover_sql_in_schema(
     }
 
     let word = &sql[start..end];
-    let active_stmt = statement_at_offset(sql, clamped);
+    let active_stmt = statement_at_offset_for(sql, clamped, EngineKind::Postgres);
     let scope = extract_scope(active_stmt, schemas, active_schema);
 
     // Check if preceded by `qualifier.`
@@ -3561,6 +3902,60 @@ fn check_dialect_procedural_statement(trimmed: &str, engine: EngineKind) -> Proc
     }
 }
 
+fn push_live_templates(
+    items: &mut Vec<SqlCompletion>,
+    seen: &mut HashSet<String>,
+    pl: &str,
+    engine: EngineKind,
+    extra: &ExtraDialectSymbols,
+    custom_prio: u8,
+    builtin_prio: u8,
+) {
+    if pl.is_empty() {
+        return;
+    }
+    // User-defined custom Live Templates take priority and can override built-ins.
+    for tpl in &extra.live_templates {
+        let abbrev = tpl.trigger.trim();
+        let abbrev_lower = abbrev.to_ascii_lowercase();
+        if abbrev.is_empty() || tpl.body.trim().is_empty() {
+            continue;
+        }
+        if abbrev_lower.starts_with(pl) && seen.insert(format!("tpl:{abbrev_lower}")) {
+            let expanded = expand_live_template(&tpl.body);
+            let first_line = expanded.text.lines().next().unwrap_or(&expanded.text);
+            let desc = if tpl.description.trim().is_empty() {
+                format!("Custom live template: {abbrev}")
+            } else {
+                tpl.description.trim().to_string()
+            };
+            items.push(SqlCompletion {
+                label: format!("{abbrev}  →  {first_line}"),
+                insert_text: expanded.text.clone(),
+                kind: CompletionKind::InsertSnippet,
+                detail: desc,
+                documentation: Some(format!("```sql\n{}\n```", expanded.text)),
+                sort_priority: custom_prio,
+            });
+        }
+    }
+    for tpl in builtin_sql_live_templates_for(engine) {
+        let abbrev = tpl.trigger.as_str();
+        if abbrev.starts_with(pl) && seen.insert(format!("tpl:{abbrev}")) {
+            let expanded = expand_live_template(&tpl.body);
+            let first_line = expanded.text.lines().next().unwrap_or(&expanded.text);
+            items.push(SqlCompletion {
+                label: format!("{abbrev}  →  {first_line}"),
+                insert_text: expanded.text.clone(),
+                kind: CompletionKind::InsertSnippet,
+                detail: tpl.description,
+                documentation: Some(format!("```sql\n{}\n```", expanded.text)),
+                sort_priority: builtin_prio,
+            });
+        }
+    }
+}
+
 fn byte_to_line_col(text: &str, byte_idx: usize) -> (u32, u32) {
     let clamped = byte_idx.min(text.len());
     let mut line = 0u32;
@@ -3573,7 +3968,7 @@ fn byte_to_line_col(text: &str, byte_idx: usize) -> (u32, u32) {
             line += 1;
             col = 0;
         } else {
-            col += 1;
+            col += ch.len_utf16() as u32;
         }
     }
     (line, col)
@@ -3650,7 +4045,7 @@ pub fn resolve_definition_at_offset(
     }
 
     let word = &sql[start..end];
-    let active_stmt = statement_at_offset(sql, clamped);
+    let active_stmt = statement_at_offset_for(sql, clamped, EngineKind::Postgres);
     let scope = extract_scope(active_stmt, schemas, None);
 
     // 1. Qualified `alias.column` or `schema.table`
@@ -3839,67 +4234,109 @@ pub fn detect_sql_fold_regions(sql: &str) -> Vec<FoldRegion> {
     regions
 }
 
-/// Extract projected column names for CTEs (`WITH cte AS (SELECT a, b AS c FROM ...)`)
+/// Extract projected column names for CTEs (`WITH [RECURSIVE] cte [(c1, c2)] AS (SELECT a, b AS c FROM ...)`)
 /// so autocomplete can resolve `cte.` columns accurately.
 pub fn extract_cte_columns(sql: &str) -> HashMap<String, Vec<String>> {
     let mut map = HashMap::new();
     let toks = tokenize_sql(sql);
     let mut i = 0;
     while i + 3 < toks.len() {
-        if (toks[i].text.eq_ignore_ascii_case("WITH") || toks[i].text == ",")
-            && toks[i + 2].text.eq_ignore_ascii_case("AS")
-            && toks[i + 3].text == "("
-        {
-            let cte_name = unquote(toks[i + 1].text).to_string();
-            // Collect tokens inside CTE body up to matching ')'
-            let mut depth = 1usize;
-            let mut j = i + 4;
-            let mut body_start = j;
-            let mut body_end = j;
-            while j < toks.len() && depth > 0 {
-                if toks[j].text == "(" {
-                    depth += 1;
-                } else if toks[j].text == ")" {
-                    depth -= 1;
-                    if depth == 0 {
-                        body_end = j;
-                        break;
-                    }
-                }
-                j += 1;
+        if toks[i].text.eq_ignore_ascii_case("WITH") || toks[i].text == "," {
+            let mut name_idx = i + 1;
+            if name_idx < toks.len() && toks[name_idx].text.eq_ignore_ascii_case("RECURSIVE") {
+                name_idx += 1;
             }
-            if body_end > body_start && toks[body_start].text.eq_ignore_ascii_case("SELECT") {
-                body_start += 1;
-                let mut cols = Vec::new();
-                let mut expr_tokens: Vec<&str> = Vec::new();
-                let mut p_depth = 0usize;
-                for tok in &toks[body_start..body_end] {
-                    if tok.text == "(" {
-                        p_depth += 1;
-                    } else if tok.text == ")" {
-                        p_depth = p_depth.saturating_sub(1);
-                    }
-                    if p_depth == 0 && (tok.text == "," || tok.text.eq_ignore_ascii_case("FROM")) {
-                        if let Some(last) = expr_tokens.last() {
-                            let col = unquote(last);
-                            if !col.is_empty() && col != "*" {
-                                cols.push(col.to_string());
-                            }
+            if name_idx + 2 >= toks.len() {
+                break;
+            }
+            let cte_name = unquote(toks[name_idx].text).to_string();
+            let mut as_idx = name_idx + 1;
+            let mut explicit_cols = Vec::new();
+            if toks[as_idx].text == "(" {
+                // Optional explicit column list: `cte (a, b) AS (...)`
+                let mut c = as_idx + 1;
+                while c < toks.len() && toks[c].text != ")" {
+                    if toks[c].text != "," {
+                        let col = unquote(toks[c].text);
+                        if !col.is_empty() {
+                            explicit_cols.push(col.to_string());
                         }
-                        expr_tokens.clear();
-                        if tok.text.eq_ignore_ascii_case("FROM") {
+                    }
+                    c += 1;
+                }
+                as_idx = c + 1;
+            }
+            if as_idx + 1 < toks.len()
+                && toks[as_idx].text.eq_ignore_ascii_case("AS")
+                && toks[as_idx + 1].text == "("
+            {
+                let mut depth = 1usize;
+                let mut j = as_idx + 2;
+                let mut body_start = j;
+                let mut body_end = j;
+                while j < toks.len() && depth > 0 {
+                    if toks[j].text == "(" {
+                        depth += 1;
+                    } else if toks[j].text == ")" {
+                        depth -= 1;
+                        if depth == 0 {
+                            body_end = j;
                             break;
                         }
-                    } else {
-                        expr_tokens.push(tok.text);
+                    }
+                    j += 1;
+                }
+                if !explicit_cols.is_empty() {
+                    map.insert(cte_name, explicit_cols);
+                } else if body_end > body_start
+                    && toks[body_start].text.eq_ignore_ascii_case("SELECT")
+                {
+                    body_start += 1;
+                    let mut cols = Vec::new();
+                    let mut expr_tokens: Vec<&str> = Vec::new();
+                    let mut p_depth = 0usize;
+                    for tok in &toks[body_start..body_end] {
+                        if tok.text == "(" {
+                            p_depth += 1;
+                        } else if tok.text == ")" {
+                            p_depth = p_depth.saturating_sub(1);
+                        }
+                        if p_depth == 0
+                            && (tok.text == ","
+                                || tok.text.eq_ignore_ascii_case("FROM")
+                                || tok.text.eq_ignore_ascii_case("UNION"))
+                        {
+                            if let Some(last) = expr_tokens.last() {
+                                let col = unquote(last);
+                                if !col.is_empty() && col != "*" {
+                                    cols.push(col.to_string());
+                                }
+                            }
+                            expr_tokens.clear();
+                            if tok.text.eq_ignore_ascii_case("FROM")
+                                || tok.text.eq_ignore_ascii_case("UNION")
+                            {
+                                break;
+                            }
+                        } else {
+                            expr_tokens.push(tok.text);
+                        }
+                    }
+                    if !expr_tokens.is_empty()
+                        && let Some(last) = expr_tokens.last()
+                    {
+                        let col = unquote(last);
+                        if !col.is_empty() && col != "*" {
+                            cols.push(col.to_string());
+                        }
+                    }
+                    if !cols.is_empty() {
+                        map.insert(cte_name, cols);
                     }
                 }
-                if !cols.is_empty() {
-                    map.insert(cte_name, cols);
-                }
+                i = j + 1;
+                continue;
             }
-            i = j + 1;
-            continue;
         }
         i += 1;
     }
@@ -5440,6 +5877,230 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                 &extra
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn track3_lexer_cte_modern_clauses_utf16_and_live_templates() {
+        // 1. Backticks, brackets, dollar-quoted strings
+        let toks_my = tokenize_sql("SELECT `col``1` FROM `my_tbl`");
+        assert_eq!(unquote(toks_my[1].text), "col``1");
+        assert_eq!(unquote(toks_my[3].text), "my_tbl");
+
+        let toks_ms = tokenize_sql("SELECT [col]]1] FROM [dbo].[users]");
+        assert_eq!(unquote(toks_ms[1].text), "col]]1");
+        assert_eq!(unquote(toks_ms[3].text), "dbo");
+
+        let toks_pg = tokenize_sql("SELECT $fn$BEGIN; END;$fn$, $$hello$$");
+        assert_eq!(toks_pg[1].text, "$fn$BEGIN; END;$fn$");
+        assert_eq!(toks_pg[3].text, "$$hello$$");
+
+        // 2. WITH RECURSIVE & explicit column list CTE extraction
+        let rec_sql = "WITH RECURSIVE tree(node_id, parent_id) AS (SELECT 1, NULL UNION ALL SELECT node_id + 1, node_id FROM tree) SELECT * FROM tree";
+        let cte_cols = extract_cte_columns(rec_sql);
+        assert_eq!(
+            cte_cols.get("tree"),
+            Some(&vec!["node_id".to_string(), "parent_id".to_string()])
+        );
+
+        let rec_select = "WITH RECURSIVE nums AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM nums) SELECT n. FROM nums n";
+        let cte_cols2 = extract_cte_columns(rec_select);
+        assert_eq!(cte_cols2.get("nums"), Some(&vec!["n".to_string()]));
+
+        // 3. UTF-16 byte_to_line_col for surrogate-pair emoji (2 UTF-16 code units, 4 UTF-8 bytes)
+        let emoji_sql = "SELECT '🚀'x";
+        let x_pos = emoji_sql.find('x').unwrap();
+        assert_eq!(byte_to_line_col(emoji_sql, x_pos), (0, 11));
+
+        // 4. Live template expansion with $END$, $1, ${1:default}, $TABLE$, $COLUMN$
+        let exp1 = expand_live_template("SELECT * FROM $TABLE$ WHERE $COLUMN$ = $END$;");
+        assert_eq!(exp1.text, "SELECT * FROM  WHERE  = ;");
+        assert_eq!(exp1.tab_stops.len(), 2);
+        assert_eq!(exp1.cursor_offset, 14);
+
+        let exp2 = expand_live_template("SELECT ${1:id} FROM ${2:users}$END$");
+        assert_eq!(exp2.text, "SELECT id FROM users");
+        assert_eq!(exp2.tab_stops, vec![7..9, 15..20]);
+
+        let exp3 = expand_live_template("BEGIN;$END$COMMIT;");
+        assert_eq!(exp3.text, "BEGIN;COMMIT;");
+        assert_eq!(exp3.cursor_offset, 6);
+
+        let exp4 = expand_live_template("SELECT $1, $2");
+        assert_eq!(exp4.text, "SELECT , ");
+        assert_eq!(exp4.tab_stops, vec![7..7, 9..9]);
+
+        // Dialect-aware built-in templates
+        let pg_crt = builtin_sql_live_templates_for(EngineKind::Postgres)
+            .into_iter()
+            .find(|t| t.trigger == "crt")
+            .unwrap();
+        assert!(pg_crt.body.contains("BIGSERIAL"));
+        let my_crt = builtin_sql_live_templates_for(EngineKind::MySql)
+            .into_iter()
+            .find(|t| t.trigger == "crt")
+            .unwrap();
+        assert!(my_crt.body.contains("AUTO_INCREMENT"));
+        let sq_crt = builtin_sql_live_templates_for(EngineKind::Sqlite)
+            .into_iter()
+            .find(|t| t.trigger == "crt")
+            .unwrap();
+        assert!(sq_crt.body.contains("AUTOINCREMENT"));
+        let ms_crt = builtin_sql_live_templates_for(EngineKind::MsSql)
+            .into_iter()
+            .find(|t| t.trigger == "crt")
+            .unwrap();
+        assert!(ms_crt.body.contains("IDENTITY(1,1)"));
+        let or_crt = builtin_sql_live_templates_for(EngineKind::Oracle)
+            .into_iter()
+            .find(|t| t.trigger == "crt")
+            .unwrap();
+        assert!(or_crt.body.contains("GENERATED BY DEFAULT AS IDENTITY"));
+        let ch_crt = builtin_sql_live_templates_for(EngineKind::ClickHouse)
+            .into_iter()
+            .find(|t| t.trigger == "crt")
+            .unwrap();
+        assert!(ch_crt.body.contains("MergeTree()"));
+
+        // 5. Modern clause completions: OVER (PARTITION BY), WINDOW, QUALIFY, MERGE, LATERAL, sub-clause live templates
+        let schemas = sample_schemas();
+        let empty = ExtraDialectSymbols::default();
+
+        let over_sql = "SELECT ROW_NUMBER() OVER (PAR";
+        let over_res = complete_sql_in_schema(
+            over_sql,
+            over_sql.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(
+            over_res.items.iter().any(|i| i.label == "PARTITION BY"),
+            "expected PARTITION BY inside OVER(), got {:?}",
+            over_res.items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+
+        let qual_sql = "SELECT id FROM organizations QUALIFY ROW";
+        let qual_res = complete_sql_in_schema(
+            qual_sql,
+            qual_sql.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Snowflake,
+            &empty,
+        );
+        assert!(
+            qual_res.items.iter().any(|i| i.label.contains("ROW")),
+            "expected QUALIFY completions, got {:?}",
+            qual_res.items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+
+        let merge_sql = "MERGE INTO ";
+        let merge_res = complete_sql_in_schema(
+            merge_sql,
+            merge_sql.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(
+            merge_res.items.iter().any(|i| i.label == "organizations"),
+            "expected table after MERGE INTO"
+        );
+
+        let win_sql = "SELECT id FROM organizations WINDOW w AS (";
+        let win_res = complete_sql_in_schema(
+            win_sql,
+            win_sql.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(!win_res.items.is_empty());
+
+        let from_lat = "SELECT * FROM organizations o LAT";
+        let lat_res = complete_sql_in_schema(
+            from_lat,
+            from_lat.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(
+            lat_res.items.iter().any(|i| i.label == "LATERAL"),
+            "expected LATERAL completion"
+        );
+
+        // Live template available inside sub-clause (not just Clause::Start)
+        let sub_tpl = "SELECT * FROM (sel";
+        let sub_res = complete_sql_in_schema(
+            sub_tpl,
+            sub_tpl.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(
+            sub_res
+                .items
+                .iter()
+                .any(|i| i.kind == CompletionKind::InsertSnippet),
+            "expected live template inside sub-clause, got {:?}",
+            sub_res.items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+
+        // T-SQL GO separator respected by statement_at_offset_for in complete_sql_in_schema
+        let tsql_multi = "SELECT 1\nGO\nSELECT o. FROM organizations o";
+        let tsql_res = complete_sql_in_schema(
+            tsql_multi,
+            tsql_multi.find("o.").unwrap() + 2,
+            &schemas,
+            Some("main"),
+            EngineKind::MsSql,
+            &empty,
+        );
+        assert!(
+            tsql_res.items.iter().any(|i| i.label == "id"),
+            "expected T-SQL scoped completion after GO"
+        );
+
+        let ins_val = "INSERT INTO organizations (id) VALUES (1) ";
+        let ins_res = complete_sql_in_schema(
+            ins_val,
+            ins_val.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(
+            ins_res.items.iter().any(|i| i.label == "ON CONFLICT")
+                && ins_res.items.iter().any(|i| i.label == "RETURNING"),
+            "expected ON CONFLICT and RETURNING after INSERT VALUES, got {:?}",
+            ins_res.items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        let ins_on = "INSERT INTO organizations (id) VALUES (1) ON ";
+        let ins_on_res = complete_sql_in_schema(
+            ins_on,
+            ins_on.len(),
+            &schemas,
+            Some("main"),
+            EngineKind::Postgres,
+            &empty,
+        );
+        assert!(
+            ins_on_res.items.iter().any(|i| i.label == "CONFLICT"),
+            "expected CONFLICT after INSERT VALUES ... ON, got {:?}",
+            ins_on_res
+                .items
+                .iter()
+                .map(|i| &i.label)
+                .collect::<Vec<_>>()
         );
     }
 }

@@ -194,6 +194,13 @@ pub trait DatabaseDriver: Send + Sync {
         None
     }
 
+    /// Open an isolated sibling session backed by its own connection/transaction state
+    /// (for per-console isolation). Returns `Ok(None)` when the engine uses a shared or
+    /// in-memory connection that cannot be cloned.
+    async fn open_session(&self) -> Result<Option<Arc<dyn DatabaseDriver>>, DbError> {
+        Ok(None)
+    }
+
     /// Subscribe to live server log messages (e.g. PostgreSQL `RAISE NOTICE` / `INFO` / `WARNING`)
     /// emitted while a query is executing, so the UI can stream them in real time.
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
@@ -324,6 +331,7 @@ mod tests {
         assert_eq!(driver.current_database(), None);
         assert!(driver.cancel_handle().is_none());
         assert!(driver.subscribe_server_messages().is_none());
+        assert!(block_on(driver.open_session()).unwrap().is_none());
 
         let batch = block_on(
             driver.execute_batch_results(&["SELECT 1".to_string(), "SELECT 2".to_string()], 10),

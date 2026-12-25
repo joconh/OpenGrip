@@ -15,7 +15,7 @@ use crate::workspace::{
     RefreshSchema, RenameFolder, RenameSymbol, ReopenClosedTab, RunQuery, RunScript, SaveScript,
     SelectAllGrid, SelectNextOccurrence, ShowHistory, ToggleChartView, ToggleConnect, ToggleFold,
     ToggleFullScreen, ToggleInspector, TogglePalette, TogglePinTab, ToggleResultsLayout,
-    ToggleResultsPane, ToggleSidebar, ToggleTheme, ToggleTranspose, UnfoldAll,
+    ToggleResultsPane, ToggleSidebar, ToggleSplitEditor, ToggleTheme, ToggleTranspose, UnfoldAll,
 };
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyDownEvent};
 use std::collections::BTreeMap;
@@ -119,6 +119,7 @@ pub enum ShortcutId {
     ReopenClosedTab,
     TogglePinTab,
     ToggleResultsPane,
+    ToggleSplitEditor,
     SaveScript,
     RefreshSchema,
     // Editor & Refactoring
@@ -205,6 +206,7 @@ impl ShortcutId {
         Self::ReopenClosedTab,
         Self::TogglePinTab,
         Self::ToggleResultsPane,
+        Self::ToggleSplitEditor,
         Self::SaveScript,
         // Editor & Refactor
         Self::FormatSql,
@@ -281,6 +283,7 @@ impl ShortcutId {
             Self::ReopenClosedTab => "reopen_closed_tab",
             Self::TogglePinTab => "toggle_pin_tab",
             Self::ToggleResultsPane => "toggle_results_pane",
+            Self::ToggleSplitEditor => "toggle_split_editor",
             Self::SaveScript => "save_script",
             Self::RefreshSchema => "refresh_schema",
             Self::FormatSql => "format_sql",
@@ -356,6 +359,7 @@ impl ShortcutId {
             | Self::ReopenClosedTab
             | Self::TogglePinTab
             | Self::ToggleResultsPane
+            | Self::ToggleSplitEditor
             | Self::SaveScript
             | Self::RefreshSchema => "Workspace",
             Self::FormatSql
@@ -426,6 +430,7 @@ impl ShortcutId {
             Self::ReopenClosedTab => "Reopen last closed tab",
             Self::TogglePinTab => "Pin / unpin active tab",
             Self::ToggleResultsPane => "Toggle Results pane visibility",
+            Self::ToggleSplitEditor => "Toggle split editor pane",
             Self::SaveScript => "Save SQL script",
             Self::RefreshSchema => "Refresh database schema",
             Self::FormatSql => "Format SQL statement",
@@ -574,6 +579,9 @@ pub const fn default_keystroke(
 
         (ToggleResultsPane, _, MacOs) => "cmd-shift-f12",
         (ToggleResultsPane, _, Other) => "ctrl-shift-f12",
+
+        (ToggleSplitEditor, _, MacOs) => "cmd-alt-\\",
+        (ToggleSplitEditor, _, Other) => "ctrl-alt-\\",
 
         (SaveScript, _, MacOs) => "cmd-s",
         (SaveScript, _, Other) => "ctrl-s",
@@ -1019,6 +1027,7 @@ fn boxed_action_for_shortcut(id: ShortcutId) -> Option<Box<dyn Action>> {
         ShortcutId::ReopenClosedTab => Box::new(ReopenClosedTab),
         ShortcutId::TogglePinTab => Box::new(TogglePinTab),
         ShortcutId::ToggleResultsPane => Box::new(ToggleResultsPane),
+        ShortcutId::ToggleSplitEditor => Box::new(ToggleSplitEditor),
         ShortcutId::SaveScript => Box::new(SaveScript),
         ShortcutId::RefreshSchema => Box::new(RefreshSchema),
         ShortcutId::FormatSql => Box::new(FormatSql),
@@ -1099,6 +1108,7 @@ fn static_binding_for_shortcut(id: ShortcutId, keystroke: &'static str) -> Optio
         ShortcutId::ReopenClosedTab => KeyBinding::new(ks, ReopenClosedTab, ctx),
         ShortcutId::TogglePinTab => KeyBinding::new(ks, TogglePinTab, ctx),
         ShortcutId::ToggleResultsPane => KeyBinding::new(ks, ToggleResultsPane, ctx),
+        ShortcutId::ToggleSplitEditor => KeyBinding::new(ks, ToggleSplitEditor, ctx),
         ShortcutId::SaveScript => KeyBinding::new(ks, SaveScript, ctx),
         ShortcutId::RefreshSchema => KeyBinding::new(ks, RefreshSchema, ctx),
         ShortcutId::FormatSql => KeyBinding::new(ks, FormatSql, ctx),
@@ -1166,6 +1176,11 @@ fn load_binding_for_shortcut(id: ShortcutId, keystroke: &str, cx: &App) -> Optio
 fn structural_keybindings(platform: Platform) -> Vec<KeyBinding> {
     let mut bindings = vec![
         KeyBinding::new("escape", DismissOverlay, None),
+        KeyBinding::new(
+            "ctrl-space",
+            gpui_kit::component::input::ShowCompletions,
+            Some("Input"),
+        ),
         // Command Palette navigation & tab cycling
         KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
         KeyBinding::new("down", PaletteDown, Some("CommandPalette")),

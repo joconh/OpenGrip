@@ -1,15 +1,96 @@
+use crate::assets::UiIcon;
 use crate::results_table::QueryTableDelegate;
 use crate::scratch::{CsvSemanticTokensProvider, ScratchLanguage};
-use crate::sql_lsp::{SqlLspProvider, sync_editor_fold_regions};
-use gpui_kit::component::input::{EditorState, InputState};
+use crate::sql_lsp::{SharedActiveSchema, SharedEngine, SqlLspProvider, sync_editor_fold_regions};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::{
+    EditorState, GutterDecorationCollection, InputState, LineDecoration, LineDecorationCollection,
+    LineDecorationProvider, RangeDecorationCollection,
+};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
-use opengrip_core::{CancelHandle, CellValue, ChangeSet, EngineKind, QueryResult, TableInfo};
+use opengrip_core::{
+    CancelHandle, CellValue, ChangeSet, DatabaseDriver, EngineKind, QueryResult, TableInfo,
+};
 use opengrip_sql::{QueryPlan, SafetyWarning};
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
+
+/// Renders clickable `▶` icons in the editor's `GutterColumn::Icons` column on each
+/// top-level SQL statement start line.
+pub struct StatementRunGutterProvider {
+    pub lines: Rc<std::cell::RefCell<BTreeSet<usize>>>,
+}
+
+impl LineDecorationProvider for StatementRunGutterProvider {
+    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let Ok(lines) = self.lines.try_borrow() else {
+            return Vec::new();
+        };
+        let color = cx.theme().primary;
+        rows.filter(|r| lines.contains(r))
+            .map(|r| LineDecoration::new(r).with_gutter_icon(UiIcon::Play.path(), color))
+            .collect()
+    }
+
+    fn has_gutter_icons(&self) -> bool {
+        true
+    }
+}
+
+/// Convert a UTF-8 byte offset inside `sql` to a 0-based line number.
+pub fn byte_offset_to_line(sql: &str, offset: usize) -> usize {
+    let clamped = offset.min(sql.len());
+    sql.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+/// Compute the 0-based start line of every non-empty trimmed statement range.
+pub fn statement_start_lines(sql: &str, ranges: &[Range<usize>]) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    for range in ranges {
+        if range.start >= range.end || range.end > sql.len() {
+            continue;
+        }
+        let slice = &sql[range.clone()];
+        let lead = slice.len() - slice.trim_start().len();
+        if slice.trim().is_empty() {
+            continue;
+        }
+        lines.insert(byte_offset_to_line(sql, range.start + lead));
+    }
+    lines
+}
+
+/// Return the trimmed SQL text of the statement whose first non-whitespace token sits on `target_row`.
+pub fn statement_at_start_line(
+    sql: &str,
+    ranges: &[Range<usize>],
+    target_row: usize,
+) -> Option<String> {
+    for range in ranges {
+        if range.start >= range.end || range.end > sql.len() {
+            continue;
+        }
+        let slice = &sql[range.clone()];
+        let trimmed = slice.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lead = slice.len() - slice.trim_start().len();
+        if byte_offset_to_line(sql, range.start + lead) == target_row {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResultPageInfo {
@@ -220,6 +301,14 @@ pub struct QueryTab {
     pub file_path: Option<PathBuf>,
     pub connection_id: Uuid,
     pub bound_schema: Option<String>,
+    pub tab_active_schema: SharedActiveSchema,
+    pub tab_engine: SharedEngine,
+    pub session_driver: Option<Arc<dyn DatabaseDriver>>,
+    pub session_connection_id: Option<Uuid>,
+    pub auto_commit: bool,
+    pub in_transaction: bool,
+    pub uncommitted_changes: usize,
+    pub diag_generation: u64,
     pub table_info: Option<TableInfo>,
     pub changeset: Option<ChangeSet>,
     pub grid_undo: crate::grid_power::GridEditUndoStack,
@@ -240,13 +329,36 @@ pub struct QueryTab {
     pub live_messages: Vec<String>,
     pub last_error: Option<String>,
     pub safety_warnings: Vec<SafetyWarning>,
-    pub find_decorations: Option<gpui_kit::component::input::RangeDecorationCollection>,
+    pub find_decorations: Option<RangeDecorationCollection>,
     pub find_ruler_decorations:
         Option<gpui_kit::component::input::OverviewRulerDecorationCollection>,
+    pub active_stmt_range_decorations: Option<RangeDecorationCollection>,
+    pub active_stmt_gutter_decorations: Option<GutterDecorationCollection>,
+    pub gutter_run_lines: Rc<std::cell::RefCell<BTreeSet<usize>>>,
+    pub gutter_run_decorations: Option<LineDecorationCollection>,
     cached_split_statements: std::cell::RefCell<(u64, EngineKind, Vec<String>)>,
+    cached_statement_ranges: std::cell::RefCell<(u64, EngineKind, Vec<Range<usize>>)>,
 }
 
 impl QueryTab {
+    pub fn statement_ranges_cached(&self, sql: &str, engine: EngineKind) -> Vec<Range<usize>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sql.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Ok(cache) = self.cached_statement_ranges.try_borrow()
+            && cache.0 == hash
+            && cache.1 == engine
+        {
+            return cache.2.clone();
+        }
+        let ranges = opengrip_sql::statement_ranges_for(sql, engine);
+        if let Ok(mut cache) = self.cached_statement_ranges.try_borrow_mut() {
+            *cache = (hash, engine, ranges.clone());
+        }
+        ranges
+    }
+
     pub fn split_statements_cached(&self, sql: &str, engine: EngineKind) -> Vec<String> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -282,16 +394,33 @@ impl QueryTab {
         cx: &mut App,
     ) -> Self {
         let sql_str = initial_sql.into();
+        let tab_active_schema: SharedActiveSchema = Arc::new(RwLock::new(None));
+        let tab_engine: SharedEngine = Arc::new(RwLock::new(engine));
+        let tab_lsp = Rc::new(
+            sql_lsp.with_tab_context(Arc::clone(&tab_active_schema), Arc::clone(&tab_engine)),
+        );
+        let gutter_run_lines = Rc::new(std::cell::RefCell::new(statement_start_lines(
+            &sql_str,
+            &opengrip_sql::statement_ranges_for(&sql_str, engine),
+        )));
         let editor_state = cx.new(|cx| {
             let mut ed = EditorState::new(window, cx)
                 .language("sql")
                 .folding(true)
                 .default_value(sql_str);
-            ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
-            ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
-            ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
+            ed.lsp_mut().completion_provider = Some(tab_lsp.clone());
+            ed.lsp_mut().hover_provider = Some(tab_lsp.clone());
+            ed.lsp_mut().semantic_tokens_provider = Some(tab_lsp);
             sync_editor_fold_regions(&mut ed, engine, cx);
             ed
+        });
+        let gutter_run_decorations = (kind != TabKind::TableViewer).then(|| {
+            let provider = Rc::new(StatementRunGutterProvider {
+                lines: Rc::clone(&gutter_run_lines),
+            });
+            editor_state.update(cx, |ed, cx| {
+                ed.create_line_decorations_collection(provider, cx)
+            })
         });
         let table_state = cx.new(|cx| {
             TableState::new(QueryTableDelegate::empty(), window, cx)
@@ -322,6 +451,14 @@ impl QueryTab {
             file_path,
             connection_id,
             bound_schema: None,
+            tab_active_schema,
+            tab_engine,
+            session_driver: None,
+            session_connection_id: None,
+            auto_commit: true,
+            in_transaction: false,
+            uncommitted_changes: 0,
+            diag_generation: 0,
             table_info,
             changeset,
             grid_undo: crate::grid_power::GridEditUndoStack::new(40),
@@ -342,7 +479,12 @@ impl QueryTab {
             safety_warnings: Vec::new(),
             find_decorations: None,
             find_ruler_decorations: None,
+            active_stmt_range_decorations: None,
+            active_stmt_gutter_decorations: None,
+            gutter_run_lines,
+            gutter_run_decorations,
             cached_split_statements: std::cell::RefCell::new((0, engine, Vec::new())),
+            cached_statement_ranges: std::cell::RefCell::new((0, engine, Vec::new())),
         }
     }
 
@@ -360,20 +502,43 @@ impl QueryTab {
         cx: &mut App,
     ) -> Self {
         let content_str = initial_content.into();
+        let tab_active_schema: SharedActiveSchema = Arc::new(RwLock::new(None));
+        let tab_engine: SharedEngine = Arc::new(RwLock::new(engine));
+        let tab_lsp = Rc::new(
+            sql_lsp.with_tab_context(Arc::clone(&tab_active_schema), Arc::clone(&tab_engine)),
+        );
+        let gutter_run_lines = Rc::new(std::cell::RefCell::new(
+            if language == ScratchLanguage::Sql {
+                statement_start_lines(
+                    &content_str,
+                    &opengrip_sql::statement_ranges_for(&content_str, engine),
+                )
+            } else {
+                BTreeSet::new()
+            },
+        ));
         let editor_state = cx.new(|cx| {
             let mut ed = EditorState::new(window, cx)
                 .language(language.highlighter_name())
                 .folding(true)
                 .default_value(content_str);
             if language == ScratchLanguage::Sql {
-                ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
-                ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
-                ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
+                ed.lsp_mut().completion_provider = Some(tab_lsp.clone());
+                ed.lsp_mut().hover_provider = Some(tab_lsp.clone());
+                ed.lsp_mut().semantic_tokens_provider = Some(tab_lsp);
                 sync_editor_fold_regions(&mut ed, engine, cx);
             } else if language == ScratchLanguage::Csv {
                 ed.lsp_mut().semantic_tokens_provider = Some(Rc::new(CsvSemanticTokensProvider));
             }
             ed
+        });
+        let gutter_run_decorations = (language == ScratchLanguage::Sql).then(|| {
+            let provider = Rc::new(StatementRunGutterProvider {
+                lines: Rc::clone(&gutter_run_lines),
+            });
+            editor_state.update(cx, |ed, cx| {
+                ed.create_line_decorations_collection(provider, cx)
+            })
         });
         let table_state = cx.new(|cx| {
             TableState::new(QueryTableDelegate::empty(), window, cx)
@@ -400,6 +565,14 @@ impl QueryTab {
             file_path,
             connection_id,
             bound_schema: None,
+            tab_active_schema,
+            tab_engine,
+            session_driver: None,
+            session_connection_id: None,
+            auto_commit: true,
+            in_transaction: false,
+            uncommitted_changes: 0,
+            diag_generation: 0,
             table_info: None,
             changeset: None,
             grid_undo: crate::grid_power::GridEditUndoStack::new(40),
@@ -420,7 +593,12 @@ impl QueryTab {
             safety_warnings: Vec::new(),
             find_decorations: None,
             find_ruler_decorations: None,
+            active_stmt_range_decorations: None,
+            active_stmt_gutter_decorations: None,
+            gutter_run_lines,
+            gutter_run_decorations,
             cached_split_statements: std::cell::RefCell::new((0, engine, Vec::new())),
+            cached_statement_ranges: std::cell::RefCell::new((0, engine, Vec::new())),
         }
     }
 
@@ -436,12 +614,16 @@ impl QueryTab {
         self.scratch_language = language;
         self.scratch_auto_detect = auto_detect;
         if lang_changed {
+            let tab_lsp = Rc::new(sql_lsp.with_tab_context(
+                Arc::clone(&self.tab_active_schema),
+                Arc::clone(&self.tab_engine),
+            ));
             self.editor_state.update(cx, |ed, cx| {
                 ed.set_highlighter(language.highlighter_name(), cx);
                 if language == ScratchLanguage::Sql {
-                    ed.lsp_mut().completion_provider = Some(sql_lsp.clone());
-                    ed.lsp_mut().hover_provider = Some(sql_lsp.clone());
-                    ed.lsp_mut().semantic_tokens_provider = Some(sql_lsp);
+                    ed.lsp_mut().completion_provider = Some(tab_lsp.clone());
+                    ed.lsp_mut().hover_provider = Some(tab_lsp.clone());
+                    ed.lsp_mut().semantic_tokens_provider = Some(tab_lsp);
                     sync_editor_fold_regions(ed, engine, cx);
                 } else {
                     ed.lsp_mut().completion_provider = None;
@@ -459,6 +641,21 @@ impl QueryTab {
                     cx.notify();
                 }
             });
+            if language == ScratchLanguage::Sql {
+                let provider = Rc::new(StatementRunGutterProvider {
+                    lines: Rc::clone(&self.gutter_run_lines),
+                });
+                if let Some(ref coll) = self.gutter_run_decorations {
+                    coll.set_provider(provider, cx);
+                } else {
+                    let coll = self.editor_state.update(cx, |ed, cx| {
+                        ed.create_line_decorations_collection(provider, cx)
+                    });
+                    self.gutter_run_decorations = Some(coll);
+                }
+            } else if let Some(ref coll) = self.gutter_run_decorations {
+                coll.clear(cx);
+            }
         }
     }
 
@@ -1117,6 +1314,24 @@ mod tests {
                 lsp,
                 window,
                 cx,
+            );
+            // Statement gutter & range caching helpers
+            let multi_sql = "-- header\nSELECT 1;\n\nSELECT 2;\n";
+            let cached_r = tv.statement_ranges_cached(multi_sql, EngineKind::Postgres);
+            assert_eq!(cached_r.len(), 2);
+            assert_eq!(
+                tv.statement_ranges_cached(multi_sql, EngineKind::Postgres),
+                cached_r
+            );
+            let starts = super::statement_start_lines(multi_sql, &cached_r);
+            assert_eq!(starts.into_iter().collect::<Vec<_>>(), vec![0, 3]);
+            assert_eq!(
+                super::statement_at_start_line(multi_sql, &cached_r, 3),
+                Some("SELECT 2;".to_string())
+            );
+            assert_eq!(
+                super::statement_at_start_line(multi_sql, &cached_r, 2),
+                None
             );
             // TableViewer with PK table is editable even before results load
             assert!(tv.has_editable_result());
