@@ -15,7 +15,7 @@ pub use compare::{
 };
 pub use ddl::{
     AlterTableOp, DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql,
-    generate_alter_table_sql, generate_table_ddl,
+    generate_alter_table_sql, generate_sqlite_table_rebuild_sql, generate_table_ddl,
 };
 pub use er::{ErDiagram, ErEdge, ErLayeredLayout, ErLayoutNode, ErNode, ErOrthogonalEdge};
 pub use explain::{
@@ -611,6 +611,127 @@ fn range_at_offset(
         return Some(r);
     }
     trim_range(ranges[0].clone())
+}
+
+/// Parsed routine parameter (`IN` / `OUT` / `INOUT`) for Execute Routine dialogs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineParam {
+    pub name: String,
+    pub data_type: String,
+    pub default_value: Option<String>,
+}
+
+/// Parse a routine signature argument string (e.g. `p_id integer, p_active boolean DEFAULT true`)
+/// into typed parameter descriptors. Skips `OUT`-only parameters.
+pub fn parse_routine_parameters(args: &str) -> Vec<RoutineParam> {
+    let trimmed = args.trim().trim_start_matches('(').trim_end_matches(')');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(trimmed[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(trimmed[start..].trim());
+
+    let mut params = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        if matches!(
+            tokens[0].to_ascii_uppercase().as_str(),
+            "IN" | "OUT" | "INOUT" | "VARIADIC"
+        ) {
+            if tokens[0].eq_ignore_ascii_case("OUT") {
+                continue;
+            }
+            cursor = 1;
+        }
+        let rest = &tokens[cursor..];
+        if rest.is_empty() {
+            continue;
+        }
+        let default_pos = rest
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case("DEFAULT") || *t == "=");
+        let (decl, default_value) = match default_pos {
+            Some(pos) => {
+                let d = rest[pos + 1..].join(" ");
+                (&rest[..pos], (!d.is_empty()).then_some(d))
+            }
+            None => (rest, None),
+        };
+        if decl.is_empty() {
+            continue;
+        }
+        let (name, data_type) = if decl.len() == 1 {
+            (format!("arg{}", i + 1), decl[0].to_string())
+        } else {
+            (decl[0].to_string(), decl[1..].join(" "))
+        };
+        params.push(RoutineParam {
+            name,
+            data_type,
+            default_value,
+        });
+    }
+    params
+}
+
+/// Build a dialect-appropriate `SELECT` / `CALL` / `EXEC` invocation statement for a routine.
+pub fn build_execute_routine_sql(
+    schema: &str,
+    name: &str,
+    kind: &str,
+    arg_literals: &[String],
+    engine: EngineKind,
+) -> String {
+    let qname = opengrip_core::qualified_table(schema, name, engine);
+    let args = arg_literals.join(", ");
+    let is_proc = kind.eq_ignore_ascii_case("PROCEDURE");
+    match engine {
+        EngineKind::MsSql => {
+            if is_proc {
+                if args.is_empty() {
+                    format!("EXEC {qname};")
+                } else {
+                    format!("EXEC {qname} {args};")
+                }
+            } else {
+                format!("SELECT {qname}({args});")
+            }
+        }
+        EngineKind::Oracle => {
+            if is_proc {
+                format!("BEGIN {qname}({args}); END;")
+            } else {
+                format!("SELECT {qname}({args}) FROM dual;")
+            }
+        }
+        _ => {
+            if is_proc {
+                format!("CALL {qname}({args});")
+            } else {
+                format!("SELECT * FROM {qname}({args});")
+            }
+        }
+    }
 }
 
 /// Extract the SQL statement at a given byte offset (cursor position) in a multi-statement script.
@@ -1286,5 +1407,70 @@ $$
         assert_eq!(classify_tx_control("SELECT 1"), None);
         assert_eq!(classify_tx_control("   -- only comment"), None);
         assert_eq!(classify_tx_control("/* unclosed comment"), None);
+    }
+
+    #[test]
+    fn parse_routine_parameters_and_build_execute_sql() {
+        let params = parse_routine_parameters(
+            "IN p_id integer, OUT p_msg text, p_amt numeric(10, 2) DEFAULT 0, boolean",
+        );
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[0].name, "p_id");
+        assert_eq!(params[0].data_type, "integer");
+        assert_eq!(params[1].name, "p_amt");
+        assert_eq!(params[1].data_type, "numeric(10, 2)");
+        assert_eq!(params[1].default_value.as_deref(), Some("0"));
+        assert_eq!(params[2].name, "arg4");
+        assert_eq!(params[2].data_type, "boolean");
+        assert!(parse_routine_parameters("()").is_empty());
+
+        assert_eq!(
+            build_execute_routine_sql(
+                "public",
+                "calc_tax",
+                "FUNCTION",
+                &["10".into(), "'US'".into()],
+                EngineKind::Postgres
+            ),
+            "SELECT * FROM \"public\".\"calc_tax\"(10, 'US');"
+        );
+        assert_eq!(
+            build_execute_routine_sql(
+                "public",
+                "sync_users",
+                "PROCEDURE",
+                &["true".into()],
+                EngineKind::Postgres
+            ),
+            "CALL \"public\".\"sync_users\"(true);"
+        );
+        assert_eq!(
+            build_execute_routine_sql(
+                "dbo",
+                "sp_sync",
+                "PROCEDURE",
+                &["@id = 1".into()],
+                EngineKind::MsSql
+            ),
+            "EXEC [dbo].[sp_sync] @id = 1;"
+        );
+        assert_eq!(
+            build_execute_routine_sql("dbo", "sp_ping", "PROCEDURE", &[], EngineKind::MsSql),
+            "EXEC [dbo].[sp_ping];"
+        );
+        assert_eq!(
+            build_execute_routine_sql(
+                "HR",
+                "get_emp",
+                "FUNCTION",
+                &["1".into()],
+                EngineKind::Oracle
+            ),
+            "SELECT \"HR\".\"get_emp\"(1) FROM dual;"
+        );
+        assert_eq!(
+            build_execute_routine_sql("HR", "run_job", "PROCEDURE", &[], EngineKind::Oracle),
+            "BEGIN \"HR\".\"run_job\"(); END;"
+        );
     }
 }

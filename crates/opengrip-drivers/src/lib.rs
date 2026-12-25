@@ -30,7 +30,10 @@ pub use aws_iam::{
 pub use bigquery::BigQueryDriver;
 #[cfg(feature = "clickhouse")]
 pub use clickhouse::ClickHouseDriver;
-pub use cursor_stream::{ServerCursorConfig, build_cursor_statements, stream_postgres_cursor};
+pub use cursor_stream::{
+    ServerCursorConfig, build_cursor_statements, stream_postgres_cursor,
+    stream_postgres_cursor_chunks,
+};
 #[cfg(feature = "duckdb")]
 pub use duckdb_driver::DuckDbDriver;
 #[cfg(feature = "libsql")]

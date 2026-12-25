@@ -609,6 +609,16 @@ pub enum AlterTableOp {
         nullable: bool,
         data_type: String,
     },
+    SetColumnDefault {
+        name: String,
+        default_value: Option<String>,
+    },
+    RenameTable {
+        new_name: String,
+    },
+    DropConstraint {
+        constraint_name: String,
+    },
     AddForeignKey {
         constraint_name: String,
         column: String,
@@ -760,6 +770,73 @@ pub fn generate_alter_table_sql(
                     }
                 }
             }
+            AlterTableOp::SetColumnDefault {
+                name,
+                default_value,
+            } => {
+                let qcol = quote_ident_for(name, engine);
+                let def = default_value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty());
+                match (engine, def) {
+                    (EngineKind::MySql, Some(d)) => {
+                        format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} SET DEFAULT {d};")
+                    }
+                    (EngineKind::MySql, None) => {
+                        format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} DROP DEFAULT;")
+                    }
+                    (EngineKind::Oracle, Some(d)) => {
+                        format!("ALTER TABLE {qtable} MODIFY ({qcol} DEFAULT {d});")
+                    }
+                    (EngineKind::Oracle, None) => {
+                        format!("ALTER TABLE {qtable} MODIFY ({qcol} DEFAULT NULL);")
+                    }
+                    (EngineKind::Sqlite | EngineKind::LibSql, _) => {
+                        format!(
+                            "-- SQLite/LibSQL requires table rebuild to change default of {qcol};"
+                        )
+                    }
+                    (EngineKind::MsSql, Some(d)) => {
+                        format!("ALTER TABLE {qtable} ADD DEFAULT {d} FOR {qcol};")
+                    }
+                    (EngineKind::MsSql, None) => {
+                        format!(
+                            "-- Drop default constraint manually on {qtable}.{qcol} in SQL Server;"
+                        )
+                    }
+                    (_, Some(d)) => {
+                        format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} SET DEFAULT {d};")
+                    }
+                    (_, None) => {
+                        format!("ALTER TABLE {qtable} ALTER COLUMN {qcol} DROP DEFAULT;")
+                    }
+                }
+            }
+            AlterTableOp::RenameTable { new_name } => {
+                let qnew = quote_ident_for(new_name, engine);
+                match engine {
+                    EngineKind::MsSql => {
+                        let literal = |s: &str| s.replace('\'', "''");
+                        format!(
+                            "EXEC sp_rename N'{}', N'{}';",
+                            literal(&qtable),
+                            literal(new_name)
+                        )
+                    }
+                    _ => format!("ALTER TABLE {qtable} RENAME TO {qnew};"),
+                }
+            }
+            AlterTableOp::DropConstraint { constraint_name } => {
+                let qc = quote_ident_for(constraint_name, engine);
+                match engine {
+                    EngineKind::MySql => format!("ALTER TABLE {qtable} DROP CONSTRAINT {qc};"),
+                    EngineKind::Sqlite | EngineKind::LibSql => {
+                        format!("-- SQLite/LibSQL requires table rebuild to drop constraint {qc};")
+                    }
+                    _ => format!("ALTER TABLE {qtable} DROP CONSTRAINT IF EXISTS {qc};"),
+                }
+            }
             AlterTableOp::AddForeignKey {
                 constraint_name,
                 column,
@@ -768,7 +845,11 @@ pub fn generate_alter_table_sql(
             } => {
                 let qc = quote_ident_for(constraint_name, engine);
                 let qcol = quote_ident_for(column, engine);
-                let qtt = quote_ident_for(target_table, engine);
+                let qtt = if let Some((t_schema, t_name)) = target_table.split_once('.') {
+                    qualified_table(t_schema.trim(), t_name.trim(), engine)
+                } else {
+                    quote_ident_for(target_table, engine)
+                };
                 let qtc = quote_ident_for(target_column, engine);
                 format!(
                     "ALTER TABLE {qtable} ADD CONSTRAINT {qc} FOREIGN KEY ({qcol}) REFERENCES {qtt} ({qtc});"
@@ -819,6 +900,263 @@ pub fn generate_alter_table_sql(
         stmts.push(sql);
     }
     stmts
+}
+
+/// Generate a safe transactional table-rebuild script for SQLite / LibSQL when applying
+/// column type, nullability, default, drop-column, or constraint changes.
+pub fn generate_sqlite_table_rebuild_sql(
+    existing: &TableInfo,
+    ops: &[AlterTableOp],
+    engine: EngineKind,
+) -> Vec<String> {
+    let mut columns = existing.columns.clone();
+    let mut foreign_keys = existing.foreign_keys.clone();
+    let mut indexes = existing.indexes.clone();
+    let mut checks = existing.check_constraints.clone();
+    let mut uniques: Vec<(String, Vec<String>)> = Vec::new();
+    let mut col_mapping: Vec<(String, String)> = existing
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), c.name.clone()))
+        .collect();
+    let mut final_table_name = existing.name.clone();
+
+    for op in ops {
+        match op {
+            AlterTableOp::AddColumn {
+                name,
+                data_type,
+                nullable,
+                default_value,
+            } => {
+                columns.push(ColumnInfo {
+                    name: name.clone(),
+                    data_type: data_type.clone(),
+                    nullable: *nullable,
+                    is_primary_key: false,
+                    default_value: default_value.clone(),
+                    comment: None,
+                    enum_values: Vec::new(),
+                });
+            }
+            AlterTableOp::DropColumn { name } => {
+                columns.retain(|c| !c.name.eq_ignore_ascii_case(name));
+                col_mapping.retain(|(_, dst)| !dst.eq_ignore_ascii_case(name));
+                foreign_keys.retain(|fk| !fk.column.eq_ignore_ascii_case(name));
+                for idx in &mut indexes {
+                    idx.columns.retain(|c| !c.eq_ignore_ascii_case(name));
+                }
+                indexes.retain(|idx| !idx.columns.is_empty());
+            }
+            AlterTableOp::RenameColumn { from, to } => {
+                if let Some(c) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(from))
+                {
+                    c.name = to.clone();
+                }
+                for (_, dst) in &mut col_mapping {
+                    if dst.eq_ignore_ascii_case(from) {
+                        *dst = to.clone();
+                    }
+                }
+            }
+            AlterTableOp::AlterColumnType {
+                name,
+                new_type,
+                nullable,
+            } => {
+                if let Some(c) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    c.data_type = new_type.clone();
+                    c.nullable = *nullable;
+                }
+            }
+            AlterTableOp::SetColumnNullable {
+                name,
+                nullable,
+                data_type,
+            } => {
+                if let Some(c) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    c.nullable = *nullable;
+                    if !data_type.trim().is_empty() {
+                        c.data_type = data_type.clone();
+                    }
+                }
+            }
+            AlterTableOp::SetColumnDefault {
+                name,
+                default_value,
+            } => {
+                if let Some(c) = columns
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    c.default_value = default_value.clone();
+                }
+            }
+            AlterTableOp::RenameTable { new_name } => {
+                final_table_name = new_name.clone();
+            }
+            AlterTableOp::AddForeignKey {
+                constraint_name: _,
+                column,
+                target_table,
+                target_column,
+            } => {
+                let (t_schema, t_name) = target_table
+                    .split_once('.')
+                    .unwrap_or(("", target_table.as_str()));
+                foreign_keys.push(opengrip_core::ForeignKeyInfo {
+                    column: column.clone(),
+                    target_schema: t_schema.to_string(),
+                    target_table: t_name.to_string(),
+                    target_column: target_column.clone(),
+                });
+            }
+            AlterTableOp::AddUniqueConstraint {
+                constraint_name,
+                columns: ucols,
+            } => {
+                uniques.push((constraint_name.clone(), ucols.clone()));
+            }
+            AlterTableOp::AddCheckConstraint {
+                constraint_name,
+                expression,
+            } => {
+                checks.push(opengrip_core::CheckConstraint {
+                    name: constraint_name.clone(),
+                    expression: expression.clone(),
+                });
+            }
+            AlterTableOp::DropConstraint { constraint_name } => {
+                foreign_keys.retain(|fk| {
+                    let fk_id = format!("fk_{}_{}", existing.name, fk.column);
+                    !fk_id.eq_ignore_ascii_case(constraint_name)
+                });
+                checks.retain(|ck| !ck.name.eq_ignore_ascii_case(constraint_name));
+                uniques.retain(|(n, _)| !n.eq_ignore_ascii_case(constraint_name));
+            }
+            AlterTableOp::AddIndex {
+                index_name,
+                columns: icols,
+                unique,
+            } => {
+                indexes.push(opengrip_core::IndexInfo {
+                    name: index_name.clone(),
+                    columns: icols.clone(),
+                    is_unique: *unique,
+                    is_primary: false,
+                });
+            }
+            AlterTableOp::DropIndex { index_name } => {
+                indexes.retain(|ix| !ix.name.eq_ignore_ascii_case(index_name));
+            }
+        }
+    }
+
+    let tmp_name = format!("__og_rebuild_{}", existing.name);
+    let qorig = qualified_table(&existing.schema, &existing.name, engine);
+    let qtmp = qualified_table(&existing.schema, &tmp_name, engine);
+    let qfinal = qualified_table(&existing.schema, &final_table_name, engine);
+    let qfinal_unqual = quote_ident_for(&final_table_name, engine);
+
+    let mut defs: Vec<String> = Vec::new();
+    let pks: Vec<String> = columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .map(|c| quote_ident_for(&c.name, engine))
+        .collect();
+    for c in &columns {
+        let mut line = format!("{} {}", quote_ident_for(&c.name, engine), c.data_type);
+        if c.is_primary_key && pks.len() == 1 {
+            line.push_str(" PRIMARY KEY");
+        }
+        if !c.nullable && !(c.is_primary_key && pks.len() == 1) {
+            line.push_str(" NOT NULL");
+        }
+        if let Some(ref def) = c.default_value
+            && !def.trim().is_empty()
+        {
+            line.push_str(&format!(" DEFAULT {}", def.trim()));
+        }
+        defs.push(line);
+    }
+    if pks.len() > 1 {
+        defs.push(format!("PRIMARY KEY ({})", pks.join(", ")));
+    }
+    for (uname, ucols) in &uniques {
+        let cols: Vec<String> = ucols.iter().map(|c| quote_ident_for(c, engine)).collect();
+        defs.push(format!(
+            "CONSTRAINT {} UNIQUE ({})",
+            quote_ident_for(uname, engine),
+            cols.join(", ")
+        ));
+    }
+    for ck in &checks {
+        defs.push(format!(
+            "CONSTRAINT {} CHECK ({})",
+            quote_ident_for(&ck.name, engine),
+            ck.expression
+        ));
+    }
+    for fk in &foreign_keys {
+        let fk_name = format!("fk_{}_{}", existing.name, fk.column);
+        defs.push(format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+            quote_ident_for(&fk_name, engine),
+            quote_ident_for(&fk.column, engine),
+            quote_ident_for(&fk.target_table, engine),
+            quote_ident_for(&fk.target_column, engine)
+        ));
+    }
+
+    let mut out = vec![
+        "PRAGMA foreign_keys = OFF;".to_string(),
+        "BEGIN TRANSACTION;".to_string(),
+        format!("CREATE TABLE {qtmp} (\n    {}\n);", defs.join(",\n    ")),
+    ];
+    if !col_mapping.is_empty() {
+        let src_cols: Vec<String> = col_mapping
+            .iter()
+            .map(|(s, _)| quote_ident_for(s, engine))
+            .collect();
+        let dst_cols: Vec<String> = col_mapping
+            .iter()
+            .map(|(_, d)| quote_ident_for(d, engine))
+            .collect();
+        out.push(format!(
+            "INSERT INTO {qtmp} ({}) SELECT {} FROM {qorig};",
+            dst_cols.join(", "),
+            src_cols.join(", ")
+        ));
+    }
+    out.push(format!("DROP TABLE {qorig};"));
+    out.push(format!("ALTER TABLE {qtmp} RENAME TO {qfinal_unqual};"));
+    for ix in indexes {
+        if ix.is_primary {
+            continue;
+        }
+        let uniq = if ix.is_unique { "UNIQUE " } else { "" };
+        let cols: Vec<String> = ix
+            .columns
+            .iter()
+            .map(|c| quote_ident_for(c, engine))
+            .collect();
+        out.push(format!(
+            "CREATE {uniq}INDEX {} ON {qfinal} ({});",
+            quote_ident_for(&ix.name, engine),
+            cols.join(", ")
+        ));
+    }
+    out.push("COMMIT;".to_string());
+    out.push("PRAGMA foreign_keys = ON;".to_string());
+    out
 }
 
 #[cfg(test)]
@@ -1506,5 +1844,145 @@ mod tests {
         );
         assert!(diff.migration_sql.contains("SET NOT NULL;"));
         assert!(diff.migration_sql.contains("DROP DEFAULT;"));
+    }
+
+    #[test]
+    fn alter_ops_fk_schema_quoting_and_sqlite_rebuild_ddl() {
+        let ops = vec![
+            AlterTableOp::SetColumnDefault {
+                name: "status".into(),
+                default_value: Some("'active'".into()),
+            },
+            AlterTableOp::SetColumnDefault {
+                name: "legacy".into(),
+                default_value: None,
+            },
+            AlterTableOp::RenameTable {
+                new_name: "accounts".into(),
+            },
+            AlterTableOp::DropConstraint {
+                constraint_name: "chk_old".into(),
+            },
+            AlterTableOp::AddForeignKey {
+                constraint_name: "fk_org".into(),
+                column: "org_id".into(),
+                target_table: "public.orgs".into(),
+                target_column: "id".into(),
+            },
+        ];
+        let pg = generate_alter_table_sql("public", "users", &ops, EngineKind::Postgres);
+        assert!(pg[0].contains("SET DEFAULT 'active';"));
+        assert!(pg[1].contains("DROP DEFAULT;"));
+        assert!(pg[2].contains("RENAME TO \"accounts\";"));
+        assert!(pg[3].contains("DROP CONSTRAINT IF EXISTS \"chk_old\";"));
+        assert!(pg[4].contains("REFERENCES \"public\".\"orgs\" (\"id\");"));
+
+        let my = generate_alter_table_sql("app", "users", &ops, EngineKind::MySql);
+        assert!(my[0].contains("SET DEFAULT 'active';"));
+        assert!(my[1].contains("DROP DEFAULT;"));
+        assert!(my[3].contains("DROP CONSTRAINT `chk_old`;"));
+
+        let ora = generate_alter_table_sql("HR", "users", &ops, EngineKind::Oracle);
+        assert!(ora[0].contains("MODIFY (\"status\" DEFAULT 'active');"));
+        assert!(ora[1].contains("MODIFY (\"legacy\" DEFAULT NULL);"));
+
+        let ms = generate_alter_table_sql("dbo", "users", &ops, EngineKind::MsSql);
+        assert!(ms[0].contains("ADD DEFAULT 'active' FOR [status];"));
+        assert!(ms[1].starts_with("-- Drop default constraint"));
+        assert!(ms[2].contains("EXEC sp_rename"));
+
+        let sq_comments = generate_alter_table_sql("", "users", &ops, EngineKind::Sqlite);
+        assert!(sq_comments[0].starts_with("-- SQLite/LibSQL requires table rebuild"));
+        assert!(sq_comments[3].starts_with("-- SQLite/LibSQL requires table rebuild"));
+
+        let existing = TableInfo {
+            schema: "main".into(),
+            name: "users".into(),
+            kind: TableKind::Table,
+            columns: vec![
+                mk_col("id", "INTEGER", true),
+                mk_col("email", "TEXT", false),
+                mk_col("old_col", "TEXT", false),
+            ],
+            foreign_keys: vec![],
+            indexes: vec![opengrip_core::IndexInfo {
+                name: "idx_email".into(),
+                columns: vec!["email".into()],
+                is_unique: true,
+                is_primary: false,
+            }],
+            triggers: vec![],
+            check_constraints: vec![],
+            row_estimate: None,
+            comment: None,
+        };
+        let rebuild = generate_sqlite_table_rebuild_sql(
+            &existing,
+            &[
+                AlterTableOp::AddColumn {
+                    name: "role".into(),
+                    data_type: "TEXT".into(),
+                    nullable: false,
+                    default_value: Some("'member'".into()),
+                },
+                AlterTableOp::DropColumn {
+                    name: "old_col".into(),
+                },
+                AlterTableOp::RenameColumn {
+                    from: "email".into(),
+                    to: "mail".into(),
+                },
+                AlterTableOp::AlterColumnType {
+                    name: "mail".into(),
+                    new_type: "VARCHAR(255)".into(),
+                    nullable: false,
+                },
+                AlterTableOp::SetColumnNullable {
+                    name: "role".into(),
+                    nullable: true,
+                    data_type: "TEXT".into(),
+                },
+                AlterTableOp::SetColumnDefault {
+                    name: "role".into(),
+                    default_value: Some("'guest'".into()),
+                },
+                AlterTableOp::AddUniqueConstraint {
+                    constraint_name: "uq_mail".into(),
+                    columns: vec!["mail".into()],
+                },
+                AlterTableOp::AddCheckConstraint {
+                    constraint_name: "ck_mail".into(),
+                    expression: "length(mail) > 0".into(),
+                },
+                AlterTableOp::AddForeignKey {
+                    constraint_name: "fk_org".into(),
+                    column: "id".into(),
+                    target_table: "orgs".into(),
+                    target_column: "id".into(),
+                },
+                AlterTableOp::AddIndex {
+                    index_name: "idx_role".into(),
+                    columns: vec!["role".into()],
+                    unique: false,
+                },
+            ],
+            EngineKind::Sqlite,
+        );
+        let joined = rebuild.join("\n");
+        assert!(joined.contains("PRAGMA foreign_keys = OFF;"));
+        assert!(joined.contains("BEGIN TRANSACTION;"));
+        assert!(joined.contains("CREATE TABLE \"__og_rebuild_users\""));
+        assert!(joined.contains("\"mail\" VARCHAR(255) NOT NULL"));
+        assert!(joined.contains("CONSTRAINT \"uq_mail\" UNIQUE (\"mail\")"));
+        assert!(joined.contains("CONSTRAINT \"ck_mail\" CHECK (length(mail) > 0)"));
+        assert!(joined.contains(
+            "CONSTRAINT \"fk_users_id\" FOREIGN KEY (\"id\") REFERENCES \"orgs\" (\"id\")"
+        ));
+        assert!(joined.contains("INSERT INTO \"__og_rebuild_users\" (\"id\", \"mail\") SELECT \"id\", \"email\" FROM \"users\";"));
+        assert!(joined.contains("DROP TABLE \"users\";"));
+        assert!(joined.contains("ALTER TABLE \"__og_rebuild_users\" RENAME TO \"users\";"));
+        assert!(joined.contains("CREATE INDEX \"idx_role\" ON \"users\" (\"role\");"));
+        assert!(joined.contains("COMMIT;"));
+        assert!(joined.contains("PRAGMA foreign_keys = ON;"));
     }
 }

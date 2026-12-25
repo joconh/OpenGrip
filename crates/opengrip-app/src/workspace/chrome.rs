@@ -105,6 +105,8 @@ impl OpenGripWorkspace {
             Some(NativeDialogKind::ManageSchemas)
         } else if self.show_git_diff_modal {
             Some(NativeDialogKind::GitDiff)
+        } else if self.show_exec_routine_modal {
+            Some(NativeDialogKind::ExecuteRoutine)
         } else {
             None
         }
@@ -290,6 +292,14 @@ impl OpenGripWorkspace {
             NativeDialogKind::ManageSchemas => {
                 ("Manage Schemas".to_string(), size(px(460.), px(500.)), true)
             }
+            NativeDialogKind::ExecuteRoutine => (
+                format!(
+                    "Execute {} — {}",
+                    self.exec_routine_kind, self.exec_routine_name
+                ),
+                size(px(540.), px(420.)),
+                true,
+            ),
             NativeDialogKind::PasswordPrompt => {
                 match self.password_prompt.as_ref().map(|p| &p.mode) {
                     Some(PasswordPromptMode::Expired {
@@ -413,6 +423,11 @@ impl OpenGripWorkspace {
                 self.show_git_diff_modal = false;
                 self.git_diff_target = None;
                 self.git_diff_error = None;
+            }
+            NativeDialogKind::ExecuteRoutine => {
+                self.show_exec_routine_modal = false;
+                self.exec_routine_params.clear();
+                self.exec_routine_inputs.clear();
             }
         }
         if matches!(
@@ -617,6 +632,9 @@ impl OpenGripWorkspace {
                 self.render_password_prompt_modal(cx).into_any_element()
             }
             NativeDialogKind::GitDiff => self.render_git_diff_modal(cx).into_any_element(),
+            NativeDialogKind::ExecuteRoutine => {
+                self.render_execute_routine_modal(cx).into_any_element()
+            }
         }
     }
 
@@ -731,6 +749,9 @@ impl OpenGripWorkspace {
         self.show_git_diff_modal = false;
         self.git_diff_target = None;
         self.git_diff_error = None;
+        self.show_exec_routine_modal = false;
+        self.exec_routine_params.clear();
+        self.exec_routine_inputs.clear();
         self.manage_target_conn_id = None;
         self.new_folder_parent = None;
         self.new_folder_error = None;
@@ -890,6 +911,7 @@ impl OpenGripWorkspace {
             &self.schemas,
             &self.saved_scripts,
             &self.saved_scratches,
+            &self.saved_snippets,
             &open_tabs,
             &custom_themes,
             &self.recent_palette_titles,
@@ -1009,6 +1031,9 @@ impl OpenGripWorkspace {
             PaletteAction::OpenScratch(path) => {
                 self.open_scratch_file_tab(path, window, cx);
             }
+            PaletteAction::InsertSnippet(sql) => {
+                self.insert_snippet_text(sql, window, cx);
+            }
             PaletteAction::SwitchTab(tid) => {
                 if let Some(idx) = self.tab_idx_by_id(tid) {
                     self.select_tab(idx, window, cx);
@@ -1041,9 +1066,7 @@ impl OpenGripWorkspace {
             PaletteAction::QualifyColumns => self.refactor_qualify_columns(window, cx),
             PaletteAction::ExtractCte => self.refactor_extract_cte(window, cx),
             PaletteAction::OpenErDiagram => {
-                self.close_all_modals();
-                self.show_er_modal = true;
-                cx.notify();
+                self.open_er_modal(cx);
             }
             PaletteAction::OpenSchemaDiff => self.open_schema_diff_modal(cx),
             PaletteAction::OpenDataCompare => self.open_data_compare_modal(cx),
@@ -1080,16 +1103,10 @@ impl OpenGripWorkspace {
                 }
             }
             PaletteAction::OpenTableDesigner => {
-                self.close_all_modals();
-                self.show_table_designer_modal = true;
-                cx.notify();
+                self.open_create_table_designer(window, cx);
             }
             PaletteAction::OpenDumpRestore => {
-                self.close_all_modals();
-                self.dump_tools = detect_native_dump_tools();
-                self.dump_status = None;
-                self.show_dump_modal = true;
-                cx.notify();
+                self.open_dump_modal(cx);
             }
             PaletteAction::OpenImportWizard => {
                 self.close_all_modals();
@@ -1348,9 +1365,7 @@ impl OpenGripWorkspace {
                             cx,
                         )
                         .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.close_all_modals();
-                            ws.show_er_modal = true;
-                            cx.notify();
+                            ws.open_er_modal(cx);
                         })),
                     )
                     .child(
@@ -1444,6 +1459,8 @@ impl OpenGripWorkspace {
         let tokens = DataGripTokens::for_theme(cx);
         let db_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Database;
         let files_active = self.show_sidebar && self.left_tool_window == LeftToolWindow::Files;
+        let snippets_active =
+            self.show_sidebar && self.left_tool_window == LeftToolWindow::Snippets;
         let sessions_active = self.show_sessions_modal;
 
         v_flex()
@@ -1476,6 +1493,7 @@ impl OpenGripWorkspace {
                                 ws.show_sidebar = true;
                                 ws.left_tool_window = LeftToolWindow::Database;
                             }
+                            ws.persist_ui_session_state();
                             cx.notify();
                         })),
                     )
@@ -1495,6 +1513,27 @@ impl OpenGripWorkspace {
                                 ws.show_sidebar = true;
                                 ws.left_tool_window = LeftToolWindow::Files;
                             }
+                            ws.persist_ui_session_state();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        jb_rail_btn(
+                            "rail-snippets",
+                            UiIcon::SqlFile,
+                            snippets_active,
+                            "Saved SQL Snippets",
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            if ws.show_sidebar && ws.left_tool_window == LeftToolWindow::Snippets {
+                                ws.show_sidebar = false;
+                            } else {
+                                ws.show_sidebar = true;
+                                ws.left_tool_window = LeftToolWindow::Snippets;
+                            }
+                            ws.persist_ui_session_state();
                             cx.notify();
                         })),
                     )

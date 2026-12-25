@@ -459,8 +459,43 @@ impl DatabaseDriver for MySqlDriver {
             .await
             .unwrap_or_default();
 
+        let param_filter = if self.database.is_empty() {
+            "SPECIFIC_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')"
+                .to_string()
+        } else {
+            format!("SPECIFIC_SCHEMA = '{}'", self.database.replace('\'', "''"))
+        };
+        let param_rows: Vec<(String, String, Option<String>, Option<String>, String)> = conn
+            .query(format!(
+                "SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER
+                 FROM information_schema.parameters
+                 WHERE {param_filter} AND ORDINAL_POSITION > 0
+                 ORDER BY SPECIFIC_SCHEMA, SPECIFIC_NAME, ORDINAL_POSITION"
+            ))
+            .await
+            .unwrap_or_default();
+        let mut params_by_routine: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        for (schema, name, mode, param_name, dtd) in param_rows {
+            let mut parts = Vec::new();
+            if let Some(m) = mode.filter(|s| !s.trim().is_empty()) {
+                parts.push(m);
+            }
+            if let Some(pn) = param_name.filter(|s| !s.trim().is_empty()) {
+                parts.push(pn);
+            }
+            parts.push(dtd);
+            params_by_routine
+                .entry((schema, name))
+                .or_default()
+                .push(parts.join(" "));
+        }
+
         let mut routines_by_schema: BTreeMap<String, Vec<RoutineInfo>> = BTreeMap::new();
         for (schema, name, kind, return_type) in routine_rows {
+            let arguments = params_by_routine
+                .remove(&(schema.clone(), name.clone()))
+                .map(|p| p.join(", "))
+                .unwrap_or_default();
             routines_by_schema
                 .entry(schema)
                 .or_default()
@@ -468,7 +503,7 @@ impl DatabaseDriver for MySqlDriver {
                     name,
                     kind,
                     return_type,
-                    arguments: String::new(),
+                    arguments,
                 });
         }
 
@@ -572,11 +607,12 @@ impl DatabaseDriver for MySqlDriver {
                 quote_ident_for(name, EngineKind::MySql)
             )
         };
-        let show_sql = match upper.as_str() {
-            "VIEW" => format!("SHOW CREATE VIEW {qobj}"),
-            "TRIGGER" => format!("SHOW CREATE TRIGGER {qobj}"),
-            "FUNCTION" => format!("SHOW CREATE FUNCTION {qobj}"),
-            "PROCEDURE" => format!("SHOW CREATE PROCEDURE {qobj}"),
+        let candidates: &[&str] = match upper.as_str() {
+            "VIEW" => &["VIEW"],
+            "TRIGGER" => &["TRIGGER"],
+            "FUNCTION" => &["FUNCTION"],
+            "PROCEDURE" => &["PROCEDURE"],
+            "ROUTINE" => &["FUNCTION", "PROCEDURE"],
             _ => {
                 return Ok(format!(
                     "-- Use table DDL inspector for {upper} {schema}.{name}"
@@ -588,11 +624,14 @@ impl DatabaseDriver for MySqlDriver {
             .get_conn()
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-        let rows: Vec<Row> = conn.query(&show_sql).await.unwrap_or_default();
-        if let Some(row) = rows.first() {
-            let col_idx = if upper == "VIEW" { 1 } else { 2 };
-            if let Some(ddl) = row.get::<String, usize>(col_idx) {
-                return Ok(format!("{ddl};"));
+        for cand in candidates {
+            let show_sql = format!("SHOW CREATE {cand} {qobj}");
+            let rows: Vec<Row> = conn.query(&show_sql).await.unwrap_or_default();
+            if let Some(row) = rows.first() {
+                let col_idx = if *cand == "VIEW" { 1 } else { 2 };
+                if let Some(ddl) = row.get::<String, usize>(col_idx) {
+                    return Ok(format!("{ddl};"));
+                }
             }
         }
         Ok(format!(

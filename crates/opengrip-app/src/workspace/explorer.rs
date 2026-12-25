@@ -544,6 +544,7 @@ impl OpenGripWorkspace {
             if let Some(schemas) = cached_schemas {
                 self.active_database = Some(db_name.clone());
                 self.schemas = schemas;
+                self.schema_revision = self.schema_revision.wrapping_add(1);
                 self.selected_table = None;
                 self.expanded_tables.clear();
                 self.expanded_tables.insert(format!("db:{db_name}"));
@@ -1834,9 +1835,273 @@ impl OpenGripWorkspace {
             .child(menu)
     }
 
+    pub(super) fn render_snippets_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self
+            .snippet_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let active_engine_tag = self.active_engine().short_tag().to_ascii_lowercase();
+        let filtered: Vec<SavedSnippet> = self
+            .saved_snippets
+            .iter()
+            .filter(|s| {
+                if let Some(ref ef) = self.snippet_engine_filter
+                    && s.engine
+                        .as_deref()
+                        .is_some_and(|e| !e.eq_ignore_ascii_case(ef))
+                {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                s.title.to_ascii_lowercase().contains(&query)
+                    || s.tags.to_ascii_lowercase().contains(&query)
+                    || s.sql.to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let mut list = v_flex().w_full().gap_1();
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_3()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "No saved snippets match. Click + to save the active query or selection.",
+                    ),
+            );
+        } else {
+            for snip in filtered {
+                let id = snip.id;
+                let sql_ins = snip.sql.clone();
+                let sql_tab = snip.sql.clone();
+                let tab_title = format!("{}.sql", snip.title.replace(' ', "_").to_lowercase());
+                let preview = snip.sql.lines().next().unwrap_or("").trim().to_string();
+                list = list.child(
+                    v_flex()
+                        .id(SharedString::from(format!("snip-{id}")))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_0p5()
+                        .rounded_md()
+                        .bg(cx.theme().background.opacity(0.4))
+                        .border_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .hover(|s| s.border_color(cx.theme().primary))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.insert_snippet_text(sql_ins.clone(), window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(snip.title.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "snip-open-{id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("↗")
+                                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                                cx.stop_propagation();
+                                                ws.open_sql_in_new_tab(
+                                                    &tab_title,
+                                                    sql_tab.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "snip-del-{id}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = ws.store.delete_snippet(id);
+                                                ws.saved_snippets.retain(|s| s.id != id);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                ),
+                        )
+                        .when(!snip.tags.trim().is_empty(), |v| {
+                            v.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().info)
+                                    .truncate()
+                                    .child(snip.tags.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(preview),
+                        ),
+                );
+            }
+        }
+
+        let eng_filter_active = self.snippet_engine_filter.is_some();
+        v_flex()
+            .size_full()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(32.))
+                    .px_2p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Snippets"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("snip-filter-eng")
+                                    .xsmall()
+                                    .with_variant(if eng_filter_active {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label(if eng_filter_active {
+                                        active_engine_tag.clone()
+                                    } else {
+                                        "All".to_string()
+                                    })
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        if ws.snippet_engine_filter.is_some() {
+                                            ws.snippet_engine_filter = None;
+                                        } else {
+                                            ws.snippet_engine_filter =
+                                                Some(ws.active_engine().short_tag().to_string());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                jb_icon_btn(
+                                    "snip-toggle-save",
+                                    UiIcon::Plus,
+                                    13.,
+                                    self.snippet_show_save_form,
+                                    None,
+                                    "Save Active Selection / SQL as Snippet",
+                                    None,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |ws, _, _, cx| {
+                                        ws.snippet_show_save_form = !ws.snippet_show_save_form;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p_2()
+                    .child(Input::new(&self.snippet_search_input).small()),
+            )
+            .when(self.snippet_show_save_form, |v| {
+                v.child(
+                    v_flex()
+                        .w_full()
+                        .px_2()
+                        .pb_2()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .child(Input::new(&self.snippet_title_input).small())
+                        .child(Input::new(&self.snippet_tags_input).small())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_1()
+                                .child(
+                                    Button::new("snip-save-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|ws, _, _, cx| {
+                                            ws.snippet_show_save_form = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("snip-save-confirm")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Save Snippet")
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.save_active_selection_as_snippet(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("snippets-scroll")
+                    .flex_1()
+                    .w_full()
+                    .px_2()
+                    .pb_2()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = DataGripTokens::for_theme(cx);
 
+        if self.left_tool_window == LeftToolWindow::Snippets {
+            return self.render_snippets_sidebar(cx).into_any_element();
+        }
         if self.left_tool_window == LeftToolWindow::Files {
             let mut scripts_list = v_flex().w_full().gap_0p5();
             if self.saved_scripts.is_empty() {
@@ -2277,7 +2542,8 @@ impl OpenGripWorkspace {
                                         })),
                                 )
                         }),
-                );
+                )
+                .into_any_element();
         }
 
         let schema_filter = self
@@ -3348,6 +3614,7 @@ impl OpenGripWorkspace {
                     .overflow_y_scroll()
                     .child(unified_tree),
             )
+            .into_any_element()
     }
 
     pub(super) fn render_table_context_menu(
@@ -3467,6 +3734,76 @@ impl OpenGripWorkspace {
                             .child("▶ Open Data"),
                     ),
             )
+            .when(table.kind != TableKind::Table, |m| {
+                let is_mv = table.kind == TableKind::MaterializedView;
+                let view_schema = table.schema.clone();
+                let view_name = table.name.clone();
+                let view_kind = if is_mv { "MATERIALIZED VIEW" } else { "VIEW" };
+                let refresh_sql = match engine {
+                    EngineKind::Oracle => {
+                        format!(
+                            "BEGIN DBMS_MVIEW.REFRESH('{}'); END;",
+                            table.name.replace('\'', "''")
+                        )
+                    }
+                    _ => format!(
+                        "REFRESH MATERIALIZED VIEW {};",
+                        qualified_table(&table.schema, &table.name, engine)
+                    ),
+                };
+                let mv_title = format!("refresh_{}.sql", table.name);
+                m.child(
+                    h_flex()
+                        .id("tbl-ctx-edit-view-source")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.open_object_source_in_console(
+                                view_schema.clone(),
+                                view_name.clone(),
+                                view_kind.to_string(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Edit Source in Console"),
+                        ),
+                )
+                .when(is_mv, |mm| {
+                    mm.child(
+                        h_flex()
+                            .id("tbl-ctx-refresh-mv")
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab(&mv_title, refresh_sql.clone(), window, cx);
+                                ws.run_active_tab_smart(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Refresh Materialized View"),
+                            ),
+                    )
+                })
+            })
             .when(is_table, |m| {
                 m.child(
                     h_flex()
@@ -3527,13 +3864,11 @@ impl OpenGripWorkspace {
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.active_popover = None;
-                            ws.close_all_modals();
                             ws.er_focus_table = Some(tbl_er.qualified_name());
                             ws.er_focus_hops = 1;
                             ws.er_page = 0;
                             ws.er_pan = (0.0, 0.0);
-                            ws.show_er_modal = true;
-                            cx.notify();
+                            ws.open_er_modal(cx);
                         }))
                         .child(
                             div()
@@ -3679,11 +4014,45 @@ impl OpenGripWorkspace {
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         ws.active_popover = None;
-                        let ddl = generate_table_ddl(&tbl_copy_ddl, engine);
-                        cx.write_to_clipboard(ClipboardItem::new_string(ddl));
-                        ws.status_notice =
-                            Some(format!("Copied DDL for {}", tbl_copy_ddl.qualified_name()));
-                        cx.notify();
+                        if tbl_copy_ddl.kind == TableKind::Table {
+                            let ddl = generate_table_ddl(&tbl_copy_ddl, engine);
+                            cx.write_to_clipboard(ClipboardItem::new_string(ddl));
+                            ws.status_notice =
+                                Some(format!("Copied DDL for {}", tbl_copy_ddl.qualified_name()));
+                            cx.notify();
+                        } else if let Some(driver) = ws.active_driver() {
+                            let sc = tbl_copy_ddl.schema.clone();
+                            let nm = tbl_copy_ddl.name.clone();
+                            let qn = tbl_copy_ddl.qualified_name();
+                            let kind_str = if tbl_copy_ddl.kind == TableKind::MaterializedView {
+                                "MATERIALIZED VIEW"
+                            } else {
+                                "VIEW"
+                            };
+                            let rx = runtime::spawn_db(async move {
+                                driver.load_object_ddl(&sc, &nm, kind_str).await
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let Ok(res) = rx.await else { return };
+                                let _ = this.update(cx, |ws, cx| {
+                                    match res {
+                                        Ok(ddl) => {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(ddl));
+                                            ws.status_notice = Some(format!("Copied DDL for {qn}"));
+                                        }
+                                        Err(e) => {
+                                            ws.status_notice =
+                                                Some(format!("Copy DDL failed for {qn}: {e}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        } else {
+                            ws.status_notice = Some("Connect to copy view DDL".to_string());
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -3804,6 +4173,76 @@ impl OpenGripWorkspace {
                     })
                 }),
             )
+            .when(table.kind != TableKind::Table, |m| {
+                let is_mv = table.kind == TableKind::MaterializedView;
+                let view_schema = table.schema.clone();
+                let view_name = table.name.clone();
+                let view_kind = if is_mv { "MATERIALIZED VIEW" } else { "VIEW" };
+                let refresh_sql = match engine {
+                    EngineKind::Oracle => {
+                        format!(
+                            "BEGIN DBMS_MVIEW.REFRESH('{}'); END;",
+                            table.name.replace('\'', "''")
+                        )
+                    }
+                    _ => format!(
+                        "REFRESH MATERIALIZED VIEW {};",
+                        qualified_table(&table.schema, &table.name, engine)
+                    ),
+                };
+                let mv_title = format!("refresh_{}.sql", table.name);
+                m.child(
+                    h_flex()
+                        .id("tbl-ctx-edit-view-source")
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.open_object_source_in_console(
+                                view_schema.clone(),
+                                view_name.clone(),
+                                view_kind.to_string(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Edit Source in Console"),
+                        ),
+                )
+                .when(is_mv, |mm| {
+                    mm.child(
+                        h_flex()
+                            .id("tbl-ctx-refresh-mv")
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab(&mv_title, refresh_sql.clone(), window, cx);
+                                ws.run_active_tab_smart(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Refresh Materialized View"),
+                            ),
+                    )
+                })
+            })
             .when(is_table, |m| {
                 let rename_sql = format!(
                     "ALTER TABLE {quoted_tbl} RENAME TO {};\n",
@@ -4914,13 +5353,31 @@ impl OpenGripWorkspace {
             format!("{schema}.{name}")
         };
         let q_copy = qualified.clone();
+        let routine_meta = if kind == ExplorerNodeMenuKind::Routine {
+            self.schemas
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(schema))
+                .and_then(|s| {
+                    s.routines
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(name))
+                })
+        } else {
+            None
+        };
+        let resolved_routine_kind = routine_meta
+            .map(|r| r.kind.clone())
+            .unwrap_or_else(|| "ROUTINE".to_string());
+        let resolved_routine_args = routine_meta
+            .map(|r| r.arguments.clone())
+            .unwrap_or_default();
         let kind_label = match kind {
             ExplorerNodeMenuKind::Database => "DATABASE",
             ExplorerNodeMenuKind::Schema => "SCHEMA",
             ExplorerNodeMenuKind::Column => "COLUMN",
             ExplorerNodeMenuKind::Index => "INDEX",
             ExplorerNodeMenuKind::Trigger => "TRIGGER",
-            ExplorerNodeMenuKind::Routine => "ROUTINE",
+            ExplorerNodeMenuKind::Routine => resolved_routine_kind.as_str(),
             ExplorerNodeMenuKind::Sequence => "SEQUENCE",
         };
         let mut menu = popover_card(
@@ -4979,19 +5436,73 @@ impl OpenGripWorkspace {
                             false,
                             cx,
                         )
-                        .on_click(cx.listener(|ws, _, _, cx| {
+                        .on_click(cx.listener(|ws, _, window, cx| {
                             ws.active_popover = None;
-                            ws.close_all_modals();
-                            ws.show_table_designer_modal = true;
-                            cx.notify();
+                            ws.open_create_table_designer(window, cx);
                         })),
-                    );
+                    )
+                    .child({
+                        let sch = name_s.clone();
+                        let tpl = format!(
+                            "CREATE VIEW {} AS\nSELECT 1 AS id;\n",
+                            qualified_table(&sch, "new_view", engine)
+                        );
+                        popover_item("snode-sch-new-view", Some(UiIcon::Plus), "New View…", None, false, cx)
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab("new_view.sql", tpl.clone(), window, cx);
+                            }))
+                    })
+                    .child({
+                        let sch = name_s.clone();
+                        let tpl = format!(
+                            "CREATE INDEX {} ON {} (column_name);\n",
+                            quote_ident_for("idx_new", engine),
+                            qualified_table(&sch, "table_name", engine)
+                        );
+                        popover_item("snode-sch-new-index", Some(UiIcon::Plus), "New Index…", None, false, cx)
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab("new_index.sql", tpl.clone(), window, cx);
+                            }))
+                    })
+                    .child({
+                        let sch = name_s.clone();
+                        let tpl = format!(
+                            "CREATE SEQUENCE {} START WITH 1 INCREMENT BY 1;\n",
+                            qualified_table(&sch, "new_seq", engine)
+                        );
+                        popover_item("snode-sch-new-seq", Some(UiIcon::Plus), "New Sequence…", None, false, cx)
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab("new_sequence.sql", tpl.clone(), window, cx);
+                            }))
+                    })
+                    .child({
+                        let sch = name_s.clone();
+                        let qfn = qualified_table(&sch, "new_fn", engine);
+                        let tpl = match engine {
+                            EngineKind::Postgres => format!(
+                                "CREATE OR REPLACE FUNCTION {qfn}()\nRETURNS integer\nLANGUAGE sql\nAS $$\n    SELECT 1;\n$$;\n"
+                            ),
+                            EngineKind::MySql => format!(
+                                "CREATE FUNCTION {qfn}()\nRETURNS INT DETERMINISTIC\nRETURN 1;\n"
+                            ),
+                            _ => format!("-- Define routine {qfn}\nCREATE PROCEDURE {qfn}() AS BEGIN SELECT 1; END;\n"),
+                        };
+                        popover_item("snode-sch-new-routine", Some(UiIcon::Plus), "New Routine…", None, false, cx)
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.active_popover = None;
+                                ws.open_sql_in_new_tab("new_routine.sql", tpl.clone(), window, cx);
+                            }))
+                    });
             }
             ExplorerNodeMenuKind::Routine
             | ExplorerNodeMenuKind::Trigger
             | ExplorerNodeMenuKind::Index
             | ExplorerNodeMenuKind::Sequence => {
                 let (sc, nm) = (schema_s.clone(), name_s.clone());
+                let kl = kind_label.to_string();
                 menu = menu.child(
                     popover_item(
                         "snode-obj-ddl",
@@ -5003,15 +5514,173 @@ impl OpenGripWorkspace {
                     )
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         ws.active_popover = None;
-                        ws.open_object_ddl_modal(
-                            sc.clone(),
-                            nm.clone(),
-                            kind_label.to_string(),
+                        ws.open_object_ddl_modal(sc.clone(), nm.clone(), kl.clone(), window, cx);
+                    })),
+                );
+                let (sc_e, nm_e, kl_e) = (schema_s.clone(), name_s.clone(), kind_label.to_string());
+                menu = menu.child(
+                    popover_item(
+                        "snode-obj-edit-source",
+                        Some(UiIcon::Edit),
+                        "Edit Source in Console",
+                        None,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.active_popover = None;
+                        ws.open_object_source_in_console(
+                            sc_e.clone(),
+                            nm_e.clone(),
+                            kl_e.clone(),
                             window,
                             cx,
                         );
                     })),
                 );
+                if kind == ExplorerNodeMenuKind::Routine {
+                    let (sc_r, nm_r, kl_r, args_r) = (
+                        schema_s.clone(),
+                        name_s.clone(),
+                        resolved_routine_kind.clone(),
+                        resolved_routine_args.clone(),
+                    );
+                    menu = menu.child(
+                        popover_item(
+                            "snode-rout-exec",
+                            Some(UiIcon::Play),
+                            "Execute Routine…",
+                            None,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.open_execute_routine_modal(
+                                sc_r.clone(),
+                                nm_r.clone(),
+                                kl_r.clone(),
+                                args_r.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    );
+                }
+                if kind == ExplorerNodeMenuKind::Trigger {
+                    let trg_tbl = table_name.unwrap_or("").to_string();
+                    let qtrg = quote_ident_for(&name_s, engine);
+                    let qtbl = qualified_table(&schema_s, &trg_tbl, engine);
+                    let (en_sql, dis_sql, supported) = match engine {
+                        EngineKind::Postgres => (
+                            format!("ALTER TABLE {qtbl} ENABLE TRIGGER {qtrg};"),
+                            format!("ALTER TABLE {qtbl} DISABLE TRIGGER {qtrg};"),
+                            !trg_tbl.is_empty(),
+                        ),
+                        EngineKind::MsSql => (
+                            format!("ENABLE TRIGGER {qtrg} ON {qtbl};"),
+                            format!("DISABLE TRIGGER {qtrg} ON {qtbl};"),
+                            !trg_tbl.is_empty(),
+                        ),
+                        EngineKind::Oracle => (
+                            format!(
+                                "ALTER TRIGGER {} ENABLE;",
+                                qualified_table(&schema_s, &name_s, engine)
+                            ),
+                            format!(
+                                "ALTER TRIGGER {} DISABLE;",
+                                qualified_table(&schema_s, &name_s, engine)
+                            ),
+                            true,
+                        ),
+                        _ => (String::new(), String::new(), false),
+                    };
+                    if supported {
+                        menu = menu
+                            .child(
+                                popover_item(
+                                    "snode-trg-enable",
+                                    Some(UiIcon::Play),
+                                    "Enable Trigger",
+                                    None,
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |ws, _, window, cx| {
+                                        ws.active_popover = None;
+                                        ws.open_sql_in_new_tab(
+                                            "enable_trigger.sql",
+                                            en_sql.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                popover_item(
+                                    "snode-trg-disable",
+                                    Some(UiIcon::Stop),
+                                    "Disable Trigger",
+                                    None,
+                                    false,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |ws, _, window, cx| {
+                                        ws.active_popover = None;
+                                        ws.open_sql_in_new_tab(
+                                            "disable_trigger.sql",
+                                            dis_sql.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            );
+                    }
+                }
+                let qobj = qualified_table(&schema_s, &name_s, engine);
+                let drop_sql = match kind {
+                    ExplorerNodeMenuKind::Routine => {
+                        format!("DROP {kind_label} IF EXISTS {qobj};")
+                    }
+                    ExplorerNodeMenuKind::Trigger => {
+                        let trg_tbl = table_name.unwrap_or("");
+                        if matches!(engine, EngineKind::Postgres | EngineKind::MsSql)
+                            && !trg_tbl.is_empty()
+                        {
+                            format!(
+                                "DROP TRIGGER IF EXISTS {} ON {};",
+                                quote_ident_for(&name_s, engine),
+                                qualified_table(&schema_s, trg_tbl, engine)
+                            )
+                        } else {
+                            format!("DROP TRIGGER IF EXISTS {qobj};")
+                        }
+                    }
+                    ExplorerNodeMenuKind::Index => format!("DROP INDEX IF EXISTS {qobj};"),
+                    ExplorerNodeMenuKind::Sequence => format!("DROP SEQUENCE IF EXISTS {qobj};"),
+                    _ => String::new(),
+                };
+                if !drop_sql.is_empty() {
+                    let drop_title = format!("drop_{name_s}.sql");
+                    menu = menu.child(popover_divider(cx)).child(
+                        popover_item(
+                            "snode-obj-drop",
+                            Some(UiIcon::Trash),
+                            "Drop…",
+                            None,
+                            true,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.active_popover = None;
+                            ws.open_sql_in_new_tab(&drop_title, drop_sql.clone(), window, cx);
+                        })),
+                    );
+                }
             }
             ExplorerNodeMenuKind::Column => {
                 if let Some(tbl) = table_name {
@@ -6571,6 +7240,7 @@ impl OpenGripWorkspace {
                     for trg in &table.triggers {
                         let trg_schema = table.schema.clone();
                         let trg_name = trg.name.clone();
+                        let trg_table_name = table.name.clone();
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("trg-{qname}-{}", trg.name)))
@@ -6604,7 +7274,7 @@ impl OpenGripWorkspace {
                                                 kind: ExplorerNodeMenuKind::Trigger,
                                                 schema: trg_schema.clone(),
                                                 name: trg_name.clone(),
-                                                table_name: None,
+                                                table_name: Some(trg_table_name.clone()),
                                                 pos: ev.position,
                                             });
                                         cx.stop_propagation();

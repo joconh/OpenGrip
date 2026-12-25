@@ -64,33 +64,39 @@ use opengrip_core::{
 };
 use opengrip_sql::{
     AlterTableOp, CompareDirection, CompareOptions, DataDiff, DefinitionTarget, ErDiagram,
-    LiveTemplate, RowDiffKind, SafetyWarning, SchemaDiff, ScriptUsage, analyze_sql,
-    bind_query_params_batch, build_count_query, build_explain_analyze_sql, build_explain_sql,
+    ErLayeredLayout, LiveTemplate, RoutineParam, RowDiffKind, SafetyWarning, SchemaDiff,
+    ScriptUsage, analyze_sql, bind_query_params_batch, build_count_query,
+    build_execute_routine_sql, build_explain_analyze_sql, build_explain_sql,
     builtin_sql_live_templates, compare_explain_plans, compare_query_results_with_options,
     diff_schemas, expand_select_star, extract_single_select_table, extract_subquery_to_cte,
     find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
-    generate_sync_sql_for_selection, generate_table_ddl, is_explain_analyze_mutating,
-    parse_explain_result_with_mode, qualify_columns, rename_sql_identifier,
-    resolve_definition_at_offset, split_statements_for, statement_at_offset_for,
-    statement_range_at_offset_for, supports_explain_analyze, unique_param_names,
-    wrap_paginated_select,
+    generate_sqlite_table_rebuild_sql, generate_sync_sql_for_selection, generate_table_ddl,
+    is_explain_analyze_mutating, parse_explain_result_with_mode, parse_routine_parameters,
+    qualify_columns, rename_sql_identifier, resolve_definition_at_offset, split_statements_for,
+    statement_at_offset_for, statement_range_at_offset_for, supports_explain_analyze,
+    unique_param_names, wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
-    GitRepoStatus, NativeDumpTools, NewAiHistoryEntry, NewHistoryEntry, OpenGripPlugin,
-    ParsedImportData, PasswordStorageBackend, QueryHistoryEntry, SavedConsole, SavedScript,
-    WorkspaceStore, build_import_inserts, build_sql_dump, default_plugins_dir,
+    DumpOptions, GitRepoStatus, ImportColumnMapping, ImportParseOptions, NativeDumpTools,
+    NewAiHistoryEntry, NewHistoryEntry, OpenGripPlugin, ParsedImportData, PasswordStorageBackend,
+    QueryHistoryEntry, SavedConsole, SavedScript, SavedSnippet, WorkspaceStore,
+    build_import_inserts_mapped, build_native_dump_command, default_plugins_dir,
     default_scratches_dir, default_scripts_dir, detect_datagrip_dirs, detect_native_dump_tools,
     export_connections_json, git_checkout_branch, git_diff_file, git_discard_file,
     git_list_branches, git_stage_and_commit, git_stage_file, git_status, import_connections_json,
-    import_from_datagrip_path, infer_create_table_sql, install_sample_plugin, list_scratches,
-    list_scripts, load_plugins, next_scratch_path, parse_github_release_json, parse_import_file,
-    read_script, rename_scratch_extension, render_plugin_template, write_script, write_xlsx_file,
+    import_from_datagrip_path, infer_create_table_sql_mapped, install_sample_plugin,
+    list_scratches, list_scripts, load_plugins, map_column_type, next_scratch_path,
+    parse_github_release_json, parse_import_file_with_options, read_script,
+    rename_scratch_extension, render_plugin_template, sort_tables_by_fk_dependencies, write_script,
+    write_sql_dump_footer, write_sql_dump_header, write_sql_dump_table_chunk,
+    write_sql_dump_table_ddl, write_xlsx_file,
 };
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -129,6 +135,9 @@ const CUSTOM_TPL_HEADER_KEY: &str = "custom_tpl_header";
 const CUSTOM_TPL_ROW_KEY: &str = "custom_tpl_row";
 const CUSTOM_TPL_FOOTER_KEY: &str = "custom_tpl_footer";
 const CUSTOM_LIVE_TEMPLATES_KEY: &str = "custom_live_templates";
+const LEFT_TOOL_WINDOW_KEY: &str = "ui.left_tool_window";
+const SHOW_AI_SIDEBAR_KEY: &str = "ui.show_ai_sidebar";
+const OPEN_SCRATCHES_KEY: &str = "ui.open_scratches_json";
 pub(crate) const WINDOW_WIDTH_KEY: &str = "window_width";
 pub(crate) const WINDOW_HEIGHT_KEY: &str = "window_height";
 
@@ -536,11 +545,21 @@ impl ConnectFormEngine {
 
 #[derive(Debug, Clone)]
 struct DesignerColumn {
+    original_name: Option<String>,
     name: String,
     data_type: String,
     is_pk: bool,
     nullable: bool,
     default_val: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DesignerTab {
+    #[default]
+    Columns,
+    ForeignKeys,
+    Indexes,
+    Constraints,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -577,6 +596,7 @@ enum CellInspectorMode {
 enum LeftToolWindow {
     Database,
     Files,
+    Snippets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -666,6 +686,7 @@ enum NativeDialogKind {
     ManageSchemas,
     PasswordPrompt,
     GitDiff,
+    ExecuteRoutine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1003,11 +1024,19 @@ pub struct OpenGripWorkspace {
 
     // Phase 6: ER Diagram, DDL Inspector, and Schema Diff Modals
     show_er_modal: bool,
+    schema_revision: usize,
     er_zoom: f32,
     er_pan: (f32, f32),
     er_page: usize,
     er_focus_table: Option<String>,
     er_focus_hops: usize,
+    er_cached_diagram: Option<ErDiagram>,
+    er_cached_layout: Option<ErLayeredLayout>,
+    er_cache_key: Option<(Uuid, usize, Option<String>, usize)>,
+    er_node_overrides: HashMap<String, (f32, f32)>,
+    er_dragging_pan: Option<(Point<Pixels>, (f32, f32))>,
+    er_dragging_node: Option<(String, Point<Pixels>, (f32, f32))>,
+    er_drag_moved: bool,
     show_ddl_modal: bool,
     ddl_table: Option<TableInfo>,
     ddl_object_title: Option<String>,
@@ -1146,6 +1175,8 @@ pub struct OpenGripWorkspace {
 
     // P2: Visual Table Designer, Dump/Restore, Import Wizard, Production Guard
     show_table_designer_modal: bool,
+    designer_tab: DesignerTab,
+    designer_edit_col_idx: Option<usize>,
     designer_table_name: Entity<InputState>,
     designer_col_name: Entity<InputState>,
     designer_col_type: Entity<InputState>,
@@ -1153,15 +1184,49 @@ pub struct OpenGripWorkspace {
     designer_col_pk: bool,
     designer_col_nullable: bool,
     designer_columns: Vec<DesignerColumn>,
+    designer_fk_col: Entity<InputState>,
+    designer_fk_target_table: Entity<InputState>,
+    designer_fk_target_col: Entity<InputState>,
+    designer_idx_name: Entity<InputState>,
+    designer_idx_cols: Entity<InputState>,
+    designer_idx_unique: bool,
+    designer_con_name: Entity<InputState>,
+    designer_con_expr: Entity<InputState>,
+    designer_con_is_unique: bool,
     show_dump_modal: bool,
     dump_tools: NativeDumpTools,
+    dump_tools_loading: bool,
+    dump_options: DumpOptions,
+    dump_cli_log: String,
+    dump_cancel_flag: Option<Arc<AtomicBool>>,
     dump_status: Option<Result<String, String>>,
     is_dumping: bool,
     show_import_wizard_modal: bool,
+    import_wizard_path: Option<PathBuf>,
+    import_wizard_opts: ImportParseOptions,
+    import_wizard_mappings: Vec<ImportColumnMapping>,
+    import_wizard_running: bool,
+    import_wizard_progress: Option<(usize, usize)>,
+    import_wizard_cancel: Option<Arc<AtomicBool>>,
+    import_wizard_delimiter_input: Entity<InputState>,
+    import_wizard_null_input: Entity<InputState>,
     import_wizard_data: Option<ParsedImportData>,
     import_wizard_table_input: Entity<InputState>,
     import_wizard_create_table: bool,
     import_wizard_status: Option<Result<String, String>>,
+    // Track 4: Saved Snippets & Execute Routine Modal
+    saved_snippets: Vec<SavedSnippet>,
+    snippet_search_input: Entity<InputState>,
+    snippet_title_input: Entity<InputState>,
+    snippet_tags_input: Entity<InputState>,
+    snippet_engine_filter: Option<String>,
+    snippet_show_save_form: bool,
+    show_exec_routine_modal: bool,
+    exec_routine_schema: String,
+    exec_routine_name: String,
+    exec_routine_kind: String,
+    exec_routine_params: Vec<RoutineParam>,
+    exec_routine_inputs: Vec<Entity<InputState>>,
     show_prod_confirm_modal: bool,
     prod_confirm_statements: Vec<String>,
     prod_confirm_warnings: Vec<String>,
@@ -1557,6 +1622,33 @@ impl OpenGripWorkspace {
             Arc::clone(&shared_live_templates),
         ));
 
+        let saved_snippets = store.list_snippets(None).unwrap_or_default();
+        let initial_left_tool_window = match store
+            .get_setting(LEFT_TOOL_WINDOW_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("files") => LeftToolWindow::Files,
+            Some("snippets") => LeftToolWindow::Snippets,
+            _ => LeftToolWindow::Database,
+        };
+        let initial_show_ai_sidebar = store
+            .get_setting(SHOW_AI_SIDEBAR_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true");
+        let saved_open_scratches: Vec<PathBuf> = store
+            .get_setting(OPEN_SCRATCHES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+
         let valid_conn_ids: HashSet<Uuid> = connections.iter().map(|c| c.config.id).collect();
         let saved_consoles = store.list_consoles(None).unwrap_or_default();
 
@@ -1573,29 +1665,107 @@ impl OpenGripWorkspace {
                 .find(|c| c.config.id == saved.connection_id)
                 .map(|c| c.config.engine())
                 .unwrap_or(EngineKind::Postgres);
+            let is_table_tab = saved.tab_kind.eq_ignore_ascii_case("table")
+                && saved.table_name.as_deref().is_some_and(|s| !s.is_empty());
+            let (kind, table_info) = if is_table_tab {
+                let sch = saved.table_schema.clone().unwrap_or_default();
+                let tbl_name = saved.table_name.clone().unwrap_or_default();
+                (
+                    TabKind::TableViewer,
+                    Some(TableInfo {
+                        schema: sch,
+                        name: tbl_name,
+                        kind: TableKind::Table,
+                        columns: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        indexes: Vec::new(),
+                        triggers: Vec::new(),
+                        check_constraints: Vec::new(),
+                        row_estimate: None,
+                        comment: None,
+                    }),
+                )
+            } else {
+                (TabKind::Console, None)
+            };
+            let sql_text = saved.sql;
             let mut tab = QueryTab::new(
                 saved.title.clone(),
-                TabKind::Console,
+                kind,
                 saved.connection_id,
                 engine,
-                saved.sql,
+                sql_text.clone(),
                 saved.file_path,
-                None,
+                table_info,
                 sql_lsp.clone(),
                 window,
                 cx,
             );
             tab.id = saved.id;
+            tab.pinned = saved.pinned;
+            tab.bound_schema = saved.bound_schema.clone();
+            if let Ok(mut g) = tab.tab_active_schema.write() {
+                *g = saved.bound_schema;
+            }
+            if is_table_tab {
+                tab.page_size = saved.page_size.max(1);
+                if let Some(fw) = saved.filter_where {
+                    tab.filter_where_input
+                        .update(cx, |inp, cx| inp.set_value(fw, window, cx));
+                }
+                if let Some(fo) = saved.filter_order {
+                    tab.filter_order_input
+                        .update(cx, |inp, cx| inp.set_value(fo, window, cx));
+                }
+            } else if saved.cursor_offset > 0 {
+                let clamped = saved.cursor_offset.min(sql_text.len());
+                tab.editor_state.update(cx, |ed, cx| {
+                    ed.set_selected_range(clamped..clamped, cx);
+                });
+            }
             if saved.is_active || !active_tab_by_conn.contains_key(&saved.connection_id) {
                 active_tab_by_conn.insert(saved.connection_id, tab.id);
             }
-            if let Some(num) = parse_console_number(&saved.title) {
+            if !is_table_tab && let Some(num) = parse_console_number(&saved.title) {
                 let next_entry = next_console_by_conn.entry(saved.connection_id).or_insert(1);
                 if num + 1 > *next_entry {
                     *next_entry = num + 1;
                 }
             }
             tabs.push(tab);
+        }
+
+        for scratch_path in saved_open_scratches {
+            if let Ok(contents) = read_script(&scratch_path) {
+                let ext = scratch_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                let (lang, auto_detect) = match ScratchLanguage::from_extension(ext) {
+                    Some(l) if l != ScratchLanguage::PlainText => (l, false),
+                    _ => {
+                        let detected = detect_scratch_language(&contents);
+                        (detected, detected == ScratchLanguage::PlainText)
+                    }
+                };
+                let title = scratch_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("scratch.{}", lang.extension()));
+                let tab = QueryTab::new_scratch(
+                    title,
+                    demo_id,
+                    EngineKind::Sqlite,
+                    lang,
+                    auto_detect,
+                    contents,
+                    Some(scratch_path),
+                    sql_lsp.clone(),
+                    window,
+                    cx,
+                );
+                tabs.push(tab);
+            }
         }
 
         let demo_has_console = tabs.iter().any(|t| t.connection_id == demo_id);
@@ -1716,11 +1886,41 @@ impl OpenGripWorkspace {
         });
         let designer_col_default =
             cx.new(|cx| InputState::new(window, cx).placeholder("Default (optional)"));
+        let designer_fk_col = cx.new(|cx| InputState::new(window, cx).placeholder("FK column"));
+        let designer_fk_target_table =
+            cx.new(|cx| InputState::new(window, cx).placeholder("schema.target_table"));
+        let designer_fk_target_col = cx.new(|cx| InputState::new(window, cx).placeholder("id"));
+        let designer_idx_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("idx_table_col"));
+        let designer_idx_cols = cx.new(|cx| InputState::new(window, cx).placeholder("col1, col2"));
+        let designer_con_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("chk_or_uq_name"));
+        let designer_con_expr =
+            cx.new(|cx| InputState::new(window, cx).placeholder("amount > 0 (or col1, col2)"));
         let import_wizard_table_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Target table name")
                 .default_value("imported_data")
         });
+        let import_wizard_delimiter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("auto (or , ; \\t |)"));
+        let import_wizard_null_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("NULL token")
+                .default_value("NULL")
+        });
+        let snippet_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter snippets..."));
+        let snippet_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Snippet title"));
+        let snippet_tags_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tags (comma-separated)"));
+        let snippet_search_sub =
+            cx.subscribe(&snippet_search_input, |_ws, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let prod_confirm_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type exact connection name to confirm")
         });
@@ -2341,11 +2541,19 @@ impl OpenGripWorkspace {
             insert_row_editor,
             insert_error: None,
             show_er_modal: false,
+            schema_revision: 0,
             er_zoom: 1.0,
             er_pan: (0.0, 0.0),
             er_page: 0,
             er_focus_table: None,
             er_focus_hops: 1,
+            er_cached_diagram: None,
+            er_cached_layout: None,
+            er_cache_key: None,
+            er_node_overrides: HashMap::new(),
+            er_dragging_pan: None,
+            er_dragging_node: None,
+            er_drag_moved: false,
             show_ddl_modal: false,
             ddl_table: None,
             ddl_object_title: None,
@@ -2447,7 +2655,7 @@ impl OpenGripWorkspace {
             export_is_fetching_all: false,
             export_preview_editor,
             show_sidebar,
-            left_tool_window: LeftToolWindow::Database,
+            left_tool_window: initial_left_tool_window,
             results_on_right,
             split_editor_tab_id: None,
             split_orientation: SplitOrientation::Horizontal,
@@ -2471,6 +2679,8 @@ impl OpenGripWorkspace {
             recording_shortcut: None,
             shortcut_conflict: None,
             show_table_designer_modal: false,
+            designer_tab: DesignerTab::Columns,
+            designer_edit_col_idx: None,
             designer_table_name,
             designer_col_name,
             designer_col_type,
@@ -2479,6 +2689,7 @@ impl OpenGripWorkspace {
             designer_col_nullable: true,
             designer_columns: vec![
                 DesignerColumn {
+                    original_name: None,
                     name: "id".to_string(),
                     data_type: "INTEGER".to_string(),
                     is_pk: true,
@@ -2486,6 +2697,7 @@ impl OpenGripWorkspace {
                     default_val: String::new(),
                 },
                 DesignerColumn {
+                    original_name: None,
                     name: "created_at".to_string(),
                     data_type: "TIMESTAMP".to_string(),
                     is_pk: false,
@@ -2493,24 +2705,53 @@ impl OpenGripWorkspace {
                     default_val: "CURRENT_TIMESTAMP".to_string(),
                 },
             ],
+            designer_fk_col,
+            designer_fk_target_table,
+            designer_fk_target_col,
+            designer_idx_name,
+            designer_idx_cols,
+            designer_idx_unique: false,
+            designer_con_name,
+            designer_con_expr,
+            designer_con_is_unique: false,
             show_dump_modal: false,
-            dump_tools: if load_disk_extras {
-                detect_native_dump_tools()
-            } else {
-                NativeDumpTools {
-                    pg_dump: false,
-                    pg_restore: false,
-                    mysqldump: false,
-                    sqlite3: false,
-                }
+            dump_tools: NativeDumpTools {
+                pg_dump: false,
+                pg_restore: false,
+                mysqldump: false,
+                sqlite3: false,
             },
+            dump_tools_loading: false,
+            dump_options: DumpOptions::default(),
+            dump_cli_log: String::new(),
+            dump_cancel_flag: None,
             dump_status: None,
             is_dumping: false,
             show_import_wizard_modal: false,
+            import_wizard_path: None,
+            import_wizard_opts: ImportParseOptions::default(),
+            import_wizard_mappings: Vec::new(),
+            import_wizard_running: false,
+            import_wizard_progress: None,
+            import_wizard_cancel: None,
+            import_wizard_delimiter_input,
+            import_wizard_null_input,
             import_wizard_data: None,
             import_wizard_table_input,
             import_wizard_create_table: true,
             import_wizard_status: None,
+            saved_snippets,
+            snippet_search_input,
+            snippet_title_input,
+            snippet_tags_input,
+            snippet_engine_filter: None,
+            snippet_show_save_form: false,
+            show_exec_routine_modal: false,
+            exec_routine_schema: String::new(),
+            exec_routine_name: String::new(),
+            exec_routine_kind: String::new(),
+            exec_routine_params: Vec::new(),
+            exec_routine_inputs: Vec::new(),
             show_prod_confirm_modal: false,
             prod_confirm_statements: Vec::new(),
             prod_confirm_warnings: Vec::new(),
@@ -2540,7 +2781,7 @@ impl OpenGripWorkspace {
             ollama_dropdown_open_sidebar: false,
             ollama_dropdown_open_settings: false,
             ai_key_input,
-            show_ai_sidebar: false,
+            show_ai_sidebar: initial_show_ai_sidebar,
             ai_show_history: false,
             ai_history,
             ai_active_prompt: None,
@@ -2601,6 +2842,7 @@ impl OpenGripWorkspace {
                 inline_edit_sub,
                 settings_max_rows_sub,
                 manage_filter_sub,
+                snippet_search_sub,
             ],
         };
 
@@ -3162,23 +3404,17 @@ impl Render for OpenGripWorkspace {
                 }
                 ws.open_data_compare_modal(cx);
             }))
-            .on_action(cx.listener(|ws, _: &OpenTableDesigner, _, cx| {
+            .on_action(cx.listener(|ws, _: &OpenTableDesigner, window, cx| {
                 if ws.has_open_modal() {
                     return;
                 }
-                ws.close_all_modals();
-                ws.show_table_designer_modal = true;
-                cx.notify();
+                ws.open_create_table_designer(window, cx);
             }))
             .on_action(cx.listener(|ws, _: &OpenDumpRestore, _, cx| {
                 if ws.has_open_modal() {
                     return;
                 }
-                ws.close_all_modals();
-                ws.dump_tools = detect_native_dump_tools();
-                ws.dump_status = None;
-                ws.show_dump_modal = true;
-                cx.notify();
+                ws.open_dump_modal(cx);
             }))
             .on_action(cx.listener(|ws, _: &OpenImportWizard, _, cx| {
                 if ws.has_open_modal() {
@@ -3335,6 +3571,9 @@ impl Render for OpenGripWorkspace {
                 } else if ws.show_prod_confirm_modal {
                     ws.show_prod_confirm_modal = false;
                     ws.prod_confirm_statements.clear();
+                    cx.notify();
+                } else if ws.show_exec_routine_modal {
+                    ws.show_exec_routine_modal = false;
                     cx.notify();
                 } else if ws.show_table_designer_modal {
                     ws.show_table_designer_modal = false;

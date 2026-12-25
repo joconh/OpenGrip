@@ -760,31 +760,62 @@ impl OpenGripWorkspace {
         cx.notify();
     }
 
+    fn tab_to_saved_console(
+        tab: &QueryTab,
+        conn_id: Uuid,
+        position: usize,
+        is_active: bool,
+        cx: &App,
+    ) -> SavedConsole {
+        let is_table = tab.kind == TabKind::TableViewer;
+        let filter_where = {
+            let v = tab.filter_where_input.read(cx).value().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let filter_order = {
+            let v = tab.filter_order_input.read(cx).value().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        SavedConsole {
+            id: tab.id,
+            connection_id: conn_id,
+            title: tab.title.clone(),
+            sql: tab.editor_state.read(cx).value().to_string(),
+            file_path: tab.file_path.clone(),
+            position,
+            is_active,
+            tab_kind: if is_table { "table" } else { "console" }.to_string(),
+            table_schema: tab.table_info.as_ref().map(|ti| ti.schema.clone()),
+            table_name: tab.table_info.as_ref().map(|ti| ti.name.clone()),
+            filter_where,
+            filter_order,
+            page_size: tab.page_size,
+            pinned: tab.pinned,
+            bound_schema: tab.bound_schema.clone(),
+            cursor_offset: tab.editor_state.read(cx).cursor(),
+        }
+    }
+
     pub(super) fn persist_single_console(&self, tab_id: Uuid, cx: &App) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        if tab.kind != TabKind::Console {
+        if !matches!(tab.kind, TabKind::Console | TabKind::TableViewer) {
             return;
         }
         let conn_id = tab.connection_id;
         let position = self
             .tabs
             .iter()
-            .filter(|t| t.connection_id == conn_id && t.kind == TabKind::Console)
+            .filter(|t| {
+                t.connection_id == conn_id
+                    && matches!(t.kind, TabKind::Console | TabKind::TableViewer)
+            })
             .position(|t| t.id == tab_id)
             .unwrap_or(0);
         let is_active = self.active_tab_by_conn.get(&conn_id) == Some(&tab_id);
-        let sql = tab.editor_state.read(cx).value().to_string();
-        let _ = self.store.save_console(&SavedConsole {
-            id: tab.id,
-            connection_id: conn_id,
-            title: tab.title.clone(),
-            sql,
-            file_path: tab.file_path.clone(),
-            position,
-            is_active,
-        });
+        let saved = Self::tab_to_saved_console(tab, conn_id, position, is_active, cx);
+        let _ = self.store.save_console(&saved);
     }
 
     pub(super) fn persist_consoles_for_connection(&self, conn_id: Uuid, cx: &App) {
@@ -792,16 +823,13 @@ impl OpenGripWorkspace {
         let consoles: Vec<SavedConsole> = self
             .tabs
             .iter()
-            .filter(|t| t.connection_id == conn_id && t.kind == TabKind::Console)
+            .filter(|t| {
+                t.connection_id == conn_id
+                    && matches!(t.kind, TabKind::Console | TabKind::TableViewer)
+            })
             .enumerate()
-            .map(|(position, tab)| SavedConsole {
-                id: tab.id,
-                connection_id: conn_id,
-                title: tab.title.clone(),
-                sql: tab.editor_state.read(cx).value().to_string(),
-                file_path: tab.file_path.clone(),
-                position,
-                is_active: active_id == Some(tab.id),
+            .map(|(position, tab)| {
+                Self::tab_to_saved_console(tab, conn_id, position, active_id == Some(tab.id), cx)
             })
             .collect();
         let _ = self
@@ -809,11 +837,38 @@ impl OpenGripWorkspace {
             .replace_consoles_for_connection(conn_id, &consoles);
     }
 
+    pub(super) fn persist_ui_session_state(&self) {
+        let tool_win = match self.left_tool_window {
+            LeftToolWindow::Database => "database",
+            LeftToolWindow::Files => "files",
+            LeftToolWindow::Snippets => "snippets",
+        };
+        let _ = self.store.set_setting(LEFT_TOOL_WINDOW_KEY, tool_win);
+        let _ = self.store.set_setting(
+            SHOW_AI_SIDEBAR_KEY,
+            if self.show_ai_sidebar {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        let open_scratches: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.kind == TabKind::Scratch)
+            .filter_map(|t| t.file_path.as_ref().map(|p| p.display().to_string()))
+            .collect();
+        if let Ok(json) = serde_json::to_string(&open_scratches) {
+            let _ = self.store.set_setting(OPEN_SCRATCHES_KEY, &json);
+        }
+    }
+
     pub(crate) fn persist_all_consoles(&self, cx: &App) {
         for entry in &self.connections {
             self.persist_consoles_for_connection(entry.config.id, cx);
         }
         self.persist_active_connection_id();
+        self.persist_ui_session_state();
     }
 
     pub(super) fn explain_active_query(&mut self, cx: &mut Context<Self>) {
@@ -1281,7 +1336,18 @@ impl OpenGripWorkspace {
                 }
             }
             DefinitionTarget::Routine { schema, name } => {
-                self.open_object_ddl_modal(schema, name, "ROUTINE".to_string(), window, cx);
+                let kind = self
+                    .schemas
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&schema))
+                    .and_then(|s| {
+                        s.routines
+                            .iter()
+                            .find(|r| r.name.eq_ignore_ascii_case(&name))
+                    })
+                    .map(|r| r.kind.clone())
+                    .unwrap_or_else(|| "ROUTINE".to_string());
+                self.open_object_ddl_modal(schema, name, kind, window, cx);
             }
             DefinitionTarget::Sequence { schema, name } => {
                 self.open_object_ddl_modal(schema, name, "SEQUENCE".to_string(), window, cx);

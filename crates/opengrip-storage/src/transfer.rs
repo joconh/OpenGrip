@@ -307,15 +307,15 @@ pub fn import_from_datagrip_path(path: &Path) -> Result<DataGripImportResult> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "datagrip-console.sql".to_string());
                 let pos = per_conn_positions.entry(*conn_id).or_insert(0);
-                result.consoles.push(SavedConsole {
-                    id: Uuid::new_v4(),
-                    connection_id: *conn_id,
+                result.consoles.push(SavedConsole::console(
+                    Uuid::new_v4(),
+                    *conn_id,
                     title,
                     sql,
-                    file_path: None,
-                    position: *pos,
-                    is_active: *pos == 0,
-                });
+                    None,
+                    *pos,
+                    *pos == 0,
+                ));
                 *pos += 1;
             }
         }

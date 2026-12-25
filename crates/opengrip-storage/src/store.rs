@@ -80,7 +80,91 @@ CREATE TABLE IF NOT EXISTS connection_metadata_cache (
     active_schema TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS er_node_positions (
+    connection_id TEXT NOT NULL,
+    table_key TEXT NOT NULL,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    PRIMARY KEY (connection_id, table_key)
+);
+
+CREATE TABLE IF NOT EXISTS saved_snippets (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    folder TEXT,
+    tags TEXT NOT NULL DEFAULT '',
+    engine TEXT,
+    sql TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
+
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(saved_consoles)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            existing.insert(col?.to_ascii_lowercase());
+        }
+    }
+    let additions = [
+        (
+            "tab_kind",
+            "ALTER TABLE saved_consoles ADD COLUMN tab_kind TEXT NOT NULL DEFAULT 'console'",
+        ),
+        (
+            "table_schema",
+            "ALTER TABLE saved_consoles ADD COLUMN table_schema TEXT",
+        ),
+        (
+            "table_name",
+            "ALTER TABLE saved_consoles ADD COLUMN table_name TEXT",
+        ),
+        (
+            "filter_where",
+            "ALTER TABLE saved_consoles ADD COLUMN filter_where TEXT",
+        ),
+        (
+            "filter_order",
+            "ALTER TABLE saved_consoles ADD COLUMN filter_order TEXT",
+        ),
+        (
+            "page_size",
+            "ALTER TABLE saved_consoles ADD COLUMN page_size INTEGER NOT NULL DEFAULT 500",
+        ),
+        (
+            "pinned",
+            "ALTER TABLE saved_consoles ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "bound_schema",
+            "ALTER TABLE saved_consoles ADD COLUMN bound_schema TEXT",
+        ),
+        (
+            "cursor_offset",
+            "ALTER TABLE saved_consoles ADD COLUMN cursor_offset INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+    for (col, ddl) in additions {
+        if !existing.contains(col) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSnippet {
+    pub id: Uuid,
+    pub title: String,
+    pub folder: Option<String>,
+    pub tags: String,
+    pub engine: Option<String>,
+    pub sql: String,
+    pub updated_at: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CachedConnectionMetadata {
@@ -99,6 +183,46 @@ pub struct SavedConsole {
     pub file_path: Option<PathBuf>,
     pub position: usize,
     pub is_active: bool,
+    pub tab_kind: String,
+    pub table_schema: Option<String>,
+    pub table_name: Option<String>,
+    pub filter_where: Option<String>,
+    pub filter_order: Option<String>,
+    pub page_size: usize,
+    pub pinned: bool,
+    pub bound_schema: Option<String>,
+    pub cursor_offset: usize,
+}
+
+impl SavedConsole {
+    pub fn console(
+        id: Uuid,
+        connection_id: Uuid,
+        title: String,
+        sql: String,
+        file_path: Option<PathBuf>,
+        position: usize,
+        is_active: bool,
+    ) -> Self {
+        Self {
+            id,
+            connection_id,
+            title,
+            sql,
+            file_path,
+            position,
+            is_active,
+            tab_kind: "console".to_string(),
+            table_schema: None,
+            table_name: None,
+            filter_where: None,
+            filter_order: None,
+            page_size: 500,
+            pinned: false,
+            bound_schema: None,
+            cursor_offset: 0,
+        }
+    }
 }
 
 pub struct WorkspaceStore {
@@ -166,6 +290,7 @@ impl WorkspaceStore {
             .with_context(|| format!("Failed to open workspace DB at {}", db_path.display()))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             secrets,
@@ -176,6 +301,7 @@ impl WorkspaceStore {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             secrets: Arc::new(MemorySecretStore::default()),
@@ -284,6 +410,10 @@ impl WorkspaceStore {
         )?;
         guard.execute(
             "DELETE FROM connection_metadata_cache WHERE connection_id = ?1",
+            params![id.to_string()],
+        )?;
+        guard.execute(
+            "DELETE FROM er_node_positions WHERE connection_id = ?1",
             params![id.to_string()],
         )?;
         let _ = self.secrets.delete_secret(&db_secret_account(id));
@@ -477,8 +607,12 @@ impl WorkspaceStore {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
         guard.execute(
-            "INSERT INTO saved_consoles (id, connection_id, title, sql, file_path, position, is_active, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO saved_consoles (
+                id, connection_id, title, sql, file_path, position, is_active, updated_at,
+                tab_kind, table_schema, table_name, filter_where, filter_order, page_size,
+                pinned, bound_schema, cursor_offset
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 connection_id = excluded.connection_id,
                 title = excluded.title,
@@ -486,7 +620,16 @@ impl WorkspaceStore {
                 file_path = excluded.file_path,
                 position = excluded.position,
                 is_active = excluded.is_active,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                tab_kind = excluded.tab_kind,
+                table_schema = excluded.table_schema,
+                table_name = excluded.table_name,
+                filter_where = excluded.filter_where,
+                filter_order = excluded.filter_order,
+                page_size = excluded.page_size,
+                pinned = excluded.pinned,
+                bound_schema = excluded.bound_schema,
+                cursor_offset = excluded.cursor_offset",
             params![
                 console.id.to_string(),
                 console.connection_id.to_string(),
@@ -496,6 +639,15 @@ impl WorkspaceStore {
                 console.position as i64,
                 i64::from(console.is_active),
                 now,
+                console.tab_kind,
+                console.table_schema,
+                console.table_name,
+                console.filter_where,
+                console.filter_order,
+                console.page_size as i64,
+                i64::from(console.pinned),
+                console.bound_schema,
+                console.cursor_offset as i64,
             ],
         )?;
         Ok(())
@@ -522,8 +674,12 @@ impl WorkspaceStore {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned());
             tx.execute(
-                "INSERT INTO saved_consoles (id, connection_id, title, sql, file_path, position, is_active, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO saved_consoles (
+                    id, connection_id, title, sql, file_path, position, is_active, updated_at,
+                    tab_kind, table_schema, table_name, filter_where, filter_order, page_size,
+                    pinned, bound_schema, cursor_offset
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     console.id.to_string(),
                     console.connection_id.to_string(),
@@ -533,6 +689,15 @@ impl WorkspaceStore {
                     console.position as i64,
                     i64::from(console.is_active),
                     now,
+                    console.tab_kind,
+                    console.table_schema,
+                    console.table_name,
+                    console.filter_where,
+                    console.filter_order,
+                    console.page_size as i64,
+                    i64::from(console.pinned),
+                    console.bound_schema,
+                    console.cursor_offset as i64,
                 ],
             )?;
         }
@@ -558,13 +723,24 @@ impl WorkspaceStore {
                 file_path: file_path_opt.map(PathBuf::from),
                 position: row.get::<_, i64>(5)?.max(0) as usize,
                 is_active: row.get::<_, i64>(6)? != 0,
+                tab_kind: row.get::<_, String>(7)?,
+                table_schema: row.get(8)?,
+                table_name: row.get(9)?,
+                filter_where: row.get(10)?,
+                filter_order: row.get(11)?,
+                page_size: row.get::<_, i64>(12)?.max(1) as usize,
+                pinned: row.get::<_, i64>(13)? != 0,
+                bound_schema: row.get(14)?,
+                cursor_offset: row.get::<_, i64>(15)?.max(0) as usize,
             })
         };
 
         let mut results = Vec::new();
         if let Some(cid) = connection_id {
             let mut stmt = guard.prepare(
-                "SELECT id, connection_id, title, sql, file_path, position, is_active
+                "SELECT id, connection_id, title, sql, file_path, position, is_active,
+                        tab_kind, table_schema, table_name, filter_where, filter_order,
+                        page_size, pinned, bound_schema, cursor_offset
                  FROM saved_consoles
                  WHERE connection_id = ?1
                  ORDER BY position ASC",
@@ -575,7 +751,9 @@ impl WorkspaceStore {
             }
         } else {
             let mut stmt = guard.prepare(
-                "SELECT id, connection_id, title, sql, file_path, position, is_active
+                "SELECT id, connection_id, title, sql, file_path, position, is_active,
+                        tab_kind, table_schema, table_name, filter_where, filter_order,
+                        page_size, pinned, bound_schema, cursor_offset
                  FROM saved_consoles
                  ORDER BY connection_id ASC, position ASC",
             )?;
@@ -586,6 +764,155 @@ impl WorkspaceStore {
         }
 
         Ok(results)
+    }
+
+    pub fn save_er_node_position(
+        &self,
+        connection_id: Uuid,
+        table_key: &str,
+        x: f32,
+        y: f32,
+    ) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute(
+            "INSERT INTO er_node_positions (connection_id, table_key, x, y)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(connection_id, table_key) DO UPDATE SET
+                x = excluded.x,
+                y = excluded.y",
+            params![
+                connection_id.to_string(),
+                table_key,
+                f64::from(x),
+                f64::from(y)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_er_node_positions(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<HashMap<String, (f32, f32)>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        let mut stmt = guard
+            .prepare("SELECT table_key, x, y FROM er_node_positions WHERE connection_id = ?1")?;
+        let rows = stmt.query_map(params![connection_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, f64>(1)? as f32, row.get::<_, f64>(2)? as f32),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, pos) = row?;
+            map.insert(k, pos);
+        }
+        Ok(map)
+    }
+
+    pub fn clear_er_node_positions(&self, connection_id: Uuid) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute(
+            "DELETE FROM er_node_positions WHERE connection_id = ?1",
+            params![connection_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_snippet(&self, snippet: &SavedSnippet) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        let now = Utc::now().to_rfc3339();
+        guard.execute(
+            "INSERT INTO saved_snippets (id, title, folder, tags, engine, sql, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                folder = excluded.folder,
+                tags = excluded.tags,
+                engine = excluded.engine,
+                sql = excluded.sql,
+                updated_at = excluded.updated_at",
+            params![
+                snippet.id.to_string(),
+                snippet.title,
+                snippet.folder,
+                snippet.tags,
+                snippet.engine,
+                snippet.sql,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_snippets(&self, query: Option<&str>) -> Result<Vec<SavedSnippet>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SavedSnippet> {
+            let id_str: String = row.get(0)?;
+            Ok(SavedSnippet {
+                id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4()),
+                title: row.get(1)?,
+                folder: row.get(2)?,
+                tags: row.get(3)?,
+                engine: row.get(4)?,
+                sql: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        };
+        let q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_lowercase()));
+        let mut out = Vec::new();
+        if let Some(pat) = q {
+            let mut stmt = guard.prepare(
+                "SELECT id, title, folder, tags, engine, sql, updated_at
+                 FROM saved_snippets
+                 WHERE lower(title) LIKE ?1 OR lower(tags) LIKE ?1 OR lower(sql) LIKE ?1
+                 ORDER BY updated_at DESC",
+            )?;
+            for row in stmt.query_map(params![pat], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT id, title, folder, tags, engine, sql, updated_at
+                 FROM saved_snippets
+                 ORDER BY updated_at DESC",
+            )?;
+            for row in stmt.query_map([], map_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_snippet(&self, id: Uuid) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace DB mutex poisoned"))?;
+        guard.execute(
+            "DELETE FROM saved_snippets WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn record_ai_history(&self, entry: &NewAiHistoryEntry) -> Result<i64> {
@@ -991,37 +1318,37 @@ mod tests {
             .replace_consoles_for_connection(
                 conn_a,
                 &[
-                    SavedConsole {
-                        id: tab_1,
-                        connection_id: conn_a,
-                        title: "console-1.sql".to_string(),
-                        sql: "SELECT 1;".to_string(),
-                        file_path: None,
-                        position: 0,
-                        is_active: false,
-                    },
-                    SavedConsole {
-                        id: tab_2,
-                        connection_id: conn_a,
-                        title: "console-2.sql".to_string(),
-                        sql: "SELECT * FROM users;".to_string(),
-                        file_path: None,
-                        position: 1,
-                        is_active: true,
-                    },
+                    SavedConsole::console(
+                        tab_1,
+                        conn_a,
+                        "console-1.sql".to_string(),
+                        "SELECT 1;".to_string(),
+                        None,
+                        0,
+                        false,
+                    ),
+                    SavedConsole::console(
+                        tab_2,
+                        conn_a,
+                        "console-2.sql".to_string(),
+                        "SELECT * FROM users;".to_string(),
+                        None,
+                        1,
+                        true,
+                    ),
                 ],
             )
             .unwrap();
         store
-            .save_console(&SavedConsole {
-                id: tab_b,
-                connection_id: conn_b,
-                title: "console-1.sql".to_string(),
-                sql: "SELECT * FROM orders;".to_string(),
-                file_path: None,
-                position: 0,
-                is_active: true,
-            })
+            .save_console(&SavedConsole::console(
+                tab_b,
+                conn_b,
+                "console-1.sql".to_string(),
+                "SELECT * FROM orders;".to_string(),
+                None,
+                0,
+                true,
+            ))
             .unwrap();
 
         let loaded_a = store.list_consoles(Some(conn_a)).unwrap();
@@ -1035,15 +1362,15 @@ mod tests {
         assert_eq!(loaded_b[0].sql, "SELECT * FROM orders;");
 
         store
-            .save_console(&SavedConsole {
-                id: tab_2,
-                connection_id: conn_a,
-                title: "console-2.sql".to_string(),
-                sql: "SELECT id FROM users;".to_string(),
-                file_path: None,
-                position: 1,
-                is_active: true,
-            })
+            .save_console(&SavedConsole::console(
+                tab_2,
+                conn_a,
+                "console-2.sql".to_string(),
+                "SELECT id FROM users;".to_string(),
+                None,
+                1,
+                true,
+            ))
             .unwrap();
         let updated_a = store.list_consoles(Some(conn_a)).unwrap();
         assert_eq!(updated_a[1].sql, "SELECT id FROM users;");
@@ -1409,15 +1736,18 @@ mod tests {
             })
             .unwrap();
         store
-            .save_console(&SavedConsole {
-                id: Uuid::new_v4(),
-                connection_id: cfg.id,
-                title: "tab.sql".into(),
-                sql: "SELECT 1;".into(),
-                file_path: None,
-                position: 0,
-                is_active: true,
-            })
+            .save_console(&SavedConsole::console(
+                Uuid::new_v4(),
+                cfg.id,
+                "tab.sql".into(),
+                "SELECT 1;".into(),
+                None,
+                0,
+                true,
+            ))
+            .unwrap();
+        store
+            .save_er_node_position(cfg.id, "public.users", 120.5, 45.0)
             .unwrap();
         let meta = CachedConnectionMetadata {
             databases: vec!["d".into()],
@@ -1558,33 +1888,33 @@ mod tests {
         let conn_a = Uuid::new_v4();
         let conn_b = Uuid::new_v4();
 
-        let c1 = SavedConsole {
-            id: Uuid::new_v4(),
-            connection_id: conn_a,
-            title: "script.sql".into(),
-            sql: "SELECT 1;".into(),
-            file_path: Some(PathBuf::from("/tmp/script.sql")),
-            position: 0,
-            is_active: true,
-        };
-        let c2 = SavedConsole {
-            id: Uuid::new_v4(),
-            connection_id: conn_a,
-            title: "extra.sql".into(),
-            sql: "SELECT 2;".into(),
-            file_path: None,
-            position: 1,
-            is_active: false,
-        };
-        let cb = SavedConsole {
-            id: Uuid::new_v4(),
-            connection_id: conn_b,
-            title: "b.sql".into(),
-            sql: "SELECT 3;".into(),
-            file_path: Some(PathBuf::from("/tmp/b.sql")),
-            position: 0,
-            is_active: true,
-        };
+        let c1 = SavedConsole::console(
+            Uuid::new_v4(),
+            conn_a,
+            "script.sql".into(),
+            "SELECT 1;".into(),
+            Some(PathBuf::from("/tmp/script.sql")),
+            0,
+            true,
+        );
+        let c2 = SavedConsole::console(
+            Uuid::new_v4(),
+            conn_a,
+            "extra.sql".into(),
+            "SELECT 2;".into(),
+            None,
+            1,
+            false,
+        );
+        let cb = SavedConsole::console(
+            Uuid::new_v4(),
+            conn_b,
+            "b.sql".into(),
+            "SELECT 3;".into(),
+            Some(PathBuf::from("/tmp/b.sql")),
+            0,
+            true,
+        );
 
         store
             .replace_consoles_for_connection(conn_a, &[c1.clone(), c2])
@@ -1673,5 +2003,94 @@ mod tests {
             assert_eq!(engine_from_str(s), engine);
         }
         assert_eq!(engine_from_str("unknown_engine"), EngineKind::Sqlite);
+    }
+
+    #[test]
+    fn migrates_legacy_saved_consoles_and_roundtrips_snippets_and_er_positions() {
+        // Legacy DB without the 9 session-restore columns
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE saved_consoles (
+                id TEXT PRIMARY KEY,
+                connection_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sql TEXT NOT NULL,
+                file_path TEXT,
+                position INTEGER NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO saved_consoles VALUES ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'old.sql', 'SELECT 1;', NULL, 0, 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        migrate_schema(&conn).unwrap();
+        migrate_schema(&conn).unwrap(); // idempotent
+
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let cid = Uuid::new_v4();
+        let tab = SavedConsole {
+            id: Uuid::new_v4(),
+            connection_id: cid,
+            title: "users".into(),
+            sql: String::new(),
+            file_path: None,
+            position: 0,
+            is_active: true,
+            tab_kind: "table_viewer".into(),
+            table_schema: Some("public".into()),
+            table_name: Some("users".into()),
+            filter_where: Some("active = true".into()),
+            filter_order: Some("id DESC".into()),
+            page_size: 200,
+            pinned: true,
+            bound_schema: Some("public".into()),
+            cursor_offset: 17,
+        };
+        store.save_console(&tab).unwrap();
+        let loaded = store.list_consoles(Some(cid)).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tab_kind, "table_viewer");
+        assert_eq!(loaded[0].table_schema.as_deref(), Some("public"));
+        assert_eq!(loaded[0].table_name.as_deref(), Some("users"));
+        assert_eq!(loaded[0].filter_where.as_deref(), Some("active = true"));
+        assert_eq!(loaded[0].filter_order.as_deref(), Some("id DESC"));
+        assert_eq!(loaded[0].page_size, 200);
+        assert!(loaded[0].pinned);
+        assert_eq!(loaded[0].bound_schema.as_deref(), Some("public"));
+        assert_eq!(loaded[0].cursor_offset, 17);
+
+        // ER node positions round-trip & clear
+        store
+            .save_er_node_position(cid, "public.users", 120.0, 240.0)
+            .unwrap();
+        store
+            .save_er_node_position(cid, "public.orders", 400.0, 80.0)
+            .unwrap();
+        let pos = store.load_er_node_positions(cid).unwrap();
+        assert_eq!(pos.get("public.users"), Some(&(120.0, 240.0)));
+        assert_eq!(pos.len(), 2);
+        store.clear_er_node_positions(cid).unwrap();
+        assert!(store.load_er_node_positions(cid).unwrap().is_empty());
+
+        // Saved snippets CRUD + search
+        let snip = SavedSnippet {
+            id: Uuid::new_v4(),
+            title: "Active Users".into(),
+            folder: Some("Analytics".into()),
+            tags: "users,reporting".into(),
+            engine: Some("postgres".into()),
+            sql: "SELECT * FROM users WHERE active = true;".into(),
+            updated_at: String::new(),
+        };
+        store.save_snippet(&snip).unwrap();
+        assert_eq!(store.list_snippets(None).unwrap().len(), 1);
+        assert_eq!(store.list_snippets(Some("reporting")).unwrap().len(), 1);
+        assert!(store.list_snippets(Some("nomatch")).unwrap().is_empty());
+        store.delete_snippet(snip.id).unwrap();
+        assert!(store.list_snippets(None).unwrap().is_empty());
     }
 }
