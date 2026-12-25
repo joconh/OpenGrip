@@ -10,6 +10,7 @@ use opengrip_core::{
 };
 use opengrip_sql::is_read_only_sql;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
@@ -96,8 +97,10 @@ pub struct MySqlDriver {
     active_schema: RwLock<Option<String>>,
     pool: Pool,
     tx_conn: Arc<AsyncMutex<Option<Conn>>>,
+    session_conn: Option<Arc<AsyncMutex<Conn>>>,
+    in_session_tx: AtomicBool,
     live_subscribers: LiveMessageSubscribers,
-    _ssh_tunnel: Option<SshTunnel>,
+    _ssh_tunnel: Option<Arc<SshTunnel>>,
 }
 
 impl MySqlDriver {
@@ -156,8 +159,10 @@ impl MySqlDriver {
             active_schema: RwLock::new((!database.is_empty()).then(|| database.clone())),
             pool,
             tx_conn: Arc::new(AsyncMutex::new(None)),
+            session_conn: None,
+            in_session_tx: AtomicBool::new(false),
             live_subscribers: new_live_subscribers(),
-            _ssh_tunnel: ssh_tunnel,
+            _ssh_tunnel: ssh_tunnel.map(Arc::new),
         })
     }
 
@@ -240,8 +245,10 @@ impl MySqlDriver {
             active_schema: RwLock::new((!database.is_empty()).then(|| database.clone())),
             pool,
             tx_conn: Arc::new(AsyncMutex::new(None)),
+            session_conn: None,
+            in_session_tx: AtomicBool::new(false),
             live_subscribers: new_live_subscribers(),
-            _ssh_tunnel: ssh_tunnel,
+            _ssh_tunnel: ssh_tunnel.map(Arc::new),
         })
     }
 }
@@ -520,21 +527,28 @@ impl DatabaseDriver for MySqlDriver {
             return Ok(());
         }
         let use_sql = format!("USE {}", quote_ident_for(trimmed, EngineKind::MySql));
-        let mut tx_guard = self.tx_conn.lock().await;
-        if let Some(conn) = tx_guard.as_mut() {
+        if let Some(ref pinned) = self.session_conn {
+            let mut conn = pinned.lock().await;
             conn.query_drop(&use_sql)
                 .await
                 .map_err(|e| DbError::QueryFailed(e.to_string()))?;
         } else {
-            drop(tx_guard);
-            let mut conn = self
-                .pool
-                .get_conn()
-                .await
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
-            conn.query_drop(&use_sql)
-                .await
-                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let mut tx_guard = self.tx_conn.lock().await;
+            if let Some(conn) = tx_guard.as_mut() {
+                conn.query_drop(&use_sql)
+                    .await
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            } else {
+                drop(tx_guard);
+                let mut conn = self
+                    .pool
+                    .get_conn()
+                    .await
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                conn.query_drop(&use_sql)
+                    .await
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            }
         }
         if let Ok(mut guard) = self.active_schema.write() {
             *guard = Some(trimmed.to_string());
@@ -597,6 +611,11 @@ impl DatabaseDriver for MySqlDriver {
         }
 
         let start = Instant::now();
+        if let Some(ref pinned) = self.session_conn {
+            let mut conn = pinned.lock().await;
+            return run_mysql_query(&mut conn, trimmed, max_rows, start, &self.live_subscribers)
+                .await;
+        }
         let mut tx_guard = self.tx_conn.lock().await;
         if let Some(conn) = tx_guard.as_mut() {
             return run_mysql_query(conn, trimmed, max_rows, start, &self.live_subscribers).await;
@@ -635,6 +654,20 @@ impl DatabaseDriver for MySqlDriver {
                 return Err(DbError::ReadOnlyViolation(trimmed.to_string()));
             }
             let start = Instant::now();
+            if let Some(ref pinned) = self.session_conn {
+                let mut conn = pinned.lock().await;
+                all.extend(
+                    run_mysql_query_multi(
+                        &mut conn,
+                        trimmed,
+                        max_rows,
+                        start,
+                        &self.live_subscribers,
+                    )
+                    .await?,
+                );
+                continue;
+            }
             let mut tx_guard = self.tx_conn.lock().await;
             if let Some(conn) = tx_guard.as_mut() {
                 all.extend(
@@ -690,7 +723,45 @@ impl DatabaseDriver for MySqlDriver {
         true
     }
 
+    async fn open_session(&self) -> Result<Option<Arc<dyn DatabaseDriver>>, DbError> {
+        let mut conn = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        let active_schema = self.active_schema.read().ok().and_then(|g| g.clone());
+        if let Some(ref schema) = active_schema {
+            let use_sql = format!("USE {}", quote_ident_for(schema, EngineKind::MySql));
+            conn.query_drop(&use_sql)
+                .await
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+        }
+        Ok(Some(Arc::new(Self {
+            label: self.label.clone(),
+            read_only: self.read_only,
+            database: self.database.clone(),
+            active_schema: RwLock::new(active_schema),
+            pool: self.pool.clone(),
+            tx_conn: Arc::new(AsyncMutex::new(None)),
+            session_conn: Some(Arc::new(AsyncMutex::new(conn))),
+            in_session_tx: AtomicBool::new(false),
+            live_subscribers: new_live_subscribers(),
+            _ssh_tunnel: self._ssh_tunnel.clone(),
+        })))
+    }
+
     async fn begin_transaction(&self) -> Result<(), DbError> {
+        if let Some(ref pinned) = self.session_conn {
+            if self.in_session_tx.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let mut conn = pinned.lock().await;
+            conn.query_drop("START TRANSACTION")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            self.in_session_tx.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         let mut guard = self.tx_conn.lock().await;
         if guard.is_some() {
             return Ok(());
@@ -700,6 +771,13 @@ impl DatabaseDriver for MySqlDriver {
             .get_conn()
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        let active_schema = self.active_schema.read().ok().and_then(|g| g.clone());
+        if let Some(ref schema) = active_schema {
+            let use_sql = format!("USE {}", quote_ident_for(schema, EngineKind::MySql));
+            conn.query_drop(&use_sql)
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+        }
         conn.query_drop("START TRANSACTION")
             .await
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
@@ -708,6 +786,15 @@ impl DatabaseDriver for MySqlDriver {
     }
 
     async fn commit_transaction(&self) -> Result<(), DbError> {
+        if let Some(ref pinned) = self.session_conn {
+            let mut conn = pinned.lock().await;
+            let res = conn
+                .query_drop("COMMIT")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()));
+            self.in_session_tx.store(false, Ordering::SeqCst);
+            return res;
+        }
         let mut guard = self.tx_conn.lock().await;
         if let Some(mut conn) = guard.take() {
             conn.query_drop("COMMIT")
@@ -718,6 +805,15 @@ impl DatabaseDriver for MySqlDriver {
     }
 
     async fn rollback_transaction(&self) -> Result<(), DbError> {
+        if let Some(ref pinned) = self.session_conn {
+            let mut conn = pinned.lock().await;
+            let res = conn
+                .query_drop("ROLLBACK")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()));
+            self.in_session_tx.store(false, Ordering::SeqCst);
+            return res;
+        }
         let mut guard = self.tx_conn.lock().await;
         if let Some(mut conn) = guard.take() {
             conn.query_drop("ROLLBACK")
@@ -733,6 +829,45 @@ impl DatabaseDriver for MySqlDriver {
         }
         if self.read_only {
             return Err(DbError::ReadOnlyViolation(statements[0].clone()));
+        }
+
+        if let Some(ref pinned) = self.session_conn {
+            let mut conn = pinned.lock().await;
+            if self.in_session_tx.load(Ordering::SeqCst) {
+                conn.query_drop("SAVEPOINT opengrip_apply")
+                    .await
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                let mut total = 0u64;
+                for sql in statements {
+                    if let Err(err) = conn.query_drop(sql.as_str()).await {
+                        let _ = conn
+                            .query_drop("ROLLBACK TO SAVEPOINT opengrip_apply")
+                            .await;
+                        let _ = conn.query_drop("RELEASE SAVEPOINT opengrip_apply").await;
+                        return Err(DbError::QueryFailed(err.to_string()));
+                    }
+                    total += conn.affected_rows();
+                }
+                conn.query_drop("RELEASE SAVEPOINT opengrip_apply")
+                    .await
+                    .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+                return Ok(total);
+            }
+            conn.query_drop("START TRANSACTION")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            let mut total = 0u64;
+            for sql in statements {
+                if let Err(err) = conn.query_drop(sql.as_str()).await {
+                    let _ = conn.query_drop("ROLLBACK").await;
+                    return Err(DbError::QueryFailed(err.to_string()));
+                }
+                total += conn.affected_rows();
+            }
+            conn.query_drop("COMMIT")
+                .await
+                .map_err(|e| DbError::QueryFailed(e.to_string()))?;
+            return Ok(total);
         }
 
         let mut tx_guard = self.tx_conn.lock().await;

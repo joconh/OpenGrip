@@ -336,15 +336,33 @@ impl OpenGripWorkspace {
         let where_input = self.tabs[tab_idx].filter_where_input.clone();
         let order_input = self.tabs[tab_idx].filter_order_input.clone();
 
-        let editor_sub = cx.subscribe(&editor_state, move |ws, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
+        let editor_sub = cx.subscribe(&editor_state, move |ws, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Focus => {
+                let next_focus = if ws.split_editor_tab_id == Some(tab_id) {
+                    SplitPaneFocus::Secondary
+                } else {
+                    SplitPaneFocus::Primary
+                };
+                if ws.split_pane_focus != next_focus {
+                    ws.split_pane_focus = next_focus;
+                    cx.notify();
+                }
+                ws.sync_active_statement_highlights(tab_id, cx);
+            }
+            InputEvent::Change => {
                 if ws.multi_cursor_tab_id == Some(tab_id) {
                     ws.multi_cursor_ranges.clear();
                     ws.multi_cursor_needle.clear();
                 }
+                ws.sync_active_statement_highlights(tab_id, cx);
                 ws.handle_tab_editor_change(tab_id, cx);
             }
+            _ => {}
         });
+        let caret_obs = cx.observe(&editor_state, move |ws, _, cx| {
+            ws.sync_active_statement_highlights(tab_id, cx);
+        });
+        self._subscriptions.push(caret_obs);
         let table_sub = cx.subscribe_in(
             &table_state,
             window,
@@ -498,6 +516,97 @@ impl OpenGripWorkspace {
         }
     }
 
+    pub(super) fn sync_active_statement_highlights(
+        &mut self,
+        tab_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tab_idx_by_id(tab_id) else {
+            return;
+        };
+        let is_sql = self.tabs[idx].kind != TabKind::TableViewer
+            && (self.tabs[idx].kind != TabKind::Scratch
+                || self.tabs[idx].scratch_language == ScratchLanguage::Sql);
+        if !is_sql {
+            return;
+        }
+        let engine = resolve_tab_engine(
+            self.tabs[idx].connection_id,
+            &self.connections,
+            self.active_engine(),
+        );
+        let (sql, cursor) = {
+            let ed = self.tabs[idx].editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let ranges = self.tabs[idx].statement_ranges_cached(&sql, engine);
+        let next_start_lines = crate::tabs::statement_start_lines(&sql, &ranges);
+        let lines_changed = {
+            let mut cur = self.tabs[idx].gutter_run_lines.borrow_mut();
+            if *cur != next_start_lines {
+                *cur = next_start_lines;
+                true
+            } else {
+                false
+            }
+        };
+        let ed = self.tabs[idx].editor_state.clone();
+        if self.tabs[idx].active_stmt_range_decorations.is_none() {
+            let r_coll = ed.update(cx, |state, cx| {
+                state.create_range_decorations_collection(Vec::new(), cx)
+            });
+            self.tabs[idx].active_stmt_range_decorations = Some(r_coll);
+        }
+        if self.tabs[idx].active_stmt_gutter_decorations.is_none() {
+            let g_coll = ed.update(cx, |state, cx| {
+                state.create_gutter_decorations_collection(Vec::new(), cx)
+            });
+            self.tabs[idx].active_stmt_gutter_decorations = Some(g_coll);
+        }
+        let active_range = opengrip_sql::statement_range_at_offset_for(&sql, cursor, engine);
+        let r_coll = self.tabs[idx].active_stmt_range_decorations.clone();
+        let g_coll = self.tabs[idx].active_stmt_gutter_decorations.clone();
+        let fill_color = cx.theme().primary.opacity(0.06);
+        let bar_color = cx.theme().primary;
+        // Always update decoration collections OUTSIDE `ed.update(cx, ...)` to prevent double-borrow.
+        if let Some(rc) = r_coll {
+            let expected: Vec<std::ops::Range<usize>> = active_range.clone().into_iter().collect();
+            if rc.get_ranges(cx) != expected {
+                if let Some(ref ar) = active_range {
+                    rc.set(
+                        vec![
+                            gpui_kit::component::input::RangeDecoration::new(ar.clone())
+                                .with_style(gpui_kit::component::input::RangeDecorationStyle::Fill)
+                                .with_color(fill_color),
+                        ],
+                        cx,
+                    );
+                } else {
+                    rc.clear(cx);
+                }
+            }
+        }
+        if let Some(gc) = g_coll {
+            let expected: Vec<std::ops::Range<usize>> = active_range.clone().into_iter().collect();
+            if gc.get_ranges(cx) != expected {
+                if let Some(ref ar) = active_range {
+                    gc.set(
+                        vec![
+                            gpui_kit::component::input::GutterDecoration::new(ar.clone())
+                                .with_color(bar_color),
+                        ],
+                        cx,
+                    );
+                } else {
+                    gc.clear(cx);
+                }
+            }
+        }
+        if lines_changed {
+            ed.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub(super) fn refresh_tab_diagnostics(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
         let Some(idx) = self.tab_idx_by_id(tab_id) else {
             return;
@@ -523,10 +632,42 @@ impl OpenGripWorkspace {
             self.active_schema.as_deref(),
         )
         .map(str::to_string);
-        self.tabs[idx].editor_state.update(cx, |ed, cx| {
-            sync_editor_diagnostics(ed, engine, &schemas, active_schema.as_deref());
-            sync_editor_fold_regions(ed, engine, cx);
+        if let Ok(mut g) = self.tabs[idx].tab_active_schema.write() {
+            *g = active_schema.clone();
+        }
+        if let Ok(mut g) = self.tabs[idx].tab_engine.write() {
+            *g = engine;
+        }
+        let sql = self.tabs[idx].editor_state.read(cx).value().to_string();
+        let my_gen = self.tabs[idx].diag_generation.wrapping_add(1);
+        self.tabs[idx].diag_generation = my_gen;
+        let sql_for_bg = sql.clone();
+        let bg_task = cx.background_executor().spawn(async move {
+            let diags = opengrip_sql::diagnose_sql_in_schema(
+                &sql_for_bg,
+                engine,
+                &schemas,
+                active_schema.as_deref(),
+            );
+            let folds = crate::sql_lsp::compute_sql_fold_ranges(&sql_for_bg, engine);
+            (diags, folds)
         });
+        cx.spawn(async move |this, cx| {
+            let (diags, folds) = bg_task.await;
+            let _ = this.update(cx, |ws, cx| {
+                let Some(idx) = ws.tab_idx_by_id(tab_id) else {
+                    return;
+                };
+                if ws.tabs[idx].diag_generation != my_gen {
+                    return;
+                }
+                ws.tabs[idx].editor_state.update(cx, |ed, cx| {
+                    crate::sql_lsp::apply_editor_diagnostics(ed, &sql, diags);
+                    ed.apply_highlighter_fold_candidates(folds, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     pub(super) fn refresh_active_connection_tab_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -546,16 +687,17 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn format_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fidx = self.focused_tab_idx();
         let (raw, prev_pos) = {
-            let ed = self.active_tab().editor_state.read(cx);
+            let ed = self.tabs[fidx].editor_state.read(cx);
             (ed.value().to_string(), ed.cursor_position())
         };
-        let tab_id = self.active_tab().id;
-        if self.active_tab().kind == TabKind::Scratch {
-            let lang = self.active_tab().scratch_language;
+        let tab_id = self.tabs[fidx].id;
+        if self.tabs[fidx].kind == TabKind::Scratch {
+            let lang = self.tabs[fidx].scratch_language;
             match format_scratch_content(&raw, lang) {
                 Ok(formatted) => {
-                    self.active_tab().editor_state.update(cx, |ed, cx| {
+                    self.tabs[fidx].editor_state.update(cx, |ed, cx| {
                         ed.replace_all(formatted.clone(), window, cx);
                         ed.unfold_at(prev_pos, cx);
                         ed.set_cursor_position(prev_pos, window, cx);
@@ -679,15 +821,16 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn explain_active_query_with_mode(&mut self, analyze: bool, cx: &mut Context<Self>) {
-        let tab_id = self.active_tab().id;
-        let conn_id = self.active_tab().connection_id;
-        let tab_bound_schema = self.active_tab().bound_schema.clone();
+        let fidx = self.focused_tab_idx();
+        let tab_id = self.tabs[fidx].id;
+        let conn_id = self.tabs[fidx].connection_id;
+        let tab_bound_schema = self.tabs[fidx].bound_schema.clone();
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
         let engine = entry.config.engine();
         let (selected, full_sql, cursor) = {
-            let ed = self.active_tab().editor_state.read(cx);
+            let ed = self.tabs[fidx].editor_state.read(cx);
             (
                 ed.selected_text().to_string(),
                 ed.value().to_string(),
@@ -1287,6 +1430,33 @@ impl OpenGripWorkspace {
         &mut self.tabs[self.active_tab_idx]
     }
 
+    /// Return the tab index that currently holds editor focus (secondary split pane when focused).
+    pub(super) fn focused_tab_idx(&self) -> usize {
+        if self.split_pane_focus == SplitPaneFocus::Secondary
+            && let Some(sid) = self.split_editor_tab_id
+            && let Some(idx) = self.tab_idx_by_id(sid)
+        {
+            return idx;
+        }
+        self.active_tab_idx
+    }
+
+    #[cfg(test)]
+    pub(super) fn focused_tab(&self) -> &QueryTab {
+        &self.tabs[self.focused_tab_idx()]
+    }
+
+    pub(super) fn effective_tab_driver(&self, tab_idx: usize) -> Option<Arc<dyn DatabaseDriver>> {
+        let tab = self.tabs.get(tab_idx)?;
+        if tab.session_connection_id == Some(tab.connection_id)
+            && let Some(ref sess) = tab.session_driver
+        {
+            return Some(Arc::clone(sess));
+        }
+        self.connection_by_id(tab.connection_id)
+            .and_then(|c| c.driver.clone())
+    }
+
     pub(super) fn tab_idx_by_id(&self, tab_id: Uuid) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == tab_id)
     }
@@ -1869,7 +2039,20 @@ impl OpenGripWorkspace {
         if let Some(cancel) = self.tabs[idx].active_cancel.take() {
             cancel.cancel();
         }
+        if self.tabs[idx].in_transaction {
+            if let Some(drv) = self.tabs[idx].session_driver.take() {
+                runtime::spawn_db(async move {
+                    let _ = drv.rollback_transaction().await;
+                });
+            }
+            self.status_notice =
+                Some("Closed tab with open transaction — rolled back cleanly".to_string());
+        }
         let removed_id = self.tabs[idx].id;
+        if self.split_editor_tab_id == Some(removed_id) {
+            self.split_editor_tab_id = None;
+            self.split_pane_focus = SplitPaneFocus::Primary;
+        }
         let snapshot = {
             let t = &self.tabs[idx];
             let sql = t.editor_state.read(cx).value().to_string();
@@ -1934,13 +2117,31 @@ impl OpenGripWorkspace {
             }
         }
         self.sync_shared_schemas();
+        if let Some(i) = self.tab_idx_by_id(tab_id)
+            && self.tabs[i].session_driver.is_some()
+            && self.tabs[i].connection_id == self.active_connection_id
+        {
+            let (in_tx, uncomm, auto_c) = (
+                self.tabs[i].in_transaction,
+                self.tabs[i].uncommitted_changes,
+                self.tabs[i].auto_commit,
+            );
+            if let Some(slot) = self
+                .connections
+                .iter_mut()
+                .find(|c| c.config.id == self.active_connection_id)
+            {
+                slot.in_transaction = in_tx;
+                slot.uncommitted_changes = uncomm;
+                slot.auto_commit = auto_c;
+            }
+        }
         if let Some(eff_schema) =
             effective_tab_schema(tab_bound_schema.as_deref(), self.active_schema.as_deref())
                 .map(str::to_string)
             && let Some(driver) = self
-                .connection_by_id(self.active_connection_id)
-                .filter(|e| !e.in_transaction)
-                .and_then(|e| e.driver.clone())
+                .effective_tab_driver(self.active_tab_idx)
+                .filter(|_| !self.active_tab().in_transaction)
         {
             runtime::spawn_db(async move {
                 let _ = driver.set_active_schema(&eff_schema).await;
@@ -2210,12 +2411,13 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn save_active_tab_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab_id = self.active_tab().id;
-        let contents = self.active_tab().editor_state.read(cx).value().to_string();
-        if let Some(existing_path) = self.active_tab().file_path.clone() {
+        let fidx = self.focused_tab_idx();
+        let tab_id = self.tabs[fidx].id;
+        let contents = self.tabs[fidx].editor_state.read(cx).value().to_string();
+        if let Some(existing_path) = self.tabs[fidx].file_path.clone() {
             match write_script(&existing_path, &contents) {
                 Ok(()) => {
-                    self.active_tab_mut().is_dirty = false;
+                    self.tabs[fidx].is_dirty = false;
                     self.status_notice = Some(format!("Saved {}", existing_path.display()));
                     self.reload_scripts(cx);
                 }
@@ -2227,7 +2429,7 @@ impl OpenGripWorkspace {
             return;
         }
 
-        let suggested = self.active_tab().title.clone();
+        let suggested = self.tabs[fidx].title.clone();
         let dir = self.scripts_dir.clone();
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn_in(window, async move |this, cx| {
@@ -2290,13 +2492,14 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn run_active_tab_smart(&mut self, cx: &mut Context<Self>) {
+        let fidx = self.focused_tab_idx();
         let tab_engine = resolve_tab_engine(
-            self.active_tab().connection_id,
+            self.tabs[fidx].connection_id,
             &self.connections,
             self.active_engine(),
         );
         let (selected, full_sql, cursor) = {
-            let ed = self.active_tab().editor_state.read(cx);
+            let ed = self.tabs[fidx].editor_state.read(cx);
             (
                 ed.selected_text().to_string(),
                 ed.value().to_string(),
@@ -2306,17 +2509,18 @@ impl OpenGripWorkspace {
 
         let statements = split_smart_selection(&selected, &full_sql, cursor, tab_engine);
         if !statements.is_empty() {
-            self.execute_statements_in_active_tab(statements, cx);
+            self.execute_statements_in_tab(fidx, statements, cx);
         }
     }
 
     pub(super) fn run_active_tab_full_script(&mut self, cx: &mut Context<Self>) {
+        let fidx = self.focused_tab_idx();
         let tab_engine = resolve_tab_engine(
-            self.active_tab().connection_id,
+            self.tabs[fidx].connection_id,
             &self.connections,
             self.active_engine(),
         );
-        let full_sql = self.active_tab().editor_state.read(cx).value().to_string();
+        let full_sql = self.tabs[fidx].editor_state.read(cx).value().to_string();
         let statements: Vec<String> = split_statements_for(&full_sql, tab_engine)
             .into_iter()
             .map(str::to_string)
@@ -2324,7 +2528,23 @@ impl OpenGripWorkspace {
         if statements.is_empty() {
             return;
         }
+        self.execute_statements_in_tab(fidx, statements, cx);
+    }
+
+    pub(super) fn execute_statements_in_tab(
+        &mut self,
+        tab_idx: usize,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.active_tab_idx;
+        if tab_idx < self.tabs.len() {
+            self.active_tab_idx = tab_idx;
+        }
         self.execute_statements_in_active_tab(statements, cx);
+        if tab_idx != prev && prev < self.tabs.len() {
+            self.active_tab_idx = prev;
+        }
     }
 
     pub(super) fn execute_statements_in_active_tab(
@@ -2489,8 +2709,21 @@ impl OpenGripWorkspace {
 
         let engine = entry.config.engine();
         let conn_name = entry.config.name.clone();
-        let manual_mode = !entry.auto_commit && driver.supports_transactions();
-        let mut in_tx_now = entry.in_transaction;
+        let is_console_tab = self.active_tab().kind == TabKind::Console;
+        let tab_existing_session =
+            if is_console_tab && self.active_tab().session_connection_id == Some(conn_id) {
+                self.active_tab().session_driver.clone()
+            } else {
+                None
+            };
+        let needs_new_session = is_console_tab && tab_existing_session.is_none();
+        let exec_driver = tab_existing_session.unwrap_or_else(|| Arc::clone(&driver));
+        let manual_mode = !entry.auto_commit && exec_driver.supports_transactions();
+        let mut in_tx_now = if is_console_tab && self.active_tab().session_driver.is_some() {
+            self.active_tab().in_transaction
+        } else {
+            entry.in_transaction
+        };
         let mut combined_warnings = Vec::new();
         let mut any_write = false;
         let mut stmt_is_write = Vec::with_capacity(statements.len());
@@ -2561,6 +2794,18 @@ impl OpenGripWorkspace {
         )
         .map(str::to_string);
         let rx = runtime::spawn_db(async move {
+            let mut opened_session: Option<Arc<dyn DatabaseDriver>> = None;
+            let driver = if needs_new_session {
+                match exec_driver.open_session().await {
+                    Ok(Some(sess)) => {
+                        opened_session = Some(Arc::clone(&sess));
+                        sess
+                    }
+                    _ => exec_driver,
+                }
+            } else {
+                exec_driver
+            };
             if !in_tx_now && let Some(ref s) = eff_schema_for_exec {
                 let _ = driver.set_active_schema(s).await;
             }
@@ -2577,11 +2822,10 @@ impl OpenGripWorkspace {
             let mut was_cancelled = false;
 
             for (idx, (sql, is_write)) in statements.into_iter().zip(stmt_is_write).enumerate() {
-                let upper = sql.trim().to_ascii_uppercase();
-                let is_commit_cmd = upper.starts_with("COMMIT");
-                let is_rollback_cmd = upper.starts_with("ROLLBACK");
-                let is_begin_cmd =
-                    upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION");
+                let tx_kind = opengrip_sql::classify_tx_control(&sql);
+                let is_commit_cmd = tx_kind == Some(opengrip_sql::TxControlKind::Commit);
+                let is_rollback_cmd = tx_kind == Some(opengrip_sql::TxControlKind::Rollback);
+                let is_begin_cmd = tx_kind == Some(opengrip_sql::TxControlKind::Begin);
 
                 if is_commit_cmd && in_tx_now {
                     match driver.commit_transaction().await {
@@ -2703,15 +2947,35 @@ impl OpenGripWorkspace {
                 tx_delta_writes,
                 ended_tx,
                 was_cancelled,
+                opened_session,
             )
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((outcomes, final_in_tx, tx_delta_writes, ended_tx, was_cancelled)) = rx.await
+            let Ok((
+                outcomes,
+                final_in_tx,
+                tx_delta_writes,
+                ended_tx,
+                was_cancelled,
+                opened_session,
+            )) = rx.await
             else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
+                if let Some(tidx) = ws.tab_idx_by_id(tab_id) {
+                    if let Some(sess) = opened_session {
+                        ws.tabs[tidx].session_driver = Some(sess);
+                        ws.tabs[tidx].session_connection_id = Some(conn_id);
+                    }
+                    ws.tabs[tidx].in_transaction = final_in_tx;
+                    if ended_tx || !final_in_tx {
+                        ws.tabs[tidx].uncommitted_changes = 0;
+                    } else if tx_delta_writes > 0 {
+                        ws.tabs[tidx].uncommitted_changes += tx_delta_writes;
+                    }
+                }
                 if let Some(slot) = ws.connections.iter_mut().find(|c| c.config.id == conn_id) {
                     slot.in_transaction = final_in_tx;
                     if ended_tx || !final_in_tx {
@@ -3257,9 +3521,15 @@ impl OpenGripWorkspace {
         let split_tab_editor = self.split_editor_tab_id.and_then(|sid| {
             self.tabs
                 .iter()
-                .find(|t| t.id == sid && t.id != active_tab.id)
-                .map(|t| (t.title.clone(), t.editor_state.clone()))
+                .enumerate()
+                .find(|(_, t)| t.id == sid && t.id != active_tab.id)
+                .map(|(sidx, t)| (sidx, t.id, t.title.clone(), t.editor_state.clone()))
         });
+        let primary_tab_idx = self.active_tab_idx;
+        let primary_ed_handle = active_tab.editor_state.clone();
+        let primary_engine = tab_engine;
+        let primary_is_focused = self.split_pane_focus == SplitPaneFocus::Primary;
+        let split_orientation = self.split_orientation;
 
         let mut stmt_run_strip = h_flex()
             .id("stmt-run-strip")
@@ -4046,91 +4316,231 @@ impl OpenGripWorkspace {
                         .child(format!("⚠ Safety notice: {warning_text}")),
                 )
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .w_full()
+            .child({
+                let primary_pane = div()
+                    .id("sql-editor-surface")
+                    .size_full()
+                    .p_1()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("sql-editor-surface")
-                            .flex_1()
-                            .h_full()
-                            .p_1()
-                            .overflow_hidden()
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                                    ws.active_popover =
-                                        Some(ActivePopover::EditorContext(ev.position));
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                Editor::new(&active_tab.editor_state)
-                                    .bordered(false)
-                                    .h(relative(1.))
-                                    .text_size(px(self.editor_font_size))
-                                    .gutter_style(
-                                        GutterStyle::default().with_line_number_font_size(px(
-                                            (self.editor_font_size - 1.0).max(9.0),
-                                        )),
-                                    ),
-                            ),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                            if ws.split_pane_focus != SplitPaneFocus::Primary {
+                                ws.split_pane_focus = SplitPaneFocus::Primary;
+                            }
+                            let hit = primary_ed_handle.read(cx).hit_test(ev.position);
+                            if let Some(gpui_kit::component::input::InputHit {
+                                area:
+                                    gpui_kit::component::input::InputHitArea::Gutter {
+                                        column: Some(gpui_kit::component::input::GutterColumn::Icons),
+                                        ..
+                                    },
+                                row: Some(row),
+                                spacer: false,
+                                ..
+                            }) = hit
+                            {
+                                let sql = primary_ed_handle.read(cx).value().to_string();
+                                if let Some(tab) = ws.tabs.get(primary_tab_idx) {
+                                    let ranges = tab.statement_ranges_cached(&sql, primary_engine);
+                                    if let Some(stmt) =
+                                        crate::tabs::statement_at_start_line(&sql, &ranges, row)
+                                    {
+                                        ws.execute_statements_in_tab(
+                                            primary_tab_idx,
+                                            vec![stmt],
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            }
+                        }),
                     )
-                    .when_some(split_tab_editor, |row, (split_title, split_ed)| {
-                        row.child(div().w(px(1.)).h_full().bg(cx.theme().border))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .h_full()
-                                    .overflow_hidden()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .px_2()
-                                            .py_0p5()
-                                            .justify_between()
-                                            .items_center()
-                                            .bg(cx.theme().sidebar)
-                                            .border_b_1()
-                                            .border_color(cx.theme().border)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!("Split · {split_title}")),
-                                            )
-                                            .child(
-                                                Button::new("close-split-editor")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("×")
-                                                    .on_click(cx.listener(|ws, _, _, cx| {
-                                                        ws.split_editor_tab_id = None;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div().flex_1().w_full().p_1().overflow_hidden().child(
-                                            Editor::new(&split_ed)
-                                                .bordered(false)
-                                                .h(relative(1.))
-                                                .text_size(px(self.editor_font_size))
-                                                .gutter_style(
-                                                    GutterStyle::default()
-                                                        .with_line_number_font_size(px((self
-                                                            .editor_font_size
-                                                            - 1.0)
-                                                            .max(9.0))),
-                                                ),
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                            ws.active_popover = Some(ActivePopover::EditorContext(ev.position));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        Editor::new(&active_tab.editor_state)
+                            .bordered(false)
+                            .h(relative(1.))
+                            .text_size(px(self.editor_font_size))
+                            .gutter_style(GutterStyle::default().with_line_number_font_size(px(
+                                (self.editor_font_size - 1.0).max(9.0),
+                            ))),
+                    );
+
+                if let Some((split_idx, split_id, split_title, split_ed)) = split_tab_editor {
+                    let split_engine = resolve_tab_engine(
+                        self.tabs[split_idx].connection_id,
+                        &self.connections,
+                        self.active_engine(),
+                    );
+                    let split_ed_for_click = split_ed.clone();
+                    let orient_icon = if split_orientation == SplitOrientation::Horizontal {
+                        "⇅"
+                    } else {
+                        "⇄"
+                    };
+                    let secondary_pane = v_flex()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py_0p5()
+                                .justify_between()
+                                .items_center()
+                                .bg(cx.theme().sidebar)
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if !primary_is_focused {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if !primary_is_focused {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(format!("Split · {split_title}")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("toggle-split-orientation")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(orient_icon)
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.split_orientation = match ws.split_orientation {
+                                                        SplitOrientation::Horizontal => {
+                                                            SplitOrientation::Vertical
+                                                        }
+                                                        SplitOrientation::Vertical => {
+                                                            SplitOrientation::Horizontal
+                                                        }
+                                                    };
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("close-split-editor")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|ws, _, _, cx| {
+                                                    ws.split_editor_tab_id = None;
+                                                    ws.split_pane_focus = SplitPaneFocus::Primary;
+                                                    cx.notify();
+                                                })),
                                         ),
-                                    ),
-                            )
-                    }),
-            )
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sql-split-editor-surface")
+                                .flex_1()
+                                .w_full()
+                                .p_1()
+                                .overflow_hidden()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                                        ws.split_pane_focus = SplitPaneFocus::Secondary;
+                                        let hit = split_ed_for_click.read(cx).hit_test(ev.position);
+                                        if let Some(gpui_kit::component::input::InputHit {
+                                            area:
+                                                gpui_kit::component::input::InputHitArea::Gutter {
+                                                    column:
+                                                        Some(
+                                                            gpui_kit::component::input::GutterColumn::Icons,
+                                                        ),
+                                                    ..
+                                                },
+                                            row: Some(row),
+                                            spacer: false,
+                                            ..
+                                        }) = hit
+                                            && let Some(sidx) = ws.tab_idx_by_id(split_id)
+                                        {
+                                            let sql =
+                                                split_ed_for_click.read(cx).value().to_string();
+                                            let ranges = ws.tabs[sidx]
+                                                .statement_ranges_cached(&sql, split_engine);
+                                            if let Some(stmt) =
+                                                crate::tabs::statement_at_start_line(
+                                                    &sql, &ranges, row,
+                                                )
+                                            {
+                                                ws.execute_statements_in_tab(
+                                                    sidx,
+                                                    vec![stmt],
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    Editor::new(&split_ed)
+                                        .bordered(false)
+                                        .h(relative(1.))
+                                        .text_size(px(self.editor_font_size))
+                                        .gutter_style(
+                                            GutterStyle::default().with_line_number_font_size(px(
+                                                (self.editor_font_size - 1.0).max(9.0),
+                                            )),
+                                        ),
+                                ),
+                        );
+
+                    let group = if split_orientation == SplitOrientation::Horizontal {
+                        h_resizable("editor-split-group-h")
+                    } else {
+                        v_resizable("editor-split-group-v")
+                    };
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            group
+                                .with_state(&self.split_resizable_state)
+                                .child(
+                                    resizable_panel()
+                                        .size_range(px(140.)..px(2400.))
+                                        .child(primary_pane),
+                                )
+                                .child(
+                                    resizable_panel()
+                                        .size_range(px(140.)..px(2400.))
+                                        .child(secondary_pane),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(primary_pane)
+                        .into_any_element()
+                }
+            })
             // 3. 22px JetBrains Editor Breadcrumb Bar
             .child(
                 h_flex()
@@ -6052,8 +6462,19 @@ impl OpenGripWorkspace {
     }
 
     fn render_quick_fix_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sql = self.active_tab().editor_state.read(cx).value().to_string();
-        let fixes = opengrip_sql::quick_fix_actions(&sql, &self.schemas);
+        let fidx = self.focused_tab_idx();
+        let tab = &self.tabs[fidx];
+        let engine = resolve_tab_engine(tab.connection_id, &self.connections, self.active_engine());
+        let (sql, cursor) = {
+            let ed = tab.editor_state.read(cx);
+            (ed.value().to_string(), ed.cursor())
+        };
+        let active_range = opengrip_sql::statement_range_at_offset_for(&sql, cursor, engine);
+        let stmt_slice = active_range
+            .as_ref()
+            .map(|r| &sql[r.clone()])
+            .unwrap_or(sql.as_str());
+        let fixes = opengrip_sql::quick_fix_actions(stmt_slice, &self.schemas);
         let mut row = h_flex()
             .w_full()
             .px_2p5()
@@ -6078,21 +6499,31 @@ impl OpenGripWorkspace {
                     .child("No quick fixes available for the current statement."),
             );
         } else {
+            let target_tab_id = tab.id;
             for (idx, fix) in fixes.into_iter().enumerate() {
                 let replacement = fix.replacement_sql;
+                let range_clone = active_range.clone();
                 row = row.child(
                     Button::new(SharedString::from(format!("quick-fix-{idx}")))
                         .secondary()
                         .xsmall()
                         .label(fix.title)
                         .on_click(cx.listener(move |ws, _, window, cx| {
-                            let tab_id = ws.active_tab().id;
-                            let ed = ws.active_tab().editor_state.clone();
+                            let Some(tidx) = ws.tab_idx_by_id(target_tab_id) else {
+                                return;
+                            };
+                            let ed = ws.tabs[tidx].editor_state.clone();
                             ed.update(cx, |state, cx| {
-                                state.set_value(replacement.clone(), window, cx);
+                                if let Some(ref r) = range_clone {
+                                    state.set_selected_range(r.clone(), cx);
+                                } else {
+                                    let len = state.value().len();
+                                    state.set_selected_range(0..len, cx);
+                                }
+                                state.replace(replacement.clone(), window, cx);
                             });
                             ws.show_quick_fix_menu = false;
-                            ws.handle_tab_editor_change(tab_id, cx);
+                            ws.handle_tab_editor_change(target_tab_id, cx);
                             cx.notify();
                         })),
                 );
@@ -6790,6 +7221,7 @@ impl OpenGripWorkspace {
     pub(super) fn toggle_split_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.split_editor_tab_id.is_some() {
             self.split_editor_tab_id = None;
+            self.split_pane_focus = SplitPaneFocus::Primary;
             cx.notify();
             return;
         }

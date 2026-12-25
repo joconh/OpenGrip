@@ -19,8 +19,8 @@ use opengrip_core::{
     DbError, EngineKind, QueryResult, SchemaInfo, SslMode, qualified_table,
 };
 use opengrip_sql::{is_read_only_tsql, is_single_dml_without_output};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, QueryItem};
 use tokio::net::TcpStream;
@@ -36,6 +36,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SHOWPLAN_PREFIX: &str = "SET SHOWPLAN_TEXT ON;";
 const SAVEPOINT: &str = "opengrip_apply";
 
+#[derive(Clone)]
 struct Endpoint {
     host: String,
     port: u16,
@@ -178,7 +179,7 @@ pub struct MsSqlDriver {
     in_manual_tx: AtomicBool,
     cancel: watch::Sender<u64>,
     live_subscribers: LiveMessageSubscribers,
-    _ssh_tunnel: Option<SshTunnel>,
+    _ssh_tunnel: Option<Arc<SshTunnel>>,
 }
 
 /// The connection taken out of the session for one request.
@@ -256,7 +257,7 @@ impl MsSqlDriver {
             in_manual_tx: AtomicBool::new(false),
             cancel: watch::Sender::new(0),
             live_subscribers: new_live_subscribers(),
-            _ssh_tunnel: tunnel,
+            _ssh_tunnel: tunnel.map(Arc::new),
         };
         // The login may have fallen back to the user's default database.
         let actual = driver.query_scalar("SELECT DB_NAME()").await?;
@@ -594,6 +595,23 @@ impl DatabaseDriver for MsSqlDriver {
             .map_err(query_error))?;
         self.in_manual_tx.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn open_session(&self) -> Result<Option<Arc<dyn DatabaseDriver>>, DbError> {
+        let db = self.database.read().map(|g| g.clone()).unwrap_or_default();
+        let client = self.endpoint.connect(&db).await?;
+        let driver = Self {
+            label: self.label.clone(),
+            read_only: self.read_only,
+            endpoint: self.endpoint.clone(),
+            database: RwLock::new(db),
+            session: Mutex::new(Some(client)),
+            in_manual_tx: AtomicBool::new(false),
+            cancel: watch::Sender::new(0),
+            live_subscribers: new_live_subscribers(),
+            _ssh_tunnel: self._ssh_tunnel.clone(),
+        };
+        Ok(Some(Arc::new(driver)))
     }
 
     async fn commit_transaction(&self) -> Result<(), DbError> {

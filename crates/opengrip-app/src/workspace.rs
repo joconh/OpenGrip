@@ -29,7 +29,7 @@ use crate::scratch::{
 };
 use crate::sql_lsp::{
     SharedActiveSchema, SharedEngine, SharedLiveTemplates, SharedPlugins, SharedSchemas,
-    SqlLspProvider, sync_editor_diagnostics, sync_editor_fold_regions,
+    SqlLspProvider, sync_editor_fold_regions,
 };
 use crate::tabs::{
     OutputContent, QueryTab, ResultPageInfo, RunningQueryInfo, StatementResult, TabKind,
@@ -46,8 +46,8 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, GutterStyle, Input, InputEvent, InputState};
 use gpui_kit::component::table::{DataTable, TableEvent};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, h_resizable, resizable_panel,
-    v_flex, v_resizable,
+    ActiveTheme as _, Disableable as _, ResizableState, Sizable as _, Theme, h_flex, h_resizable,
+    resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -224,6 +224,7 @@ actions!(
         ReopenClosedTab,
         TogglePinTab,
         ToggleResultsPane,
+        ToggleSplitEditor,
         OpenFindReplace,
         OpenReplace,
         QuickFix,
@@ -830,6 +831,18 @@ impl Render for NativeDialogWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitOrientation {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplitPaneFocus {
+    Primary,
+    Secondary,
+}
+
 pub struct OpenGripWorkspace {
     focus_handle: FocusHandle,
     dialog_window_state: DialogWindowState,
@@ -951,7 +964,7 @@ pub struct OpenGripWorkspace {
     shared_live_templates: SharedLiveTemplates,
     live_tpl_trigger_input: Entity<InputState>,
     live_tpl_desc_input: Entity<InputState>,
-    live_tpl_body_input: Entity<InputState>,
+    live_tpl_body_input: Entity<EditorState>,
     live_tpl_error: Option<String>,
     multi_cursor_tab_id: Option<Uuid>,
     multi_cursor_needle: String,
@@ -1110,6 +1123,9 @@ pub struct OpenGripWorkspace {
     left_tool_window: LeftToolWindow,
     results_on_right: bool,
     split_editor_tab_id: Option<Uuid>,
+    split_orientation: SplitOrientation,
+    split_pane_focus: SplitPaneFocus,
+    split_resizable_state: Entity<ResizableState>,
     show_data_compare_modal: bool,
     data_compare_left_idx: usize,
     data_compare_right_idx: usize,
@@ -1649,8 +1665,12 @@ impl OpenGripWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("Trigger (e.g. top10)"));
         let live_tpl_desc_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Description (optional)"));
-        let live_tpl_body_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("SELECT * FROM  LIMIT 10;"));
+        let live_tpl_body_input = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .placeholder("SELECT * FROM $TABLE$ WHERE $END$;")
+        });
+        let split_resizable_state = cx.new(|_| ResizableState::default());
         let result_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Result name"));
         let git_commit_input =
@@ -2430,6 +2450,9 @@ impl OpenGripWorkspace {
             left_tool_window: LeftToolWindow::Database,
             results_on_right,
             split_editor_tab_id: None,
+            split_orientation: SplitOrientation::Horizontal,
+            split_pane_focus: SplitPaneFocus::Primary,
+            split_resizable_state,
             show_data_compare_modal: false,
             data_compare_left_idx: 0,
             data_compare_right_idx: 1,
@@ -3087,6 +3110,12 @@ impl Render for OpenGripWorkspace {
                     },
                 );
                 cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleSplitEditor, window, cx| {
+                if ws.has_open_modal() {
+                    return;
+                }
+                ws.toggle_split_editor(window, cx);
             }))
             .on_action(cx.listener(|ws, _: &ToggleResultsLayout, _, cx| {
                 if ws.has_open_modal() {
@@ -4099,8 +4128,12 @@ mod headless_workspace_tests {
             assert!(ws.split_editor_tab_id.is_none());
             ws.toggle_split_editor(window, cx);
             assert_eq!(ws.split_editor_tab_id, Some(tab2_id));
+            ws.split_pane_focus = super::SplitPaneFocus::Secondary;
+            assert_eq!(ws.focused_tab().id, tab2_id);
             ws.toggle_split_editor(window, cx);
             assert!(ws.split_editor_tab_id.is_none());
+            assert_eq!(ws.split_pane_focus, super::SplitPaneFocus::Primary);
+            assert_eq!(ws.focused_tab().id, initial_tab_id);
         });
 
         // close_tabs_to_right from custom_id closes dup_id

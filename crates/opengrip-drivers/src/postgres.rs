@@ -74,9 +74,10 @@ pub struct PostgresDriver {
     read_only: bool,
     conn_params: PgConnectParams,
     state: Arc<RwLock<PgActiveClient>>,
+    active_schema: Arc<RwLock<Option<String>>>,
     in_manual_tx: Arc<AtomicBool>,
     live_subscribers: LiveMessageSubscribers,
-    _ssh_tunnel: Option<SshTunnel>,
+    _ssh_tunnel: Option<Arc<SshTunnel>>,
 }
 
 const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -304,9 +305,10 @@ impl PostgresDriver {
             read_only: config.read_only,
             conn_params,
             state: Arc::new(RwLock::new(active)),
+            active_schema: Arc::new(RwLock::new(None)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
             live_subscribers,
-            _ssh_tunnel: ssh_tunnel,
+            _ssh_tunnel: ssh_tunnel.map(Arc::new),
         })
     }
 
@@ -1228,7 +1230,39 @@ impl DatabaseDriver for PostgresDriver {
         let client = self.active_client();
         let sql = format!("SET search_path TO {}", quote_ident(trimmed));
         client.batch_execute(&sql).await.map_err(map_pg_err)?;
+        if let Ok(mut guard) = self.active_schema.write() {
+            *guard = Some(trimmed.to_string());
+        }
         Ok(())
+    }
+
+    async fn open_session(&self) -> Result<Option<Arc<dyn DatabaseDriver>>, DbError> {
+        let current_db = self
+            .current_database()
+            .unwrap_or_else(|| "postgres".to_string());
+        let live_subscribers = Arc::new(Mutex::new(Vec::new()));
+        let next = open_pg_client(
+            &self.conn_params,
+            &current_db,
+            Arc::clone(&live_subscribers),
+        )
+        .await?;
+        let active_schema = self.active_schema.read().ok().and_then(|g| g.clone());
+        if let Some(ref schema) = active_schema {
+            let sql = format!("SET search_path TO {}", quote_ident(schema));
+            let _ = next.client.batch_execute(&sql).await;
+        }
+        let session = Self {
+            label: self.label.clone(),
+            read_only: self.read_only,
+            conn_params: self.conn_params.clone(),
+            state: Arc::new(RwLock::new(next)),
+            active_schema: Arc::new(RwLock::new(active_schema)),
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers,
+            _ssh_tunnel: self._ssh_tunnel.clone(),
+        };
+        Ok(Some(Arc::new(session)))
     }
 
     async fn load_object_ddl(

@@ -2466,23 +2466,34 @@ impl OpenGripWorkspace {
                                     ),
                             )
                             .child(
-                                h_flex()
+                                v_flex()
                                     .w_full()
-                                    .gap_2()
-                                    .items_center()
+                                    .gap_1p5()
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .child(Input::new(&self.live_tpl_body_input).small()),
+                                            .w_full()
+                                            .h(px(88.))
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .overflow_hidden()
+                                            .child(
+                                                Editor::new(&self.live_tpl_body_input)
+                                                    .bordered(false)
+                                                    .h(relative(1.))
+                                                    .text_size(px(12.)),
+                                            ),
                                     )
                                     .child(
-                                        Button::new("live-tpl-add-btn")
-                                            .primary()
-                                            .small()
-                                            .label("Save Template")
-                                            .on_click(cx.listener(|ws, _, window, cx| {
-                                                ws.add_custom_live_template(window, cx);
-                                            })),
+                                        h_flex().w_full().justify_end().child(
+                                            Button::new("live-tpl-add-btn")
+                                                .primary()
+                                                .small()
+                                                .label("Save Template")
+                                                .on_click(cx.listener(|ws, _, window, cx| {
+                                                    ws.add_custom_live_template(window, cx);
+                                                })),
+                                        ),
                                     ),
                             )
                             .when_some(self.live_tpl_error.clone(), |v, err| {

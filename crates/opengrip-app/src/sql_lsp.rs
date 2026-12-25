@@ -2,7 +2,7 @@ use anyhow::Result;
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
     CompletionProvider, DocumentRangeSemanticTokensProvider, EditorState, FoldRange, HoverProvider,
-    Rope, RopeExt as _,
+    Rope,
 };
 use gpui_kit::*;
 use lsp_types::{
@@ -13,7 +13,7 @@ use lsp_types::{
 use opengrip_core::{EngineKind, SchemaInfo};
 use opengrip_sql::{
     CompletionKind, DiagSeverity, ExtraDialectSymbols, LiveTemplate, complete_sql_in_schema,
-    detect_sql_fold_regions, diagnose_sql_in_schema, hover_sql_in_schema, statement_ranges_for,
+    detect_sql_fold_regions, hover_sql_in_schema, statement_ranges_for,
 };
 use opengrip_storage::OpenGripPlugin;
 use std::collections::BTreeMap;
@@ -76,6 +76,38 @@ impl SqlLspProvider {
             live_templates,
         }
     }
+
+    /// Create a per-tab provider sharing schemas/plugins/templates while binding
+    /// independent `active_schema` and `engine` locks for the tab.
+    pub fn with_tab_context(
+        &self,
+        active_schema: SharedActiveSchema,
+        engine: SharedEngine,
+    ) -> Self {
+        Self {
+            schemas: Arc::clone(&self.schemas),
+            active_schema,
+            engine,
+            plugins: Arc::clone(&self.plugins),
+            live_templates: Arc::clone(&self.live_templates),
+        }
+    }
+}
+
+/// Convert a UTF-8 byte offset inside `text` to an LSP UTF-16 `(line, character)` `Position`.
+pub fn byte_to_lsp_position(text: &str, byte_offset: usize) -> Position {
+    let clamped = text.floor_char_boundary(byte_offset.min(text.len()));
+    let mut line = 0u32;
+    let mut col = 0u32;
+    for ch in text[..clamped].chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += ch.len_utf16() as u32;
+        }
+    }
+    Position::new(line, col)
 }
 
 /// Returns true if a plugin's `DialectExtension.engine` string applies to `engine`.
@@ -176,47 +208,49 @@ impl CompletionProvider for SqlLspProvider {
         offset: usize,
         _trigger: CompletionContext,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let schemas = self
-            .schemas
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let active_schema = self
-            .active_schema
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or(None);
-        let engine = self
-            .engine
-            .read()
-            .map(|guard| *guard)
-            .unwrap_or(EngineKind::Postgres);
-        let mut extra = self
-            .plugins
-            .read()
-            .map(|guard| collect_plugin_symbols_for_engine(&guard, engine))
-            .unwrap_or_default();
-        if let Ok(tpls) = self.live_templates.read() {
-            extra.live_templates = tpls.clone();
-        }
+        let schemas_arc = Arc::clone(&self.schemas);
+        let active_schema_arc = Arc::clone(&self.active_schema);
+        let engine_arc = Arc::clone(&self.engine);
+        let plugins_arc = Arc::clone(&self.plugins);
+        let live_templates_arc = Arc::clone(&self.live_templates);
         let sql = text.to_string();
-        let result = complete_sql_in_schema(
-            &sql,
-            offset,
-            &schemas,
-            active_schema.as_deref(),
-            engine,
-            &extra,
-        );
 
-        let start_pos = text.offset_to_position(result.replace_start);
-        let end_pos = text.offset_to_position(offset.min(sql.len()));
-        let replace_range = Range::new(start_pos, end_pos);
-        let items = build_completion_items(result.items, replace_range);
-
-        Task::ready(Ok(CompletionResponse::Array(items)))
+        cx.background_executor().spawn(async move {
+            let schemas = schemas_arc
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let active_schema = active_schema_arc
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or(None);
+            let engine = engine_arc
+                .read()
+                .map(|guard| *guard)
+                .unwrap_or(EngineKind::Postgres);
+            let mut extra = plugins_arc
+                .read()
+                .map(|guard| collect_plugin_symbols_for_engine(&guard, engine))
+                .unwrap_or_default();
+            if let Ok(tpls) = live_templates_arc.read() {
+                extra.live_templates = tpls.clone();
+            }
+            let result = complete_sql_in_schema(
+                &sql,
+                offset,
+                &schemas,
+                active_schema.as_deref(),
+                engine,
+                &extra,
+            );
+            let start_pos = byte_to_lsp_position(&sql, result.replace_start);
+            let end_pos = byte_to_lsp_position(&sql, offset);
+            let replace_range = Range::new(start_pos, end_pos);
+            let items = build_completion_items(result.items, replace_range);
+            Ok(CompletionResponse::Array(items))
+        })
     }
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
@@ -237,41 +271,47 @@ impl HoverProvider for SqlLspProvider {
         text: &Rope,
         offset: usize,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
-        let schemas = self
-            .schemas
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let active_schema = self
-            .active_schema
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or(None);
-        let engine = self
-            .engine
-            .read()
-            .map(|guard| *guard)
-            .unwrap_or(EngineKind::Postgres);
-        let mut extra = self
-            .plugins
-            .read()
-            .map(|guard| collect_plugin_symbols_for_engine(&guard, engine))
-            .unwrap_or_default();
-        if let Ok(tpls) = self.live_templates.read() {
-            extra.live_templates = tpls.clone();
-        }
+        let schemas_arc = Arc::clone(&self.schemas);
+        let active_schema_arc = Arc::clone(&self.active_schema);
+        let engine_arc = Arc::clone(&self.engine);
+        let plugins_arc = Arc::clone(&self.plugins);
+        let live_templates_arc = Arc::clone(&self.live_templates);
         let sql = text.to_string();
-        let hover = hover_sql_in_schema(&sql, offset, &schemas, active_schema.as_deref(), &extra)
-            .map(|h| Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: h.markdown,
-                }),
-                range: None,
-            });
-        Task::ready(Ok(hover))
+
+        cx.background_executor().spawn(async move {
+            let schemas = schemas_arc
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let active_schema = active_schema_arc
+                .read()
+                .map(|guard| guard.clone())
+                .unwrap_or(None);
+            let engine = engine_arc
+                .read()
+                .map(|guard| *guard)
+                .unwrap_or(EngineKind::Postgres);
+            let mut extra = plugins_arc
+                .read()
+                .map(|guard| collect_plugin_symbols_for_engine(&guard, engine))
+                .unwrap_or_default();
+            if let Ok(tpls) = live_templates_arc.read() {
+                extra.live_templates = tpls.clone();
+            }
+            let hover =
+                hover_sql_in_schema(&sql, offset, &schemas, active_schema.as_deref(), &extra).map(
+                    |h| Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: h.markdown,
+                        }),
+                        range: None,
+                    },
+                );
+            Ok(hover)
+        })
     }
 }
 
@@ -462,7 +502,7 @@ impl DocumentRangeSemanticTokensProvider for SqlLspProvider {
         text: &Rope,
         _range: std::ops::Range<usize>,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<Result<SemanticTokens>> {
         let engine = self
             .engine
@@ -474,21 +514,18 @@ impl DocumentRangeSemanticTokensProvider for SqlLspProvider {
         }
 
         let content = text.to_string();
-        Task::ready(Ok(build_redis_semantic_tokens(&content)))
+        cx.background_executor()
+            .spawn(async move { Ok(build_redis_semantic_tokens(&content)) })
     }
 }
 
-/// Update inline diagnostics (syntax errors, safety warnings, missing tables/columns) on a SQL `EditorState`.
-pub fn sync_editor_diagnostics(
+/// Apply precomputed SQL diagnostics onto an `EditorState` (safe to run after background analysis).
+pub fn apply_editor_diagnostics(
     editor: &mut EditorState,
-    engine: EngineKind,
-    schemas: &[SchemaInfo],
-    active_schema: Option<&str>,
+    sql: &str,
+    diags: Vec<opengrip_sql::SqlDiagnostic>,
 ) {
-    let sql = editor.value().to_string();
-    let diags = diagnose_sql_in_schema(&sql, engine, schemas, active_schema);
-    let rope = Rope::from(sql.as_str());
-
+    let rope = Rope::from(sql);
     if let Some(set) = editor.diagnostics_mut() {
         set.reset(&rope);
         for d in diags {
@@ -505,6 +542,19 @@ pub fn sync_editor_diagnostics(
             );
         }
     }
+}
+
+/// Update inline diagnostics (syntax errors, safety warnings, missing tables/columns) on a SQL `EditorState`.
+#[cfg(test)]
+pub fn sync_editor_diagnostics(
+    editor: &mut EditorState,
+    engine: EngineKind,
+    schemas: &[SchemaInfo],
+    active_schema: Option<&str>,
+) {
+    let sql = editor.value().to_string();
+    let diags = opengrip_sql::diagnose_sql_in_schema(&sql, engine, schemas, active_schema);
+    apply_editor_diagnostics(editor, &sql, diags);
 }
 
 fn byte_offset_to_zero_based_line(sql: &str, offset: usize) -> usize {
@@ -828,77 +878,91 @@ mod tests {
         });
 
         // Create a live EditorState inside a test window and exercise diagnostics + LSP providers
-        let (ed_entity, cx) = cx.add_window_view(|window, cx| {
-            let mut ed = EditorState::new(window, cx)
-                .language("sql")
-                .default_value("DELETE FROM users;");
+        let (comp_task, hover_task, pg_tok_task) = {
+            let tasks_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let tasks_ref = tasks_slot.clone();
+            let _ = cx.add_window_view(|window, cx| {
+                let mut ed = EditorState::new(window, cx)
+                    .language("sql")
+                    .default_value("DELETE FROM users;");
 
-            // 1. Sync diagnostics on a warning query (DELETE without WHERE)
+                // 1. Sync diagnostics on a warning query (DELETE without WHERE)
+                sync_editor_diagnostics(
+                    &mut ed,
+                    EngineKind::Postgres,
+                    &sample_schemas(),
+                    Some("public"),
+                );
+                let warn_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
+                assert!(
+                    warn_count > 0,
+                    "DELETE without WHERE should produce a warning diagnostic"
+                );
+
+                // 2. Completions provider returns table/column suggestions
+                let rope = Rope::from("SELECT u. FROM public.users u");
+                let ctx = CompletionContext {
+                    trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+                    trigger_character: Some(".".into()),
+                };
+                let comp_task = provider.completions(&rope, 9, ctx, window, cx);
+
+                // 3. Hover provider returns markdown documentation for `users`
+                let hover_rope = Rope::from("SELECT id FROM users;");
+                let hover_task = provider.hover(&hover_rope, 16, window, cx);
+
+                // 4. Semantic tokens empty for Postgres
+                let pg_tok_task =
+                    provider.semantic_tokens(&Rope::from("SET k 1"), 0..7, window, cx);
+
+                *tasks_ref.borrow_mut() = Some((comp_task, hover_task, pg_tok_task));
+                ed
+            });
+            tasks_slot.borrow_mut().take().unwrap()
+        };
+        let resp = resolve_test_task(cx, comp_task).expect("completions ok");
+        match resp {
+            CompletionResponse::Array(items) => {
+                assert!(
+                    items.iter().any(|i| i.label == "email" || i.label == "id"),
+                    "expected columns from users table, got {:?}",
+                    items.iter().map(|i| &i.label).collect::<Vec<_>>()
+                );
+            }
+            _ => panic!("expected CompletionResponse::Array"),
+        }
+        let hover = resolve_test_task(cx, hover_task).expect("hover ok");
+        assert!(hover.is_some(), "expected hover info on `users`");
+        let pg_tokens = resolve_test_task(cx, pg_tok_task).expect("pg semantic tokens");
+        assert!(pg_tokens.data.is_empty());
+
+        // 5. Semantic tokens populated for Redis (after Postgres background tasks complete)
+        *engine.write().unwrap() = EngineKind::Redis;
+        let redis_tok_task = {
+            let task_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let task_ref = task_slot.clone();
+            let _ = cx.add_window(|window, cx| {
+                let t =
+                    provider.semantic_tokens(&Rope::from("SET mykey 42 EX 10"), 0..18, window, cx);
+                *task_ref.borrow_mut() = Some(t);
+                EditorState::new(window, cx).language("sql")
+            });
+            task_slot.borrow_mut().take().unwrap()
+        };
+        let redis_tokens = resolve_test_task(cx, redis_tok_task).expect("redis semantic tokens");
+        assert_eq!(redis_tokens.data.len(), 5);
+        cx.run_until_parked();
+
+        // Sync diagnostics with a syntax error and then clean SQL
+        let _ = cx.add_window(|window, cx| {
+            let mut ed = EditorState::new(window, cx).language("sql");
+            ed.set_value("SELECT * FROM (;;", window, cx);
             sync_editor_diagnostics(
                 &mut ed,
                 EngineKind::Postgres,
                 &sample_schemas(),
                 Some("public"),
             );
-            let warn_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
-            assert!(
-                warn_count > 0,
-                "DELETE without WHERE should produce a warning diagnostic"
-            );
-
-            // 2. Completions provider returns table/column suggestions
-            let rope = Rope::from("SELECT u. FROM public.users u");
-            let ctx = CompletionContext {
-                trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
-                trigger_character: Some(".".into()),
-            };
-            let task = provider.completions(&rope, 9, ctx, window, cx);
-            let resp = futures_poll_ready(task).expect("completions ok");
-            match resp {
-                CompletionResponse::Array(items) => {
-                    assert!(
-                        items.iter().any(|i| i.label == "email" || i.label == "id"),
-                        "expected columns from users table, got {:?}",
-                        items.iter().map(|i| &i.label).collect::<Vec<_>>()
-                    );
-                }
-                _ => panic!("expected CompletionResponse::Array"),
-            }
-
-            // 3. Hover provider returns markdown documentation for `users`
-            let hover_rope = Rope::from("SELECT id FROM users;");
-            let hover_task = provider.hover(&hover_rope, 16, window, cx);
-            let hover = futures_poll_ready(hover_task).expect("hover ok");
-            assert!(hover.is_some(), "expected hover info on `users`");
-
-            // 4. Semantic tokens empty for Postgres, populated for Redis
-            let pg_tokens = futures_poll_ready(provider.semantic_tokens(
-                &Rope::from("SET k 1"),
-                0..7,
-                window,
-                cx,
-            ))
-            .expect("pg semantic tokens");
-            assert!(pg_tokens.data.is_empty());
-
-            *engine.write().unwrap() = EngineKind::Redis;
-            let redis_tokens = futures_poll_ready(provider.semantic_tokens(
-                &Rope::from("SET mykey 42 EX 10"),
-                0..18,
-                window,
-                cx,
-            ))
-            .expect("redis semantic tokens");
-            assert_eq!(redis_tokens.data.len(), 5);
-
-            ed
-        });
-        cx.run_until_parked();
-
-        // Sync diagnostics with a syntax error and then clean SQL
-        ed_entity.update_in(cx, |ed, window, cx| {
-            ed.set_value("SELECT * FROM (;;", window, cx);
-            sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas(), Some("public"));
             let err_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert!(err_count > 0, "syntax error should produce diagnostic");
 
@@ -907,9 +971,15 @@ mod tests {
                 window,
                 cx,
             );
-            sync_editor_diagnostics(ed, EngineKind::Postgres, &sample_schemas(), Some("public"));
+            sync_editor_diagnostics(
+                &mut ed,
+                EngineKind::Postgres,
+                &sample_schemas(),
+                Some("public"),
+            );
             let clean_count = ed.diagnostics().map(|d| d.len()).unwrap_or(0);
             assert_eq!(clean_count, 0, "valid SQL should clear diagnostics");
+            ed
         });
     }
 
@@ -954,9 +1024,11 @@ mod tests {
         let plugins = Arc::new(RwLock::new(vec![plugin]));
         let provider = SqlLspProvider::with_plugins(schemas, engine.clone(), plugins);
 
+        let tasks_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let tasks_ref = tasks_slot.clone();
         let _ = cx.add_window(|window, cx| {
             let rope = Rope::from("SELECT APPROX_");
-            let resp = futures_poll_ready(provider.completions(
+            let comp_task = provider.completions(
                 &rope,
                 rope.len(),
                 CompletionContext {
@@ -965,22 +1037,11 @@ mod tests {
                 },
                 window,
                 cx,
-            ))
-            .expect("plugin completions");
-            let CompletionResponse::Array(items) = resp else {
-                panic!("expected array");
-            };
-            assert!(items.iter().any(|i| i.label == "APPROX_QUANTILE()"));
-            assert!(!items.iter().any(|i| i.label == "MYSQL_ONLY_KW"));
+            );
 
             let hover_rope = Rope::from("SELECT APPROX_QUANTILE(x) FROM t");
-            let hover = futures_poll_ready(provider.hover(&hover_rope, 10, window, cx))
-                .expect("plugin hover")
-                .expect("should resolve plugin function hover");
-            let lsp_types::HoverContents::Markup(m) = hover.contents else {
-                panic!("expected markdown hover");
-            };
-            assert!(m.value.contains("Approximate percentile estimator"));
+            let hover_task = provider.hover(&hover_rope, 10, window, cx);
+            *tasks_ref.borrow_mut() = Some((comp_task, hover_task));
 
             let mut ed = EditorState::new(window, cx).language("sql").folding(true);
             ed.set_value(
@@ -998,19 +1059,33 @@ mod tests {
             ed.unfold_all(cx);
             ed
         });
+        let (comp_task, hover_task) = tasks_slot.borrow_mut().take().unwrap();
+        let resp = resolve_test_task(cx, comp_task).expect("plugin completions");
+        let CompletionResponse::Array(items) = resp else {
+            panic!("expected array");
+        };
+        assert!(items.iter().any(|i| i.label == "APPROX_QUANTILE()"));
+        assert!(!items.iter().any(|i| i.label == "MYSQL_ONLY_KW"));
+
+        let hover = resolve_test_task(cx, hover_task)
+            .expect("plugin hover")
+            .expect("should resolve plugin function hover");
+        let lsp_types::HoverContents::Markup(m) = hover.contents else {
+            panic!("expected markdown hover");
+        };
+        assert!(m.value.contains("Approximate percentile estimator"));
     }
 
-    fn futures_poll_ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
-        use std::future::Future as _;
-        use std::pin::pin;
-        use std::task::{Context, Poll, Waker};
-
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let mut pinned = pin!(task);
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => val,
-            Poll::Pending => panic!("expected Task::ready to resolve immediately"),
-        }
+    fn resolve_test_task<T: 'static>(cx: &mut gpui::TestAppContext, task: gpui_kit::Task<T>) -> T {
+        let out = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let out2 = out.clone();
+        cx.spawn(async move |_| {
+            *out2.borrow_mut() = Some(task.await);
+        })
+        .detach();
+        cx.run_until_parked();
+        out.borrow_mut()
+            .take()
+            .expect("background LSP task resolved")
     }
 }

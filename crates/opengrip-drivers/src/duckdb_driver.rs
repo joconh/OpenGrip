@@ -396,6 +396,27 @@ impl DatabaseDriver for DuckDbDriver {
         true
     }
 
+    async fn open_session(&self) -> Result<Option<Arc<dyn DatabaseDriver>>, DbError> {
+        let conn = Arc::clone(&self.conn);
+        let cloned = tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| DbError::ConnectionFailed("DuckDB mutex poisoned".to_string()))?;
+            guard
+                .try_clone()
+                .map_err(|e| DbError::ConnectionFailed(e.to_string()))
+        })
+        .await
+        .map_err(|e| DbError::ConnectionFailed(e.to_string()))??;
+        Ok(Some(Arc::new(Self {
+            label: self.label.clone(),
+            read_only: self.read_only,
+            conn: Arc::new(Mutex::new(cloned)),
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers: new_live_subscribers(),
+        })))
+    }
+
     async fn begin_transaction(&self) -> Result<(), DbError> {
         if self.in_manual_tx.load(Ordering::SeqCst) {
             return Ok(());
@@ -830,5 +851,24 @@ mod tests {
         assert!(matches!(r[17], CellValue::Text(_))); // DATE fallback branch
         assert!(matches!(r[18], CellValue::Text(_))); // TIMESTAMP fallback branch
         assert_eq!(r[19], CellValue::Null);
+    }
+
+    #[tokio::test]
+    async fn duckdb_open_session_creates_independent_handle() {
+        let drv = DuckDbDriver::connect(&ConnectionConfig::duckdb_memory("sess")).unwrap();
+        drv.execute_query("CREATE TABLE s_items (id INT);", 10)
+            .await
+            .unwrap();
+        let session = drv.open_session().await.unwrap().expect("duckdb session");
+        session
+            .execute_query("INSERT INTO s_items VALUES (7);", 10)
+            .await
+            .unwrap();
+        let res = drv
+            .execute_query("SELECT id FROM s_items;", 10)
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0].display_text(), "7");
     }
 }

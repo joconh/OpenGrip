@@ -638,6 +638,14 @@ impl OpenGripWorkspace {
 
         self.active_connection_id = id;
         self.persist_active_connection_id();
+        if self
+            .split_editor_tab_id
+            .and_then(|sid| self.tabs.iter().find(|t| t.id == sid))
+            .is_some_and(|t| t.kind != TabKind::Scratch && t.connection_id != id)
+        {
+            self.split_editor_tab_id = None;
+            self.split_pane_focus = SplitPaneFocus::Primary;
+        }
         if let Ok(mut guard) = self.shared_engine.write() {
             *guard = entry.config.engine();
         }

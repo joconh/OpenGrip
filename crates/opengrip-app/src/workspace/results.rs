@@ -928,11 +928,13 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn toggle_auto_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_idx = self.active_tab_idx;
+        let tab_id = self.active_tab().id;
         let conn_id = self.active_connection_id;
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
-        let Some(driver) = entry.driver.clone() else {
+        let Some(driver) = self.effective_tab_driver(tab_idx) else {
             self.status_notice = Some("Connect to the database before changing Tx mode".into());
             cx.notify();
             return;
@@ -945,8 +947,16 @@ impl OpenGripWorkspace {
             cx.notify();
             return;
         }
+        let has_session = self.active_tab().session_driver.is_some();
+        let cur_auto = if has_session {
+            self.active_tab().auto_commit
+        } else {
+            entry.auto_commit
+        };
+        let cur_in_tx = self.active_tab().in_transaction || entry.in_transaction;
 
-        if entry.auto_commit {
+        if cur_auto {
+            self.active_tab_mut().auto_commit = false;
             if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
                 slot.auto_commit = false;
             }
@@ -955,7 +965,7 @@ impl OpenGripWorkspace {
                 entry.config.name
             ));
             cx.notify();
-        } else if entry.in_transaction {
+        } else if cur_in_tx {
             // Switching from Manual -> Auto commits any open transaction first (DataGrip behavior).
             let name = entry.config.name.clone();
             self.is_committing = true;
@@ -972,6 +982,11 @@ impl OpenGripWorkspace {
                     ws.is_committing = false;
                     match outcome {
                         Ok(()) => {
+                            if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                                ws.tabs[idx].auto_commit = true;
+                                ws.tabs[idx].in_transaction = false;
+                                ws.tabs[idx].uncommitted_changes = 0;
+                            }
                             if let Some(slot) =
                                 ws.connections.iter_mut().find(|c| c.config.id == conn_id)
                             {
@@ -993,6 +1008,7 @@ impl OpenGripWorkspace {
             })
             .detach();
         } else {
+            self.active_tab_mut().auto_commit = true;
             if let Some(slot) = self.connections.iter_mut().find(|c| c.config.id == conn_id) {
                 slot.auto_commit = true;
             }
@@ -1006,14 +1022,16 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab_idx = self.active_tab_idx;
+        let tab_id = self.active_tab().id;
         let conn_id = self.active_connection_id;
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
-        if !entry.in_transaction {
+        if !(self.active_tab().in_transaction || entry.in_transaction) {
             return;
         }
-        let Some(driver) = entry.driver else {
+        let Some(driver) = self.effective_tab_driver(tab_idx) else {
             return;
         };
         let name = entry.config.name.clone();
@@ -1030,6 +1048,10 @@ impl OpenGripWorkspace {
                 ws.is_committing = false;
                 match outcome {
                     Ok(()) => {
+                        if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                            ws.tabs[idx].in_transaction = false;
+                            ws.tabs[idx].uncommitted_changes = 0;
+                        }
                         if let Some(slot) =
                             ws.connections.iter_mut().find(|c| c.config.id == conn_id)
                         {
@@ -1055,14 +1077,16 @@ impl OpenGripWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab_idx = self.active_tab_idx;
+        let tab_id = self.active_tab().id;
         let conn_id = self.active_connection_id;
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
-        if !entry.in_transaction {
+        if !(self.active_tab().in_transaction || entry.in_transaction) {
             return;
         }
-        let Some(driver) = entry.driver else {
+        let Some(driver) = self.effective_tab_driver(tab_idx) else {
             return;
         };
         let name = entry.config.name.clone();
@@ -1079,6 +1103,10 @@ impl OpenGripWorkspace {
                 ws.is_committing = false;
                 match outcome {
                     Ok(()) => {
+                        if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                            ws.tabs[idx].in_transaction = false;
+                            ws.tabs[idx].uncommitted_changes = 0;
+                        }
                         if let Some(slot) =
                             ws.connections.iter_mut().find(|c| c.config.id == conn_id)
                         {
@@ -1101,18 +1129,24 @@ impl OpenGripWorkspace {
     }
 
     pub(super) fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_idx = self.active_tab_idx;
         let tab_id = self.active_tab().id;
         let conn_id = self.active_tab().connection_id;
         let Some(entry) = self.connection_by_id(conn_id).cloned() else {
             return;
         };
-        let Some(driver) = entry.driver else {
+        let Some(driver) = self.effective_tab_driver(tab_idx) else {
             return;
         };
         let engine = entry.config.engine();
         let conn_name = entry.config.name.clone();
-        let manual_mode = !entry.auto_commit && driver.supports_transactions();
-        let already_in_tx = entry.in_transaction;
+        let auto_commit_eff = if self.active_tab().session_driver.is_some() {
+            self.active_tab().auto_commit
+        } else {
+            entry.auto_commit
+        };
+        let manual_mode = !auto_commit_eff && driver.supports_transactions();
+        let already_in_tx = self.active_tab().in_transaction || entry.in_transaction;
 
         let Some(cs) = self.active_tab().changeset.as_ref() else {
             return;
@@ -1168,13 +1202,18 @@ impl OpenGripWorkspace {
                             succeeded: true,
                             error_message: None,
                         });
-                        if manual_mode
-                            && let Some(slot) =
+                        if manual_mode {
+                            if let Some(idx) = ws.tab_idx_by_id(tab_id) {
+                                ws.tabs[idx].in_transaction = true;
+                                ws.tabs[idx].uncommitted_changes += stmt_count;
+                            }
+                            if let Some(slot) =
                                 ws.connections.iter_mut().find(|c| c.config.id == conn_id)
                             {
                                 slot.in_transaction = true;
                                 slot.uncommitted_changes += stmt_count;
                             }
+                        }
                         if let Some(idx) = ws.tab_idx_by_id(tab_id) {
                             if let Some(cs) = ws.tabs[idx].changeset.as_mut() {
                                 cs.clear();

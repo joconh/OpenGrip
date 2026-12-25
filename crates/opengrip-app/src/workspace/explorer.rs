@@ -707,9 +707,31 @@ impl OpenGripWorkspace {
             return;
         };
         let db_for_log = db_name.clone();
+        let mut rolled_back_tabs = 0usize;
+        for tab in &mut self.tabs {
+            if tab.connection_id == self.active_connection_id
+                && let Some(sess) = tab.session_driver.take()
+            {
+                tab.session_connection_id = None;
+                if tab.in_transaction {
+                    tab.in_transaction = false;
+                    tab.uncommitted_changes = 0;
+                    rolled_back_tabs += 1;
+                    runtime::spawn_db(async move {
+                        let _ = sess.rollback_transaction().await;
+                    });
+                }
+            }
+        }
         self.is_switching_database = true;
         self.switching_database_name = Some(db_name.clone());
-        self.status_notice = Some(format!("Switching database to '{db_name}'..."));
+        self.status_notice = Some(if rolled_back_tabs > 0 {
+            format!(
+                "Rolled back open tx in {rolled_back_tabs} tab(s); switching database to '{db_name}'..."
+            )
+        } else {
+            format!("Switching database to '{db_name}'...")
+        });
 
         let (rx, abort) = runtime::spawn_db_abortable(async move {
             driver.switch_database(&db_name).await?;

@@ -26,11 +26,11 @@ pub use explain::{
 pub use formatter::format_sql;
 pub use intel::{
     CompletionKind, CompletionResult, DefinitionTarget, DiagSeverity, ExtraDialectSymbols,
-    FoldRegion, LiveTemplate, ScriptUsage, SqlCompletion, SqlDiagnostic, SqlHover,
-    builtin_sql_live_templates, complete_sql, complete_sql_in_schema, complete_sql_with_extensions,
-    detect_sql_fold_regions, diagnose_sql, diagnose_sql_in_schema, extract_cte_columns,
-    find_usages_in_sources, hover_sql, hover_sql_in_schema, hover_sql_with_extensions,
-    resolve_definition_at_offset,
+    FoldRegion, LiveTemplate, LiveTemplateExpansion, ScriptUsage, SqlCompletion, SqlDiagnostic,
+    SqlHover, builtin_sql_live_templates, builtin_sql_live_templates_for, complete_sql,
+    complete_sql_in_schema, complete_sql_with_extensions, detect_sql_fold_regions, diagnose_sql,
+    diagnose_sql_in_schema, expand_live_template, extract_cte_columns, find_usages_in_sources,
+    hover_sql, hover_sql_in_schema, hover_sql_with_extensions, resolve_definition_at_offset,
 };
 pub use params::{
     QueryParam, bind_query_params, bind_query_params_batch, extract_query_params,
@@ -622,6 +622,99 @@ pub fn statement_at_offset(sql: &str, cursor_byte: usize) -> &str {
     }
 }
 
+/// Transaction-control statement classification for per-console session state tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxControlKind {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    ReleaseSavepoint,
+    RollbackToSavepoint,
+}
+
+/// Strip leading SQL whitespace, `-- ...` line comments, and `/* ... */` block comments.
+fn strip_leading_sql_comments(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after_dash) = rest.strip_prefix("--") {
+            rest = match after_dash.find('\n') {
+                Some(idx) => &after_dash[idx + 1..],
+                None => "",
+            };
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix("/*") {
+            rest = match after_open.find("*/") {
+                Some(idx) => &after_open[idx + 2..],
+                None => "",
+            };
+            continue;
+        }
+        return rest;
+    }
+}
+
+/// Classify a single SQL statement as a transaction-control command, distinguishing
+/// `ROLLBACK TO [SAVEPOINT] ...` from a full transaction `ROLLBACK`.
+pub fn classify_tx_control(sql: &str) -> Option<TxControlKind> {
+    let trimmed = strip_leading_sql_comments(sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let words: Vec<String> = trimmed
+        .split_whitespace()
+        .take(4)
+        .map(|w| w.trim_end_matches(';').to_ascii_uppercase())
+        .collect();
+    let first = words.first()?.as_str();
+    let second = words.get(1).map(String::as_str);
+    match first {
+        "BEGIN" => {
+            if matches!(
+                second,
+                None | Some(
+                    "TRANSACTION"
+                        | "WORK"
+                        | "IMMEDIATE"
+                        | "DEFERRED"
+                        | "EXCLUSIVE"
+                        | "READ"
+                        | "ISOLATION"
+                )
+            ) {
+                Some(TxControlKind::Begin)
+            } else {
+                None
+            }
+        }
+        "START" if second == Some("TRANSACTION") => Some(TxControlKind::Begin),
+        "COMMIT" | "END" => {
+            if matches!(second, None | Some("TRANSACTION" | "WORK")) {
+                Some(TxControlKind::Commit)
+            } else {
+                None
+            }
+        }
+        "ROLLBACK" => {
+            if second == Some("TO") {
+                Some(TxControlKind::RollbackToSavepoint)
+            } else if matches!(second, None | Some("TRANSACTION" | "WORK")) {
+                Some(TxControlKind::Rollback)
+            } else {
+                None
+            }
+        }
+        "SAVEPOINT" => Some(TxControlKind::Savepoint),
+        "RELEASE" => Some(TxControlKind::ReleaseSavepoint),
+        _ => None,
+    }
+}
+
 /// [`statement_at_offset`] following the rules of `engine`.
 pub fn statement_at_offset_for(sql: &str, cursor_byte: usize, engine: EngineKind) -> &str {
     match range_at_offset(sql, cursor_byte, statement_ranges_for(sql, engine)) {
@@ -1139,5 +1232,59 @@ $$
             None
         );
         assert_eq!(build_count_query("PING", EngineKind::Redis), None);
+    }
+
+    #[test]
+    fn classify_tx_control_distinguishes_savepoints_and_comments() {
+        assert_eq!(classify_tx_control("BEGIN"), Some(TxControlKind::Begin));
+        assert_eq!(
+            classify_tx_control("  -- lead\n/* blk */ begin work;"),
+            Some(TxControlKind::Begin)
+        );
+        assert_eq!(
+            classify_tx_control("START TRANSACTION;"),
+            Some(TxControlKind::Begin)
+        );
+        assert_eq!(
+            classify_tx_control("BEGIN IMMEDIATE"),
+            Some(TxControlKind::Begin)
+        );
+        assert_eq!(classify_tx_control("BEGIN\nSELECT 1;"), None);
+        assert_eq!(classify_tx_control("COMMIT;"), Some(TxControlKind::Commit));
+        assert_eq!(
+            classify_tx_control("END TRANSACTION"),
+            Some(TxControlKind::Commit)
+        );
+        assert_eq!(
+            classify_tx_control("ROLLBACK;"),
+            Some(TxControlKind::Rollback)
+        );
+        assert_eq!(
+            classify_tx_control("ROLLBACK WORK"),
+            Some(TxControlKind::Rollback)
+        );
+        assert_eq!(
+            classify_tx_control("ROLLBACK TO SAVEPOINT sp1;"),
+            Some(TxControlKind::RollbackToSavepoint)
+        );
+        assert_eq!(
+            classify_tx_control("rollback to sp_inner"),
+            Some(TxControlKind::RollbackToSavepoint)
+        );
+        assert_eq!(
+            classify_tx_control("SAVEPOINT sp1;"),
+            Some(TxControlKind::Savepoint)
+        );
+        assert_eq!(
+            classify_tx_control("RELEASE SAVEPOINT sp1;"),
+            Some(TxControlKind::ReleaseSavepoint)
+        );
+        assert_eq!(
+            classify_tx_control("RELEASE sp1"),
+            Some(TxControlKind::ReleaseSavepoint)
+        );
+        assert_eq!(classify_tx_control("SELECT 1"), None);
+        assert_eq!(classify_tx_control("   -- only comment"), None);
+        assert_eq!(classify_tx_control("/* unclosed comment"), None);
     }
 }

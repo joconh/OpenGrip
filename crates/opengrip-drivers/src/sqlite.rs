@@ -15,6 +15,7 @@ use std::time::Instant;
 pub struct SqliteDriver {
     label: String,
     read_only: bool,
+    file_path: Option<std::path::PathBuf>,
     conn: Arc<Mutex<Connection>>,
     interrupt: Arc<rusqlite::InterruptHandle>,
     in_manual_tx: Arc<AtomicBool>,
@@ -47,12 +48,14 @@ impl SqliteDriver {
         if config.read_only {
             let _ = conn.execute_batch("PRAGMA query_only = ON;");
         }
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
         let interrupt = Arc::new(conn.get_interrupt_handle());
 
         Ok(Self {
             label: config.name.clone(),
             read_only: config.read_only,
+            file_path: (!in_memory).then(|| path.clone()),
             conn: Arc::new(Mutex::new(conn)),
             interrupt,
             in_manual_tx: Arc::new(AtomicBool::new(false)),
@@ -97,6 +100,43 @@ impl DatabaseDriver for SqliteDriver {
     fn cancel_handle(&self) -> Option<CancelHandle> {
         let handle = Arc::clone(&self.interrupt);
         Some(CancelHandle::new(move || handle.interrupt()))
+    }
+
+    async fn open_session(&self) -> Result<Option<Arc<dyn DatabaseDriver>>, DbError> {
+        let Some(ref path) = self.file_path else {
+            return Ok(None);
+        };
+        let path_owned = path.clone();
+        let read_only = self.read_only;
+        let label = self.label.clone();
+        let conn = tokio::task::spawn_blocking(move || {
+            let c = if read_only {
+                Connection::open_with_flags(
+                    &path_owned,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+            } else {
+                Connection::open(&path_owned)
+            }
+            .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+            if read_only {
+                let _ = c.execute_batch("PRAGMA query_only = ON;");
+            }
+            let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+            Ok::<_, DbError>(c)
+        })
+        .await
+        .map_err(|e| DbError::ConnectionFailed(e.to_string()))??;
+        let interrupt = Arc::new(conn.get_interrupt_handle());
+        Ok(Some(Arc::new(Self {
+            label,
+            read_only,
+            file_path: Some(path.clone()),
+            conn: Arc::new(Mutex::new(conn)),
+            interrupt,
+            in_manual_tx: Arc::new(AtomicBool::new(false)),
+            live_subscribers: new_live_subscribers(),
+        })))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -1013,5 +1053,38 @@ mod tests {
 
         let res = query_task.await.unwrap();
         assert!(matches!(res, Err(DbError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn sqlite_open_session_isolates_file_db_transactions_and_skips_memory() {
+        let mem = SqliteDriver::demo().unwrap();
+        assert!(mem.open_session().await.unwrap().is_none());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "opengrip_sqlite_session_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = tmp.to_string_lossy().to_string();
+        let cfg = ConnectionConfig::sqlite_file("session-test", path_str.clone());
+        let drv = SqliteDriver::connect(&cfg).unwrap();
+        drv.execute_query(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);",
+            10,
+        )
+        .await
+        .unwrap();
+        let session = drv.open_session().await.unwrap().expect("file session");
+        drv.begin_transaction().await.unwrap();
+        drv.execute_query("INSERT INTO items VALUES (1, 'uncommitted');", 10)
+            .await
+            .unwrap();
+        // Sibling session must not see uncommitted row from primary connection.
+        let seen = session
+            .execute_query("SELECT COUNT(*) FROM items;", 10)
+            .await
+            .unwrap();
+        assert_eq!(seen.rows[0][0].display_text(), "0");
+        drv.rollback_transaction().await.unwrap();
+        let _ = std::fs::remove_file(tmp);
     }
 }
