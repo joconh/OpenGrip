@@ -354,6 +354,8 @@ impl DatabaseDriver for MySqlDriver {
         for (schema, table, name, data_type, is_nullable, col_key, default_value, col_comment) in
             col_rows
         {
+            let enum_values =
+                opengrip_core::parse_enum_values_from_type(&data_type).unwrap_or_default();
             cols_by_table
                 .entry((schema, table))
                 .or_default()
@@ -364,6 +366,7 @@ impl DatabaseDriver for MySqlDriver {
                     is_primary_key: col_key.eq_ignore_ascii_case("PRI"),
                     default_value,
                     comment: col_comment.filter(|c| !c.trim().is_empty()),
+                    enum_values,
                 });
         }
 
@@ -492,6 +495,7 @@ impl DatabaseDriver for MySqlDriver {
                 triggers,
                 row_estimate,
                 comment: table_comment.filter(|c| !c.trim().is_empty() && c != "VIEW"),
+                check_constraints: Vec::new(),
             });
         }
 

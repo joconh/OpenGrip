@@ -1930,27 +1930,61 @@ impl OpenGripWorkspace {
             )
     }
 
+    fn collect_data_compare_sources(&self) -> Vec<(String, EngineKind, StatementResult)> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            let tab_eng = self
+                .connection_by_id(tab.connection_id)
+                .map(|c| c.config.engine())
+                .unwrap_or_else(|| self.active_engine());
+            let conn_name = self
+                .connection_by_id(tab.connection_id)
+                .map(|c| c.config.name.clone())
+                .unwrap_or_else(|| "Tab".to_string());
+            for r in &tab.results {
+                if r.query_result().is_some_and(|q| !q.columns.is_empty()) {
+                    out.push((
+                        format!("{conn_name} · {} · {}", tab.title, r.label),
+                        tab_eng,
+                        r.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn open_data_compare_modal(&mut self, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.show_data_compare_modal = true;
+        let sources = self.collect_data_compare_sources();
         self.data_compare_left_idx = 0;
-        self.data_compare_right_idx = 1.min(self.active_tab().results.len().saturating_sub(1));
+        self.data_compare_right_idx = 1.min(sources.len().saturating_sub(1));
+        self.data_compare_direction = CompareDirection::LeftToRight;
+        self.data_compare_filter = 0;
+        self.data_compare_show_sql = false;
+        self.data_compare_key_cols.clear();
+        if let Some((_, _, sr)) = sources.get(self.data_compare_left_idx)
+            && let Some(tbl) = sr.resolved_table()
+        {
+            self.data_compare_key_cols = tbl
+                .columns
+                .iter()
+                .filter(|c| c.is_primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+        }
         self.recompute_data_compare();
         cx.notify();
     }
 
     pub(super) fn recompute_data_compare(&mut self) {
-        let results: Vec<&StatementResult> = self
-            .active_tab()
-            .results
-            .iter()
-            .filter(|r| r.query_result().is_some_and(|q| !q.columns.is_empty()))
-            .collect();
-        let Some(left_sr) = results.get(self.data_compare_left_idx) else {
+        let sources = self.collect_data_compare_sources();
+        let Some((_, _, left_sr)) = sources.get(self.data_compare_left_idx) else {
             self.data_compare_result = None;
             return;
         };
-        let Some(right_sr) = results.get(self.data_compare_right_idx) else {
+        let Some((_, right_engine, right_sr)) = sources.get(self.data_compare_right_idx) else {
             self.data_compare_result = None;
             return;
         };
@@ -1963,82 +1997,136 @@ impl OpenGripWorkspace {
             .or_else(|| left_sr.resolved_table())
             .map(|t| (t.schema.as_str(), t.name.as_str()))
             .unwrap_or(("main", "target_table"));
-        self.data_compare_result = Some(compare_query_results(
-            left,
-            right,
-            None,
-            schema,
-            table,
-            self.active_engine(),
-        ));
+        let opts = CompareOptions {
+            key_columns: self.data_compare_key_cols.clone(),
+            loose_equality: self.data_compare_loose,
+            direction: self.data_compare_direction,
+        };
+        let diff =
+            compare_query_results_with_options(left, right, &opts, schema, table, *right_engine);
+        self.data_compare_selected = (0..diff.entries.len()).collect();
+        self.data_compare_result = Some(diff);
     }
 
     pub(super) fn render_data_compare_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query_results: Vec<(usize, String)> = self
-            .active_tab()
-            .results
-            .iter()
-            .filter(|r| r.query_result().is_some_and(|q| !q.columns.is_empty()))
-            .enumerate()
-            .map(|(i, r)| {
-                let rows = r.query_result().map(|q| q.rows.len()).unwrap_or(0);
-                (i, format!("{} ({rows} rows)", r.label))
-            })
-            .collect();
-        let total = query_results.len();
-        let left_name = query_results
+        let sources = self.collect_data_compare_sources();
+        let total = sources.len();
+        let left_name = sources
             .get(self.data_compare_left_idx)
-            .map(|(_, s)| s.clone())
+            .map(|(lbl, _, sr)| {
+                let rows = sr.query_result().map(|q| q.rows.len()).unwrap_or(0);
+                format!("{lbl} ({rows})")
+            })
             .unwrap_or_else(|| "None".to_string());
-        let right_name = query_results
+        let right_name = sources
             .get(self.data_compare_right_idx)
-            .map(|(_, s)| s.clone())
+            .map(|(lbl, _, sr)| {
+                let rows = sr.query_result().map(|q| q.rows.len()).unwrap_or(0);
+                format!("{lbl} ({rows})")
+            })
             .unwrap_or_else(|| "None".to_string());
+        let available_cols: Vec<String> = sources
+            .get(self.data_compare_left_idx)
+            .and_then(|(_, _, sr)| sr.query_result())
+            .map(|q| q.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
 
         let mut diff_list = v_flex().w_full().gap_1();
         let mut sync_sql = String::new();
         let mut summary =
-            "Pin or run at least 2 query results in this tab to compare rows.".to_string();
+            "Run or pin at least 2 query results across any tab/connection to compare rows."
+                .to_string();
 
         if let Some(diff) = &self.data_compare_result {
-            sync_sql = diff.sync_sql.clone();
+            sync_sql = generate_sync_sql_for_selection(
+                diff,
+                Some(&self.data_compare_selected),
+                self.data_compare_direction,
+            );
+            let dup_note = if diff.duplicate_left_keys > 0 || diff.duplicate_right_keys > 0 {
+                format!(
+                    " · ⚠ dup keys ({}/{})",
+                    diff.duplicate_left_keys, diff.duplicate_right_keys
+                )
+            } else {
+                String::new()
+            };
             summary = format!(
-                "Key: {} · +{} added · −{} removed · ~{} modified · {} unchanged",
+                "Keys: {} · +{} added · −{} removed · ~{} modified · {} unchanged · {}/{} selected{dup_note}",
                 diff.key_column,
                 diff.added_count(),
                 diff.removed_count(),
                 diff.modified_count(),
-                diff.unchanged_count
+                diff.unchanged_count,
+                self.data_compare_selected.len(),
+                diff.entries.len()
             );
-            if diff.entries.is_empty() {
+            let filtered: Vec<(usize, &opengrip_sql::RowDiffEntry)> = diff
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| match self.data_compare_filter {
+                    1 => matches!(e.kind, RowDiffKind::Added),
+                    2 => matches!(e.kind, RowDiffKind::Modified { .. }),
+                    3 => matches!(e.kind, RowDiffKind::Removed),
+                    _ => true,
+                })
+                .collect();
+            if filtered.is_empty() {
                 diff_list = diff_list.child(
                     div()
                         .p_3()
                         .text_xs()
                         .text_color(cx.theme().success)
-                        .child("✓ Both result sets are identical!"),
+                        .child("✓ No matching row differences."),
                 );
             } else {
-                for entry in diff.entries.iter().take(80) {
+                for (eidx, entry) in filtered {
+                    let is_checked = self.data_compare_selected.contains(&eidx);
                     let (badge, color) = match &entry.kind {
                         RowDiffKind::Added => ("+ ADD", cx.theme().success),
                         RowDiffKind::Removed => ("− DEL", cx.theme().danger),
                         RowDiffKind::Modified { .. } => ("~ MOD", cx.theme().warning),
                     };
-                    let preview = entry
-                        .left_row
-                        .as_ref()
-                        .or(entry.right_row.as_ref())
-                        .map(|r| {
-                            r.iter()
-                                .take(5)
-                                .map(CellValue::display_text)
+                    let detail = match &entry.kind {
+                        RowDiffKind::Modified { changed_cols } => {
+                            let l = entry.left_row.as_deref().unwrap_or(&[]);
+                            let r = entry.right_row.as_deref().unwrap_or(&[]);
+                            changed_cols
+                                .iter()
+                                .take(6)
+                                .map(|&ci| {
+                                    let cname =
+                                        diff.columns.get(ci).map(String::as_str).unwrap_or("col");
+                                    let lv = l
+                                        .get(ci)
+                                        .map(CellValue::display_text)
+                                        .unwrap_or_else(|| "NULL".into());
+                                    let rv = r
+                                        .get(ci)
+                                        .map(CellValue::display_text)
+                                        .unwrap_or_else(|| "NULL".into());
+                                    format!("{cname}: {rv} → {lv}")
+                                })
                                 .collect::<Vec<_>>()
-                                .join(" | ")
-                        })
-                        .unwrap_or_default();
+                                .join(" · ")
+                        }
+                        _ => entry
+                            .left_row
+                            .as_ref()
+                            .or(entry.right_row.as_ref())
+                            .map(|r| {
+                                r.iter()
+                                    .take(5)
+                                    .map(CellValue::display_text)
+                                    .collect::<Vec<_>>()
+                                    .join(" | ")
+                            })
+                            .unwrap_or_default(),
+                    };
                     diff_list = diff_list.child(
                         h_flex()
+                            .id(SharedString::from(format!("dc-row-{eidx}")))
                             .w_full()
                             .px_2p5()
                             .py_1()
@@ -2046,9 +2134,29 @@ impl OpenGripWorkspace {
                             .bg(cx.theme().sidebar)
                             .gap_2()
                             .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if !ws.data_compare_selected.remove(&eidx) {
+                                    ws.data_compare_selected.insert(eidx);
+                                }
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .w(px(54.))
+                                    .w(px(16.))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_checked {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(if is_checked { "☑" } else { "☐" }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(color)
@@ -2067,12 +2175,18 @@ impl OpenGripWorkspace {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(preview),
+                                    .child(detail),
                             ),
                     );
                 }
             }
         }
+
+        let dir_label = match self.data_compare_direction {
+            CompareDirection::LeftToRight => "Sync: Source → Target",
+            CompareDirection::RightToLeft => "Sync: Target → Source",
+        };
+        let active_filter = self.data_compare_filter;
 
         v_flex()
             .id("data-compare-card")
@@ -2083,8 +2197,10 @@ impl OpenGripWorkspace {
                 h_flex()
                     .w_full()
                     .px_4()
-                    .py_2p5()
+                    .py_2()
                     .items_center()
+                    .justify_between()
+                    .gap_2()
                     .bg(cx.theme().sidebar)
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -2093,6 +2209,41 @@ impl OpenGripWorkspace {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(summary),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("dc-loose-toggle")
+                                    .xsmall()
+                                    .when(self.data_compare_loose, |b| b.primary())
+                                    .when(!self.data_compare_loose, |b| b.ghost())
+                                    .label("Loose Types")
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.data_compare_loose = !ws.data_compare_loose;
+                                        ws.recompute_data_compare();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("dc-swap-dir")
+                                    .secondary()
+                                    .xsmall()
+                                    .label(format!("⇄ {dir_label}"))
+                                    .on_click(cx.listener(|ws, _, _, cx| {
+                                        ws.data_compare_direction = match ws.data_compare_direction
+                                        {
+                                            CompareDirection::LeftToRight => {
+                                                CompareDirection::RightToLeft
+                                            }
+                                            CompareDirection::RightToLeft => {
+                                                CompareDirection::LeftToRight
+                                            }
+                                        };
+                                        ws.recompute_data_compare();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -2101,6 +2252,7 @@ impl OpenGripWorkspace {
                     .px_4()
                     .py_2()
                     .gap_2()
+                    .flex_wrap()
                     .items_center()
                     .bg(cx.theme().sidebar)
                     .border_b_1()
@@ -2114,6 +2266,7 @@ impl OpenGripWorkspace {
                                 if total > 0 {
                                     ws.data_compare_left_idx =
                                         (ws.data_compare_left_idx + 1) % total;
+                                    ws.data_compare_key_cols.clear();
                                     ws.recompute_data_compare();
                                     cx.notify();
                                 }
@@ -2140,6 +2293,103 @@ impl OpenGripWorkspace {
                             })),
                     ),
             )
+            .when(!available_cols.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Key Columns:"),
+                        )
+                        .children(available_cols.into_iter().take(16).map(|cname| {
+                            let is_key = self
+                                .data_compare_key_cols
+                                .iter()
+                                .any(|k| k.eq_ignore_ascii_case(&cname));
+                            let c_toggle = cname.clone();
+                            Button::new(SharedString::from(format!("dc-key-{cname}")))
+                                .xsmall()
+                                .when(is_key, |b| b.primary())
+                                .when(!is_key, |b| b.ghost())
+                                .label(cname)
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    if let Some(pos) = ws
+                                        .data_compare_key_cols
+                                        .iter()
+                                        .position(|k| k.eq_ignore_ascii_case(&c_toggle))
+                                    {
+                                        ws.data_compare_key_cols.remove(pos);
+                                    } else {
+                                        ws.data_compare_key_cols.push(c_toggle.clone());
+                                    }
+                                    ws.recompute_data_compare();
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .children(
+                        [
+                            (0u8, "All"),
+                            (1u8, "Added"),
+                            (2u8, "Modified"),
+                            (3u8, "Removed"),
+                        ]
+                        .into_iter()
+                        .map(|(fidx, lbl)| {
+                            Button::new(SharedString::from(format!("dc-flt-{fidx}")))
+                                .xsmall()
+                                .when(active_filter == fidx, |b| b.primary())
+                                .when(active_filter != fidx, |b| b.ghost())
+                                .label(lbl)
+                                .on_click(cx.listener(move |ws, _, _, cx| {
+                                    ws.data_compare_filter = fidx;
+                                    cx.notify();
+                                }))
+                        }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("dc-sel-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Select All")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                if let Some(ref d) = ws.data_compare_result {
+                                    ws.data_compare_selected = (0..d.entries.len()).collect();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("dc-sel-none")
+                            .ghost()
+                            .xsmall()
+                            .label("None")
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.data_compare_selected.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 v_flex()
                     .id("data-compare-scroll")
@@ -2147,17 +2397,40 @@ impl OpenGripWorkspace {
                     .w_full()
                     .p_3()
                     .overflow_y_scroll()
-                    .child(diff_list),
+                    .child(if self.data_compare_show_sql {
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(sync_sql.clone())
+                            .into_any_element()
+                    } else {
+                        diff_list.into_any_element()
+                    }),
             )
             .child(
                 h_flex()
                     .w_full()
                     .px_4()
                     .py_2p5()
-                    .justify_end()
+                    .justify_between()
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
+                    .child(
+                        Button::new("dc-toggle-sql")
+                            .ghost()
+                            .small()
+                            .label(if self.data_compare_show_sql {
+                                "Show Row Diff"
+                            } else {
+                                "Preview Sync SQL"
+                            })
+                            .on_click(cx.listener(|ws, _, _, cx| {
+                                ws.data_compare_show_sql = !ws.data_compare_show_sql;
+                                cx.notify();
+                            })),
+                    )
                     .when(!sync_sql.is_empty(), |row| {
                         let sql_open = sync_sql.clone();
                         row.child(
@@ -3611,6 +3884,7 @@ mod tests {
                     is_primary_key: true,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnInfo {
                     name: "legacy_col".into(),
@@ -3619,6 +3893,7 @@ mod tests {
                     is_primary_key: false,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnInfo {
                     name: "balance".into(),
@@ -3627,6 +3902,7 @@ mod tests {
                     is_primary_key: false,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
             ],
             foreign_keys: vec![],
@@ -3634,6 +3910,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
 
         // Unchanged columns -> no-changes comment
@@ -3723,6 +4000,7 @@ mod tests {
                         is_primary_key: true,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                     ColumnInfo {
                         name: "email".into(),
@@ -3731,6 +4009,7 @@ mod tests {
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 foreign_keys: vec![],
@@ -3743,6 +4022,7 @@ mod tests {
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             },
             TableInfo {
                 schema: "public".into(),
@@ -3754,6 +4034,7 @@ mod tests {
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             },
         ];
 
@@ -3809,6 +4090,7 @@ mod tests {
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             });
         }
         let large_schemas = vec![SchemaInfo {

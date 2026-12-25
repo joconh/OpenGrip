@@ -244,6 +244,7 @@ impl MongoDbDriver {
                 is_primary_key: field == "_id",
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             })
             .collect();
 
@@ -276,6 +277,7 @@ impl MongoDbDriver {
             triggers: vec![],
             row_estimate,
             comment: Some("collection".to_string()),
+            check_constraints: Vec::new(),
         })
     }
 }

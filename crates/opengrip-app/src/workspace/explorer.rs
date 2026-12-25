@@ -6965,12 +6965,14 @@ mod tests {
                 default_value: None,
                 is_primary_key: true,
                 comment: None,
+                enum_values: Vec::new(),
             }],
             foreign_keys: vec![],
             indexes: vec![],
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         }
     }
 
@@ -7300,12 +7302,14 @@ mod tests {
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             }],
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             triggers: Vec::new(),
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
         assert!(explorer_view_matches_filter(&view, "active"));
         assert!(explorer_view_matches_filter(&view, "email"));

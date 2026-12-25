@@ -57,20 +57,23 @@ use opengrip_core::{
     EnvironmentTag, ExportOptions, ForeignKeyInfo, LockInfo, OracleConnectionType,
     ReverseForeignKeyRef, RoleInfo, SchemaInfo, SessionInfo, SqlAuditCategory, SqlAuditEntry,
     SshAuth, SshTunnelConfig, SslMode, StructuredConnectionFields, TableInfo, TableKind,
-    build_table_query, calendar_month_grid, classify_column_type, csv_to_insert_statements,
-    find_referencing_foreign_keys, find_table_in_schemas, limited_select, parse_connection_url_any,
+    build_table_query, calendar_month_grid, classify_column_type, classify_column_type_with_meta,
+    csv_to_insert_statements, extract_check_in_values, find_referencing_foreign_keys,
+    find_table_in_schemas, limited_select, parse_connection_url_any, parse_time_hms_ms,
     qualified_table, quote_ident_for, sql_literal, validate_and_parse_cell_input,
 };
 use opengrip_sql::{
-    AlterTableOp, DataDiff, DefinitionTarget, ErDiagram, LiveTemplate, RowDiffKind, SafetyWarning,
-    SchemaDiff, ScriptUsage, analyze_sql, bind_query_params_batch, build_explain_analyze_sql,
-    build_explain_sql, builtin_sql_live_templates, compare_explain_plans, compare_query_results,
+    AlterTableOp, CompareDirection, CompareOptions, DataDiff, DefinitionTarget, ErDiagram,
+    LiveTemplate, RowDiffKind, SafetyWarning, SchemaDiff, ScriptUsage, analyze_sql,
+    bind_query_params_batch, build_count_query, build_explain_analyze_sql, build_explain_sql,
+    builtin_sql_live_templates, compare_explain_plans, compare_query_results_with_options,
     diff_schemas, expand_select_star, extract_single_select_table, extract_subquery_to_cte,
     find_usages_in_sources, format_sql, generate_add_column_sql, generate_alter_table_sql,
-    generate_table_ddl, is_explain_analyze_mutating, parse_explain_result_with_mode,
-    qualify_columns, rename_sql_identifier, resolve_definition_at_offset, split_statements_for,
-    statement_at_offset_for, statement_range_at_offset_for, supports_explain_analyze,
-    unique_param_names, wrap_paginated_select,
+    generate_sync_sql_for_selection, generate_table_ddl, is_explain_analyze_mutating,
+    parse_explain_result_with_mode, qualify_columns, rename_sql_identifier,
+    resolve_definition_at_offset, split_statements_for, statement_at_offset_for,
+    statement_range_at_offset_for, supports_explain_analyze, unique_param_names,
+    wrap_paginated_select,
 };
 use opengrip_storage::{
     AiHistoryEntry, CachedConnectionMetadata, CustomExportTemplate, DetectedDataGripDir,
@@ -234,6 +237,21 @@ actions!(
         CopyGridSelection,
         SelectAllGrid,
         EditSelectedCell,
+        GridMoveUp,
+        GridMoveDown,
+        GridMoveLeft,
+        GridMoveRight,
+        GridMoveHome,
+        GridMoveEnd,
+        GridMovePageUp,
+        GridMovePageDown,
+        GridTabNext,
+        GridTabPrev,
+        GridSetNull,
+        GridPaste,
+        GridCloneRow,
+        GridUndo,
+        GridRedo,
         JumpToForeignKey,
         GoToDefinition,
         CopyConnection,
@@ -880,6 +898,8 @@ pub struct OpenGripWorkspace {
     grid_search_input: Entity<InputState>,
     grid_search_filter_rows: bool,
     grid_search_active_idx: Option<usize>,
+    grid_jump_page_open: bool,
+    grid_jump_page_input: Entity<InputState>,
     show_column_picker: bool,
     single_record_view: bool,
     history_detail_entry: Option<QueryHistoryEntry>,
@@ -946,6 +966,11 @@ pub struct OpenGripWorkspace {
     date_picker_year: i32,
     date_picker_month: u32,
     date_picker_time: String,
+    date_picker_time_input: Entity<InputState>,
+    fk_lookup_open: bool,
+    fk_lookup_loading: bool,
+    fk_lookup_rows: Vec<(String, String)>,
+    fk_lookup_error: Option<String>,
 
     // Query Parameters Prompt Modal (:name, $1, ?)
     show_params_modal: bool,
@@ -1088,6 +1113,12 @@ pub struct OpenGripWorkspace {
     show_data_compare_modal: bool,
     data_compare_left_idx: usize,
     data_compare_right_idx: usize,
+    data_compare_key_cols: Vec<String>,
+    data_compare_selected: HashSet<usize>,
+    data_compare_direction: CompareDirection,
+    data_compare_loose: bool,
+    data_compare_filter: u8,
+    data_compare_show_sql: bool,
     data_compare_result: Option<DataDiff>,
     show_db_search_modal: bool,
     db_search_input: Entity<InputState>,
@@ -1586,6 +1617,12 @@ impl OpenGripWorkspace {
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
         let grid_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded rows..."));
+        let grid_jump_page_input = cx.new(|cx| InputState::new(window, cx).placeholder("Page #"));
+        let date_picker_time_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("HH:MM:SS.mmm")
+                .default_value("00:00:00")
+        });
         let schema_filter_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Filter tables, views, indexes..."));
         let inline_edit_input = cx.new(|cx| {
@@ -1992,6 +2029,45 @@ impl OpenGripWorkspace {
                 cx.notify();
             }
         });
+        let grid_search_sub = cx.subscribe_in(
+            &grid_search_input,
+            window,
+            |ws, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => {
+                    ws.grid_search_active_idx = Some(0);
+                    ws.sync_grid_search_highlights(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    ws.step_grid_search(!shift, cx);
+                }
+                _ => {}
+            },
+        );
+        let grid_jump_page_sub = cx.subscribe_in(
+            &grid_jump_page_input,
+            window,
+            |ws, inp, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let raw = inp.read(cx).value().trim().to_string();
+                    if let Ok(p1) = raw.parse::<usize>()
+                        && p1 >= 1
+                    {
+                        ws.grid_jump_page_open = false;
+                        ws.go_to_page(p1 - 1, window, cx);
+                    }
+                }
+            },
+        );
+        let date_time_sub =
+            cx.subscribe(&date_picker_time_input, |ws, inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let raw = inp.read(cx).value().trim().to_string();
+                    if let Some(norm) = parse_time_hms_ms(&raw) {
+                        ws.date_picker_time = norm;
+                    }
+                }
+            });
         let schema_filter_sub = cx.subscribe(&schema_filter_input, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
@@ -2164,6 +2240,8 @@ impl OpenGripWorkspace {
             grid_search_input,
             grid_search_filter_rows: false,
             grid_search_active_idx: None,
+            grid_jump_page_open: false,
+            grid_jump_page_input,
             show_column_picker: false,
             single_record_view: false,
             history_detail_entry: None,
@@ -2227,6 +2305,11 @@ impl OpenGripWorkspace {
             date_picker_year: today_y,
             date_picker_month: today_m,
             date_picker_time: today_time,
+            date_picker_time_input,
+            fk_lookup_open: false,
+            fk_lookup_loading: false,
+            fk_lookup_rows: Vec::new(),
+            fk_lookup_error: None,
             show_params_modal: false,
             pending_param_statements: Vec::new(),
             param_inputs: Vec::new(),
@@ -2350,6 +2433,12 @@ impl OpenGripWorkspace {
             show_data_compare_modal: false,
             data_compare_left_idx: 0,
             data_compare_right_idx: 1,
+            data_compare_key_cols: Vec::new(),
+            data_compare_selected: HashSet::new(),
+            data_compare_direction: CompareDirection::LeftToRight,
+            data_compare_loose: false,
+            data_compare_filter: 0,
+            data_compare_show_sql: false,
             data_compare_result: None,
             show_db_search_modal: false,
             db_search_input,
@@ -2468,6 +2557,9 @@ impl OpenGripWorkspace {
                 ai_mention_sub,
                 find_input_sub,
                 replace_input_sub,
+                grid_search_sub,
+                grid_jump_page_sub,
+                date_time_sub,
                 tab_rename_sub,
                 rename_symbol_sub,
                 result_rename_sub,
@@ -2910,6 +3002,22 @@ impl Render for OpenGripWorkspace {
                 if ws.has_open_modal() {
                     return;
                 }
+                let grid_focused = ws.results_focus_handle.contains_focused(window, cx)
+                    || ws
+                        .active_tab()
+                        .table_state
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                if grid_focused {
+                    ws.show_grid_search_bar = true;
+                    ws.grid_search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    cx.notify();
+                    return;
+                }
                 let (sql, sel) = {
                     let ed = ws.active_tab().editor_state.read(cx);
                     (ed.value().to_string(), ed.selected_range())
@@ -3112,6 +3220,10 @@ impl Render for OpenGripWorkspace {
             .on_action(cx.listener(|ws, _: &DismissOverlay, window, cx| {
                 if ws.inline_edit_active {
                     ws.inline_edit_active = false;
+                    ws.fk_lookup_open = false;
+                    ws.fk_lookup_loading = false;
+                    ws.fk_lookup_rows.clear();
+                    ws.fk_lookup_error = None;
                     ws.results_focus_handle.focus(window, cx);
                     cx.notify();
                 } else if ws.date_picker_open {
@@ -3316,6 +3428,81 @@ impl Render for OpenGripWorkspace {
                 }
                 ws.open_inline_cell_editor(window, cx);
             }))
+            .on_action(cx.listener(|ws, _: &GridMoveUp, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::Up, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMoveDown, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::Down, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMoveLeft, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::Left, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMoveRight, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::Right, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMoveHome, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::Home, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMoveEnd, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::End, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMovePageUp, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::PageUp, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridMovePageDown, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::PageDown, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridTabNext, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::TabNext, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridTabPrev, window, cx| {
+                if !ws.has_open_modal() {
+                    ws.move_grid_selection(crate::grid_power::GridMoveDir::TabPrev, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridSetNull, _, cx| {
+                if !ws.has_open_modal() {
+                    ws.set_selected_grid_cells_null(cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridPaste, _, cx| {
+                if !ws.has_open_modal() {
+                    ws.paste_clipboard_into_grid(cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridCloneRow, _, cx| {
+                if !ws.has_open_modal() {
+                    ws.clone_selected_grid_row(cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridUndo, _, cx| {
+                if !ws.has_open_modal() {
+                    ws.undo_grid_edit(cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &GridRedo, _, cx| {
+                if !ws.has_open_modal() {
+                    ws.redo_grid_edit(cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &JumpToForeignKey, window, cx| {
                 if ws.has_open_modal() {
                     return;
@@ -3428,6 +3615,21 @@ impl Render for OpenGripWorkspace {
                                         ActivePopover::ResultTabContext(res_id, ridx, pos) => self
                                             .render_result_tab_context_menu(
                                                 *res_id, *ridx, *pos, viewport, cx,
+                                            )
+                                            .into_any_element(),
+                                        ActivePopover::GridCellContext {
+                                            data_row,
+                                            data_col,
+                                            visual_row,
+                                            pos,
+                                        } => self
+                                            .render_grid_cell_context_menu(
+                                                *data_row,
+                                                *data_col,
+                                                *visual_row,
+                                                *pos,
+                                                viewport,
+                                                cx,
                                             )
                                             .into_any_element(),
                                         ActivePopover::HistoryContext(entry_id, pos) => self

@@ -549,6 +549,7 @@ impl DatabaseDriver for OracleDriver {
                     is_primary_key: is_pk,
                     default_value: None,
                     comment,
+                    enum_values: Vec::new(),
                 });
             }
 
@@ -687,6 +688,7 @@ impl DatabaseDriver for OracleDriver {
                     triggers,
                     row_estimate,
                     comment,
+                    check_constraints: Vec::new(),
                 });
             }
 

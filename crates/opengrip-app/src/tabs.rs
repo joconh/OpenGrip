@@ -18,6 +18,8 @@ pub struct ResultPageInfo {
     pub row_count: usize,
     pub has_next_page: bool,
     pub can_paginate: bool,
+    pub total_rows: Option<u64>,
+    pub is_counting: bool,
 }
 
 impl ResultPageInfo {
@@ -43,8 +45,12 @@ impl ResultPageInfo {
         } else {
             let start = self.row_offset() + 1;
             let end = self.row_offset() + self.row_count;
-            let suffix = if self.has_next_page { "+" } else { "" };
-            format!("{start}–{end}{suffix}")
+            if let Some(total) = self.total_rows {
+                format!("{start}–{end} of {total}")
+            } else {
+                let suffix = if self.has_next_page { "+" } else { "" };
+                format!("{start}–{end}{suffix}")
+            }
         }
     }
 }
@@ -67,6 +73,8 @@ pub enum OutputContent {
         page_size: usize,
         has_next_page: bool,
         can_paginate: bool,
+        total_rows: Option<u64>,
+        is_counting: bool,
     },
     Explain(QueryPlan),
 }
@@ -124,6 +132,8 @@ impl StatementResult {
                 page_size,
                 has_next_page,
                 can_paginate,
+                total_rows: None,
+                is_counting: false,
             },
         }
     }
@@ -171,6 +181,8 @@ impl StatementResult {
                 page_size,
                 has_next_page,
                 can_paginate,
+                total_rows,
+                is_counting,
                 ..
             } => Some(ResultPageInfo {
                 page_index: *page_index,
@@ -178,6 +190,8 @@ impl StatementResult {
                 row_count: result.rows.len(),
                 has_next_page: *has_next_page,
                 can_paginate: *can_paginate,
+                total_rows: *total_rows,
+                is_counting: *is_counting,
             }),
             OutputContent::Explain(_) => None,
         }
@@ -208,6 +222,7 @@ pub struct QueryTab {
     pub bound_schema: Option<String>,
     pub table_info: Option<TableInfo>,
     pub changeset: Option<ChangeSet>,
+    pub grid_undo: crate::grid_power::GridEditUndoStack,
     pub selected_cell: Option<(usize, usize)>,
 
     pub filter_where_input: Entity<InputState>,
@@ -280,6 +295,7 @@ impl QueryTab {
         });
         let table_state = cx.new(|cx| {
             TableState::new(QueryTableDelegate::empty(), window, cx)
+                .row_header(false)
                 .cell_selectable(true)
                 .row_selectable(true)
                 .col_resizable(true)
@@ -308,6 +324,7 @@ impl QueryTab {
             bound_schema: None,
             table_info,
             changeset,
+            grid_undo: crate::grid_power::GridEditUndoStack::new(40),
             selected_cell: None,
             filter_where_input,
             filter_order_input,
@@ -360,6 +377,7 @@ impl QueryTab {
         });
         let table_state = cx.new(|cx| {
             TableState::new(QueryTableDelegate::empty(), window, cx)
+                .row_header(false)
                 .cell_selectable(true)
                 .row_selectable(true)
                 .col_resizable(true)
@@ -384,6 +402,7 @@ impl QueryTab {
             bound_schema: None,
             table_info: None,
             changeset: None,
+            grid_undo: crate::grid_power::GridEditUndoStack::new(40),
             selected_cell: None,
             filter_where_input,
             filter_order_input,
@@ -541,6 +560,7 @@ impl QueryTab {
             .cloned();
         self.table_info = next_table.clone();
         self.changeset = next_table.map(|ti| ChangeSet::new(ti.schema, ti.name));
+        self.grid_undo.clear();
     }
 
     pub fn extract_pk_values(&self, row_ix: usize) -> Option<Vec<(String, CellValue)>> {
@@ -571,8 +591,26 @@ impl QueryTab {
                     .map(|p| p.row_offset())
                     .unwrap_or(0)
             };
-            let (dirty, deleted) = match &self.changeset {
-                Some(cs) => (cs.dirty_cells_map(), cs.deleted_rows_set()),
+            let (dirty, deleted, inserted) = match &self.changeset {
+                Some(cs) => {
+                    let ins = cs
+                        .inserted_rows
+                        .iter()
+                        .map(|ir| {
+                            res.columns
+                                .iter()
+                                .map(|col| {
+                                    ir.values
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
+                                        .map(|(_, v)| v.clone())
+                                        .unwrap_or(CellValue::Null)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    (cs.dirty_cells_map(), cs.deleted_rows_set(), ins)
+                }
                 None => Default::default(),
             };
             let table_info = self.table_info.clone();
@@ -580,18 +618,41 @@ impl QueryTab {
                 table.delegate_mut().set_table_info(table_info);
                 table.delegate_mut().set_result_with_offset(res, row_offset);
                 table.delegate_mut().set_overlays(dirty, deleted);
+                table.delegate_mut().set_inserted_rows(inserted);
                 table.refresh(cx);
             });
         }
     }
 
     pub fn sync_overlays_to_table(&self, cx: &mut App) {
-        let (dirty, deleted) = match &self.changeset {
-            Some(cs) => (cs.dirty_cells_map(), cs.deleted_rows_set()),
+        let cols: Vec<String> = self
+            .active_result()
+            .map(|r| r.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        let (dirty, deleted, inserted) = match &self.changeset {
+            Some(cs) => {
+                let ins = cs
+                    .inserted_rows
+                    .iter()
+                    .map(|ir| {
+                        cols.iter()
+                            .map(|cname| {
+                                ir.values
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(cname))
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or(CellValue::Null)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                (cs.dirty_cells_map(), cs.deleted_rows_set(), ins)
+            }
             None => Default::default(),
         };
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().set_overlays(dirty, deleted);
+            table.delegate_mut().set_inserted_rows(inserted);
             table.refresh(cx);
         });
     }
@@ -631,6 +692,7 @@ mod tests {
                 is_primary_key: true,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             })
             .collect();
         for c in others {
@@ -641,6 +703,7 @@ mod tests {
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             });
         }
         TableInfo {
@@ -653,6 +716,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         }
     }
 
@@ -682,6 +746,8 @@ mod tests {
             row_count: 500,
             has_next_page: true,
             can_paginate: true,
+            total_rows: None,
+            is_counting: false,
         };
         assert!(!p0.has_prev());
         assert!(p0.has_next());
@@ -694,6 +760,8 @@ mod tests {
             row_count: 142,
             has_next_page: false,
             can_paginate: true,
+            total_rows: None,
+            is_counting: false,
         };
         assert!(p1.has_prev());
         assert!(!p1.has_next());
@@ -706,10 +774,12 @@ mod tests {
             row_count: 6,
             has_next_page: false,
             can_paginate: true,
+            total_rows: Some(6),
+            is_counting: false,
         };
         assert!(!single_small.has_prev());
         assert!(!single_small.has_next());
-        assert_eq!(single_small.range_label(), "1–6");
+        assert_eq!(single_small.range_label(), "1–6 of 6");
 
         // Empty page 0 vs empty later page
         let empty_p0 = ResultPageInfo {
@@ -718,6 +788,8 @@ mod tests {
             row_count: 0,
             has_next_page: false,
             can_paginate: true,
+            total_rows: None,
+            is_counting: false,
         };
         assert_eq!(empty_p0.range_label(), "0 rows");
 
@@ -727,6 +799,8 @@ mod tests {
             row_count: 0,
             has_next_page: false,
             can_paginate: true,
+            total_rows: None,
+            is_counting: false,
         };
         assert!(empty_p2.has_prev());
         assert_eq!(empty_p2.row_offset(), 100);
@@ -739,6 +813,8 @@ mod tests {
             row_count: 100,
             has_next_page: true,
             can_paginate: false,
+            total_rows: None,
+            is_counting: false,
         };
         assert!(!non_paginatable.has_prev());
         assert!(!non_paginatable.has_next());

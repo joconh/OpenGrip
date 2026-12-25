@@ -166,6 +166,7 @@ impl DatabaseDriver for SqliteDriver {
                             is_primary_key: pk > 0,
                             default_value,
                             comment: None,
+                            enum_values: Vec::new(),
                         })
                     })
                     .map_err(|e| DbError::QueryFailed(e.to_string()))?
@@ -278,6 +279,7 @@ impl DatabaseDriver for SqliteDriver {
                     triggers,
                     row_estimate,
                     comment: None,
+                    check_constraints: Vec::new(),
                 });
             }
 

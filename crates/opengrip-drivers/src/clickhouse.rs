@@ -281,6 +281,7 @@ impl DatabaseDriver for ClickHouseDriver {
                     is_primary_key: is_pk,
                     default_value: (!def_str.is_empty()).then_some(def_str),
                     comment: (!col_comment.trim().is_empty()).then_some(col_comment),
+                    enum_values: Vec::new(),
                 });
         }
 
@@ -316,6 +317,7 @@ impl DatabaseDriver for ClickHouseDriver {
                 triggers: Vec::new(),
                 row_estimate,
                 comment: (!tbl_comment.trim().is_empty()).then_some(tbl_comment),
+                check_constraints: Vec::new(),
             });
         }
 

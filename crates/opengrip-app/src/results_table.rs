@@ -231,6 +231,8 @@ pub struct QueryTableDelegate {
     sort_dir: ColumnSort,
     dirty_cells: HashMap<(usize, usize), CellValue>,
     deleted_rows: HashSet<usize>,
+    inserted_rows: Vec<Vec<CellValue>>,
+    search_matches: HashSet<(usize, usize)>,
     selection: CellSelection,
     is_dragging: bool,
     is_dragging_rows: bool,
@@ -254,6 +256,8 @@ impl QueryTableDelegate {
             sort_dir: ColumnSort::Default,
             dirty_cells: HashMap::new(),
             deleted_rows: HashSet::new(),
+            inserted_rows: Vec::new(),
+            search_matches: HashSet::new(),
             selection: CellSelection::default(),
             is_dragging: false,
             is_dragging_rows: false,
@@ -455,6 +459,10 @@ impl QueryTableDelegate {
         &self.result
     }
 
+    pub fn data_to_visual_row(&self, data_row: usize) -> Option<usize> {
+        self.row_order.iter().position(|&d| d == data_row)
+    }
+
     pub fn visual_to_data_row(&self, visual_row_ix: usize) -> Option<usize> {
         self.row_order.get(visual_row_ix).copied()
     }
@@ -485,6 +493,14 @@ impl QueryTableDelegate {
     ) {
         self.dirty_cells = dirty_cells;
         self.deleted_rows = deleted_rows;
+    }
+
+    pub fn set_inserted_rows(&mut self, rows: Vec<Vec<CellValue>>) {
+        self.inserted_rows = rows;
+    }
+
+    pub fn set_search_matches(&mut self, matches: HashSet<(usize, usize)>) {
+        self.search_matches = matches;
     }
 
     pub fn display_value(&self, row_ix: usize, col_ix: usize) -> Option<&CellValue> {
@@ -669,6 +685,12 @@ fn compare_cells(a: &CellValue, b: &CellValue) -> Ordering {
         (_, CellValue::Null) => Ordering::Less,
         (CellValue::Int(x), CellValue::Int(y)) => x.cmp(y),
         (CellValue::Float(x), CellValue::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (CellValue::Decimal(x), CellValue::Decimal(y)) => {
+            match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(fx), Ok(fy)) => fx.partial_cmp(&fy).unwrap_or(Ordering::Equal),
+                _ => x.cmp(y),
+            }
+        }
         (CellValue::Bool(x), CellValue::Bool(y)) => x.cmp(y),
         _ => a.display_text().cmp(&b.display_text()),
     }
@@ -683,7 +705,7 @@ impl TableDelegate for QueryTableDelegate {
         if self.transposed {
             self.result.columns.len()
         } else {
-            self.result.rows.len()
+            self.result.rows.len() + self.inserted_rows.len()
         }
     }
 
@@ -969,6 +991,47 @@ impl TableDelegate for QueryTableDelegate {
         }
 
         let tokens = DataGripTokens::for_theme(cx);
+        let base_rows = self.result.rows.len();
+        if row_ix >= base_rows {
+            let ins_idx = row_ix - base_rows;
+            if col_ix == 0 {
+                return h_flex()
+                    .w_full()
+                    .h_full()
+                    .justify_end()
+                    .items_center()
+                    .pr_1p5()
+                    .bg(cx.theme().success.opacity(0.18))
+                    .child(
+                        div()
+                            .text_size(font_px)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(cx.theme().success)
+                            .child("+"),
+                    )
+                    .into_any_element();
+            }
+            let Some(data_col) = self.visible_data_cols.get(col_ix - 1).copied() else {
+                return div().into_any_element();
+            };
+            let cell = self
+                .inserted_rows
+                .get(ins_idx)
+                .and_then(|r| r.get(data_col))
+                .unwrap_or(&CellValue::Null);
+            return div()
+                .w_full()
+                .h_full()
+                .px_1()
+                .flex()
+                .items_center()
+                .bg(cx.theme().success.opacity(0.12))
+                .text_size(font_px)
+                .text_color(cx.theme().foreground)
+                .truncate()
+                .child(cell.grid_preview(256))
+                .into_any_element();
+        }
         let data_row = self.visual_to_data_row(row_ix).unwrap_or(row_ix);
         if col_ix == 0 {
             let is_deleted = self.deleted_rows.contains(&data_row);
@@ -1046,6 +1109,7 @@ impl TableDelegate for QueryTableDelegate {
         let edited_val = self.dirty_cells.get(&(data_row, data_col));
         let is_dirty = edited_val.is_some();
         let is_selected = self.selection.contains(row_ix, data_col);
+        let is_search_hit = self.search_matches.contains(&(data_row, data_col));
 
         let cell = edited_val
             .or_else(|| {
@@ -1136,6 +1200,9 @@ impl TableDelegate for QueryTableDelegate {
             .h_full()
             .px_0p5()
             .rounded_sm()
+            .when(is_search_hit && !is_selected, |el| {
+                el.bg(cx.theme().warning.opacity(0.22))
+            })
             .when(is_selected, |el| el.bg(tokens.selection_bg))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1380,12 +1447,14 @@ mod tests {
                 is_primary_key: true,
                 default_value: Some("nextval('id')".into()),
                 comment: Some("Primary identifier".into()),
+                enum_values: Vec::new(),
             }],
             foreign_keys: vec![],
             indexes: vec![],
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
         del.set_table_info(Some(info));
         assert!(del.table_info.is_some());
@@ -1449,6 +1518,13 @@ mod tests {
         );
         assert_eq!(
             compare_cells(&CellValue::Bool(false), &CellValue::Bool(true)),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_cells(
+                &CellValue::Decimal(Arc::from("9.5")),
+                &CellValue::Decimal(Arc::from("10.5"))
+            ),
             Ordering::Less
         );
         assert_eq!(
@@ -1573,6 +1649,7 @@ mod tests {
                         is_primary_key: true,
                         default_value: None,
                         comment: Some("pk".into()),
+                        enum_values: Vec::new(),
                     },
                     ColumnInfo {
                         name: "org_id".into(),
@@ -1581,6 +1658,7 @@ mod tests {
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                     ColumnInfo {
                         name: "name".into(),
@@ -1589,6 +1667,7 @@ mod tests {
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 foreign_keys: vec![ForeignKeyInfo {
@@ -1606,6 +1685,7 @@ mod tests {
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             }));
 
             let res = QueryResult {

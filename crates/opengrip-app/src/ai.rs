@@ -989,6 +989,7 @@ mod tests {
             is_primary_key: is_pk,
             default_value: None,
             comment: None,
+            enum_values: Vec::new(),
         }
     }
 
@@ -1003,6 +1004,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         }
     }
 
@@ -1199,6 +1201,7 @@ mod tests {
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
                 TableInfo {
                     schema: "public".to_string(),
@@ -1210,6 +1213,7 @@ mod tests {
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
             ]
             .into(),

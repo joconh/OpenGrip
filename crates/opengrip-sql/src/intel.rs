@@ -3927,6 +3927,7 @@ mod tests {
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "name".to_string(),
@@ -3935,6 +3936,7 @@ mod tests {
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     foreign_keys: vec![],
@@ -3942,6 +3944,7 @@ mod tests {
                     triggers: vec![],
                     row_estimate: Some(3),
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
                 TableInfo {
                     schema: "main".to_string(),
@@ -3955,6 +3958,7 @@ mod tests {
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "org_id".to_string(),
@@ -3963,6 +3967,7 @@ mod tests {
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "slug".to_string(),
@@ -3971,6 +3976,7 @@ mod tests {
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     foreign_keys: vec![ForeignKeyInfo {
@@ -3983,6 +3989,7 @@ mod tests {
                     triggers: vec![],
                     row_estimate: Some(6),
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
             ]
             .into(),
@@ -4238,6 +4245,7 @@ $$;
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                     ColumnInfo {
                         name: "role".into(),
@@ -4246,6 +4254,7 @@ $$;
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 foreign_keys: vec![],
@@ -4253,6 +4262,7 @@ $$;
                 triggers: vec![],
                 row_estimate: Some(2),
                 comment: Some("HASH · TTL ∞".into()),
+                check_constraints: Vec::new(),
             }]
             .into(),
             routines: vec![].into(),
@@ -4285,6 +4295,7 @@ $$;
                         is_primary_key: true,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                     ColumnInfo {
                         name: "total".into(),
@@ -4293,6 +4304,7 @@ $$;
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 foreign_keys: vec![],
@@ -4300,6 +4312,7 @@ $$;
                 triggers: vec![],
                 row_estimate: Some(120),
                 comment: Some("collection".into()),
+                check_constraints: Vec::new(),
             }]
             .into(),
             routines: vec![].into(),
@@ -4340,6 +4353,7 @@ $$;
                 is_primary_key: true,
                 default_value: Some("nextval('users_id_seq')".into()),
                 comment: Some("Primary identifier".into()),
+                enum_values: Vec::new(),
             },
             ColumnInfo {
                 name: "active".into(),
@@ -4348,6 +4362,7 @@ $$;
                 is_primary_key: false,
                 default_value: Some("true".into()),
                 comment: None,
+                enum_values: Vec::new(),
             },
             ColumnInfo {
                 name: "email".into(),
@@ -4356,6 +4371,7 @@ $$;
                 is_primary_key: false,
                 default_value: None,
                 comment: Some("User email address".into()),
+                enum_values: Vec::new(),
             },
             ColumnInfo {
                 name: "meta".into(),
@@ -4364,6 +4380,7 @@ $$;
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             },
             ColumnInfo {
                 name: "raw_blob".into(),
@@ -4372,6 +4389,7 @@ $$;
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             },
         ];
         for i in 0..10 {
@@ -4382,6 +4400,7 @@ $$;
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             });
         }
 
@@ -4412,6 +4431,7 @@ $$;
                         triggers: vec![],
                         row_estimate: Some(1500),
                         comment: Some("Application user accounts".into()),
+                        check_constraints: Vec::new(),
                     },
                     TableInfo {
                         schema: "public".into(),
@@ -4424,12 +4444,14 @@ $$;
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         }],
                         foreign_keys: vec![],
                         indexes: vec![],
                         triggers: vec![],
                         row_estimate: None,
                         comment: None,
+                        check_constraints: Vec::new(),
                     },
                 ]
                 .into(),
@@ -4459,6 +4481,7 @@ $$;
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "user_id".into(),
@@ -4467,6 +4490,7 @@ $$;
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     foreign_keys: vec![ForeignKeyInfo {
@@ -4479,6 +4503,7 @@ $$;
                     triggers: vec![],
                     row_estimate: Some(42),
                     comment: None,
+                    check_constraints: Vec::new(),
                 }]
                 .into(),
                 routines: vec![].into(),
@@ -5043,6 +5068,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
                 TableInfo {
                     schema: "db0".into(),
@@ -5055,12 +5081,14 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     }],
                     foreign_keys: vec![],
                     indexes: vec![],
                     triggers: vec![],
                     row_estimate: Some(1),
                     comment: Some("HASH".into()),
+                    check_constraints: Vec::new(),
                 },
             ]
             .into(),
@@ -5107,12 +5135,14 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                     is_primary_key: false,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 }],
                 foreign_keys: vec![],
                 indexes: vec![],
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             }]
             .into(),
             routines: vec![].into(),
@@ -5237,6 +5267,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "email".into(),
@@ -5245,6 +5276,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     foreign_keys: vec![],
@@ -5252,6 +5284,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 }]
                 .into(),
                 routines: vec![].into(),
@@ -5271,6 +5304,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "amount".into(),
@@ -5279,6 +5313,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     foreign_keys: vec![],
@@ -5286,6 +5321,7 @@ SELECT * FROM c1 JOIN c2 ON c1.id = c2.id;";
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 }]
                 .into(),
                 routines: vec![].into(),

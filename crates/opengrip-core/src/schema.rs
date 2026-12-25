@@ -27,6 +27,14 @@ pub struct ColumnInfo {
     pub default_value: Option<String>,
     #[serde(default)]
     pub comment: Option<String>,
+    #[serde(default)]
+    pub enum_values: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckConstraint {
+    pub name: String,
+    pub expression: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +86,8 @@ pub struct TableInfo {
     pub indexes: Vec<IndexInfo>,
     #[serde(default)]
     pub triggers: Vec<TriggerInfo>,
+    #[serde(default)]
+    pub check_constraints: Vec<CheckConstraint>,
     pub row_estimate: Option<i64>,
     #[serde(default)]
     pub comment: Option<String>,
@@ -378,6 +388,7 @@ mod shared_list_tests {
                     is_primary_key: true,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnInfo {
                     name: "org_id".to_string(),
@@ -386,6 +397,7 @@ mod shared_list_tests {
                     is_primary_key: false,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnInfo {
                     name: "email".to_string(),
@@ -394,6 +406,7 @@ mod shared_list_tests {
                     is_primary_key: false,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
             ],
             foreign_keys: vec![ForeignKeyInfo {
@@ -425,6 +438,7 @@ mod shared_list_tests {
             triggers: Vec::new(),
             row_estimate: Some(100),
             comment: None,
+            check_constraints: Vec::new(),
         }
     }
 

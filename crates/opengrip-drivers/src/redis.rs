@@ -885,6 +885,7 @@ impl DatabaseDriver for RedisDriver {
                                 is_primary_key: false,
                                 default_value: None,
                                 comment: None,
+                                enum_values: Vec::new(),
                             });
                         }
                     }
@@ -899,6 +900,7 @@ impl DatabaseDriver for RedisDriver {
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "value".into(),
@@ -907,6 +909,7 @@ impl DatabaseDriver for RedisDriver {
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     next_len(&mut probe_iter),
@@ -919,6 +922,7 @@ impl DatabaseDriver for RedisDriver {
                         is_primary_key: true,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     }],
                     next_len(&mut probe_iter),
                 ),
@@ -931,6 +935,7 @@ impl DatabaseDriver for RedisDriver {
                             is_primary_key: true,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnInfo {
                             name: "score".into(),
@@ -939,6 +944,7 @@ impl DatabaseDriver for RedisDriver {
                             is_primary_key: false,
                             default_value: None,
                             comment: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     next_len(&mut probe_iter),
@@ -951,6 +957,7 @@ impl DatabaseDriver for RedisDriver {
                         is_primary_key: false,
                         default_value: None,
                         comment: Some(ttl.clone()),
+                        enum_values: Vec::new(),
                     }],
                     Some(1),
                 ),
@@ -966,6 +973,7 @@ impl DatabaseDriver for RedisDriver {
                 triggers: vec![],
                 row_estimate,
                 comment: Some(format!("{key_type} · {ttl}")),
+                check_constraints: Vec::new(),
             });
         }
 
