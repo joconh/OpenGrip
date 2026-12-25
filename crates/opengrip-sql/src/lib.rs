@@ -9,7 +9,10 @@ mod readonly;
 pub mod refactor;
 mod tsql;
 
-pub use compare::{DataDiff, RowDiffEntry, RowDiffKind, compare_query_results};
+pub use compare::{
+    CompareDirection, CompareOptions, DataDiff, RowDiffEntry, RowDiffKind, compare_query_results,
+    compare_query_results_with_options, generate_sync_sql_for_selection,
+};
 pub use ddl::{
     AlterTableOp, DiffChange, SchemaDiff, diff_schemas, generate_add_column_sql,
     generate_alter_table_sql, generate_table_ddl,
@@ -408,6 +411,56 @@ pub fn extract_single_select_table(
         [table] => Some((None, table.clone())),
         [.., schema, table] => Some((Some(schema.clone()), table.clone())),
         _ => None,
+    }
+}
+
+/// Build a `SELECT COUNT(*)` query for a paginated `SELECT` / `WITH` statement.
+/// Returns `None` for non-SELECT queries, multi-statement scripts, Redis, or MongoDB.
+pub fn build_count_query(sql: &str, engine: EngineKind) -> Option<String> {
+    if matches!(engine, EngineKind::Redis | EngineKind::MongoDb) {
+        return None;
+    }
+    let dialect = dialect_for(engine);
+    let statements = Parser::parse_sql(dialect.as_ref(), sql).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Statement::Query(query) = &statements[0] else {
+        return None;
+    };
+    let inner = sql.trim().trim_end_matches(';').trim();
+    if inner.is_empty() {
+        return None;
+    }
+    // Strip outer ORDER BY when wrapping as a derived table (required by MSSQL/Oracle and faster elsewhere).
+    let mut stripped = query.clone();
+    if stripped.limit_clause.is_none() && stripped.fetch.is_none() {
+        stripped.order_by = None;
+    }
+    let core = stripped.to_string();
+    match engine {
+        // MSSQL forbids WITH inside derived tables; handle simple CTEs by wrapping the final SELECT body.
+        EngineKind::MsSql => {
+            if let Some(with) = &stripped.with {
+                let mut body_q = stripped.clone();
+                body_q.with = None;
+                let with_sql = with.to_string();
+                let body_sql = body_q.to_string();
+                Some(format!(
+                    "{with_sql} SELECT COUNT(*) AS total_rows FROM ({body_sql}) AS _og_cnt"
+                ))
+            } else {
+                Some(format!(
+                    "SELECT COUNT(*) AS total_rows FROM ({core}) AS _og_cnt"
+                ))
+            }
+        }
+        EngineKind::Oracle => Some(format!(
+            "SELECT COUNT(*) AS total_rows FROM ({core}) _og_cnt"
+        )),
+        _ => Some(format!(
+            "SELECT COUNT(*) AS total_rows FROM ({core}) AS _og_cnt"
+        )),
     }
 }
 
@@ -1055,5 +1108,36 @@ $$
                 }
             }
         }
+    }
+
+    #[test]
+    fn build_count_query_handles_dialects_order_by_ctes_and_non_select() {
+        assert_eq!(
+            build_count_query(
+                "SELECT id FROM users ORDER BY id DESC;",
+                EngineKind::Postgres
+            ),
+            Some(
+                "SELECT COUNT(*) AS total_rows FROM (SELECT id FROM users) AS _og_cnt".to_string()
+            )
+        );
+        assert_eq!(
+            build_count_query("SELECT id FROM users ORDER BY id;", EngineKind::Oracle),
+            Some("SELECT COUNT(*) AS total_rows FROM (SELECT id FROM users) _og_cnt".to_string())
+        );
+        let mssql_cte = build_count_query(
+            "WITH cte AS (SELECT id FROM users) SELECT * FROM cte ORDER BY id;",
+            EngineKind::MsSql,
+        )
+        .unwrap();
+        assert!(mssql_cte.starts_with("WITH cte AS"));
+        assert!(
+            mssql_cte.contains("SELECT COUNT(*) AS total_rows FROM (SELECT * FROM cte) AS _og_cnt")
+        );
+        assert_eq!(
+            build_count_query("DELETE FROM users;", EngineKind::Postgres),
+            None
+        );
+        assert_eq!(build_count_query("PING", EngineKind::Redis), None);
     }
 }

@@ -750,6 +750,10 @@ impl OpenGripWorkspace {
         self.renaming_result_id = None;
         self.date_picker_open = false;
         self.inline_edit_active = false;
+        self.fk_lookup_open = false;
+        self.fk_lookup_loading = false;
+        self.fk_lookup_rows.clear();
+        self.fk_lookup_error = None;
     }
 
     pub(super) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {

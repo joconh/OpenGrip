@@ -24,6 +24,12 @@ pub enum ActivePopover {
     EditorContext(Point<Pixels>),
     TabContext(Uuid, Point<Pixels>),
     ResultTabContext(Uuid, usize, Point<Pixels>),
+    GridCellContext {
+        data_row: usize,
+        data_col: usize,
+        visual_row: usize,
+        pos: Point<Pixels>,
+    },
     HistoryContext(i64, Point<Pixels>),
     ConnectionContext(Uuid, Point<Pixels>),
     FolderContext(String, Point<Pixels>),

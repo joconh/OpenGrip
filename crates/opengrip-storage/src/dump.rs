@@ -291,6 +291,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         }
     }
 

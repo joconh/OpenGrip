@@ -355,6 +355,34 @@ impl OpenGripWorkspace {
                 TableEvent::DoubleClickedCell(row_ix, col_ix) => {
                     ws.on_cell_selected(tab_id, row_ix, col_ix, true, window, cx);
                 }
+                TableEvent::RightClickedCell(row_ix, col_ix) => {
+                    if col_ix == 0 {
+                        return;
+                    }
+                    let pos = window.mouse_position();
+                    let mapped = ws.tab_idx_by_id(tab_id).and_then(|ti| {
+                        let del = ws.tabs[ti].table_state.read(cx).delegate();
+                        let data_col = del.visual_to_data_col(col_ix)?;
+                        let data_row = del.visual_to_data_row(row_ix)?;
+                        Some((
+                            data_row,
+                            data_col,
+                            del.selection().contains(row_ix, data_col),
+                        ))
+                    });
+                    if let Some((data_row, data_col, already_sel)) = mapped {
+                        if !already_sel {
+                            ws.on_cell_selected(tab_id, row_ix, col_ix, false, window, cx);
+                        }
+                        ws.active_popover = Some(ActivePopover::GridCellContext {
+                            data_row,
+                            data_col,
+                            visual_row: row_ix,
+                            pos,
+                        });
+                        cx.notify();
+                    }
+                }
                 _ => {}
             },
         );

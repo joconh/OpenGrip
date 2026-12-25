@@ -7,9 +7,10 @@ pub mod value;
 
 pub use changeset::{
     CellEdit, ChangeSet, ColumnInputKind, DeletedRow, InsertedRow, build_table_query,
-    calendar_month_grid, classify_column_type, current_local_date_time, limited_select,
-    parse_cell_input, qualified_table, quote_ident, quote_ident_for, sql_literal,
-    validate_and_parse_cell_input,
+    calendar_month_grid, classify_column_type, classify_column_type_with_meta,
+    current_local_date_time, extract_check_in_values, limited_select, parse_cell_input,
+    parse_enum_values_from_type, parse_time_hms_ms, qualified_table, quote_ident, quote_ident_for,
+    sql_literal, validate_and_parse_cell_input,
 };
 pub use config::{
     AuthType, ConnectionConfig, ConnectionTarget, DEMO_CONNECTION_ID, EngineKind,
@@ -24,8 +25,9 @@ pub use io::{
     csv_to_insert_statements, parse_csv,
 };
 pub use schema::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, LockInfo, ReverseForeignKeyRef, RoleInfo, RoutineInfo,
-    SchemaInfo, SequenceInfo, SessionInfo, SharedList, SqlAuditCategory, SqlAuditEntry, TableInfo,
-    TableKind, TriggerInfo, find_referencing_foreign_keys, find_table_in_schemas,
+    CheckConstraint, ColumnInfo, ForeignKeyInfo, IndexInfo, LockInfo, ReverseForeignKeyRef,
+    RoleInfo, RoutineInfo, SchemaInfo, SequenceInfo, SessionInfo, SharedList, SqlAuditCategory,
+    SqlAuditEntry, TableInfo, TableKind, TriggerInfo, find_referencing_foreign_keys,
+    find_table_in_schemas,
 };
 pub use value::{CellValue, ColumnMeta, QueryResult};

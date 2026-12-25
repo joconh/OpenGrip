@@ -181,6 +181,7 @@ pub(super) async fn schemas(client: &mut TdsClient) -> Result<Vec<SchemaInfo>, D
             is_primary_key: flag(&row, 7),
             default_value: string(&row, 8),
             comment: string(&row, 9),
+            enum_values: Vec::new(),
         });
     }
 
@@ -256,6 +257,7 @@ pub(super) async fn schemas(client: &mut TdsClient) -> Result<Vec<SchemaInfo>, D
                 triggers: triggers.remove(&id).unwrap_or_default(),
                 row_estimate: row.try_get::<i64, _>(4).ok().flatten(),
                 comment: string(&row, 5),
+                check_constraints: Vec::new(),
             });
     }
 

@@ -146,6 +146,7 @@ impl DatabaseDriver for DuckDbDriver {
                         is_primary_key: false,
                         default_value,
                         comment: None,
+                        enum_values: Vec::new(),
                     });
             }
 
@@ -217,6 +218,7 @@ impl DatabaseDriver for DuckDbDriver {
                     triggers: Vec::new(),
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 });
             }
 

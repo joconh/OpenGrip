@@ -148,8 +148,8 @@ pub fn parse_cell_input(raw: &str, original: &CellValue) -> CellValue {
     }
 }
 
-/// High-level input kind inferred from a SQL column's declared data type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// High-level input kind inferred from a SQL column's declared data type and metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnInputKind {
     Boolean,
     Integer { min: i64, max: i64 },
@@ -159,7 +159,100 @@ pub enum ColumnInputKind {
     Time,
     Json,
     Uuid,
+    Binary,
+    Enum(Vec<String>),
     Text { max_len: Option<usize> },
+}
+
+/// Parse allowed literal labels from MySQL/ClickHouse `enum('a','b','it''s')` or `set(...)` type strings.
+pub fn parse_enum_values_from_type(data_type: &str) -> Option<Vec<String>> {
+    let trimmed = data_type.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("enum(") {
+        &trimmed[5..]
+    } else if lower.starts_with("enum8(") || lower.starts_with("enum16(") {
+        return None;
+    } else if lower.starts_with("set(") {
+        &trimmed[4..]
+    } else {
+        return None;
+    };
+    let close = rest.rfind(')')?;
+    let body = &rest[..close];
+    let mut vals = Vec::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        val.push('\'');
+                    } else {
+                        break;
+                    }
+                } else {
+                    val.push(c);
+                }
+            }
+            vals.push(val);
+        }
+    }
+    (!vals.is_empty()).then_some(vals)
+}
+
+/// Extract literal string values from simple `CHECK (col IN ('a', 'b', ...))` expressions.
+pub fn extract_check_in_values(expr: &str) -> Option<Vec<String>> {
+    let upper = expr.to_ascii_uppercase();
+    let in_pos = upper.find(" IN ")?.saturating_add(4);
+    let after = expr[in_pos..].trim_start();
+    let inside = after.strip_prefix('(')?;
+    let close = inside.find(')')?;
+    let list = &inside[..close];
+    let mut vals = Vec::new();
+    let mut chars = list.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            let mut s = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        s.push('\'');
+                    } else {
+                        break;
+                    }
+                } else {
+                    s.push(c);
+                }
+            }
+            vals.push(s);
+        }
+    }
+    (!vals.is_empty()).then_some(vals)
+}
+
+/// Validate and normalize an `HH:MM:SS` or `HH:MM:SS.mmm` time string for the Date/Time picker.
+pub fn parse_time_hms_ms(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f").is_ok()
+        || NaiveTime::parse_from_str(trimmed, "%H:%M:%S").is_ok()
+    {
+        return Some(trimmed.to_string());
+    }
+    if NaiveTime::parse_from_str(trimmed, "%H:%M").is_ok() {
+        return Some(format!("{trimmed}:00"));
+    }
+    None
+}
+
+/// Classify a column's input editor using both declared type and optional enum/CHECK metadata.
+pub fn classify_column_type_with_meta(data_type: &str, enum_values: &[String]) -> ColumnInputKind {
+    if !enum_values.is_empty() {
+        return ColumnInputKind::Enum(enum_values.to_vec());
+    }
+    classify_column_type(data_type)
 }
 
 fn parse_paren_length(lower: &str) -> Option<usize> {
@@ -246,6 +339,23 @@ pub fn classify_column_type(data_type: &str) -> ColumnInputKind {
     }
     if base == "uuid" || base == "uniqueidentifier" {
         return ColumnInputKind::Uuid;
+    }
+    if matches!(
+        base,
+        "bytea"
+            | "blob"
+            | "tinyblob"
+            | "mediumblob"
+            | "longblob"
+            | "binary"
+            | "varbinary"
+            | "raw"
+            | "image"
+    ) {
+        return ColumnInputKind::Binary;
+    }
+    if let Some(vals) = parse_enum_values_from_type(data_type) {
+        return ColumnInputKind::Enum(vals);
     }
     if base.contains("char") || base.contains("varchar") {
         return ColumnInputKind::Text {
@@ -349,6 +459,35 @@ pub fn validate_and_parse_cell_input(
                 format!("Invalid UUID for '{col_name}': expected standard 8-4-4-4-12 hex format")
             })?;
             Ok(CellValue::Uuid(Arc::from(trimmed)))
+        }
+        ColumnInputKind::Binary => {
+            let clean = trimmed
+                .strip_prefix("\\x")
+                .or_else(|| trimmed.strip_prefix("0x"))
+                .unwrap_or(trimmed);
+            if !clean.is_empty()
+                && clean.len().is_multiple_of(2)
+                && clean.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                let mut out = Vec::with_capacity(clean.len() / 2);
+                for i in (0..clean.len()).step_by(2) {
+                    if let Ok(b) = u8::from_str_radix(&clean[i..i + 2], 16) {
+                        out.push(b);
+                    }
+                }
+                Ok(CellValue::Bytes(Arc::from(out)))
+            } else {
+                Ok(CellValue::Bytes(Arc::from(raw.as_bytes().to_vec())))
+            }
+        }
+        ColumnInputKind::Enum(allowed) => {
+            if !allowed.iter().any(|v| v == raw) {
+                return Err(format!(
+                    "Invalid value for '{col_name}': expected one of {}",
+                    allowed.join(", ")
+                ));
+            }
+            Ok(CellValue::Text(Arc::from(raw)))
         }
         ColumnInputKind::Text { max_len } => {
             if let Some(limit) = max_len {
@@ -1510,5 +1649,32 @@ mod tests {
         assert_eq!(cs.pending_count(), 0);
         assert!(cs.dirty_cells_map().is_empty());
         assert!(cs.deleted_rows_set().is_empty());
+    }
+
+    #[test]
+    fn parses_enum_check_in_binary_and_time_hms_ms() {
+        assert_eq!(
+            parse_enum_values_from_type("enum('draft','published','it''s')"),
+            Some(vec![
+                "draft".to_string(),
+                "published".to_string(),
+                "it's".to_string()
+            ])
+        );
+        assert_eq!(
+            extract_check_in_values("status IN ('open', 'closed')"),
+            Some(vec!["open".to_string(), "closed".to_string()])
+        );
+        assert_eq!(classify_column_type("bytea"), ColumnInputKind::Binary);
+        assert_eq!(
+            classify_column_type_with_meta("text", &["a".into(), "b".into()]),
+            ColumnInputKind::Enum(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            parse_time_hms_ms("14:35:09.250"),
+            Some("14:35:09.250".to_string())
+        );
+        assert_eq!(parse_time_hms_ms("09:05"), Some("09:05:00".to_string()));
+        assert_eq!(parse_time_hms_ms("99:99"), None);
     }
 }

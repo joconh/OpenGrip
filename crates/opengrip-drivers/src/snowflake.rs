@@ -189,6 +189,7 @@ impl DatabaseDriver for SnowflakeDriver {
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 });
             tbl.columns.push(ColumnInfo {
                 name: cname,
@@ -197,6 +198,7 @@ impl DatabaseDriver for SnowflakeDriver {
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             });
         }
 

@@ -186,6 +186,7 @@ impl DatabaseDriver for BigQueryDriver {
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 });
             tbl.columns.push(ColumnInfo {
                 name: cname,
@@ -194,6 +195,7 @@ impl DatabaseDriver for BigQueryDriver {
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             });
         }
         Ok(by_schema

@@ -354,6 +354,7 @@ impl DatabaseDriver for LibSqlDriver {
                         .filter(|v| !matches!(v, CellValue::Null))
                         .map(CellValue::display_text),
                     comment: None,
+                    enum_values: Vec::new(),
                 })
                 .collect();
 
@@ -397,6 +398,7 @@ impl DatabaseDriver for LibSqlDriver {
                 triggers: Vec::new(),
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             });
         }
 

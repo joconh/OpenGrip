@@ -823,7 +823,8 @@ impl DatabaseDriver for PostgresDriver {
                         a.attname,
                         pg_catalog.format_type(a.atttypid, a.atttypmod) AS full_data_type,
                         CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-                        pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default
+                        pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default,
+                        a.atttypid::oid AS type_oid
                  FROM pg_attribute a
                  JOIN pg_class c ON c.oid = a.attrelid
                  JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -930,6 +931,70 @@ impl DatabaseDriver for PostgresDriver {
             }
         }
 
+        let enum_rows = client
+            .query(
+                "SELECT enumtypid::oid, enumlabel
+                 FROM pg_enum
+                 ORDER BY enumtypid, enumsortorder",
+                &[],
+            )
+            .await
+            .or_warn("enum values");
+        let mut enums_by_oid: HashMap<u32, Vec<String>> = HashMap::new();
+        for row in enum_rows {
+            let oid: u32 = row.get(0);
+            let label: String = row.get(1);
+            enums_by_oid.entry(oid).or_default().push(label);
+        }
+
+        let check_rows = client
+            .query(
+                "SELECT n.nspname, c.relname, con.conname, pg_catalog.pg_get_constraintdef(con.oid)
+                 FROM pg_constraint con
+                 JOIN pg_class c ON c.oid = con.conrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE con.contype = 'c'
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                 ORDER BY n.nspname, c.relname, con.conname",
+                &[],
+            )
+            .await
+            .or_warn("check constraints");
+        let mut checks_by_table: BTreeMap<(String, String), Vec<opengrip_core::CheckConstraint>> =
+            BTreeMap::new();
+        for row in check_rows {
+            let s: String = row.get(0);
+            let t: String = row.get(1);
+            checks_by_table
+                .entry((s, t))
+                .or_default()
+                .push(opengrip_core::CheckConstraint {
+                    name: row.get(2),
+                    expression: row.get(3),
+                });
+        }
+
+        let est_rows = client
+            .query(
+                "SELECT n.nspname, c.relname, GREATEST(c.reltuples, 0)::bigint
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relkind IN ('r', 'p', 'm')
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                   AND n.nspname NOT LIKE 'pg_toast%'
+                   AND c.reltuples >= 0",
+                &[],
+            )
+            .await
+            .or_warn("row estimates");
+        let mut row_estimates: HashMap<(String, String), i64> = HashMap::new();
+        for row in est_rows {
+            let s: String = row.get(0);
+            let t: String = row.get(1);
+            let est: i64 = row.get(2);
+            row_estimates.insert((s, t), est);
+        }
+
         let mut cols_by_table: BTreeMap<(String, String), Vec<ColumnInfo>> = BTreeMap::new();
         for row in col_rows {
             let schema: String = row.get(0);
@@ -938,10 +1003,12 @@ impl DatabaseDriver for PostgresDriver {
             let data_type: String = row.get(3);
             let is_nullable: String = row.get(4);
             let default_value: Option<String> = row.get(5);
+            let type_oid: u32 = row.get(6);
             let is_primary_key = pk_set.contains(&(schema.clone(), table.clone(), name.clone()));
             let comment = col_comments
                 .get(&(schema.clone(), table.clone(), name.clone()))
                 .cloned();
+            let enum_values = enums_by_oid.get(&type_oid).cloned().unwrap_or_default();
 
             cols_by_table
                 .entry((schema, table))
@@ -953,6 +1020,7 @@ impl DatabaseDriver for PostgresDriver {
                     is_primary_key,
                     default_value,
                     comment,
+                    enum_values,
                 });
         }
 
@@ -1114,6 +1182,10 @@ impl DatabaseDriver for PostgresDriver {
                 .unwrap_or_default();
 
             let comment = table_comments.get(&(schema.clone(), name.clone())).cloned();
+            let check_constraints = checks_by_table
+                .remove(&(schema.clone(), name.clone()))
+                .unwrap_or_default();
+            let row_estimate = row_estimates.get(&(schema.clone(), name.clone())).copied();
             schemas.entry(schema.clone()).or_default().push(TableInfo {
                 schema,
                 name,
@@ -1122,7 +1194,8 @@ impl DatabaseDriver for PostgresDriver {
                 foreign_keys,
                 indexes,
                 triggers,
-                row_estimate: None,
+                check_constraints,
+                row_estimate,
                 comment,
             });
         }

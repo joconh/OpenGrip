@@ -603,6 +603,7 @@ mod tests {
                         is_primary_key: true,
                         default_value: None,
                         comment: Some("User ID".into()),
+                        enum_values: Vec::new(),
                     },
                     ColumnInfo {
                         name: "email".into(),
@@ -611,6 +612,7 @@ mod tests {
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 foreign_keys: vec![],
@@ -618,6 +620,7 @@ mod tests {
                 triggers: vec![],
                 row_estimate: Some(100),
                 comment: Some("Application users".into()),
+                check_constraints: Vec::new(),
             }]
             .into(),
             routines: vec![].into(),

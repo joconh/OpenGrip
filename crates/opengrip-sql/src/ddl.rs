@@ -833,6 +833,7 @@ mod tests {
             is_primary_key: pk,
             default_value: None,
             comment: None,
+            enum_values: Vec::new(),
         }
     }
 
@@ -855,6 +856,7 @@ mod tests {
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
                 TableInfo {
                     schema: "public".to_string(),
@@ -866,6 +868,7 @@ mod tests {
                     triggers: vec![],
                     row_estimate: None,
                     comment: None,
+                    check_constraints: Vec::new(),
                 },
             ]
             .into(),
@@ -888,6 +891,7 @@ mod tests {
                 triggers: vec![],
                 row_estimate: None,
                 comment: None,
+                check_constraints: Vec::new(),
             }]
             .into(),
             routines: vec![].into(),
@@ -926,6 +930,7 @@ mod tests {
                     is_primary_key: true,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnInfo {
                     name: "user_id".into(),
@@ -934,6 +939,7 @@ mod tests {
                     is_primary_key: true,
                     default_value: None,
                     comment: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnInfo {
                     name: "role".into(),
@@ -942,6 +948,7 @@ mod tests {
                     is_primary_key: false,
                     default_value: Some("'member'".into()),
                     comment: None,
+                    enum_values: Vec::new(),
                 },
             ],
             foreign_keys: vec![ForeignKeyInfo {
@@ -954,6 +961,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
         let ddl = generate_table_ddl(&tbl, EngineKind::Postgres);
         assert!(ddl.contains("PRIMARY KEY (\"org_id\", \"user_id\")"));
@@ -975,6 +983,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
         let vddl = generate_table_ddl(&view, EngineKind::Postgres);
         assert!(vddl.contains("-- VIEW public.active_users"));
@@ -1002,6 +1011,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
         let mssql =
             generate_add_column_sql(&tbl, "active", "BIT", false, Some("1"), EngineKind::MsSql);
@@ -1030,6 +1040,7 @@ mod tests {
             triggers: vec![],
             row_estimate: None,
             comment: None,
+            check_constraints: Vec::new(),
         };
 
         let s1 = vec![SchemaInfo {
@@ -1081,6 +1092,7 @@ mod tests {
                         is_primary_key: false,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     },
                 ],
             )]
@@ -1344,10 +1356,12 @@ mod tests {
                         is_primary_key: true,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     }],
                     foreign_keys: Vec::new(),
                     indexes: Vec::new(),
                     triggers: Vec::new(),
+                    check_constraints: Vec::new(),
                 },
                 TableInfo {
                     schema: "dbo".into(),
@@ -1362,10 +1376,12 @@ mod tests {
                         is_primary_key: true,
                         default_value: None,
                         comment: None,
+                        enum_values: Vec::new(),
                     }],
                     foreign_keys: Vec::new(),
                     indexes: Vec::new(),
                     triggers: Vec::new(),
+                    check_constraints: Vec::new(),
                 },
             ]
             .into(),
@@ -1407,10 +1423,12 @@ mod tests {
                 is_primary_key: false,
                 default_value: None,
                 comment: None,
+                enum_values: Vec::new(),
             }],
             foreign_keys: Vec::new(),
             indexes,
             triggers: Vec::new(),
+            check_constraints: Vec::new(),
         };
         let desired = vec![SchemaInfo {
             name: "public".into(),
@@ -1431,6 +1449,7 @@ mod tests {
                     foreign_keys: Vec::new(),
                     indexes: Vec::new(),
                     triggers: Vec::new(),
+                    check_constraints: Vec::new(),
                 },
             ]
             .into(),
