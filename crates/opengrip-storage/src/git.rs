@@ -198,6 +198,7 @@ mod tests {
         run_git(dir.path(), &["config", "user.email", "test@opengrip.dev"]).unwrap();
         run_git(dir.path(), &["config", "user.name", "OpenGrip Test"]).unwrap();
         run_git(dir.path(), &["config", "commit.gpgsign", "false"]).unwrap();
+        run_git(dir.path(), &["config", "core.autocrlf", "false"]).unwrap();
         dir
     }
 
@@ -329,7 +330,12 @@ mod tests {
 
         // Discard restores tracked content
         git_discard_file(&sub, "scripts/my query.sql").unwrap();
-        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "SELECT 1;\n");
+        assert_eq!(
+            std::fs::read_to_string(&tracked)
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "SELECT 1;\n"
+        );
 
         // Untracked file returns synthetic + diff
         let untracked = sub.join("new_file.sql");
