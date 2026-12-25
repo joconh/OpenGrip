@@ -1083,7 +1083,7 @@ impl OpenGripWorkspace {
         self.manage_filter_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
-        self.show_manage_databases_modal = true;
+        self.modal_stack.push(NativeDialogKind::ManageDatabases);
         cx.notify();
     }
 
@@ -1098,7 +1098,7 @@ impl OpenGripWorkspace {
         self.manage_filter_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
-        self.show_manage_schemas_modal = true;
+        self.modal_stack.push(NativeDialogKind::ManageSchemas);
         cx.notify();
     }
 
@@ -1837,17 +1837,19 @@ impl OpenGripWorkspace {
 
     pub(super) fn render_snippets_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self
-            .snippet_search_input
+            .snippets
+            .search_input
             .read(cx)
             .value()
             .trim()
             .to_ascii_lowercase();
         let active_engine_tag = self.active_engine().short_tag().to_ascii_lowercase();
         let filtered: Vec<SavedSnippet> = self
-            .saved_snippets
+            .snippets
+            .items
             .iter()
             .filter(|s| {
-                if let Some(ref ef) = self.snippet_engine_filter
+                if let Some(ref ef) = self.snippets.engine_filter
                     && s.engine
                         .as_deref()
                         .is_some_and(|e| !e.eq_ignore_ascii_case(ef))
@@ -1944,7 +1946,7 @@ impl OpenGripWorkspace {
                                             .on_click(cx.listener(move |ws, _, _, cx| {
                                                 cx.stop_propagation();
                                                 let _ = ws.store.delete_snippet(id);
-                                                ws.saved_snippets.retain(|s| s.id != id);
+                                                ws.snippets.items.retain(|s| s.id != id);
                                                 cx.notify();
                                             })),
                                         ),
@@ -1970,7 +1972,7 @@ impl OpenGripWorkspace {
             }
         }
 
-        let eng_filter_active = self.snippet_engine_filter.is_some();
+        let eng_filter_active = self.snippets.engine_filter.is_some();
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
@@ -2011,10 +2013,10 @@ impl OpenGripWorkspace {
                                         "All".to_string()
                                     })
                                     .on_click(cx.listener(|ws, _, _, cx| {
-                                        if ws.snippet_engine_filter.is_some() {
-                                            ws.snippet_engine_filter = None;
+                                        if ws.snippets.engine_filter.is_some() {
+                                            ws.snippets.engine_filter = None;
                                         } else {
-                                            ws.snippet_engine_filter =
+                                            ws.snippets.engine_filter =
                                                 Some(ws.active_engine().short_tag().to_string());
                                         }
                                         cx.notify();
@@ -2025,7 +2027,7 @@ impl OpenGripWorkspace {
                                     "snip-toggle-save",
                                     UiIcon::Plus,
                                     13.,
-                                    self.snippet_show_save_form,
+                                    self.snippets.show_save_form,
                                     None,
                                     "Save Active Selection / SQL as Snippet",
                                     None,
@@ -2033,7 +2035,7 @@ impl OpenGripWorkspace {
                                 )
                                 .on_click(cx.listener(
                                     |ws, _, _, cx| {
-                                        ws.snippet_show_save_form = !ws.snippet_show_save_form;
+                                        ws.snippets.show_save_form = !ws.snippets.show_save_form;
                                         cx.notify();
                                     },
                                 )),
@@ -2044,9 +2046,9 @@ impl OpenGripWorkspace {
                 div()
                     .w_full()
                     .p_2()
-                    .child(Input::new(&self.snippet_search_input).small()),
+                    .child(Input::new(&self.snippets.search_input).small()),
             )
-            .when(self.snippet_show_save_form, |v| {
+            .when(self.snippets.show_save_form, |v| {
                 v.child(
                     v_flex()
                         .w_full()
@@ -2055,8 +2057,8 @@ impl OpenGripWorkspace {
                         .gap_1p5()
                         .border_b_1()
                         .border_color(cx.theme().sidebar_border)
-                        .child(Input::new(&self.snippet_title_input).small())
-                        .child(Input::new(&self.snippet_tags_input).small())
+                        .child(Input::new(&self.snippets.title_input).small())
+                        .child(Input::new(&self.snippets.tags_input).small())
                         .child(
                             h_flex()
                                 .w_full()
@@ -2068,7 +2070,7 @@ impl OpenGripWorkspace {
                                         .xsmall()
                                         .label("Cancel")
                                         .on_click(cx.listener(|ws, _, _, cx| {
-                                            ws.snippet_show_save_form = false;
+                                            ws.snippets.show_save_form = false;
                                             cx.notify();
                                         })),
                                 )
@@ -3841,7 +3843,7 @@ impl OpenGripWorkspace {
                             ws.close_all_modals();
                             ws.copy_table_source = Some(tbl_copy_conn.clone());
                             ws.copy_table_status = None;
-                            ws.show_copy_table_modal = true;
+                            ws.modal_stack.push(NativeDialogKind::CopyTable);
                             cx.notify();
                         }))
                         .child(
@@ -3864,10 +3866,10 @@ impl OpenGripWorkspace {
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.active_popover = None;
-                            ws.er_focus_table = Some(tbl_er.qualified_name());
-                            ws.er_focus_hops = 1;
-                            ws.er_page = 0;
-                            ws.er_pan = (0.0, 0.0);
+                            ws.er.focus_table = Some(tbl_er.qualified_name());
+                            ws.er.focus_hops = 1;
+                            ws.er.page = 0;
+                            ws.er.pan = (0.0, 0.0);
                             ws.open_er_modal(cx);
                         }))
                         .child(
@@ -4622,7 +4624,7 @@ impl OpenGripWorkspace {
                         .small()
                         .label("Done")
                         .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.show_manage_databases_modal = false;
+                            ws.modal_stack.remove(NativeDialogKind::ManageDatabases);
                             ws.manage_target_conn_id = None;
                             cx.notify();
                         })),
@@ -4837,7 +4839,7 @@ impl OpenGripWorkspace {
                         .small()
                         .label("Done")
                         .on_click(cx.listener(|ws, _, _, cx| {
-                            ws.show_manage_schemas_modal = false;
+                            ws.modal_stack.remove(NativeDialogKind::ManageSchemas);
                             ws.manage_target_conn_id = None;
                             cx.notify();
                         })),

@@ -260,7 +260,13 @@ impl MsSqlDriver {
             _ssh_tunnel: tunnel.map(Arc::new),
         };
         // The login may have fallen back to the user's default database.
-        let actual = driver.query_scalar("SELECT DB_NAME()").await?;
+        let actual = tokio::time::timeout(CONNECT_TIMEOUT, driver.query_scalar("SELECT DB_NAME()"))
+            .await
+            .map_err(|_| {
+                DbError::ConnectionFailed(
+                    "Timed out reading default SQL Server database name".to_string(),
+                )
+            })??;
         if let (Some(actual), Ok(mut guard)) = (actual, driver.database.write()) {
             *guard = actual;
         }

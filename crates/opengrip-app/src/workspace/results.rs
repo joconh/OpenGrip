@@ -337,7 +337,7 @@ impl OpenGripWorkspace {
                 let _ = this.update(cx, |ws, cx| {
                     match res {
                         Ok(()) => {
-                            ws.show_export_modal = false;
+                            ws.modal_stack.remove(NativeDialogKind::Export);
                             ws.status_notice = Some(format!(
                                 "Exported {} row(s) to Excel: {}",
                                 result.rows.len(),
@@ -884,7 +884,7 @@ impl OpenGripWorkspace {
         if self.show_inspector {
             self.load_selected_cell_into_inspector(window, cx);
         }
-        self.show_diff_modal = false;
+        self.modal_stack.remove(NativeDialogKind::SqlDiff);
         self.status_notice = Some("Discarded all pending changes".to_string());
         cx.notify();
     }
@@ -906,7 +906,7 @@ impl OpenGripWorkspace {
         self.diff_preview_editor.update(cx, |ed, cx| {
             ed.set_value(script, window, cx);
         });
-        self.show_diff_modal = true;
+        self.modal_stack.push(NativeDialogKind::SqlDiff);
         cx.notify();
     }
 
@@ -1153,7 +1153,7 @@ impl OpenGripWorkspace {
         };
         let stmts = cs.generate_sql(engine);
         if stmts.is_empty() {
-            self.show_diff_modal = false;
+            self.modal_stack.remove(NativeDialogKind::SqlDiff);
             cx.notify();
             return;
         }
@@ -1221,7 +1221,7 @@ impl OpenGripWorkspace {
                             ws.tabs[idx].grid_undo.clear();
                             ws.tabs[idx].sync_overlays_to_table(cx);
                         }
-                        ws.show_diff_modal = false;
+                        ws.modal_stack.remove(NativeDialogKind::SqlDiff);
                         ws.status_notice = Some(if manual_mode {
                             format!(
                                 "Applied {affected} row(s) in open transaction — click Commit or Rollback"
@@ -1245,7 +1245,7 @@ impl OpenGripWorkspace {
                             succeeded: false,
                             error_message: Some(err_str.clone()),
                         });
-                        ws.show_diff_modal = false;
+                        ws.modal_stack.remove(NativeDialogKind::SqlDiff);
                         ws.active_tab_mut().last_error =
                             Some(format!("Apply failed (rolled back): {err_str}"));
                         ws.status_notice = Some("Apply failed (rolled back)".to_string());
@@ -1273,7 +1273,7 @@ impl OpenGripWorkspace {
             ed.set_value(template, window, cx);
         });
         self.insert_error = None;
-        self.show_insert_modal = true;
+        self.modal_stack.push(NativeDialogKind::InsertRow);
         cx.notify();
     }
 
@@ -1291,7 +1291,7 @@ impl OpenGripWorkspace {
         if let Some(cs) = self.active_tab_mut().changeset.as_mut() {
             cs.add_insert_row(values);
         }
-        self.show_insert_modal = false;
+        self.modal_stack.remove(NativeDialogKind::InsertRow);
         self.insert_error = None;
         self.open_diff_modal(window, cx);
     }
@@ -1979,7 +1979,7 @@ impl OpenGripWorkspace {
         self.export_selected_only = has_multi_sel;
         self.export_all_no_limit = false;
         self.export_is_fetching_all = false;
-        self.show_export_modal = true;
+        self.modal_stack.push(NativeDialogKind::Export);
         self.refresh_export_preview(window, cx);
         cx.notify();
     }
@@ -1995,7 +1995,7 @@ impl OpenGripWorkspace {
         self.export_selected_only = false;
         self.export_all_no_limit = true;
         self.export_is_fetching_all = false;
-        self.show_export_modal = true;
+        self.modal_stack.push(NativeDialogKind::Export);
         self.refresh_export_preview(window, cx);
         cx.notify();
     }
@@ -2171,7 +2171,7 @@ impl OpenGripWorkspace {
                             if !payload.is_empty() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(payload));
                             }
-                            ws.show_export_modal = false;
+                            ws.modal_stack.remove(NativeDialogKind::Export);
                             ws.status_notice = Some(format!(
                                 "Copied all {row_count} row(s) (no limit) as {fmt_label}"
                             ));
@@ -2192,7 +2192,7 @@ impl OpenGripWorkspace {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(payload));
-        self.show_export_modal = false;
+        self.modal_stack.remove(NativeDialogKind::Export);
         self.status_notice = Some(format!(
             "Copied {row_count} row(s) as {}",
             self.export_format.label()
@@ -2272,7 +2272,7 @@ impl OpenGripWorkspace {
                     match outcome {
                         Ok((payload, row_count)) => match std::fs::write(&path, payload) {
                             Ok(()) => {
-                                ws.show_export_modal = false;
+                                ws.modal_stack.remove(NativeDialogKind::Export);
                                 ws.status_notice = Some(format!(
                                     "Saved all {row_count} row(s) (no limit) as {fmt_label} to {}",
                                     path.display()
@@ -2307,7 +2307,7 @@ impl OpenGripWorkspace {
             let _ = this.update(cx, |ws, cx| {
                 match write_res {
                     Ok(()) => {
-                        ws.show_export_modal = false;
+                        ws.modal_stack.remove(NativeDialogKind::Export);
                         ws.status_notice = Some(format!(
                             "Saved {row_count} row(s) as {fmt_label} to {}",
                             path.display()

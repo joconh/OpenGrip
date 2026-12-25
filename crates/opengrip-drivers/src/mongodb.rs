@@ -13,8 +13,8 @@ use mongodb::bson::{Bson, Document, doc};
 use mongodb::options::ClientOptions;
 use mongodb::{Client, Database};
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, IndexInfo, QueryResult, SchemaInfo, TableInfo, TableKind,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, IndexInfo, QueryResult, SchemaInfo, TableInfo, TableKind,
 };
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -29,6 +29,7 @@ pub struct MongoDbDriver {
     read_only: bool,
     client: Client,
     database: RwLock<String>,
+    cancel: tokio::sync::watch::Sender<u64>,
     live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<SshTunnel>,
 }
@@ -144,32 +145,42 @@ impl MongoDbDriver {
             options.trim_start_matches('&')
         );
 
-        let mut client_options = ClientOptions::parse(uri.trim_end_matches('?'))
-            .await
-            .map_err(connect_error)?;
+        let mut client_options = tokio::time::timeout(
+            crate::CONNECT_TIMEOUT,
+            ClientOptions::parse(uri.trim_end_matches('?')),
+        )
+        .await
+        .map_err(|_| DbError::ConnectionFailed("MongoDB URI discovery timed out".into()))?
+        .map_err(connect_error)?;
         client_options.app_name = Some("OpenGrip".into());
         client_options
             .server_selection_timeout
             .get_or_insert(SERVER_SELECTION_TIMEOUT);
+        client_options
+            .connect_timeout
+            .get_or_insert(crate::CONNECT_TIMEOUT);
         let client = Client::with_options(client_options).map_err(connect_error)?;
 
         // `ping` succeeds without signing in; listing collections does not.
-        client
-            .database(database)
-            .run_command(doc! {
+        tokio::time::timeout(
+            crate::CONNECT_TIMEOUT,
+            client.database(database).run_command(doc! {
                 "listCollections": 1,
                 "nameOnly": true,
                 "authorizedCollections": true,
                 "cursor": { "batchSize": 1 },
-            })
-            .await
-            .map_err(connect_error)?;
+            }),
+        )
+        .await
+        .map_err(|_| DbError::ConnectionFailed("MongoDB handshake timed out".into()))?
+        .map_err(connect_error)?;
 
         Ok(Self {
             label: config.name.clone(),
             read_only: config.read_only,
             client,
             database: RwLock::new(database.to_string()),
+            cancel: tokio::sync::watch::Sender::new(0),
             live_subscribers: new_live_subscribers(),
             _ssh_tunnel: tunnel,
         })
@@ -300,6 +311,11 @@ impl DatabaseDriver for MongoDbDriver {
         Some(subscribe_live(&self.live_subscribers))
     }
 
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        Some(CancelHandle::new(move || cancel.send_modify(|n| *n += 1)))
+    }
+
     async fn list_databases(&self) -> Result<Vec<String>, DbError> {
         let mut names = self
             .client
@@ -368,8 +384,13 @@ impl DatabaseDriver for MongoDbDriver {
         let elapsed = || started.elapsed().as_millis() as u64;
         let log = |text: String| emit_live_message(&self.live_subscribers, text);
 
+        let mut cancelled = self.cancel.subscribe();
         if parsed.returns_cursor() {
-            let mut documents = self.documents(&database, parsed.document, wanted).await?;
+            let mut documents = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(DbError::Cancelled),
+                r = self.documents(&database, parsed.document, wanted) => r?,
+            };
             let truncated = documents.len() > max_rows;
             documents.truncate(max_rows);
             let message = log(format!(
@@ -382,10 +403,11 @@ impl DatabaseDriver for MongoDbDriver {
             return Ok(result);
         }
 
-        let reply = database
-            .run_command(parsed.document)
-            .await
-            .map_err(query_error)?;
+        let reply = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err(DbError::Cancelled),
+            r = database.run_command(parsed.document) => r.map_err(query_error)?,
+        };
         check_write_errors(&reply)?;
 
         // `listDatabases` and `distinct` answer with an array rather than a cursor.

@@ -89,7 +89,7 @@ pub fn build_explain_sql(sql: &str, engine: EngineKind) -> String {
         EngineKind::Postgres => format!("EXPLAIN (FORMAT JSON) {trimmed};"),
         EngineKind::Sqlite | EngineKind::LibSql => format!("EXPLAIN QUERY PLAN {trimmed};"),
         EngineKind::MySql => format!("EXPLAIN FORMAT=JSON {trimmed};"),
-        EngineKind::DuckDb => format!("EXPLAIN {trimmed};"),
+        EngineKind::DuckDb => format!("EXPLAIN (FORMAT JSON) {trimmed};"),
         EngineKind::ClickHouse => format!("EXPLAIN {trimmed}"),
         EngineKind::Oracle => format!("EXPLAIN PLAN FOR {trimmed}"),
         EngineKind::MsSql => format!("SET SHOWPLAN_TEXT ON;\n{trimmed};"),
@@ -108,7 +108,7 @@ pub fn build_explain_analyze_sql(sql: &str, engine: EngineKind) -> String {
     match engine {
         EngineKind::Postgres => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed};"),
         EngineKind::MySql => format!("EXPLAIN ANALYZE {trimmed};"),
-        EngineKind::DuckDb => format!("EXPLAIN ANALYZE {trimmed};"),
+        EngineKind::DuckDb => format!("EXPLAIN (ANALYZE, FORMAT JSON) {trimmed};"),
         _ => build_explain_sql(sql, engine),
     }
 }
@@ -145,6 +145,9 @@ pub fn parse_explain_result_with_mode(
         EngineKind::Postgres => parse_postgres_json_plan(sql, result),
         EngineKind::MySql => parse_mysql_json_plan(sql, result),
         EngineKind::Sqlite | EngineKind::LibSql => parse_sqlite_query_plan(sql, engine, result),
+        EngineKind::DuckDb => parse_duckdb_explain_plan(sql, result),
+        EngineKind::MsSql => parse_mssql_showplan_text(sql, result),
+        EngineKind::Oracle => parse_oracle_xplan(sql, result),
         _ => parse_generic_explain_plan(sql, engine, result),
     };
     plan.analyzed = analyzed;
@@ -183,10 +186,15 @@ fn parse_mysql_json_plan(sql: &str, result: &QueryResult) -> QueryPlan {
                 .and_then(|s| s.parse::<f64>().ok())
                 .or_else(|| v.as_f64())
         });
+    if let Some(first) = nodes.first_mut()
+        && first.total_cost.is_none()
+    {
+        first.total_cost = total_cost;
+    }
     QueryPlan {
         engine: EngineKind::MySql,
         sql: sql.to_string(),
-        total_time_ms: total_cost,
+        total_time_ms: None,
         roots: nodes,
         raw_text,
         analyzed: false,
@@ -351,6 +359,493 @@ fn collect_mysql_json_nodes(v: &serde_json::Value, out: &mut Vec<PlanNode>) {
     }
     if let Some(grp) = v.get("grouping_operation") {
         collect_mysql_json_nodes(grp, out);
+    }
+    if let Some(dup) = v.get("duplicates_removal") {
+        collect_mysql_json_nodes(dup, out);
+    }
+    if let Some(buf) = v.get("buffer_result") {
+        collect_mysql_json_nodes(buf, out);
+    }
+    if let Some(mat) = v.get("materialized_from_subquery") {
+        collect_mysql_json_nodes(mat, out);
+    }
+    if let Some(subqs) = v.get("attached_subqueries").and_then(|x| x.as_array()) {
+        for sub in subqs {
+            collect_mysql_json_nodes(sub, out);
+        }
+    }
+    if let Some(union_res) = v.get("union_result") {
+        collect_mysql_json_nodes(union_res, out);
+        if let Some(specs) = union_res
+            .get("query_specifications")
+            .and_then(|x| x.as_array())
+        {
+            for spec in specs {
+                collect_mysql_json_nodes(spec, out);
+            }
+        }
+    }
+    if let Some(inner_qb) = v.get("query_block") {
+        collect_mysql_json_nodes(inner_qb, out);
+    }
+}
+
+fn parse_duckdb_plan_node(v: &serde_json::Value) -> PlanNode {
+    let node_type = v
+        .get("name")
+        .or_else(|| v.get("operator_type"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("DuckDB Operator")
+        .trim()
+        .to_string();
+    let extra = v.get("extra_info");
+    let mut relation: Option<String> = None;
+    let mut details: Vec<String> = Vec::new();
+    match extra {
+        Some(serde_json::Value::Object(map)) => {
+            if let Some(t) = map
+                .get("Table")
+                .or_else(|| map.get("table"))
+                .and_then(|x| x.as_str())
+            {
+                relation = Some(t.to_string());
+            }
+            for (k, val) in map {
+                if !k.eq_ignore_ascii_case("table") {
+                    let text = match val {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    if !text.trim().is_empty() {
+                        details.push(format!("{k}: {}", text.trim()));
+                    }
+                }
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            for line in s.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if relation.is_none() {
+                    let lower = t.to_ascii_lowercase();
+                    if let Some(rest) = lower
+                        .strip_prefix("table:")
+                        .or_else(|| lower.strip_prefix("table "))
+                    {
+                        let raw_rel = t[t.len() - rest.len()..].trim();
+                        if !raw_rel.is_empty() {
+                            relation = Some(raw_rel.to_string());
+                            continue;
+                        }
+                    } else if !t.contains(':') && !t.contains(' ') {
+                        relation = Some(t.to_string());
+                        continue;
+                    }
+                }
+                details.push(t.to_string());
+            }
+        }
+        _ => {}
+    }
+    let timing_ms = v
+        .get("timing")
+        .or_else(|| v.get("operator_timing"))
+        .and_then(|x| x.as_f64())
+        .map(|secs| secs * 1000.0);
+    let cardinality = v
+        .get("cardinality")
+        .or_else(|| v.get("operator_cardinality"))
+        .and_then(|x| x.as_f64());
+    let children = v
+        .get("children")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().map(parse_duckdb_plan_node).collect())
+        .unwrap_or_default();
+    let is_bottleneck = node_type.to_ascii_uppercase().contains("SEQ_SCAN");
+    PlanNode {
+        node_type,
+        relation,
+        actual_time_ms: timing_ms,
+        startup_cost: None,
+        total_cost: None,
+        plan_rows: cardinality,
+        actual_rows: cardinality,
+        shared_hit_blocks: None,
+        shared_read_blocks: None,
+        detail: (!details.is_empty()).then(|| details.join(" · ")),
+        is_bottleneck,
+        children,
+    }
+}
+
+fn parse_duckdb_explain_plan(sql: &str, result: &QueryResult) -> QueryPlan {
+    // DuckDB returns 2 columns: (explain_key, explain_value)
+    let mut raw_parts = Vec::new();
+    let mut json_candidate: Option<String> = None;
+    for row in &result.rows {
+        let key = row.first().map(|c| c.display_text()).unwrap_or_default();
+        let val = if row.len() >= 2 {
+            row[1].display_text()
+        } else {
+            key.clone()
+        };
+        let trimmed = val.trim();
+        if (trimmed.starts_with('[') || trimmed.starts_with('{')) && json_candidate.is_none() {
+            json_candidate = Some(trimmed.to_string());
+        }
+        if row.len() >= 2 {
+            raw_parts.push(format!("{key}:\n{val}"));
+        } else {
+            raw_parts.push(val);
+        }
+    }
+    let raw_text = raw_parts.join("\n");
+
+    if let Some(ref json_str) = json_candidate
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str)
+    {
+        let roots: Vec<PlanNode> = match parsed {
+            serde_json::Value::Array(arr) => arr.iter().map(parse_duckdb_plan_node).collect(),
+            obj @ serde_json::Value::Object(_) => vec![parse_duckdb_plan_node(&obj)],
+            _ => Vec::new(),
+        };
+        if !roots.is_empty() {
+            let total_time_ms = roots
+                .iter()
+                .map(PlanNode::max_time_ms)
+                .fold(0.0_f64, f64::max);
+            return QueryPlan {
+                engine: EngineKind::DuckDb,
+                sql: sql.to_string(),
+                total_time_ms: (total_time_ms > 0.0).then_some(total_time_ms),
+                roots,
+                raw_text,
+                analyzed: false,
+            };
+        }
+    }
+
+    // Fallback: parse DuckDB ASCII box-drawing operator blocks when present.
+    let mut box_nodes: Vec<PlanNode> = Vec::new();
+    for line in raw_text.lines() {
+        let stripped = line.trim().trim_matches('│').trim();
+        if stripped.is_empty()
+            || stripped.starts_with('┌')
+            || stripped.starts_with('└')
+            || stripped.starts_with('─')
+            || stripped.starts_with('├')
+            || stripped.starts_with('┴')
+            || stripped.starts_with('┬')
+            || stripped.starts_with('▼')
+            || stripped.starts_with('┼')
+        {
+            continue;
+        }
+        let upper = stripped.to_ascii_uppercase();
+        let is_op = matches!(
+            upper.split_whitespace().next(),
+            Some(
+                "SEQ_SCAN"
+                    | "PROJECTION"
+                    | "FILTER"
+                    | "HASH_JOIN"
+                    | "NESTED_LOOP_JOIN"
+                    | "CROSS_PRODUCT"
+                    | "ORDER_BY"
+                    | "TOP_N"
+                    | "LIMIT"
+                    | "HASH_GROUP_BY"
+                    | "UNGROUPED_AGGREGATE"
+                    | "CTE"
+                    | "UNION"
+            )
+        );
+        if is_op {
+            box_nodes.push(PlanNode {
+                node_type: stripped.to_string(),
+                relation: None,
+                actual_time_ms: None,
+                startup_cost: None,
+                total_cost: None,
+                plan_rows: None,
+                actual_rows: None,
+                shared_hit_blocks: None,
+                shared_read_blocks: None,
+                detail: None,
+                is_bottleneck: upper.contains("SEQ_SCAN"),
+                children: Vec::new(),
+            });
+        } else if let Some(last) = box_nodes.last_mut() {
+            if last.relation.is_none() && !stripped.contains(' ') && !stripped.contains('=') {
+                last.relation = Some(stripped.to_string());
+            } else {
+                let next_detail = match last.detail.take() {
+                    Some(prev) => format!("{prev} · {stripped}"),
+                    None => stripped.to_string(),
+                };
+                last.detail = Some(next_detail);
+            }
+        }
+    }
+    if box_nodes.len() > 1 || (box_nodes.len() == 1 && raw_text.contains('┌')) {
+        let mut iter = box_nodes.into_iter().rev();
+        let mut acc = iter.next().unwrap();
+        for mut parent in iter {
+            parent.children.push(acc);
+            acc = parent;
+        }
+        return QueryPlan {
+            engine: EngineKind::DuckDb,
+            sql: sql.to_string(),
+            total_time_ms: Some(result.elapsed_ms as f64),
+            roots: vec![acc],
+            raw_text,
+            analyzed: false,
+        };
+    }
+
+    parse_generic_explain_plan(sql, EngineKind::DuckDb, result)
+}
+
+fn parse_mssql_showplan_text(sql: &str, result: &QueryResult) -> QueryPlan {
+    let lines: Vec<String> = result
+        .rows
+        .iter()
+        .filter_map(|r| r.first())
+        .map(|c| c.display_text())
+        .collect();
+    let raw_text = lines.join("\n");
+    let mut flat: Vec<(usize, PlanNode)> = Vec::new();
+
+    for line in &lines {
+        let Some(pos) = line.find("|--") else {
+            continue;
+        };
+        let body = line[pos + 3..].trim();
+        let (node_type, detail) = match body.find('(') {
+            Some(paren) => (
+                body[..paren].trim().to_string(),
+                Some(body[paren..].trim().to_string()),
+            ),
+            None => (body.to_string(), None),
+        };
+        let relation = detail.as_deref().and_then(|d| {
+            let start = d.find("OBJECT:(")?;
+            let rest = &d[start + "OBJECT:(".len()..];
+            let end = rest.find(')')?;
+            let obj = rest[..end].trim();
+            Some(obj.split(',').next().unwrap_or(obj).trim().to_string())
+        });
+        let lower_op = node_type.to_ascii_lowercase();
+        let is_bottleneck =
+            lower_op.contains("table scan") || lower_op.contains("clustered index scan");
+        flat.push((
+            pos,
+            PlanNode {
+                node_type,
+                relation,
+                actual_time_ms: None,
+                startup_cost: None,
+                total_cost: None,
+                plan_rows: None,
+                actual_rows: None,
+                shared_hit_blocks: None,
+                shared_read_blocks: None,
+                detail,
+                is_bottleneck,
+                children: Vec::new(),
+            },
+        ));
+    }
+
+    if flat.is_empty() {
+        return parse_generic_explain_plan(sql, EngineKind::MsSql, result);
+    }
+
+    let mut stack: Vec<(usize, PlanNode)> = Vec::new();
+    let mut roots: Vec<PlanNode> = Vec::new();
+    for (indent, node) in flat {
+        while let Some((top_indent, _)) = stack.last() {
+            if *top_indent >= indent {
+                let (_, finished) = stack.pop().unwrap();
+                if let Some((_, parent)) = stack.last_mut() {
+                    parent.children.push(finished);
+                } else {
+                    roots.push(finished);
+                }
+            } else {
+                break;
+            }
+        }
+        stack.push((indent, node));
+    }
+    while let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.children.push(finished);
+        } else {
+            roots.push(finished);
+        }
+    }
+
+    QueryPlan {
+        engine: EngineKind::MsSql,
+        sql: sql.to_string(),
+        total_time_ms: Some(result.elapsed_ms as f64),
+        roots,
+        raw_text,
+        analyzed: false,
+    }
+}
+
+fn parse_scaled_count(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let last = t.as_bytes().last().copied()?;
+    let (num_part, mult) = match last {
+        b'K' | b'k' => (&t[..t.len() - 1], 1_000.0),
+        b'M' | b'm' => (&t[..t.len() - 1], 1_000_000.0),
+        b'G' | b'g' => (&t[..t.len() - 1], 1_000_000_000.0),
+        _ => (t, 1.0),
+    };
+    num_part.trim().parse::<f64>().ok().map(|v| v * mult)
+}
+
+fn attach_oracle_predicates(
+    node: &mut PlanNode,
+    id: i64,
+    preds: &HashMap<i64, Vec<String>>,
+    ids: &HashMap<usize, i64>,
+) {
+    let _ = ids;
+    if let Some(lines) = preds.get(&id) {
+        let joined = lines.join(" · ");
+        node.detail = Some(match node.detail.take() {
+            Some(prev) => format!("{prev} · {joined}"),
+            None => joined,
+        });
+    }
+}
+
+fn parse_oracle_xplan(sql: &str, result: &QueryResult) -> QueryPlan {
+    let lines: Vec<String> = result
+        .rows
+        .iter()
+        .filter_map(|r| r.first())
+        .map(|c| c.display_text())
+        .collect();
+    let raw_text = lines.join("\n");
+
+    let mut preds_by_id: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut in_pred_section = false;
+    for line in &lines {
+        let t = line.trim();
+        if t.starts_with("Predicate Information") {
+            in_pred_section = true;
+            continue;
+        }
+        if in_pred_section {
+            if t.is_empty() || t.starts_with("---") || t.starts_with("Note") {
+                if t.starts_with("Note") {
+                    in_pred_section = false;
+                }
+                continue;
+            }
+            if let Some((id_str, pred_text)) = t.split_once(" - ")
+                && let Ok(id) = id_str.trim().parse::<i64>()
+            {
+                preds_by_id
+                    .entry(id)
+                    .or_default()
+                    .push(pred_text.trim().to_string());
+            }
+        }
+    }
+
+    let mut flat: Vec<(usize, i64, PlanNode)> = Vec::new();
+    for line in &lines {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') || !trimmed.ends_with('|') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.trim_matches('|').split('|').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let id_clean = parts[0].trim().trim_start_matches('*').trim();
+        let Ok(id) = id_clean.parse::<i64>() else {
+            continue;
+        };
+        let raw_op = parts[1];
+        let op_indent = raw_op.len() - raw_op.trim_start().len();
+        let node_type = raw_op.trim().to_string();
+        let name_col = parts[2].trim();
+        let relation = (!name_col.is_empty()).then(|| name_col.to_string());
+        let plan_rows = parts.get(3).and_then(|s| parse_scaled_count(s));
+        let total_cost = parts.get(5).and_then(|s| {
+            s.split_whitespace()
+                .next()
+                .and_then(|c| c.parse::<f64>().ok())
+        });
+        let is_bottleneck = node_type.to_ascii_uppercase().contains("TABLE ACCESS FULL");
+        let mut node = PlanNode {
+            node_type,
+            relation,
+            actual_time_ms: None,
+            startup_cost: None,
+            total_cost,
+            plan_rows,
+            actual_rows: None,
+            shared_hit_blocks: None,
+            shared_read_blocks: None,
+            detail: None,
+            is_bottleneck,
+            children: Vec::new(),
+        };
+        attach_oracle_predicates(&mut node, id, &preds_by_id, &HashMap::new());
+        flat.push((op_indent, id, node));
+    }
+
+    if flat.is_empty() {
+        return parse_generic_explain_plan(sql, EngineKind::Oracle, result);
+    }
+
+    let mut stack: Vec<(usize, PlanNode)> = Vec::new();
+    let mut roots: Vec<PlanNode> = Vec::new();
+    for (indent, _, node) in flat {
+        while let Some((top_indent, _)) = stack.last() {
+            if *top_indent >= indent {
+                let (_, finished) = stack.pop().unwrap();
+                if let Some((_, parent)) = stack.last_mut() {
+                    parent.children.push(finished);
+                } else {
+                    roots.push(finished);
+                }
+            } else {
+                break;
+            }
+        }
+        stack.push((indent, node));
+    }
+    while let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.children.push(finished);
+        } else {
+            roots.push(finished);
+        }
+    }
+
+    let total_cost_ms = None;
+    QueryPlan {
+        engine: EngineKind::Oracle,
+        sql: sql.to_string(),
+        total_time_ms: total_cost_ms,
+        roots,
+        raw_text,
+        analyzed: false,
     }
 }
 
@@ -742,7 +1237,7 @@ mod tests {
             (EngineKind::Sqlite, "EXPLAIN QUERY PLAN SELECT 1;"),
             (EngineKind::LibSql, "EXPLAIN QUERY PLAN SELECT 1;"),
             (EngineKind::MySql, "EXPLAIN FORMAT=JSON SELECT 1;"),
-            (EngineKind::DuckDb, "EXPLAIN SELECT 1;"),
+            (EngineKind::DuckDb, "EXPLAIN (FORMAT JSON) SELECT 1;"),
             (EngineKind::ClickHouse, "EXPLAIN SELECT 1"),
             (EngineKind::Oracle, "EXPLAIN PLAN FOR SELECT 1"),
             (EngineKind::MsSql, "SET SHOWPLAN_TEXT ON;\nSELECT 1;"),
@@ -861,10 +1356,11 @@ mod tests {
         };
         let plan = parse_explain_result("SELECT * FROM users JOIN orders", EngineKind::MySql, &res);
         assert_eq!(plan.engine, EngineKind::MySql);
-        assert_eq!(plan.total_time_ms, Some(14.25));
+        assert_eq!(plan.total_time_ms, None);
         assert_eq!(plan.roots.len(), 2);
         assert!(plan.roots[0].is_bottleneck);
         assert_eq!(plan.roots[0].relation.as_deref(), Some("users"));
+        assert_eq!(plan.roots[0].total_cost, Some(10.50));
         assert!(!plan.roots[1].is_bottleneck);
         assert_eq!(
             plan.roots[1].detail.as_deref(),
@@ -1130,5 +1626,204 @@ mod tests {
         let none_cmp = compare_explain_plans(&plan_no_total, &empty_plan);
         assert_eq!(none_cmp.time_delta_ms, None);
         assert!(none_cmp.summary.starts_with("Nodes: 2 → 0"));
+    }
+
+    #[test]
+    fn parses_duckdb_json_and_ascii_plans() {
+        let duck_json = r#"[{
+            "name": "PROJECTION",
+            "extra_info": {"Projections": "id"},
+            "timing": 0.002,
+            "cardinality": 100,
+            "children": [{
+                "name": "SEQ_SCAN",
+                "extra_info": {"Table": "events", "Filters": "active = true"},
+                "timing": 0.015,
+                "cardinality": 5000
+            }]
+        }]"#;
+        let res = QueryResult {
+            columns: vec![
+                ColumnMeta {
+                    name: "explain_key".into(),
+                    type_name: "VARCHAR".into(),
+                    nullable: None,
+                },
+                ColumnMeta {
+                    name: "explain_value".into(),
+                    type_name: "VARCHAR".into(),
+                    nullable: None,
+                },
+            ],
+            rows: vec![vec![
+                CellValue::Text(Arc::from("physical_plan")),
+                CellValue::Text(Arc::from(duck_json)),
+            ]],
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+            messages: vec![],
+        };
+        let plan = parse_explain_result("SELECT id FROM events", EngineKind::DuckDb, &res);
+        assert_eq!(plan.roots.len(), 1);
+        assert_eq!(plan.roots[0].node_type, "PROJECTION");
+        assert_eq!(plan.roots[0].children.len(), 1);
+        let scan = &plan.roots[0].children[0];
+        assert_eq!(scan.node_type, "SEQ_SCAN");
+        assert_eq!(scan.relation.as_deref(), Some("events"));
+        assert!(scan.is_bottleneck);
+        assert!((scan.actual_time_ms.unwrap() - 15.0).abs() < 1e-4);
+        assert!((plan.total_time_ms.unwrap() - 15.0).abs() < 1e-4);
+
+        let ascii = concat!(
+            "┌─────────────┐\n",
+            "│ PROJECTION  │\n",
+            "└──────┬──────┘\n",
+            "┌──────┴──────┐\n",
+            "│  SEQ_SCAN   │\n",
+            "│   orders    │\n",
+            "└─────────────┘\n",
+        );
+        let ascii_res = QueryResult {
+            columns: vec![],
+            rows: vec![vec![
+                CellValue::Text(Arc::from("physical_plan")),
+                CellValue::Text(Arc::from(ascii)),
+            ]],
+            rows_affected: None,
+            elapsed_ms: 3,
+            truncated: false,
+            messages: vec![],
+        };
+        let aplan = parse_explain_result("SELECT * FROM orders", EngineKind::DuckDb, &ascii_res);
+        assert_eq!(aplan.roots.len(), 1);
+        assert_eq!(aplan.roots[0].node_type, "PROJECTION");
+        assert_eq!(aplan.roots[0].children[0].node_type, "SEQ_SCAN");
+        assert_eq!(
+            aplan.roots[0].children[0].relation.as_deref(),
+            Some("orders")
+        );
+        assert!(aplan.roots[0].children[0].is_bottleneck);
+    }
+
+    #[test]
+    fn parses_mssql_showplan_text_tree() {
+        let lines = [
+            "|--Nested Loops(Inner Join)",
+            "     |--Clustered Index Seek(OBJECT:([app].[dbo].[users].[PK_users]))",
+            "     |--Table Scan(OBJECT:([app].[dbo].[orders]), WHERE:(total > 10))",
+        ];
+        let res = QueryResult {
+            columns: vec![],
+            rows: lines
+                .iter()
+                .map(|l| vec![CellValue::Text(Arc::from(*l))])
+                .collect(),
+            rows_affected: None,
+            elapsed_ms: 2,
+            truncated: false,
+            messages: vec![],
+        };
+        let plan = parse_explain_result("SELECT ...", EngineKind::MsSql, &res);
+        assert_eq!(plan.roots.len(), 1);
+        assert_eq!(plan.roots[0].node_type, "Nested Loops");
+        assert_eq!(plan.roots[0].children.len(), 2);
+        assert!(!plan.roots[0].children[0].is_bottleneck);
+        assert_eq!(
+            plan.roots[0].children[0].relation.as_deref(),
+            Some("[app].[dbo].[users].[PK_users]")
+        );
+        assert!(plan.roots[0].children[1].is_bottleneck);
+        assert_eq!(
+            plan.roots[0].children[1].relation.as_deref(),
+            Some("[app].[dbo].[orders]")
+        );
+    }
+
+    #[test]
+    fn parses_oracle_xplan_table_scaled_counts_and_predicates() {
+        let lines = [
+            "Plan hash value: 123456",
+            "-------------------------------------------------------------------------",
+            "| Id  | Operation          | Name   | Rows  | Bytes | Cost (%CPU)| Time |",
+            "-------------------------------------------------------------------------",
+            "|   0 | SELECT STATEMENT   |        |  1200 |  48K  |   42   (0) | 00:01|",
+            "|*  1 |  TABLE ACCESS FULL | ORDERS |   2M  |  1G   |   40   (5) | 00:01|",
+            "|   2 |  INDEX RANGE SCAN  | IDX_U  |   5K  |  10K  |    2   (0) | 00:01|",
+            "-------------------------------------------------------------------------",
+            "Predicate Information (identified by operation id):",
+            "---------------------------------------------------",
+            "   1 - filter(\"STATUS\"='OPEN')",
+        ];
+        let res = QueryResult {
+            columns: vec![],
+            rows: lines
+                .iter()
+                .map(|l| vec![CellValue::Text(Arc::from(*l))])
+                .collect(),
+            rows_affected: None,
+            elapsed_ms: 5,
+            truncated: false,
+            messages: vec![],
+        };
+        let plan = parse_explain_result("SELECT * FROM orders", EngineKind::Oracle, &res);
+        assert_eq!(plan.roots.len(), 1);
+        assert_eq!(plan.roots[0].node_type, "SELECT STATEMENT");
+        assert_eq!(plan.roots[0].total_cost, Some(42.0));
+        assert_eq!(plan.roots[0].children.len(), 2);
+        let full = &plan.roots[0].children[0];
+        assert!(full.is_bottleneck);
+        assert_eq!(full.relation.as_deref(), Some("ORDERS"));
+        assert_eq!(full.plan_rows, Some(2_000_000.0));
+        assert_eq!(full.total_cost, Some(40.0));
+        assert!(
+            full.detail.as_deref().unwrap().contains("STATUS"),
+            "missing predicate: {:?}",
+            full.detail
+        );
+        assert_eq!(plan.roots[0].children[1].plan_rows, Some(5_000.0));
+        assert!(!plan.roots[0].children[1].is_bottleneck);
+    }
+
+    #[test]
+    fn parses_mysql_json_subqueries_union_duplicates_and_buffer() {
+        let json = r#"{
+            "query_block": {
+                "cost_info": { "query_cost": "99.5" },
+                "duplicates_removal": {
+                    "buffer_result": {
+                        "attached_subqueries": [
+                            { "query_block": { "table": { "table_name": "sub_a", "access_type": "ALL" } } }
+                        ],
+                        "materialized_from_subquery": {
+                            "query_block": { "table": { "table_name": "mat_b", "access_type": "ref" } }
+                        },
+                        "union_result": {
+                            "query_specifications": [
+                                { "query_block": { "table": { "table_name": "u_c", "access_type": "ALL" } } }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let res = QueryResult {
+            columns: vec![],
+            rows: vec![vec![CellValue::Text(Arc::from(json))]],
+            rows_affected: None,
+            elapsed_ms: 1,
+            truncated: false,
+            messages: vec![],
+        };
+        let plan = parse_explain_result("SELECT ...", EngineKind::MySql, &res);
+        assert_eq!(plan.total_time_ms, None);
+        let rels: Vec<_> = plan
+            .roots
+            .iter()
+            .filter_map(|n| n.relation.as_deref())
+            .collect();
+        assert_eq!(rels, vec!["mat_b", "sub_a", "u_c"]);
+        assert_eq!(plan.bottleneck_count(), 2);
+        assert_eq!(plan.roots[0].total_cost, Some(99.5));
     }
 }

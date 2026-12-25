@@ -9,13 +9,18 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, TableInfo, TableKind,
 };
 use opengrip_sql::is_read_only_sql;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+type HttpClient = Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Full<Bytes>,
+>;
 
 pub struct SnowflakeDriver {
     label: String,
@@ -25,6 +30,8 @@ pub struct SnowflakeDriver {
     database: String,
     schema: String,
     token: String,
+    client: HttpClient,
+    cancel: tokio::sync::watch::Sender<u64>,
     live_subscribers: LiveMessageSubscribers,
 }
 
@@ -55,6 +62,13 @@ impl SnowflakeDriver {
                 "Snowflake account URL is empty".into(),
             ));
         }
+        let https = HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .map_err(|e| DbError::ConnectionFailed(format!("TLS init failed: {e}")))?
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client: HttpClient = Client::builder(TokioExecutor::new()).build(https);
         Ok(Self {
             label: config.name.clone(),
             read_only: config.read_only,
@@ -63,19 +77,13 @@ impl SnowflakeDriver {
             database,
             schema,
             token,
+            client,
+            cancel: tokio::sync::watch::Sender::new(0),
             live_subscribers: new_live_subscribers(),
         })
     }
 
     async fn post_statement(&self, sql: &str) -> Result<Value, DbError> {
-        let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .map_err(|e| DbError::ConnectionFailed(format!("TLS init failed: {e}")))?
-            .https_or_http()
-            .enable_http1()
-            .build();
-        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
-
         let uri = format!("{}/api/v2/statements", self.account_url);
         let body = json!({
             "statement": sql,
@@ -97,10 +105,18 @@ impl SnowflakeDriver {
             .body(Full::new(Bytes::from(body.to_string())))
             .map_err(|e| DbError::QueryFailed(format!("Invalid Snowflake request: {e}")))?;
 
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("Snowflake HTTP error: {e}")))?;
+        let mut cancelled = self.cancel.subscribe();
+        let resp = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err(DbError::Cancelled),
+            r = tokio::time::timeout(crate::CONNECT_TIMEOUT, self.client.request(req)) => {
+                r.map_err(|_| DbError::ConnectionFailed(format!(
+                    "Snowflake request timed out after {:.1}s",
+                    crate::CONNECT_TIMEOUT.as_secs_f64()
+                )))?
+                .map_err(|e| DbError::ConnectionFailed(format!("Snowflake HTTP error: {e}")))?
+            }
+        };
         let status = resp.status();
         let bytes = resp
             .into_body()
@@ -147,6 +163,11 @@ impl DatabaseDriver for SnowflakeDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        Some(CancelHandle::new(move || cancel.send_modify(|n| *n += 1)))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -626,5 +647,33 @@ mod tests {
         assert!(err2.to_string().contains("Snowflake API error"));
         let err3 = drv.execute_query("SELECT html", 10).await.unwrap_err();
         assert!(err3.to_string().contains("Invalid Snowflake JSON response"));
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_aborts_stalled_snowflake_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            drop(sock);
+        });
+        let url = format!("http://127.0.0.1:{port}");
+        let drv = std::sync::Arc::new(
+            SnowflakeDriver::connect(&sf_config(&url, "WH", "DB", "PUBLIC", "", false)).unwrap(),
+        );
+        let cancel = drv.cancel_handle().expect("snowflake cancel handle");
+        let drv2 = std::sync::Arc::clone(&drv);
+        let q = tokio::spawn(async move { drv2.execute_query("SELECT 1", 10).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), q)
+            .await
+            .expect("query must cancel promptly")
+            .unwrap();
+        assert!(matches!(res, Err(DbError::Cancelled)), "got: {res:?}");
+        stall.abort();
     }
 }

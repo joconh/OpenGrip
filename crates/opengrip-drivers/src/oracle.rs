@@ -2,7 +2,7 @@ use crate::ssh::SshTunnel;
 use crate::{LiveMessageSubscribers, emit_live_message, new_live_subscribers, subscribe_live};
 use async_trait::async_trait;
 use opengrip_core::{
-    AuthType, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    AuthType, CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
     DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, OracleConnectionType,
     QueryResult, RoutineInfo, SchemaInfo, SequenceInfo, SessionInfo, TableInfo, TableKind,
     TriggerInfo, quote_ident, resolve_tns_alias,
@@ -165,6 +165,9 @@ pub struct OracleDriver {
     schema_owner: String,
     conn: Arc<Mutex<OracleConnection>>,
     in_manual_tx: Arc<AtomicBool>,
+    cancel: tokio::sync::watch::Sender<u64>,
+    cancel_meta: Option<(usize, usize, String, String, String, bool)>,
+    rt_handle: tokio::runtime::Handle,
     live_subscribers: LiveMessageSubscribers,
     _ssh_tunnel: Option<SshTunnel>,
 }
@@ -242,26 +245,53 @@ impl OracleDriver {
         let user_clone = user.clone();
         let pass_clone = password.clone();
 
-        let conn = tokio::task::spawn_blocking(move || {
-            let mut base = if no_auth {
-                OracleConfig::default()
-            } else {
-                OracleConfig::default().set_credentials(&user_clone, &pass_clone)
-            };
-            if let Some(ref next_pw) = new_password {
-                base = base.set_new_password(next_pw);
-            }
-            let cfg = base
-                .set_connect_string(&connect_str)
-                .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
-            let c =
-                oracledb::connect(cfg).map_err(|e| classify_oracle_connect_error(e.to_string()))?;
-            // Enable Oracle DBMS_OUTPUT buffer so PL/SQL `DBMS_OUTPUT.PUT_LINE(...)` logs are captured.
-            let _ = c.execute("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[]);
-            Ok::<_, DbError>(c)
-        })
+        let cs_for_cancel = connect_str.clone();
+        let user_for_cancel = user.clone();
+        let pass_for_cancel = password.clone();
+        let (conn, sid_serial) = tokio::time::timeout(
+            crate::CONNECT_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let mut base = if no_auth {
+                    OracleConfig::default()
+                } else {
+                    OracleConfig::default().set_credentials(&user_clone, &pass_clone)
+                };
+                if let Some(ref next_pw) = new_password {
+                    base = base.set_new_password(next_pw);
+                }
+                let cfg = base
+                    .set_connect_string(&connect_str)
+                    .map_err(|e| DbError::ConnectionFailed(e.to_string()))?;
+                let c = oracledb::connect(cfg)
+                    .map_err(|e| classify_oracle_connect_error(e.to_string()))?;
+                // Enable Oracle DBMS_OUTPUT buffer so PL/SQL `DBMS_OUTPUT.PUT_LINE(...)` logs are captured.
+                let _ = c.execute("BEGIN DBMS_OUTPUT.ENABLE(NULL); END;", &[]);
+                let sid_serial = match (c.session_id(), c.serial_num()) {
+                    (Ok(sid), Ok(serial)) => Some((sid, serial)),
+                    _ => None,
+                };
+                Ok::<_, DbError>((c, sid_serial))
+            }),
+        )
         .await
+        .map_err(|_| {
+            DbError::ConnectionFailed(format!(
+                "Oracle connection timed out after {:.1}s",
+                crate::CONNECT_TIMEOUT.as_secs_f64()
+            ))
+        })?
         .map_err(|e| DbError::ConnectionFailed(e.to_string()))??;
+
+        let cancel_meta = sid_serial.map(|(sid, serial)| {
+            (
+                sid,
+                serial,
+                cs_for_cancel,
+                user_for_cancel,
+                pass_for_cancel,
+                no_auth,
+            )
+        });
 
         Ok(Self {
             label: config.name.clone(),
@@ -269,6 +299,9 @@ impl OracleDriver {
             schema_owner,
             conn: Arc::new(Mutex::new(conn)),
             in_manual_tx: Arc::new(AtomicBool::new(false)),
+            cancel: tokio::sync::watch::Sender::new(0),
+            cancel_meta,
+            rt_handle: tokio::runtime::Handle::current(),
             live_subscribers: new_live_subscribers(),
             _ssh_tunnel: ssh_tunnel,
         })
@@ -291,6 +324,30 @@ impl DatabaseDriver for OracleDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        let meta = self.cancel_meta.clone();
+        let rt_handle = self.rt_handle.clone();
+        Some(CancelHandle::new(move || {
+            cancel.send_modify(|n| *n += 1);
+            if let Some((sid, serial, cs, user, pass, no_auth)) = meta.clone() {
+                rt_handle.spawn_blocking(move || {
+                    let base = if no_auth {
+                        OracleConfig::default()
+                    } else {
+                        OracleConfig::default().set_credentials(&user, &pass)
+                    };
+                    if let Ok(cfg) = base.set_connect_string(&cs)
+                        && let Ok(ctrl) = oracledb::connect(cfg)
+                    {
+                        let _ = ctrl
+                            .execute(&format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'"), &[]);
+                    }
+                });
+            }
+        }))
     }
 
     fn supports_password_change(&self) -> bool {
@@ -811,7 +868,8 @@ impl DatabaseDriver for OracleDriver {
         let in_manual_tx = self.in_manual_tx.load(Ordering::SeqCst);
         let live_subscribers = Arc::clone(&self.live_subscribers);
 
-        tokio::task::spawn_blocking(move || {
+        let mut cancelled = self.cancel.subscribe();
+        let fut = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let guard = conn
                 .lock()
@@ -855,9 +913,12 @@ impl DatabaseDriver for OracleDriver {
                 )
                 .with_messages(messages))
             }
-        })
-        .await
-        .map_err(|e| DbError::QueryFailed(e.to_string()))?
+        });
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err(DbError::Cancelled),
+            res = fut => res.map_err(|e| DbError::QueryFailed(e.to_string()))?,
+        }
     }
 
     async fn preview_table(

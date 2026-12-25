@@ -6,6 +6,7 @@ mod fuzzy;
 mod grid_power;
 mod keymap;
 mod m1_helpers;
+mod modals;
 mod palette;
 mod popover_menu;
 mod results_table;

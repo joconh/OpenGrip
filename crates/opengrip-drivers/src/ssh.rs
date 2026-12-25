@@ -104,6 +104,23 @@ impl SshTunnel {
         remote_port: u16,
         known_hosts_path: Option<std::path::PathBuf>,
     ) -> Result<Self, DbError> {
+        Self::start_with_timeout(
+            ssh,
+            remote_host,
+            remote_port,
+            known_hosts_path,
+            crate::CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_timeout(
+        ssh: &SshTunnelConfig,
+        remote_host: &str,
+        remote_port: u16,
+        known_hosts_path: Option<std::path::PathBuf>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, DbError> {
         let cfg = Config {
             keepalive_interval: Some(std::time::Duration::from_secs(30)),
             ..Config::default()
@@ -117,17 +134,35 @@ impl SshTunnel {
             key_error: Arc::clone(&key_error),
         };
 
-        let mut session = client::connect(Arc::new(cfg), (ssh.host.as_str(), ssh.port), handler)
-            .await
-            .map_err(|e| {
-                if let Some(msg) = key_error.lock().ok().and_then(|g| g.clone()) {
-                    DbError::ConnectionFailed(msg)
-                } else {
-                    DbError::ConnectionFailed(format!("SSH connect failed: {e}"))
-                }
-            })?;
+        let mut session = tokio::time::timeout(
+            timeout,
+            client::connect(Arc::new(cfg), (ssh.host.as_str(), ssh.port), handler),
+        )
+        .await
+        .map_err(|_| {
+            DbError::ConnectionFailed(format!(
+                "SSH connect timed out after {:.1}s to {}:{}",
+                timeout.as_secs_f64(),
+                ssh.host,
+                ssh.port
+            ))
+        })?
+        .map_err(|e| {
+            if let Some(msg) = key_error.lock().ok().and_then(|g| g.clone()) {
+                DbError::ConnectionFailed(msg)
+            } else {
+                DbError::ConnectionFailed(format!("SSH connect failed: {e}"))
+            }
+        })?;
 
-        authenticate_session(&mut session, ssh).await?;
+        tokio::time::timeout(timeout, authenticate_session(&mut session, ssh))
+            .await
+            .map_err(|_| {
+                DbError::ConnectionFailed(format!(
+                    "SSH authentication timed out after {:.1}s",
+                    timeout.as_secs_f64()
+                ))
+            })??;
 
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -588,5 +623,34 @@ mod tests {
 
         echo_task.abort();
         ssh_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_times_out_on_silent_listener() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            drop(sock);
+        });
+        let ssh = SshTunnelConfig::password("127.0.0.1", port, "ops", "pw");
+        let err = SshTunnel::start_with_timeout(
+            &ssh,
+            "127.0.0.1",
+            5432,
+            None,
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        accept_task.abort();
     }
 }

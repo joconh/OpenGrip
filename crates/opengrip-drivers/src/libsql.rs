@@ -9,9 +9,9 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, SchemaInfo, TableInfo, TableKind,
-    quote_ident,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, ForeignKeyInfo, IndexInfo, QueryResult, SchemaInfo,
+    TableInfo, TableKind, quote_ident,
 };
 use opengrip_sql::is_read_only_sql;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ pub struct LibSqlDriver {
     endpoint: String,
     auth_token: String,
     client: HttpClient,
+    cancel: tokio::sync::watch::Sender<u64>,
     live_subscribers: LiveMessageSubscribers,
 }
 
@@ -65,6 +66,7 @@ impl LibSqlDriver {
             endpoint,
             auth_token: auth_token.clone(),
             client,
+            cancel: tokio::sync::watch::Sender::new(0),
             live_subscribers: new_live_subscribers(),
         })
     }
@@ -104,11 +106,18 @@ impl LibSqlDriver {
             .body(Full::new(Bytes::from(payload)))
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let resp = self
-            .client
-            .request(req)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("LibSQL HTTP error: {e}")))?;
+        let mut cancelled = self.cancel.subscribe();
+        let resp = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err(DbError::Cancelled),
+            r = tokio::time::timeout(crate::CONNECT_TIMEOUT, self.client.request(req)) => {
+                r.map_err(|_| DbError::ConnectionFailed(format!(
+                    "LibSQL request timed out after {:.1}s",
+                    crate::CONNECT_TIMEOUT.as_secs_f64()
+                )))?
+                .map_err(|e| DbError::ConnectionFailed(format!("LibSQL HTTP error: {e}")))?
+            }
+        };
 
         let status = resp.status();
         let bytes = resp
@@ -309,6 +318,11 @@ impl DatabaseDriver for LibSqlDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        Some(CancelHandle::new(move || cancel.send_modify(|n| *n += 1)))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -938,5 +952,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(tx_err.to_string().contains("UNIQUE constraint failed"));
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_aborts_stalled_libsql_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            drop(sock);
+        });
+        let url = format!("http://127.0.0.1:{port}");
+        let drv = Arc::new(LibSqlDriver::connect(&libsql_config(&url, "", false)).unwrap());
+        let cancel = drv.cancel_handle().expect("libsql cancel handle");
+        let drv2 = Arc::clone(&drv);
+        let q = tokio::spawn(async move { drv2.execute_query("SELECT 1", 10).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), q)
+            .await
+            .expect("query must cancel promptly")
+            .unwrap();
+        assert!(matches!(res, Err(DbError::Cancelled)), "got: {res:?}");
+        stall.abort();
     }
 }

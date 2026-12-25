@@ -8,8 +8,9 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use opengrip_core::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget, DatabaseDriver, DbError,
-    EngineKind, QueryResult, SchemaInfo, SessionInfo, TableInfo, TableKind, quote_ident_for,
+    CancelHandle, CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, ConnectionTarget,
+    DatabaseDriver, DbError, EngineKind, QueryResult, SchemaInfo, SessionInfo, TableInfo,
+    TableKind, quote_ident_for,
 };
 use opengrip_sql::is_read_only_sql;
 use serde::Deserialize;
@@ -30,6 +31,9 @@ pub struct ClickHouseDriver {
     user: String,
     password: String,
     client: HttpClient,
+    active_query_id: Arc<RwLock<Option<String>>>,
+    cancel: tokio::sync::watch::Sender<u64>,
+    rt_handle: Option<tokio::runtime::Handle>,
     live_subscribers: LiveMessageSubscribers,
 }
 
@@ -87,6 +91,9 @@ impl ClickHouseDriver {
             user: user.clone(),
             password: password.clone(),
             client,
+            active_query_id: Arc::new(RwLock::new(None)),
+            cancel: tokio::sync::watch::Sender::new(0),
+            rt_handle: tokio::runtime::Handle::try_current().ok(),
             live_subscribers: new_live_subscribers(),
         })
     }
@@ -124,7 +131,14 @@ impl ClickHouseDriver {
         sql: &str,
         max_result_rows: Option<usize>,
     ) -> Result<String, DbError> {
-        let uri = self.build_query_uri(max_result_rows);
+        let query_id = uuid::Uuid::new_v4().to_string();
+        if let Ok(mut g) = self.active_query_id.write() {
+            *g = Some(query_id.clone());
+        }
+        let uri = format!(
+            "{}&query_id={query_id}",
+            self.build_query_uri(max_result_rows)
+        );
         let mut req_builder = Request::builder()
             .method(Method::POST)
             .uri(&uri)
@@ -140,11 +154,26 @@ impl ClickHouseDriver {
             .body(Full::new(Bytes::from(sql.to_string())))
             .map_err(|e| DbError::QueryFailed(e.to_string()))?;
 
-        let resp = self
-            .client
-            .request(req)
-            .await
-            .map_err(|e| DbError::ConnectionFailed(format!("ClickHouse HTTP error: {e}")))?;
+        let mut cancelled = self.cancel.subscribe();
+        let resp = tokio::select! {
+            biased;
+            _ = cancelled.changed() => {
+                if let Ok(mut g) = self.active_query_id.write() {
+                    *g = None;
+                }
+                return Err(DbError::Cancelled);
+            }
+            r = tokio::time::timeout(crate::CONNECT_TIMEOUT, self.client.request(req)) => {
+                r.map_err(|_| DbError::ConnectionFailed(format!(
+                    "ClickHouse request timed out after {:.1}s",
+                    crate::CONNECT_TIMEOUT.as_secs_f64()
+                )))?
+                .map_err(|e| DbError::ConnectionFailed(format!("ClickHouse HTTP error: {e}")))?
+            }
+        };
+        if let Ok(mut g) = self.active_query_id.write() {
+            *g = None;
+        }
 
         let status = resp.status();
         let ch_query_id = resp
@@ -232,6 +261,48 @@ impl DatabaseDriver for ClickHouseDriver {
 
     fn subscribe_server_messages(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         Some(subscribe_live(&self.live_subscribers))
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let cancel = self.cancel.clone();
+        let active_query_id = Arc::clone(&self.active_query_id);
+        let client = self.client.clone();
+        let endpoint = self.endpoint.clone();
+        let user = self.user.clone();
+        let password = self.password.clone();
+        let rt_handle = self.rt_handle.clone();
+        Some(CancelHandle::new(move || {
+            cancel.send_modify(|n| *n += 1);
+            let qid = active_query_id.read().ok().and_then(|g| g.clone());
+            if let (Some(qid), Some(rt)) = (qid, rt_handle.clone()) {
+                let client = client.clone();
+                let endpoint = endpoint.clone();
+                let user = user.clone();
+                let password = password.clone();
+                rt.spawn(async move {
+                    let kill_sql = format!(
+                        "KILL QUERY WHERE query_id = '{}' SYNC",
+                        qid.replace('\'', "''")
+                    );
+                    let mut req_b = Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{endpoint}/"))
+                        .header("Content-Type", "text/plain; charset=utf-8");
+                    if !user.is_empty() {
+                        let token = base64::engine::general_purpose::STANDARD
+                            .encode(format!("{user}:{password}"));
+                        req_b = req_b.header("Authorization", format!("Basic {token}"));
+                    }
+                    if let Ok(req) = req_b.body(Full::new(Bytes::from(kill_sql))) {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            client.request(req),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }))
     }
 
     async fn test_connection(&self) -> Result<(), DbError> {
@@ -675,7 +746,13 @@ mod tests {
 
         let reqs = server.requests();
         assert_eq!(reqs.len(), 3);
-        assert_eq!(reqs[0].path, "/?database=mydb&readonly=1");
+        assert!(
+            reqs[0]
+                .path
+                .starts_with("/?database=mydb&readonly=1&query_id="),
+            "unexpected path: {}",
+            reqs[0].path
+        );
         let expected_auth = format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode("alice:s3cr3t")
@@ -684,9 +761,12 @@ mod tests {
             reqs[0].headers.get("authorization").map(String::as_str),
             Some(expected_auth.as_str())
         );
-        assert_eq!(
-            reqs[2].path,
-            "/?database=mydb&readonly=1&max_result_rows=11&result_overflow_mode=break"
+        assert!(
+            reqs[2].path.starts_with(
+                "/?database=mydb&readonly=1&max_result_rows=11&result_overflow_mode=break&query_id="
+            ),
+            "unexpected path: {}",
+            reqs[2].path
         );
         assert!(reqs[2].body.ends_with("\nFORMAT JSONCompact"));
     }
@@ -879,5 +959,37 @@ mod tests {
             reqs.last().unwrap().body,
             "KILL QUERY WHERE query_id = 'q''1' SYNC"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_handle_aborts_stalled_clickhouse_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            drop(sock);
+        });
+        let cfg = ch_config(
+            &format!("http://127.0.0.1:{port}"),
+            "default",
+            "",
+            "",
+            false,
+        );
+        let drv = std::sync::Arc::new(ClickHouseDriver::connect(&cfg).unwrap());
+        let cancel = drv.cancel_handle().expect("clickhouse cancel handle");
+        let drv2 = std::sync::Arc::clone(&drv);
+        let q = tokio::spawn(async move { drv2.execute_query("SELECT sleep(10)", 10).await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        cancel.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), q)
+            .await
+            .expect("query must cancel promptly")
+            .unwrap();
+        assert!(matches!(res, Err(DbError::Cancelled)), "got: {res:?}");
+        stall.abort();
     }
 }
